@@ -68,6 +68,158 @@ fn pixels(f: &[u8]) -> Vec<[u8; 4]> {
     decode(f, 1 << 30, naive).unwrap().pixels().map(|p| p.0).collect()
 }
 
+/// A synthetic layered TIFF whose merged RGB image is the supplied composite and whose
+/// Photoshop layer data is built independently from the layer pixels.
+fn layered_tiff(layer: &[u8], composite: &[u8]) -> Vec<u8> {
+    layered_tiff_with_resources(layer, composite, None)
+}
+
+fn layered_tiff_with_resources(layer: &[u8], composite: &[u8], resources: Option<&[u8]>) -> Vec<u8> {
+    use craft_psd::{LayerSpec, PixelData, PsdBuilder};
+
+    assert!(layer.len().is_multiple_of(4));
+    let layer_width = (layer.len() / 4) as u32;
+    let width = layer_width + 1;
+    assert_eq!(composite.len(), width as usize * 4);
+    let mut psd = PsdBuilder::new(width, 1);
+    psd.push_layer(LayerSpec::new("Synthetic layer", 1, 0, layer_width, 1, PixelData::Rgba8(layer.to_vec())));
+    psd.composite(PixelData::Rgba8(composite.to_vec()));
+    let mut psd = psd.build().unwrap();
+    let source = craft_psd::tiff::ImageSourceData::take_from_psd(&mut psd);
+    let (source, warnings) = source.into_bytes(craft_psd::tiff::ByteOrder::Little).unwrap();
+    assert!(warnings.is_empty());
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut cursor).unwrap();
+        let mut image = encoder.new_image::<tiff::encoder::colortype::RGB8>(width, 1).unwrap();
+        image.encoder().write_tag(tiff::tags::Tag::Unknown(37724), source.as_slice()).unwrap();
+        if let Some(resources) = resources {
+            image.encoder().write_tag(tiff::tags::Tag::Unknown(34377), resources).unwrap();
+        }
+        let rgb: Vec<_> = composite.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        image.write_data(&rgb).unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// Reads one image through the real file-open or linked-place command and checks the decoded alpha.
+fn assert_tiff_layer_alpha(bytes: &[u8], linked_path: Option<&str>, expected: &[u8]) {
+    let mut session = Session::new();
+    let id = if let Some(path) = linked_path {
+        session.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        let result = session.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let id = NodeId(result["ids"][0].as_u64().unwrap());
+        let NodeKind::Image(image) = &session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a linked image") };
+        assert!(image.link.is_some());
+        id
+    } else {
+        session.execute("document.open", &json!({"name": "layered.tif", "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap();
+        session.doc().unwrap().doc.layers[0].children().unwrap()[0].id
+    };
+    let doc = &session.doc().unwrap().doc;
+    let NodeKind::Image(image) = &doc.node(id).unwrap().kind else { panic!("an image") };
+    let blob = doc.images.get(&image.key).unwrap();
+    let decoded = craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn layered_tiff_layer_alpha_is_restored_only_for_matching_white_composite() {
+    let layer = [
+        17, 29, 41, 0, // fully transparent
+        240, 32, 16, 128, // partially transparent
+        12, 200, 70, 255, // opaque
+    ];
+    let composite = [255, 255, 255, 255, 255, 255, 255, 255, 247, 143, 135, 255, 12, 200, 70, 255];
+    let matching = layered_tiff(&layer, &composite);
+    assert_tiff_layer_alpha(&matching, None, &[0, 0, 128, 255]);
+
+    let dir = vectorcraft_testkit::TempDir::new("layered-tiff-alpha");
+    let path = write_file(&dir, "matching.tif", &matching);
+    assert_tiff_layer_alpha(&matching, Some(&path), &[0, 0, 128, 255]);
+
+    let mut different_composite = composite;
+    different_composite[4] ^= 1;
+    let mismatch = layered_tiff(&layer, &different_composite);
+    assert_tiff_layer_alpha(&mismatch, None, &[255, 255, 255, 255]);
+    let path = write_file(&dir, "mismatch.tif", &mismatch);
+    assert_tiff_layer_alpha(&mismatch, Some(&path), &[255, 255, 255, 255]);
+}
+
+// These resource blocks are synthetic, with byte order encoded independently of the TIFF writer.
+fn tiff_resource(little: bool, id: u16, name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut bytes = if little { b"MIB8".to_vec() } else { b"8BIM".to_vec() };
+    bytes.extend(if little { id.to_le_bytes() } else { id.to_be_bytes() });
+    bytes.push(name.len() as u8);
+    bytes.extend(name);
+    bytes.resize(bytes.len() + (name.len() + 1) % 2, 0);
+    let size = data.len() as u32;
+    bytes.extend(if little { size.to_le_bytes() } else { size.to_be_bytes() });
+    bytes.extend(data);
+    bytes.resize(bytes.len() + data.len() % 2, 0);
+    bytes
+}
+
+#[test]
+fn layered_tiff_named_clip_preserves_composite_in_both_resource_byte_orders() {
+    let layer = [240, 32, 16, 128];
+    let composite = [255, 255, 255, 255, 247, 143, 135, 255];
+    let dir = vectorcraft_testkit::TempDir::new("layered-tiff-clip");
+    for little in [false, true] {
+        // Odd data and even name lengths exercise both padding fields before the named clip.
+        let preceding = tiff_resource(little, 2000, b"Path", &[1, 2, 3]);
+        let clipped = [preceding.clone(), tiff_resource(little, 2999, b"", b"\x04Path\0\0\0\0\0\0")].concat();
+        for (resources, expected) in [(Vec::new(), &[0, 128][..]), (preceding, &[0, 128][..]), (clipped, &[255, 255][..])] {
+            let bytes = layered_tiff_with_resources(&layer, &composite, Some(&resources));
+            assert_tiff_layer_alpha(&bytes, None, expected);
+            let path = write_file(&dir, "clip.tif", &bytes);
+            assert_tiff_layer_alpha(&bytes, Some(&path), expected);
+        }
+    }
+}
+
+#[test]
+fn layered_tiff_unreadable_resources_preserve_composite() {
+    for little in [false, true] {
+        let resource = tiff_resource(little, 2000, b"Path", &[1, 2, 3]);
+        for end in 1..resource.len() {
+            let bytes = layered_tiff_with_resources(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255], Some(&resource[..end]));
+            assert_tiff_layer_alpha(&bytes, None, &[255, 255]);
+        }
+        let mut unknown = resource;
+        unknown[..4].copy_from_slice(b"????");
+        let bytes = layered_tiff_with_resources(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255], Some(&unknown));
+        assert_tiff_layer_alpha(&bytes, None, &[255, 255]);
+    }
+}
+
+#[test]
+fn layered_tiff_resource_scan_respects_allocation_allowance() {
+    let bytes = layered_tiff(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255]);
+    let ((flat, _), tags) = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
+    let flat = flat.to_rgb8();
+    let tags = tags.unwrap();
+    let resources = tiff_resource(true, 2000, b"Path", &[1, 2, 3]);
+    let recover = |layers: &[u8], resources: Option<&[u8]>, allowance| psdread::tiff_layer_transparency(&flat, layers, resources, allowance);
+    let recovered = recover(&tags.layers, Some(&resources), 1 << 30).unwrap();
+    assert_eq!(recovered.get_pixel(1, 0).0, [240, 32, 16, 128]);
+    assert!(recover(&tags.layers, Some(&resources), 0).is_none());
+    // Leave enough room for the canvas and tags, but none for decoded layer planes.
+    let used = flat.len() as u64 / 3 * 7 + resources.len() as u64 + tags.layers.len() as u64 * 32;
+    assert!(recover(&tags.layers, Some(&resources), used).is_none());
+    assert!(recover(b"cut short", Some(&resources), 1 << 30).is_none());
+}
+
+/// Reading a TIFF with Photoshop layer data decodes it once, and the decode counter counts it.
+#[test]
+fn layered_tiff_read_counts_one_decode() {
+    let tiff = layered_tiff(&[12, 200, 70, 255], &[12, 200, 70, 255, 255, 255, 255, 255]);
+    let before = vectorcraft_doc::decode::decodes();
+    raster_image(&tiff).unwrap();
+    assert_eq!(vectorcraft_doc::decode::decodes() - before, 1);
+}
+
 #[test]
 fn every_colour_mode_and_depth_reads() {
     // Grayscale, 16 bits.
@@ -403,6 +555,8 @@ fn pdd_files_open_and_place() {
     assert!(open_filters().any(|f| f == photoshop) && place_filters().any(|f| f == photoshop));
     assert!(!export_extensions().contains(&"pdd"), "exports still name their files .psd");
     assert!(format_for_name("x.pdd").is_none() && writable_format(None, Some("x.pdd")).is_err(), "an export to .pdd is refused as before");
+    assert_eq!(writable_format(Some("psd"), Some("x.pdd")).map(|f| f.id), Ok("psd"), "an explicit format writes PSD to any name but .dws and .dwt");
+    assert!(writable_format(Some("psd"), Some("x.dwt")).is_err_and(|e| e.contains(".dwt")), "a .dwt name is refused even with a format");
 }
 
 /// An image resource block: `8BIM`, `id`, `name` as a Pascal string padded to an even size, then
@@ -555,6 +709,32 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     let r = s.execute("file.place", &json!({"name": "plain.psd", "dataBase64": plain, "replace": true})).unwrap();
     let after = xf(&s, NodeId(r["ids"][0].as_u64().unwrap()));
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
+}
+
+/// A clipped PSD file replacing a placed document that was scaled and turned takes the placed
+/// box's center, scale and turn relative to its 100% size (#11329).
+#[test]
+fn a_clipped_psd_replacing_a_turned_placed_document_keeps_its_transform() {
+    let dir = crate::tests_links::Folder::new("psd-replace-placed");
+    let page = dir.file("page.vectorcraft");
+    crate::tests_links::write(&page, &vectorcraft_format::save_file(&Document::new(200.0, 100.0)));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("file.place", &json!({"path": page, "at": [200, 200]})).unwrap();
+    let old = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let Some(NodeKind::PlacedDocument(p)) = s.doc().unwrap().doc.node(old).map(|n| n.kind.clone()) else { panic!("not a placed document") };
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "replace": true})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (_, _, image) = clip_group(d, NodeId(r["ids"][0].as_u64().unwrap()));
+    let Some(NodeKind::Image(im)) = d.node(image).map(|n| &n.kind) else { panic!("not an image") };
+    let (got, want) = (im.xf.as_coeffs(), p.xf.as_coeffs());
+    let off = (0..4).map(|i| (got[i] - want[i]).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "{got:?} vs {want:?}");
+    let centre = im.xf * craft_geom::Point::new(50.0, 25.0) - p.xf * p.natural().center();
+    assert!(centre.hypot() < 1e-9, "{centre:?}");
 }
 
 /// A square saved as "Square" and the clipping path naming it.

@@ -370,9 +370,12 @@ fn ai_option_errors_name_a_file_saved_without_pdf_content() {
     }
     let e = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false, "artboard": "2"})).unwrap_err().to_string();
     assert!(e.contains("`document.export`") && e.contains("non-PDF-compatible .ai options: invalid type"), "{e}");
-    let p = json!({"format": "ait", "pdfCompatible": false, "includeLinked": "yes"});
-    let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
-    assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{e}");
+    for (key, value) in [("artboard", json!("2")), ("artboards", json!(["2"])), ("range", json!(2)), ("includeLinked", json!("yes"))] {
+        let mut p = json!({"format": "ait", "pdfCompatible": false});
+        p[key] = value;
+        let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
+        assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{p}: {e}");
+    }
     // A template saved without PDF content is written.
     let r = s.execute("file.saveAsTemplate", &json!({"format": "ait", "pdfCompatible": false})).unwrap();
     assert!(r["warnings"].to_string().contains("without PDF content"), "{r}");
@@ -392,6 +395,14 @@ fn refusal(s: &mut Session, cmd: &str, p: &Value) -> String {
         Err(EngineError::BadParams { cmd: c, msg }) if c == cmd => msg,
         other => panic!("{cmd} {p}: {:?}", other.map(|r| r["bytes"].clone())),
     }
+}
+
+#[test]
+fn legacy_ai_save_options_errors_name_the_save_command() {
+    let mut s = three_boards();
+    let params = json!({"format": "ai", "aiVersion": "7", "artboard": "2"});
+    let error = refusal(&mut s, "file.saveCopy", &params);
+    assert!(error.contains("invalid type"), "{error}");
 }
 
 #[test]
@@ -640,6 +651,34 @@ fn precision_is_not_remembered_for_new_documents() {
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
     assert!(options["options"]["precision"]["value"].is_null(), "{}", options["options"]["precision"]);
+}
+
+#[test]
+fn a_new_document_starts_at_the_current_native_version() {
+    let dir = Folder::new("version-preferences");
+    let current = json!(vectorcraft_format::VERSION);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let path = dir.file("old.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "version": 3, "preview": true})).unwrap();
+    assert!(!s.prefs.native_save_options.contains_key("version"));
+    // The document saved down keeps its version for its next Save.
+    let own = s.execute("file.formatOptions", &json!({})).unwrap();
+    assert_eq!(own["options"]["version"]["value"], 3);
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 3);
+
+    // A new document gets the other options of that save, at the current version.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], current);
+    assert_eq!(options["options"]["preview"]["value"], true);
+
+    // Preferences an older release wrote with its version in them.
+    s.prefs.native_save_options = serde_json::from_value(json!({"version": 4, "preview": true})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], current);
+    assert_eq!(options["options"]["preview"]["value"], true);
 }
 
 #[test]

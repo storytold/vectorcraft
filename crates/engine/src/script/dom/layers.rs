@@ -188,7 +188,7 @@ fn layer_set_name(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("a layer's name has at most {MAX_LAYER_NAME} characters")));
     }
     let params = json!({"name": &name});
-    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()), params)
+    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()) && n.extras().auto_layer_name.is_none(), params)
 }
 
 fn layer_visible(h: &Host, a: &[Data]) -> Answer {
@@ -422,8 +422,12 @@ fn put_layer(h: &Host, doc: Doc, id: NodeId, parent: Option<NodeId>, index: usiz
     if now.is_some_and(|(p, i, _)| p == parent && i == index) {
         return Ok(());
     }
-    let parent = parent.map_or(Value::Null, |p| json!(p.0));
-    on_doc(h, doc.uid, true, |h| command(h, "node.move", &json!({"id": id.0, "parent": parent, "index": index})))?;
+    // Left out, `parent` is the top level.
+    let mut p = json!({"id": id.0, "index": index});
+    if let Some(parent) = parent {
+        p["parent"] = json!(parent.0);
+    }
+    on_doc(h, doc.uid, true, |h| command(h, "node.move", &p))?;
     Ok(())
 }
 

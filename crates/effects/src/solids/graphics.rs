@@ -509,12 +509,12 @@ pub(super) fn face_art(
                     front.move_to(first);
                     part.iter().skip(1).for_each(|p| front.line_to(*p));
                     front.close_path();
-                    let cut = vectorcraft_pathops::boolean(
+                    let cut = craft_pathops::boolean(
                         &placed,
                         piece.rule,
                         &PathData::from_bezpath(&front),
                         FillRule::NonZero,
-                        vectorcraft_pathops::BoolOp::Intersect,
+                        craft_pathops::BoolOp::Intersect,
                     );
                     rule = FillRule::NonZero;
                     map_path(&cut, map, affine, room)
@@ -913,7 +913,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             let rim = curved.as_deref().map(|outline| match (own, cell.page.first(), cell.page.get(2)) {
                 (Some(&toward), Some(&a), Some(&b)) => {
                     let side = side_of(a, b, toward);
-                    vectorcraft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, vectorcraft_pathops::BoolOp::Intersect)
+                    craft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, craft_pathops::BoolOp::Intersect)
                 }
                 _ => outline.clone(),
             });
@@ -950,12 +950,12 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                 }
                 let (path, rule) = match rim {
                     Some(outline) => {
-                        let cut = vectorcraft_pathops::boolean(
+                        let cut = craft_pathops::boolean(
                             &PathData::from_bezpath(&path),
                             piece.rule,
                             outline,
                             FillRule::NonZero,
-                            vectorcraft_pathops::BoolOp::Intersect,
+                            craft_pathops::BoolOp::Intersect,
                         );
                         (cut.to_bezpath(), FillRule::NonZero)
                     }
@@ -1003,7 +1003,7 @@ fn surface_piece<F: SurfaceFace>(
         let mut group = clipped(&path, rule);
         if takes_seam(piece) {
             let style = craft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(craft_geom::kurbo::Join::Round);
-            let band = craft_geom::kurbo::stroke(path.iter(), &style, &craft_geom::kurbo::StrokeOpts::default(), SURFACE_TOLERANCE);
+            let band = crate::stroke::expand(&path, &style, SURFACE_TOLERANCE);
             group = Node::group(id, vec![Arc::new(group), Arc::new(clipped(&band, FillRule::NonZero))]);
         }
         group.opacity = piece.opacity;

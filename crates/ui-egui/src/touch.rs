@@ -72,7 +72,7 @@ pub const FIRST_DRAWING_TOOL: &str = "pencil";
 /// A tool of selection mode: one that selects objects or parts of them.
 fn selects(id: &str) -> bool {
     vectorcraft_tools::catalog::is_selection_tool(id)
-        || matches!(id, "magicWand" | "lasso" | "enclosingLasso" | "polygonalLasso" | "perspectiveSelection")
+        || matches!(id, "selectByPath" | "magicWand" | "lasso" | "enclosingLasso" | "polygonalLasso" | "perspectiveSelection")
 }
 
 /// A tool of drawing mode: any tool but those of selection mode and those that only move, turn or

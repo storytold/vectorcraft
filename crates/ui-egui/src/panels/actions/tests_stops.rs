@@ -106,6 +106,22 @@ fn accelerated_playback_holds_at_a_stop_and_play_plays_the_rest() {
     assert_eq!(x(&app), 0.0, "and one more the steps before it");
 }
 
+/// While a panel shows in its icon column's flyout, a playback that reaches a stop shows its message at once: the flyout
+/// is not a dialog, and the playback does not stall behind it.
+#[test]
+fn a_stop_shows_its_message_while_a_panel_shows_in_its_flyout() {
+    let (app, x) = app_with_a_stop(false);
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let r = play(&mut app, 0, 0).unwrap();
+    assert_eq!(r["atStop"], json!(true), "{r}");
+    assert_eq!(x(&app), 1.0, "the step before the stop runs");
+    frame(&mut app);
+    assert!(message_open(&app), "the stop shows its message");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    app.run(CONTINUE_PLAYBACK, json!({})).unwrap();
+    assert_eq!(x(&app), 7.0, "Play runs every step after the stop");
+}
+
 #[test]
 fn step_by_step_and_pause_for_hold_at_a_stop() {
     for (speed, seconds) in [("step", 1), ("pause", 2)] {

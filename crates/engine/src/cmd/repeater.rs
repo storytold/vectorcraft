@@ -1,0 +1,931 @@
+//! Object › Repeat › Repeater and the Repeater panel: copies of one or more shapes on a grid that
+//! fills a boundary shape, clipped to it.
+//!
+//! A Repeater is a Repeat (`NodeKind::Repeat`) of kind `RepeatKind::Repeater`: its source holds the
+//! shapes, then the boundary (a path or compound path) last. `vectorcraft_doc::repeater` lays the
+//! copies out. `object.repeater.make` builds one from the selection, `object.repeater.options`
+//! changes its Grid layout as one undo step, and `object.repeater.info` reads the options for the
+//! panel. Release and Expand are the Repeat commands (`object.repeat.release`,
+//! `object.repeat.expand`): Release gives the shapes and the boundary back, Expand turns the
+//! Repeater into a clip group when clipped, otherwise a group of whole copies.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use craft_geom::Affine;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::repeater::{
+    BACKDROP_SIDE, BackdropMode, BackdropSample, MIN_FIXED_SEGMENT_GAP, RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter,
+};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
+
+use super::textwrap::WrapRefreshBudget;
+
+use super::patterncmds::{is_repeater, roots, selected_repeats};
+use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, id_param, number_or, switch_or};
+
+/// The number options, in the order the panel shows them.
+const NUMBERS: [&str; 11] =
+    ["extentW", "extentH", "spaceX", "spaceY", "shiftX", "shiftY", "content", "angle", "scaleMin", "scaleMax", "toneRotation"];
+
+/// The true-or-false options.
+const SWITCHES: [&str; 8] = [
+    "fixedTileCount",
+    "verticalFirst",
+    "flipRowsHorizontal",
+    "flipRowsVertical",
+    "flipColumnsHorizontal",
+    "flipColumnsVertical",
+    "clipped",
+    "rotateByTone",
+];
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            "object.repeater.make",
+            "Repeater",
+            ["Object", "Repeat"],
+            None,
+            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers, minimumSeparation?: pt}, randomize?: bool, extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the cell), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary → {id}",
+            has_selection,
+            make
+        ),
+        cmd!(
+            "object.repeater.options",
+            "Repeater Options",
+            [],
+            None,
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; pathOptions, radialOptions and scatterOptions accept partial updates; no undo step when nothing changes → {changed: count}",
+            has_doc,
+            options
+        ),
+        cmd!(
+            query "object.repeater.info",
+            "Repeater Info",
+            [],
+            None,
+            "{} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]} for the selected Repeaters",
+            has_doc,
+            info
+        ),
+        cmd!(
+            "object.repeater.tool",
+            "Repeater Tool",
+            [],
+            None,
+            "{} choose the Repeater tool: with the shapes to repeat selected, a click on a path or compound path makes it the boundary of a new Repeater (Esc or Enter goes back to the tool before)",
+            has_doc,
+            tool
+        ),
+    ]
+}
+
+/// Whether `n` can be a Repeater's boundary: a path that is not a guide, or a compound path.
+fn boundary_kind(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+}
+
+fn backdrop_mode(p: &Value, key: &str, current: BackdropMode, cmd: &str) -> Result<BackdropMode> {
+    match super::given(p, key) {
+        None => Ok(current),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, format!("{key} must be none or backdropContent"))),
+    }
+}
+
+fn merge_settings<T: DeserializeOwned>(current: Value, updates: &Value, name: &str, cmd: &str) -> Result<T> {
+    let changes = updates.as_object().ok_or_else(|| bad(cmd, format!("{name} must be an object")))?;
+    let Value::Object(mut current) = current else {
+        return Err(bad(cmd, format!("invalid stored {name}")));
+    };
+    for (key, value) in changes {
+        let saved = current.get_mut(key).ok_or_else(|| bad(cmd, format!("unknown {name} field {key}")))?;
+        *saved = value.clone();
+    }
+    serde_json::from_value(Value::Object(current)).map_err(|err| bad(cmd, format!("{name}: {err}")))
+}
+
+fn apply_layout_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result<()> {
+    if let Some(v) = super::given(p, "geometry") {
+        grid.geometry = serde_json::from_value(v.clone()).map_err(|err| bad(cmd, format!("geometry: {err}")))?;
+    }
+    if let Some(v) = super::given(p, "pathOptions") {
+        let path: RepeaterPath = merge_settings(json!(grid.path_options), v, "pathOptions", cmd)?;
+        if !path.valid() {
+            return Err(bad(cmd, "path options are out of range"));
+        }
+        *grid.path_options = path;
+    }
+    if let Some(v) = super::given(p, "radialOptions") {
+        let radial: RepeaterRadial = merge_settings(json!(grid.radial_options), v, "radialOptions", cmd)?;
+        if !radial.valid() {
+            return Err(bad(cmd, "radial options are out of range"));
+        }
+        *grid.radial_options = radial;
+    }
+    if let Some(v) = super::given(p, "scatterOptions") {
+        let scatter: RepeaterScatter = merge_settings(json!(grid.scatter_options), v, "scatterOptions", cmd)?;
+        if !scatter.valid() {
+            return Err(bad(cmd, "scatter options are out of range or Halton bases share a factor"));
+        }
+        *grid.scatter_options = scatter;
+    }
+    if switch_or(p, "randomize", false, cmd)? {
+        if !grid.geometry.is_scatter() {
+            return Err(bad(cmd, "randomize requires a scatter geometry"));
+        }
+        grid.scatter_options.seed = grid.scatter_options.seed.wrapping_add(1);
+    }
+    if grid.fixes_path_gap() && grid.path_options.gap < MIN_FIXED_SEGMENT_GAP {
+        let need = format!("ZigZag and Waves with fixedSegmentGap and fixedSegments 0 need a pathOptions.gap of at least {MIN_FIXED_SEGMENT_GAP} pt");
+        return Err(bad(cmd, need));
+    }
+    Ok(())
+}
+
+struct BackdropSampler<'a> {
+    source: &'a Document,
+    // Build the rendering document only when a boundary actually needs a sample.
+    isolated: Option<Document>,
+    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    before_fonts: Option<&'a Document>,
+}
+
+impl<'a> BackdropSampler<'a> {
+    fn new(source: &'a Document) -> Self {
+        Self { source, isolated: None, brushes: None, before_fonts: None }
+    }
+
+    fn font_refresh_affects(&mut self, boundary: &Node) -> bool {
+        let Some(before) = self.before_fonts else { return false };
+        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(self.source));
+        font_refresh_affects_backdrop(before, self.source, brushes, boundary)
+    }
+
+    fn sample(&mut self, boundary: &Node) -> Option<BackdropSample> {
+        let region = boundary.geometric_bounds()?;
+        let side = region.width().max(region.height());
+        if !(side.is_finite() && region.area().is_finite() && region.area() > 0.0) {
+            return None;
+        }
+        let scale = (BACKDROP_SIDE as f64 / side).min(16.0);
+        let w = (region.width() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
+        let h = (region.height() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
+        // Map the entire boundary to the rounded raster, including its fractional last row.
+        let view =
+            Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
+        let sampled_doc = self.isolated.get_or_insert_with(|| self.source.clone());
+        let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut()?.push(Arc::new(boundary.clone()));
+        sampled_doc.layers = vec![Arc::new(layer)];
+        let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(self.source), || {
+            vectorcraft_render::Renderer::new().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
+        });
+        let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+        BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
+    }
+}
+
+fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
+    BackdropSampler::new(doc).sample(boundary)
+}
+
+fn backdrop_uses_resources(node: &Node) -> bool {
+    let appearance = &node.appearance;
+    node.extras().mask.is_some()
+        || !matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        || !appearance.effects.is_empty()
+        || appearance.items.iter().any(|item| {
+            !item.effects().is_empty()
+                || !matches!(item.paint(), Paint::None | Paint::Solid { swatch: None, .. })
+                || matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some())
+        })
+        || node.children().is_some_and(|children| children.iter().any(|child| backdrop_uses_resources(child)))
+}
+
+/// Follow artwork references that can bring text or changed stored artwork into a boundary.
+fn font_refresh_affects_backdrop(before: &Document, doc: &Document, brushes: &[vectorcraft_brush::Brush], root: &Node) -> bool {
+    let mut pending = vec![root];
+    let mut symbols = HashSet::new();
+    let mut patterns = HashSet::new();
+    let mut brush_names = HashSet::new();
+    while let Some(node) = pending.pop() {
+        // Placed documents paint through a separate loader and may contain live type,
+        // even when their art has not been read or the renderer only has a preview.
+        if matches!(node.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)) || effect_can_paint_text(node) {
+            return true;
+        }
+        let instance = match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.clone()),
+            _ => None,
+        };
+        for name in instance.into_iter().chain(vectorcraft_render::effects::graphic_symbols(node)) {
+            if symbols.insert(name.clone()) {
+                let old = before.symbols.iter().find(|def| def.name == name);
+                let current = doc.symbols.iter().find(|def| def.name == name);
+                match (old, current) {
+                    (Some(old), Some(def)) if Arc::ptr_eq(&old.art, &def.art) => pending.push(def.art.as_ref()),
+                    (None, None) => {}
+                    _ => return true,
+                }
+            }
+        }
+        let extras = node.extras();
+        let overrides = extras.symbol_overrides.iter().flat_map(|part| [part.fill.as_ref(), part.stroke.as_ref()]).flatten();
+        let paints = node.appearance.items.iter().map(AppearanceItem::paint).chain(overrides).chain(extras.repeater_color.as_deref());
+        for paint in paints {
+            if let Paint::Pattern { pattern, .. } = paint
+                && patterns.insert(pattern.as_str())
+            {
+                let old = before.patterns.iter().find(|tile| tile.name == *pattern);
+                let current = doc.patterns.iter().find(|tile| tile.name == *pattern);
+                match (old, current) {
+                    (Some(old), Some(tile)) if same_backdrop_pattern(old, tile) => pending.extend(tile.art.iter().map(Arc::as_ref)),
+                    (None, None) => {}
+                    _ => return true,
+                }
+            }
+        }
+        for item in &node.appearance.items {
+            if let AppearanceItem::Stroke(stroke) = item
+                && let Some(name) = stroke.brush.as_deref()
+                && brush_names.insert(name)
+                && let Some(brush) = brushes.iter().find(|brush| brush.name == name)
+            {
+                pending.extend(brush.art());
+            }
+        }
+        if let Some(mask) = &extras.mask {
+            pending.push(mask.art.as_ref());
+        }
+        pending.extend(node.children().into_iter().flatten().map(Arc::as_ref));
+    }
+    false
+}
+
+/// A painted plug-in can introduce a pattern from its result without naming that
+/// pattern in the input appearance.
+fn effect_can_paint_text(node: &Node) -> bool {
+    let appearance = &node.appearance;
+    appearance
+        .effects
+        .iter()
+        .chain(appearance.items.iter().flat_map(AppearanceItem::effects))
+        .any(|effect| effect.visible && vectorcraft_plugins::effect::plugin_id(&effect.id).is_some_and(vectorcraft_plugins::effect::paints_output))
+}
+
+#[derive(Clone, Copy)]
+struct BackdropChanges {
+    resources: bool,
+    rendering: bool,
+    fonts: bool,
+}
+
+fn same_backdrop_pattern(old: &PatternDef, current: &PatternDef) -> bool {
+    old.name == current.name
+        && old.tile == current.tile
+        && old.tile_type == current.tile_type
+        && old.overlap == current.overlap
+        && old.art.len() == current.art.len()
+        && old.art.iter().zip(&current.art).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// Whether the boundary may paint differently through a definition it references, even when the
+/// boundary node itself is unchanged. Compare shared art roots by identity and rendering metadata by value.
+fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
+    !Shared::ptr_eq(&old.swatches, &doc.swatches)
+        || old.patterns.len() != doc.patterns.len()
+        || old.patterns.iter().zip(&doc.patterns).any(|(a, b)| !same_backdrop_pattern(a, b))
+        || old.symbols.len() != doc.symbols.len()
+        || old.symbols.iter().zip(&doc.symbols).any(|(a, b)| a.name != b.name || !Arc::ptr_eq(&a.art, &b.art))
+        || old.images != doc.images
+        || old.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE) != doc.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE)
+        || old.unknown.get(vectorcraft_doc::SYMBOL_SIZES) != doc.unknown.get(vectorcraft_doc::SYMBOL_SIZES)
+        || old.unknown.get(vectorcraft_brush::DOC_KEY) != doc.unknown.get(vectorcraft_brush::DOC_KEY)
+}
+
+/// Refresh after an edit to a live Repeater boundary or a resource change. A font scan can
+/// change the painting of existing resource art without changing its measurements.
+/// Return the laid-out document before the first sample changes.
+pub(crate) fn refresh_backdrops(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+    fonts_changed: bool,
+) -> Result<Option<Arc<Document>>> {
+    let mut laid_out = None;
+    let mut changes = BackdropChanges {
+        resources: !fonts_changed && backdrop_resources_changed(before, doc),
+        rendering: before.color_mode != doc.color_mode
+            || before.color_profiles != doc.color_profiles
+            || before.raster_effects_ppi != doc.raster_effects_ppi,
+        fonts: fonts_changed,
+    };
+    // Stored art must settle before layers sample it. A pass can change a definition used by
+    // another definition (or a nested boundary), so propagate until samples stop changing.
+    // Use the drawing nesting limit to bound work even for cyclic definitions.
+    for stored in [true, false] {
+        for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            let refreshed = if stored {
+                refresh_stored_backdrops(before, doc, changes, placed, wrap, &mut laid_out)?
+            } else {
+                refresh_layer_backdrops(before, doc, changes, placed, wrap, &mut laid_out)?
+            };
+            if !refreshed {
+                break;
+            }
+            // During edits, changed stored art can invalidate other boundaries.
+            // Font scans follow text and changed definitions against the same baseline on every pass.
+            changes.resources |= stored && !changes.fonts;
+        }
+    }
+    Ok(laid_out)
+}
+
+fn refresh_layer_backdrops(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+    laid_out: &mut Option<Arc<Document>>,
+) -> Result<bool> {
+    let mut sampler = BackdropSampler::new(doc);
+    sampler.before_fonts = changes.fonts.then_some(before);
+    let mut old_layers_by_id = None;
+    let mut updates = Vec::new();
+    for (i, root) in doc.layers.iter().enumerate() {
+        let old = matching_art(&before.layers, i, root.id, &mut old_layers_by_id);
+        if let Some(new) = refreshed_backdrop(&mut sampler, root, old, changes, placed, wrap)? {
+            updates.push((i, new));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    laid_out.get_or_insert_with(|| doc.clone());
+    let doc = Arc::make_mut(doc);
+    for (i, new) in updates {
+        doc.layers[i] = new;
+    }
+    Ok(true)
+}
+
+fn definition_roots(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+    doc.symbols.iter().map(|s| &s.art).chain(doc.graph_designs.iter().map(|g| &g.art)).chain(doc.mounted_art.iter().map(|(n, _)| n))
+}
+
+fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
+    doc.patterns.iter().chain(doc.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()))
+}
+
+/// Inline measurement updates placed text children without resolving the text that wraps
+/// around them. Return whether stored art changed and whether resolving its wrap changed any
+/// more art, so another inline measurement is needed only after a layout actually changes.
+pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<(bool, bool)> {
+    let mut stored_changed = false;
+    let mut layout_changed = false;
+    let roots = doc
+        .symbols
+        .iter_mut()
+        .map(|symbol| &mut symbol.art)
+        .chain(doc.graph_designs.iter_mut().map(|graph| &mut graph.art))
+        .chain(doc.mounted_art.iter_mut().map(|(art, _)| art));
+    for (old, art) in definition_roots(before).zip(roots) {
+        if !Arc::ptr_eq(old, art) {
+            let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
+            let resolved = refresh_changed_stored_wrap(old, masks, wrap)?;
+            layout_changed |= !Arc::ptr_eq(art, &resolved);
+            *art = resolved;
+            stored_changed = true;
+        }
+    }
+    let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
+    for (old, tile) in stored_patterns(before).zip(patterns) {
+        if old.art.iter().zip(&tile.art).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+            for (old, art) in old.art.iter().zip(&mut tile.art) {
+                if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
+                    *art = updated;
+                    layout_changed = true;
+                }
+            }
+            if !vectorcraft_doc::text::same_wrap_inputs(&old.art, &tile.art) {
+                let resolved = resolve_tile_wrap(tile.art.clone(), wrap)?;
+                layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
+                tile.art = resolved;
+            }
+            stored_changed = true;
+        }
+    }
+    for (old, layer) in before.layers.iter().zip(&mut doc.layers) {
+        if let Some(updated) = refresh_inline_mask_wrap(old, layer, wrap)? {
+            *layer = updated;
+            stored_changed = true;
+            layout_changed = true;
+        }
+    }
+    Ok((stored_changed, layout_changed))
+}
+
+// The inline pass only updates and clones art. Positions and IDs of the stack members stay fixed.
+fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Option<Arc<Node>>> {
+    if Arc::ptr_eq(old, art) {
+        return Ok(None);
+    }
+    let mut updated = None;
+    if let Some(old) = old.extras().mask.as_ref()
+        && let Some(mask) = art.extras().mask.as_ref()
+        && !Arc::ptr_eq(&old.art, &mask.art)
+    {
+        let masks = refresh_inline_mask_wrap(&old.art, &mask.art, wrap)?.unwrap_or_else(|| mask.art.clone());
+        let resolved = refresh_changed_stored_wrap(&old.art, masks, wrap)?;
+        if !Arc::ptr_eq(&resolved, &mask.art) {
+            let mut root = (**art).clone();
+            if let Some(mask) = root.extras_mut().mask.as_mut() {
+                mask.art = resolved;
+            }
+            updated = Some(root);
+        }
+    }
+    if let (Some(old), Some(children)) = (old.children(), art.children()) {
+        for (i, (old, child)) in old.iter().zip(children).enumerate() {
+            if let Some(child) = refresh_inline_mask_wrap(old, child, wrap)?
+                && let Some(children) = updated.get_or_insert_with(|| (**art).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+    }
+    Ok(updated.map(Arc::new))
+}
+
+fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
+        if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
+            root.children().map_or(&[][..], Vec::as_slice)
+        } else {
+            std::slice::from_ref(root)
+        }
+    }
+    if vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(&art)) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+}
+
+fn refresh_stored_backdrops(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+    laid_out: &mut Option<Arc<Document>>,
+) -> Result<bool> {
+    // All samples in this pass read the same document. Apply the staged results together.
+    let mut sampler = BackdropSampler::new(doc);
+    sampler.before_fonts = changes.fonts.then_some(before);
+    let mut roots = Vec::new();
+    let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
+    for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
+        if let Some(art) = refreshed_backdrop(&mut sampler, root, old, changes, placed, wrap)? {
+            roots.push((i, refresh_stored_wrap(art, wrap)?));
+        }
+    }
+    let mut tiles = Vec::new();
+    let previous = stored_patterns(before).map(Some).chain(std::iter::repeat(None));
+    for (i, (tile, old)) in stored_patterns(doc).zip(previous).enumerate() {
+        let old = old.filter(|old| old.name == tile.name).map_or(&[][..], |old| old.art.as_slice());
+        if let Some(art) = refresh_tile_backdrops(&mut sampler, &tile.art, old, changes, placed, wrap)? {
+            tiles.push((i, art));
+        }
+    }
+    if roots.is_empty() && tiles.is_empty() {
+        return Ok(false);
+    }
+    laid_out.get_or_insert_with(|| doc.clone());
+    let doc = Arc::make_mut(doc);
+    let definitions = doc
+        .symbols
+        .iter_mut()
+        .map(|s| &mut s.art)
+        .chain(doc.graph_designs.iter_mut().map(|g| &mut g.art))
+        .chain(doc.mounted_art.iter_mut().map(|(n, _)| n));
+    apply_backdrop_updates(definitions, roots);
+    let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
+    apply_backdrop_updates(patterns.map(|tile| &mut tile.art), tiles);
+    Ok(true)
+}
+
+fn apply_backdrop_updates<'a, T: 'a>(roots: impl Iterator<Item = &'a mut T>, updates: Vec<(usize, T)>) {
+    let mut roots = roots.enumerate();
+    for (i, new) in updates {
+        if let Some((_, root)) = roots.find(|(pos, _)| *pos == i) {
+            *root = new;
+        }
+    }
+}
+
+fn refresh_tile_backdrops(
+    sampler: &mut BackdropSampler<'_>,
+    tile: &[Arc<Node>],
+    before: &[Arc<Node>],
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Vec<Arc<Node>>>> {
+    let mut changed = None;
+    let mut by_id = None;
+    for (i, root) in tile.iter().enumerate() {
+        let old = matching_art(before, i, root.id, &mut by_id);
+        if let Some(art) = refreshed_backdrop(sampler, root, old, changes, placed, wrap)? {
+            changed.get_or_insert_with(|| tile.to_vec())[i] = art;
+        }
+    }
+    changed.map(|children| resolve_tile_wrap(children, wrap)).transpose()
+}
+
+fn resolve_tile_wrap(children: Vec<Arc<Node>>, wrap: &mut WrapRefreshBudget) -> Result<Vec<Arc<Node>>> {
+    // Resolve against the whole tile in paint order, like the temporary pattern editing layer.
+    let stack = Arc::new(Node::group(NodeId(0), children));
+    let stack = wrap.resolve(&stack, true)?.unwrap_or(stack);
+    Ok(Arc::unwrap_or_clone(stack).children_mut().map(std::mem::take).unwrap_or_default())
+}
+
+fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    let group = matches!(art.kind, NodeKind::Group { clip: false, .. });
+    Ok(wrap.resolve(&art, group)?.unwrap_or(art))
+}
+
+/// Reuse the same-position root when possible. A sibling insertion, removal, or reorder
+/// can shift untouched placed artwork without changing where its boundary samples.
+fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &mut Option<HashMap<NodeId, &'a Arc<Node>>>) -> Option<&'a Arc<Node>> {
+    before
+        .get(index)
+        .filter(|node| node.id == id)
+        .or_else(|| by_id.get_or_insert_with(|| before.iter().map(|node| (node.id, node)).collect()).get(&id).copied())
+}
+
+/// Rebuild only branches that need a new sample, including artwork stored in opacity masks.
+fn refreshed_backdrop(
+    sampler: &mut BackdropSampler<'_>,
+    root: &Arc<Node>,
+    old: Option<&Arc<Node>>,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Arc<Node>>> {
+    let old = old.filter(|n| n.id == root.id);
+    if !changes.resources && !changes.rendering && !changes.fonts && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
+        return Ok(None);
+    }
+    let mut result = None;
+    if let NodeKind::Repeat(spec) = &root.kind
+        && let RepeatKind::Repeater(grid) = &spec.kind
+        && grid.backdrop.reads_art()
+        && !placed.contains(&root.id)
+        && let Some(boundary) = spec.boundary()
+    {
+        // A live boundary replacement needs its current painting, even if a transform moved
+        // the cached sample too: preserved strokes and stationary patterns need not follow it.
+        // A live copy has new ids, so an unmatched Repeater needs the same resampling.
+        // Generated copies only transform their samples; they do not pass through this refresh.
+        let boundary_changed = match old.map(|n| &n.kind) {
+            Some(NodeKind::Repeat(was)) => was.boundary().is_none_or(|node| !Arc::ptr_eq(node, boundary)),
+            _ => true,
+        };
+        if changes.rendering
+            || (changes.resources && backdrop_uses_resources(boundary))
+            || boundary_changed
+            || grid.backdrop.sample.is_none()
+            || sampler.font_refresh_affects(boundary)
+        {
+            let sample = sampler.sample(boundary).map(Arc::new);
+            if sample != grid.backdrop.sample {
+                let mut new = (**root).clone();
+                if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut new.kind {
+                    grid.backdrop.sample = sample;
+                }
+                result = Some(new);
+            }
+        }
+    }
+    if let Some(mask) = &root.extras().mask
+        && let Some(art) = refreshed_backdrop(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
+        && let Some(mask) = result.get_or_insert_with(|| (**root).clone()).extras_mut().mask.as_mut()
+    {
+        mask.art = refresh_stored_wrap(art, wrap)?;
+    }
+    if let Some(children) = root.children() {
+        let before = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
+        let mut old_children_by_id = None;
+        for (i, child) in children.iter().enumerate() {
+            let old = matching_art(before, i, child.id, &mut old_children_by_id);
+            if let Some(new) = refreshed_backdrop(sampler, child, old, changes, placed, wrap)?
+                && let Some(children) = result.get_or_insert_with(|| (**root).clone()).children_mut()
+            {
+                children[i] = new;
+            }
+        }
+    }
+    Ok(result.map(Arc::new))
+}
+
+/// Set the options `p` gives on `g`. An option of the wrong type, or values the layout does not
+/// take, is an error, and `g` is then left as it was.
+fn apply(p: &Value, g: &mut RepeaterGrid, cmd: &str) -> Result<()> {
+    check_numbers(p, &NUMBERS, cmd)?;
+    check_switches(p, &SWITCHES, cmd)?;
+    let mut n = g.clone();
+    apply_layout_options(p, &mut n, cmd)?;
+    let num = |key: &str, v: f64| number_or(p, key, v, cmd);
+    n.extent_w = num("extentW", n.extent_w)?;
+    n.extent_h = num("extentH", n.extent_h)?;
+    n.space_x = num("spaceX", n.space_x)?;
+    n.space_y = num("spaceY", n.space_y)?;
+    n.shift_x = num("shiftX", n.shift_x)?;
+    n.shift_y = num("shiftY", n.shift_y)?;
+    n.content = num("content", n.content)?;
+    n.angle = num("angle", n.angle)?;
+    let flag = |key: &str, v: bool| switch_or(p, key, v, cmd);
+    n.fixed_tile_count = flag("fixedTileCount", n.fixed_tile_count)?;
+    n.vertical_first = flag("verticalFirst", n.vertical_first)?;
+    n.flips.rows_horizontal = flag("flipRowsHorizontal", n.flips.rows_horizontal)?;
+    n.flips.rows_vertical = flag("flipRowsVertical", n.flips.rows_vertical)?;
+    n.flips.columns_horizontal = flag("flipColumnsHorizontal", n.flips.columns_horizontal)?;
+    n.flips.columns_vertical = flag("flipColumnsVertical", n.flips.columns_vertical)?;
+    n.clipped = flag("clipped", n.clipped)?;
+    n.backdrop.scaling = backdrop_mode(p, "scaling", n.backdrop.scaling, cmd)?;
+    n.backdrop.colorizer = backdrop_mode(p, "colorizer", n.backdrop.colorizer, cmd)?;
+    n.backdrop.scale_min = num("scaleMin", n.backdrop.scale_min)?.clamp(0.0, 1000.0);
+    n.backdrop.scale_max = num("scaleMax", n.backdrop.scale_max)?.clamp(0.0, 1000.0);
+    n.backdrop.rotate_by_tone = flag("rotateByTone", n.backdrop.rotate_by_tone)?;
+    n.backdrop.tone_rotation = num("toneRotation", n.backdrop.tone_rotation)?.clamp(-360.0, 360.0);
+    if n.backdrop.scale_min > n.backdrop.scale_max {
+        return Err(bad(cmd, "scaleMin must be at most scaleMax"));
+    }
+    if !n.backdrop.reads_art() {
+        n.backdrop.sample = None;
+    }
+    if !(n.extent_w > 0.0 && n.extent_h > 0.0) {
+        return Err(bad(cmd, "extentW and extentH must be above 0"));
+    }
+    if n.extent_w + n.space_x <= 0.0 || n.extent_h + n.space_y <= 0.0 {
+        return Err(bad(cmd, "spaceX and spaceY must be above minus the cell's width and height"));
+    }
+    if !(0.0..=1000.0).contains(&n.content) {
+        return Err(bad(cmd, "content must be 0..1000"));
+    }
+    for (key, value) in [("shiftX", n.shift_x), ("shiftY", n.shift_y)] {
+        if !(-1000.0..=1000.0).contains(&value) {
+            return Err(bad(cmd, format!("{key} must be -1000..1000")));
+        }
+    }
+    if !n.valid() {
+        return Err(bad(cmd, "the options must be finite numbers"));
+    }
+    *g = n;
+    Ok(())
+}
+
+fn make(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.repeater.make";
+    let roots = roots(s, p, C)?;
+    if roots.len() < 2 {
+        return Err(bad(C, "select the shapes to repeat and the boundary they fill (two or more objects)"));
+    }
+    let st = s.doc()?;
+    let doc = &st.doc;
+    let all_editable = {
+        let editable = doc.editable();
+        roots.iter().all(|id| editable(*id))
+    };
+    if !all_editable {
+        return Err(bad(C, "each object must be editable"));
+    }
+    let boundary = match p.get("boundary") {
+        None => {
+            // max_by keeps the last tie, so reverse paint order to favor the backmost candidate.
+            roots
+                .iter()
+                .copied()
+                .rev()
+                .filter_map(|id| {
+                    let node = doc.node(id).filter(|node| boundary_kind(node))?;
+                    Some((id, node.geometric_bounds().map_or(0.0, |bounds| bounds.area())))
+                })
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(id, _)| id)
+                .ok_or_else(|| bad(C, "the boundary must be a path or compound path"))?
+        }
+        Some(v) => {
+            let id = id_param(p, "boundary").ok_or_else(|| bad(C, format!("`boundary` must be an object id, not {v}")))?;
+            if !roots.contains(&id) {
+                return Err(bad(C, format!("the boundary {} is not one of the objects", id.0)));
+            }
+            id
+        }
+    };
+    if !doc.node(boundary).is_some_and(boundary_kind) {
+        return Err(bad(C, "the boundary must be a path or compound path"));
+    }
+    if !doc.node(boundary).and_then(|n| n.geometric_bounds()).is_some_and(|b| b.width() > 0.0 && b.height() > 0.0) {
+        return Err(bad(C, "the boundary must have positive width and height"));
+    }
+    super::patterncmds::check_repeat_parent(doc, &roots, C)?;
+    let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| **id != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
+    let mut grid = RepeaterGrid::for_source(vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+    apply(p, &mut grid, C)?;
+    let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
+    if grid.backdrop.reads_art() {
+        grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
+    }
+    let proposed = RepeatSpec {
+        kind: RepeatKind::Repeater(Box::new(grid.clone())),
+        source: shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect(),
+    };
+    if proposed.repeater_frame().is_none() {
+        return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
+    }
+    if !proposed.repeater_fit_valid() {
+        return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
+    }
+    let id = s.edit("Make Repeater", |d, sel| {
+        let id = d.alloc_id();
+        d.wrap(&roots, |nodes| {
+            let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
+            source.extend(last);
+            Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+        })?;
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0 }))
+}
+
+/// The Repeaters `p` names in `ids`, else the selected ones. An id that is not a Repeater is an
+/// error.
+fn repeaters(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    match super::ids_param(p, "ids", cmd)? {
+        Some(mut ids) => {
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(*id));
+            if let Some(id) = ids.iter().find(|id| !is_repeater(s, **id)) {
+                return Err(bad(cmd, format!("{} is not a Repeater", id.0)));
+            }
+            Ok(ids)
+        }
+        None => Ok(selected_repeats(s).into_iter().filter(|r| is_repeater(s, *r)).collect()),
+    }
+}
+
+/// The Grid layout of Repeater `id`.
+fn grid_of(s: &Session, id: NodeId) -> Option<RepeaterGrid> {
+    match &s.active()?.doc.node(id)?.kind {
+        NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(g), .. }) => Some(g.as_ref().clone()),
+        _ => None,
+    }
+}
+
+fn options(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.repeater.options";
+    let reps = repeaters(s, p, C)?;
+    if reps.is_empty() {
+        return Err(bad(C, "select a Repeater"));
+    }
+    let doc = &s.doc()?.doc;
+    let all_editable = {
+        let editable = doc.editable();
+        reps.iter().all(|id| editable(*id))
+    };
+    if !all_editable {
+        return Err(bad(C, "each Repeater must be editable"));
+    }
+    let mut staged = (**doc).clone();
+    let mut changes = vec![];
+    for r in &reps {
+        let Some(old) = grid_of(s, *r) else { continue };
+        let mut g = old.clone();
+        apply(p, &mut g, C)?;
+        if let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind)
+            && g.backdrop.reads_art()
+            && g.backdrop.sample.is_none()
+        {
+            g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
+        }
+        if g != old {
+            if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {
+                spec.kind = RepeatKind::Repeater(Box::new(g.clone()));
+            }
+            changes.push((*r, g));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(json!({ "changed": 0 }));
+    }
+    let affected: std::collections::HashSet<_> =
+        reps.iter().flat_map(|id| std::iter::once(*id).chain(staged.ancestry(*id).unwrap_or_default())).collect();
+    let mut valid = true;
+    staged.walk(|n| {
+        if let NodeKind::Repeat(spec) = &n.kind
+            && matches!(spec.kind, RepeatKind::Repeater(_))
+            && affected.contains(&n.id)
+        {
+            valid &= spec.repeater_fit_valid();
+        }
+    });
+    if !valid {
+        return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
+    }
+    let changed = changes.len();
+    s.edit("Repeater Options", |d, _| {
+        for (r, g) in changes {
+            if let Some(NodeKind::Repeat(spec)) = d.node_mut(r).map(|n| &mut n.kind) {
+                spec.kind = RepeatKind::Repeater(Box::new(g));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "changed": changed }))
+}
+
+/// The options of `g` as `object.repeater.options` takes them.
+pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
+    json!({
+        "geometry": g.geometry,
+        "pathOptions": g.path_options,
+        "radialOptions": g.radial_options,
+        "scatterOptions": g.scatter_options,
+        "extentW": g.extent_w,
+        "extentH": g.extent_h,
+        "spaceX": g.space_x,
+        "spaceY": g.space_y,
+        "shiftX": g.shift_x,
+        "shiftY": g.shift_y,
+        "content": g.content,
+        "angle": g.angle,
+        "fixedTileCount": g.fixed_tile_count,
+        "verticalFirst": g.vertical_first,
+        "flipRowsHorizontal": g.flips.rows_horizontal,
+        "flipRowsVertical": g.flips.rows_vertical,
+        "flipColumnsHorizontal": g.flips.columns_horizontal,
+        "flipColumnsVertical": g.flips.columns_vertical,
+        "clipped": g.clipped,
+        "scaling": g.backdrop.scaling,
+        "scaleMin": g.backdrop.scale_min,
+        "scaleMax": g.backdrop.scale_max,
+        "rotateByTone": g.backdrop.rotate_by_tone,
+        "toneRotation": g.backdrop.tone_rotation,
+        "colorizer": g.backdrop.colorizer,
+    })
+}
+
+fn info(s: &mut Session, _: &Value) -> Result<Value> {
+    let st = s.doc()?;
+    let mut out = vec![];
+    for r in selected_repeats(s) {
+        let Some(n) = st.doc.node(r) else { continue };
+        let NodeKind::Repeat(spec) = &n.kind else { continue };
+        let RepeatKind::Repeater(g) = &spec.kind else { continue };
+        let mut v = grid_json(g);
+        v["id"] = json!(r.0);
+        v["boundary"] = json!(spec.boundary().map(|b| b.id.0));
+        v["shapes"] = json!(spec.repeated().len());
+        v["copies"] = json!(spec.instances(Some(&st.doc)));
+        out.push(v);
+    }
+    Ok(json!({ "repeaters": out }))
+}
+
+fn tool(s: &mut Session, _: &Value) -> Result<Value> {
+    if s.tool_id() == vectorcraft_tools::repeater::ID {
+        return Ok(json!({}));
+    }
+    let prev = s.lender.as_ref().map_or_else(|| s.tool_id(), |t| t.id()).to_owned();
+    let view = s.last_view;
+    if prev == vectorcraft_tools::repeater::ID {
+        s.select_tool(vectorcraft_tools::repeater::ID, view)?;
+        return Ok(json!({}));
+    }
+    s.select_tool(vectorcraft_tools::repeater::ID, view)?;
+    s.set_tool_option("prev", &json!(prev));
+    Ok(json!({}))
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn review_nine_slice_changes_invalidate_backdrops() {
+        let old = Document::new(100.0, 100.0);
+        let mut new = old.clone();
+        assert!(!backdrop_resources_changed(&old, &new));
+        new.unknown.insert("unrelated".into(), json!(1));
+        assert!(!backdrop_resources_changed(&old, &new));
+        new.unknown.insert(vectorcraft_doc::SYMBOL_NINE_SLICE.into(), json!({"S":[1,2,3,4]}));
+        assert!(backdrop_resources_changed(&old, &new));
+        new.unknown.remove(vectorcraft_doc::SYMBOL_NINE_SLICE);
+        new.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"S":[40,20]}));
+        assert!(backdrop_resources_changed(&old, &new));
+    }
+}

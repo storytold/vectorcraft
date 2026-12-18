@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod clip;
+pub mod contour;
 mod distort;
 mod group;
 mod lighting;
@@ -71,17 +72,24 @@ pub use adjust::{
     is_channel,
 };
 pub use bake::{
-    StrokeArt, WrittenLayers, bake_appearance, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
-    fresh_ids, needs_bake,
+    StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
+    fresh_ids, fresh_ids_with, needs_bake, try_bake_appearance,
 };
-pub use clip::{WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent};
+pub use clip::{
+    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline,
+    warp_pieces_translucent, warp_pieces_translucent_under,
+};
+pub use distort::transform_move;
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder, member_leaves,
-    member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
+    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,
+    member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
-pub use live::{expand_live, expand_live_deep, expanded_live_group, outline_object, text_outliner};
+pub use live::{
+    expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing, expanded_live_group,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_for_drawing, outline_object, text_outliner,
+};
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
@@ -91,9 +99,11 @@ pub use raster::{
     staged_effects, without_geometry,
 };
 pub use reshape::{
-    SYMBOL_ART_MAX_NODES, add_instance_row_effects_to_parts, expand_outlined, follows_image_pixels, gives_image_shape, has_copied_row_raster,
-    has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies,
-    has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text, paint_type_piece, reshape,
+    InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, expand_outlined,
+    follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster,
+    has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art,
+    needs_outline, outer_effects, outline_art, outline_text, outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving,
+    reshape, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -132,13 +142,18 @@ mod params;
 pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, plugin_effects, raster_px_range,
 };
+pub use distort::transform_translation;
 pub(crate) use geometry::{Budget, apply_one};
 pub use geometry::{
-    Carry, GeomContext, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_carrying, apply_geometry_with,
+    Carry, GeomContext, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing, apply_geometry_carrying,
+    apply_geometry_with, live_outlines_failed, requires_complete_outlines, try_live_outlines,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};
 pub use params::{
     any_plugin_paints_output, check_returned_effect, default_params, has_geometry, has_painted_plugin_effect, has_plugin_effect, is_geometry,
-    is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
+    is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
 };
+/// What a live-effect plug-in shows besides its geometry: lines the canvas draws above the artwork
+/// and nothing else does ([`apply_geometry_bez_showing`]).
+pub use vectorcraft_plugins::effect::Overlay;

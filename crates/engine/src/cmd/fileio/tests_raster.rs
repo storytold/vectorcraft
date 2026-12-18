@@ -161,6 +161,643 @@ fn screens_and_rasterize_take_anti_aliasing() {
     assert!(s.execute("object.rasterize", &json!({"antiAlias": "fuzzy"})).is_err());
 }
 
+/// Bitmap on a transparent background makes white art clear and dark art black, from Object ›
+/// Rasterize and from a live Rasterize effect's Expand Appearance, and the image stays so in a
+/// saved document, a PDF and an SVG. On an opaque background every pixel is black or white.
+#[test]
+fn rasterize_bitmap_is_black_and_clear_on_a_transparent_background() {
+    for command in ["object.rasterize", "effect.apply"] {
+        let mut s = session(40.0, 20.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut ids = Vec::new();
+        for (x, color) in [(0, "#ffffff"), (20, "#000000")] {
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("paint.setFill", &json!({"color": color})).unwrap();
+            let result = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+            ids.push(result["id"].as_u64().unwrap());
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let options = json!({"colorModel": "bitmap", "background": "transparent"});
+        if command == "effect.apply" {
+            s.execute(command, &json!({"effect": "rasterize", "params": options})).unwrap();
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+        } else {
+            s.execute(command, &options).unwrap();
+        }
+        let doc = s.doc().unwrap().doc.clone();
+        let mut images = vec![];
+        doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                images.push(rgba(&doc.images[&im.key].bytes));
+            }
+        });
+        let [bitmap] = images.as_slice() else { panic!("{command}: {} images", images.len()) };
+        let want = |x: u32| if x < 20 { 0 } else { 255 };
+        assert!(bitmap.enumerate_pixels().all(|(x, _, p)| p[3] == want(x) && (x < 20 || p.0 == [0, 0, 0, 255])), "{command}");
+        let files = [
+            ("a.vectorcraft", vectorcraft_format::save_file(&doc)),
+            ("a.pdf", b64(&s.execute("document.export", &json!({"format": "pdf"})).unwrap())),
+            ("a.svg", b64(&s.execute("document.export", &json!({"format": "svg"})).unwrap())),
+        ];
+        for (name, bytes) in files {
+            s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+            let shown = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72})).unwrap()));
+            assert_eq!((shown.get_pixel(10, 10)[3], shown.get_pixel(30, 10).0), (0, [0, 0, 0, 255]), "{command}, {name}");
+        }
+    }
+    // A dark circle, whose edge covers part of some pixels.
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#400000"})).unwrap();
+    let id = s.execute("shape.ellipse", &json!({"x": 5.3, "y": 4.7, "width": 25.8, "height": 21.5})).unwrap()["id"].as_u64().unwrap();
+    for (background, corner) in [("white", 255), ("#ffff00", 255), ("black", 0), ("#ff0000", 0)] {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.rasterize", &json!({"ppi": 72, "colorModel": "bitmap", "background": background})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(im) = &doc.layers[0].children().unwrap()[0].kind else { panic!("rasterized to an image") };
+        let bitmap = rgba(&doc.images[&im.key].bytes);
+        assert!(bitmap.pixels().all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255; 4]), "{background}");
+        assert_eq!((bitmap.get_pixel(0, 0)[0], bitmap.get_pixel(13, 11)[0]), (corner, 0), "{background}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+fn transparent_bitmap(s: &mut Session, expand: bool) -> (image::RgbaImage, f32) {
+    if expand {
+        let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+    } else {
+        s.execute("object.rasterize", &json!({"colorModel": "bitmap", "background": "transparent", "ppi": 72})).unwrap();
+    }
+    let doc = &s.doc().unwrap().doc;
+    let node = &doc.layers[0].children().unwrap()[0];
+    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("rasterized to an image (expand: {expand})") };
+    (rgba(&doc.images[&im.key].bytes), node.opacity)
+}
+
+#[test]
+fn rasterize_transparent_bitmap_tests_alpha_on_fully_covered_pixels() {
+    for expand in [false, true] {
+        let mut s = session(20.0, 10.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let mut ids = Vec::new();
+        for (x, opacity) in [(0, 40), (10, 60)] {
+            let shape = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            let id = shape["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [id], "opacity": opacity})).unwrap();
+            ids.push(id);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+
+        let (bitmap, _) = transparent_bitmap(&mut s, expand);
+        assert_eq!(bitmap.get_pixel(5, 5)[3], 0, "40% child opacity clears a fully covered pixel (expand: {expand})");
+        assert_eq!(bitmap.get_pixel(15, 5).0, [0, 0, 0, 255], "60% child opacity yields opaque black (expand: {expand})");
+    }
+}
+
+#[test]
+fn rasterize_after_a_copying_transform_uses_its_own_bitmap_options() {
+    for (copies, move_h) in [(0, 0), (1, 44)] {
+        let mut s = session(90.0, 20.0, 1);
+        s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let mut ids = Vec::new();
+        for (x, opacity) in [(0, 40), (10, 60)] {
+            let shape = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            let id = shape["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [id], "opacity": opacity})).unwrap();
+            ids.push(id);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let shadow_offset = 22.0;
+        let shadow = json!({"x": shadow_offset, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": move_h, "copies": copies}})).unwrap();
+
+        let (bitmap, _) = transparent_bitmap(&mut s, true);
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("expanded to an image") };
+        // The shadow can extend the image beyond the original artwork.
+        let world_to_pixel = im.xf.inverse();
+        let at = |x| {
+            let p = world_to_pixel * craft_geom::Point::new(x, 5.0);
+            assert!(p.x >= 0.0 && p.y >= 0.0, "the image covers the sampled artwork");
+            bitmap.get_pixel(p.x.floor() as u32, p.y.floor() as u32).0
+        };
+        if copies == 0 {
+            assert_eq!(at(5.0)[3], 255, "the combined stack uses the document's white background");
+        } else {
+            for x in [5.0, 49.0] {
+                let source_x = x + 10.0;
+                assert_eq!(at(x)[3], 0, "Rasterize clears the 40%-opaque art at x={x}");
+                assert_eq!(at(source_x), [0, 0, 0, 255], "Rasterize makes the 60%-opaque art black at x={source_x}");
+                assert_eq!(at(source_x + shadow_offset), [0, 0, 0, 255], "Rasterize keeps the shadow cast by the 60%-opaque art at x={source_x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
+    for fill_geometry in [false, true] {
+        let mut s = session(90.0, 20.0, 1);
+        s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        if fill_geometry {
+            // A fill geometry effect keeps the object-level shadow on the parent during baking.
+            s.execute("effect.apply", &json!({"effect": "path.offsetPath", "item": 0, "params": {"offset": 1}})).unwrap();
+        }
+        let shadow = json!({"x": 22, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 44, "copies": 1}})).unwrap();
+        let bitmap = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": bitmap})).unwrap();
+
+        let files = ["pdf", "svg"].map(|format| {
+            let exported = s.execute("document.export", &json!({"format": format, "preserveEditing": false})).unwrap();
+            (format, b64(&exported))
+        });
+        let render =
+            |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "Expand Appearance uses the document background in the gap");
+
+        for (format, bytes) in files {
+            let data = vectorcraft_format::base64_encode(&bytes);
+            s.execute("document.open", &json!({"name": format!("copies.{format}"), "dataBase64": data})).unwrap();
+            let shown = render(&mut s);
+            for x in [5, 27, 49, 71] {
+                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{format} preserves art and shadows at x={x}");
+            }
+            let gap = shown.get_pixel(16, 5).0;
+            if fill_geometry {
+                assert_eq!(gap, [255; 4], "{format} uses the document background when the shadow stays on the parent");
+            } else {
+                assert_eq!(gap[3], 0, "{format} uses the Rasterize effect's transparent background when the shadow moves");
+            }
+        }
+    }
+}
+
+#[test]
+fn rasterize_transparent_bitmap_distinguishes_target_opacity_from_pixel_alpha() {
+    for expand in [false, true] {
+        let mut s = session(10.0, 10.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+
+        let (bitmap, opacity) = transparent_bitmap(&mut s, expand);
+        let center = bitmap.get_pixel(5, 5);
+        if expand {
+            assert_eq!(center.0, [0, 0, 0, 255], "Expand Appearance stores opaque black");
+            assert_eq!(opacity, 0.4, "Expand Appearance keeps the target's opacity on the image");
+        } else {
+            assert_eq!(center[3], 0, "Object Rasterize clears the pixel at 40% rendered alpha");
+            assert_eq!(opacity, 1.0, "Object Rasterize applies the source opacity to the pixels");
+        }
+    }
+}
+
+/// A live transparent Bitmap Rasterize whose image holds more than 8.4 million pixels (100 pt at
+/// 2400 ppi) is cut off on the image's own pixels in exports, as Object › Rasterize cuts it off: 40%
+/// black art is clear in a PNG, white in a JPEG, and clear in Expand Appearance and a PDF when a
+/// Gaussian Blur follows the Rasterize.
+#[test]
+fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
+    for blur in [false, true] {
+        let mut s = large_transparent_bitmap(blur);
+        let out = s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap();
+        assert_eq!(out["warnings"], json!([]), "a completed banded draw has no warning");
+        let png = rgba(&b64(&out));
+        assert_eq!(png.get_pixel(50, 50).0, [0; 4], "PNG (blur: {blur})");
+        let jpeg = rgba(&b64(&s.execute("document.export", &json!({"format": "jpg", "ppi": 72})).unwrap()));
+        let white = jpeg.get_pixel(50, 50).0;
+        for c in white {
+            assert!(c >= 250, "JPEG (blur: {blur}): {white:?}");
+        }
+        if !blur {
+            continue;
+        }
+        let pdf = b64(&s.execute("document.export", &json!({"format": "pdf", "preserveEditing": false})).unwrap());
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let expanded = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        assert_eq!(expanded.get_pixel(50, 50).0, [0; 4], "Expand Appearance");
+        s.execute("document.open", &json!({"name": "large.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+        let shown = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        assert_eq!(shown.get_pixel(50, 50).0, [0; 4], "PDF");
+    }
+}
+
+/// PDF 1.3 export flattens a large transparent Bitmap Rasterize on the image's own pixels: the
+/// 40% black art is white on the page and the opaque art stays black.
+#[test]
+fn pdf_1_3_flattening_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let pdf = s
+        .execute(
+            "document.export",
+            &json!({"format": "pdf", "compatibility": "1.3", "preserveEditing": false,
+                    "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}}),
+        )
+        .unwrap();
+    s.execute("document.open", &json!({"name": "large.pdf", "dataBase64": pdf["dataBase64"]})).unwrap();
+    let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+    assert_eq!(png.get_pixel(50, 50).0, [255; 4], "PDF 1.3 fills the cleared art with opaque white inside the flattened region");
+    assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "PDF 1.3 keeps the opaque black art");
+}
+
+/// The EPS TIFF preview shows the cleared 40% black art as white and keeps the opaque corner dark.
+#[test]
+fn eps_preview_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let options = json!({"useArtboards": true, "previewFormat": "tiffColor", "transparentPreview": false, "thumbnails": false});
+    let out = s.execute("document.exportEps", &options).unwrap();
+    let preview = super::tests_eps::preview_tiff(&b64(&out));
+    let center = preview.get_pixel(preview.width() / 2, preview.height() / 2).0;
+    let corner = preview.get_pixel(preview.width() / 10, preview.height() / 10).0;
+    let [r, g, b, _] = center;
+    assert!(r.min(g).min(b) >= 250, "EPS preview shows white where the 40% black art clears: {center:?}");
+    let [r, g, b, _] = corner;
+    assert!(r.max(g).max(b) <= 5, "EPS preview keeps the opaque black art: {corner:?}");
+}
+
+/// The PDF page thumbnail shows the cleared 40% black art as white and keeps the opaque corner dark.
+#[test]
+fn pdf_thumbnail_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let out = s.execute("document.exportPdf", &json!({"thumbnails": true, "preserveEditing": false})).unwrap();
+    let mut thumbnails = super::tests_pdfwebview::thumbnails(&b64(&out));
+    assert_eq!(thumbnails.len(), 1);
+    let (width, height, rgb) = thumbnails.pop().unwrap();
+    let thumbnail = image::RgbImage::from_raw(width, height, rgb).unwrap();
+    let center = thumbnail.get_pixel(width / 2, height / 2).0;
+    let corner = thumbnail.get_pixel(width / 10, height / 10).0;
+    let [r, g, b] = center;
+    assert!(r.min(g).min(b) >= 250, "PDF thumbnail shows white where the 40% black art clears: {center:?}");
+    let [r, g, b] = corner;
+    assert!(r.max(g).max(b) <= 5, "PDF thumbnail keeps the opaque black art: {corner:?}");
+}
+
+/// PDF export reports a Rasterize fallback once when only the page thumbnail needs it.
+#[test]
+fn pdf_export_reports_a_thumbnail_rasterize_band_fallback_once() {
+    let mut s = session(f64::from(vectorcraft_pdf::THUMBNAIL_SIZE) * 100.0, 600.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 300, "height": 27})).unwrap();
+    // At 2400 ppi the page makes the 10,000 by 900 image directly, within the 64-million-pixel limit.
+    // A 100 pt thumbnail row covers the whole image, exceeding the 8.4-million-pixel band budget.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    for (command, options, expected) in [
+        ("document.exportPdf", json!({"thumbnails": false, "preserveEditing": false}), 0),
+        ("document.exportPdf", json!({"thumbnails": true, "preserveEditing": false}), 1),
+        ("document.export", json!({"format": "pdf", "thumbnails": true, "preserveEditing": false}), 1),
+    ] {
+        let out = s.execute(command, &options).unwrap();
+        let warnings = out["warnings"].as_array().unwrap();
+        let fallbacks = warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count();
+        assert_eq!(fallbacks, expected, "{command} with options {options} returned warnings {warnings:?}");
+    }
+}
+
+/// Flatten Transparency measures coverage on the same grid as color: a 0.3 pt black stripe that a
+/// large transparent Bitmap Rasterize keeps stays partly covered in the flattened image.
+#[test]
+fn flattening_uses_the_bitmap_effects_grid_for_coverage() {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "select": false})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10.3, "y": 0, "width": 0.3, "height": 100})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let flat = s.execute("object.flattenTransparency", &json!({"balance": 0, "lineArtPpi": 72})).unwrap();
+    assert_eq!(flat["rasterized"], 1);
+    let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+    // The 2400 ppi grid resolves the black stripe before the bitmap cutoff. At 72 ppi,
+    // the stripe covers only 30% of the pixel, so the cutoff clears the mostly white pixel.
+    let stripe = png.get_pixel(10, 10).0;
+    assert!(stripe[3] > 0 && stripe[3] < 255 && stripe[0] < 128, "the stripe keeps partial black coverage: {stripe:?}");
+    assert_eq!(png.get_pixel(50, 50)[3], 0, "the white background clears at the bitmap cutoff");
+}
+
+/// Flatten Transparency joins an undecodable image and a Rasterize band fallback in `warning` and
+/// lists each in `warningDetails`.
+#[test]
+fn flattening_reports_decode_and_rasterize_band_warnings_separately() {
+    let mut s = session(256.0, 256.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 256, "height": 256})).unwrap();
+    let image = crate::tests_menucmds::place_undecodable_png(&mut s);
+    s.execute("select.set", &json!({"ids": [image.0, art["id"]]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [group["id"]], "opacity": 40})).unwrap();
+    // The group's 2400 ppi image exceeds the band limits, so the fallback draws its children.
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let flat = s.execute("object.flattenTransparency", &json!({"balance": 0, "lineArtPpi": 72, "preserveAlpha": true})).unwrap();
+    let warnings = [
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ];
+    assert_eq!(flat["rasterized"], 1, "{flat}");
+    assert_eq!(flat["warning"], json!(warnings.join("; ")));
+    assert_eq!(flat["warningDetails"], json!(warnings));
+}
+
+/// Save As and Export of an EPS whose flattened Rasterize image is past the band limits each warn
+/// once that the image was made at the resolution of the drawing around it.
+#[test]
+fn eps_save_and_export_report_a_rasterize_band_fallback_once() {
+    let mut s = session(256.0, 256.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 256, "height": 256})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [art["id"]], "opacity": 40})).unwrap();
+    // The transparent square needs flattening, and its 2400 ppi Rasterize image exceeds 64 million pixels.
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let mut options = json!({"format": "eps", "previewFormat": "none", "thumbnails": false, "flattener": {"balance": 0, "lineArtPpi": 72}});
+    let exported = s.execute("document.export", &options).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("eps-rasterize-fallback");
+    options["path"] = json!(dir.join("large.eps").to_string_lossy());
+    let saved = s.execute("file.saveAs", &options).unwrap();
+    for (command, result) in [("document.export", exported), ("file.saveAs", saved)] {
+        let warnings = result["warnings"].as_array().unwrap();
+        let fallbacks = warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count();
+        assert_eq!(fallbacks, 1, "{command} reports the Rasterize band fallback once: {warnings:?}");
+    }
+}
+
+/// SVG export reports a Rasterize band fallback only on the artboard that contains the image.
+#[test]
+fn svg_export_reports_a_rasterize_band_fallback_only_on_its_artboard() {
+    let mut s = session(1100.0, 80.0, 2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    for (board, expected) in [(0, 0), (1, 1)] {
+        let out = s.execute("document.export", &json!({"format": "svg", "artboard": board})).unwrap();
+        let fallbacks = out["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it")))
+            .count();
+        assert_eq!(fallbacks, expected, "artboard {board} returned warnings {}", out["warnings"]);
+    }
+}
+
+/// Print reports a Rasterize band fallback only when an artboard it prints holds the image, in a
+/// PDF and in PostScript.
+#[test]
+fn print_reports_a_rasterize_band_fallback_only_for_the_artboards_it_prints() {
+    let mut s = session(1100.0, 80.0, 2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    for format in ["pdf", "postscript"] {
+        for (range, expected) in [("1", 0), ("2", 1)] {
+            let p = json!({"format": format, "settings": {"artboards": "range", "range": range}});
+            let out = s.execute("file.print", &p).unwrap();
+            let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+            let fallbacks =
+                warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count();
+            assert_eq!(fallbacks, expected, "{format}, artboard {range}: {warnings:?}");
+        }
+    }
+}
+
+/// SVG export reports no Rasterize band fallback for a symbol that no art uses: the SVG writes
+/// only the symbols its art places or its type shows as inline graphics.
+#[test]
+fn svg_export_reports_no_rasterize_band_fallback_in_an_unused_symbol() {
+    let mut s = session(1100.0, 80.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
+    let fallbacks = |s: &mut Session, p: Value| {
+        let out = s.execute("document.export", &p).unwrap();
+        let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+        warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count()
+    };
+    let (board, whole) = (json!({"format": "svg", "artboard": 0}), json!({"format": "svg"}));
+    assert_eq!(fallbacks(&mut s, board.clone()), 1, "the art on the artboard");
+    // The same art as the art of a symbol that nothing places.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = doc.remove(vectorcraft_doc::NodeId(group)).unwrap();
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art, dynamic: false });
+    assert_eq!(fallbacks(&mut s, board.clone()), 0, "the artboard's SVG writes no instance");
+    assert_eq!(fallbacks(&mut s, whole), 0, "the document's SVG writes no instance");
+    // Type on the artboard that shows the symbol as an inline graphic draws it.
+    let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "x", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.insertInline", &json!({"id": text, "at": 0, "symbol": "Wide"})).unwrap();
+    assert_eq!(fallbacks(&mut s, board), 1, "the symbol shown inline");
+}
+
+/// SVG export reports a Rasterize band fallback when the image's raster-effects padding reaches
+/// the artboard from art outside it.
+#[test]
+fn svg_export_reports_a_rasterize_band_fallback_when_padding_reaches_the_artboard() {
+    let mut s = session(100.0, 80.0, 1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("document.rasterEffectsSettings", &json!({"background": "white", "clippingMask": false, "addAround": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": board.x1 + 3.0, "y": board.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // The 2400 ppi image exceeds the band width limit, and the fallback image's white padding reaches the artboard.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let out = s.execute("document.export", &json!({"format": "svg", "artboard": 0})).unwrap();
+    let svg = String::from_utf8(b64(&out)).unwrap();
+    assert!(svg.contains("<image"), "the SVG includes the padded raster image");
+    assert!(
+        out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "warnings: {}",
+        out["warnings"]
+    );
+}
+
+/// SVG Tiny export reports a Rasterize band fallback in a group it bakes with an opacity mask.
+#[test]
+fn svg_tiny_export_reports_a_rasterize_band_fallback_in_a_baked_group_with_a_mask() {
+    let mut s = rasterize_with_incomplete_mask();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+
+    let out = s.execute("document.export", &json!({"format": "svg", "profile": "tiny12", "artboard": 0})).unwrap();
+    let svg = String::from_utf8(b64(&out)).unwrap();
+    assert!(svg.contains("<image"), "the SVG includes the baked group image");
+    assert!(
+        out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "warnings: {}",
+        out["warnings"]
+    );
+}
+
+/// A legacy `.ai` save flattens an image masked by a large transparent Bitmap Rasterize on the
+/// effect's own pixels: the 40% black art shows nothing and the opaque art stays black.
+#[test]
+fn legacy_ai_export_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    use std::sync::Arc;
+
+    use craft_geom::Affine;
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
+    use vectorcraft_render::Rendered;
+
+    let mut s = large_transparent_bitmap(false);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let group = doc.layers[0].children().unwrap()[0].id;
+    // The inverted, unclipped mask reveals the image wherever its black art survives Rasterize.
+    // The effect stays live until the legacy image flattener draws the mask.
+    let mut mask = OpacityMask::new((*doc.remove(group).unwrap()).clone(), false);
+    mask.invert = true;
+    let black = Rendered { width: 100, height: 100, pixels: [0, 0, 0, 255].repeat(100 * 100) };
+    let key = "black".to_string();
+    doc.images.insert(key.clone(), ImageBlob::new("image/png", black.to_png().unwrap()));
+    let image = ImageObject { key, width: 100, height: 100, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    node.extras_mut().mask = Some(Box::new(mask));
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+
+    let ai = s.execute("document.export", &json!({"format": "ai", "aiVersion": 7, "transparentImages": "flatten"})).unwrap();
+    s.execute("document.open", &json!({"name": "large.ai", "dataBase64": ai["dataBase64"]})).unwrap();
+    let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+    assert_eq!(png.get_pixel(50, 50)[3], 0, "legacy .ai leaves the cleared art outside the flattened image's clip");
+    assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "legacy .ai keeps the opaque black art");
+}
+
+/// An opaque black 20 pt square covers the top-left corner of a 100 pt square of 40% black.
+/// The group has a transparent Bitmap Rasterize at 2400 ppi (more than 8.4 million pixels),
+/// followed by a Gaussian Blur when `blur` is set.
+fn large_transparent_bitmap(blur: bool) -> Session {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let opaque = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 40})).unwrap();
+    s.execute("select.set", &json!({"ids": [id, opaque]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    if blur {
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+    }
+    s
+}
+
+/// Save for Web cuts a large transparent Bitmap Rasterize off on the image's own pixels: the 40%
+/// black art is clear in a PNG-24.
+#[test]
+fn save_for_web_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let out = s.execute("document.exportForWeb", &json!({"format": "png24"})).unwrap();
+    let png = rgba(&vectorcraft_format::base64_decode(out["files"][0]["dataBase64"].as_str().unwrap()).unwrap());
+    assert_eq!(png.dimensions(), (100, 100));
+    assert_eq!(png.get_pixel(50, 50).0, [0; 4], "Save for Web PNG-24 cuts the art off on the image's own pixels");
+    assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "Save for Web PNG-24 keeps the opaque art");
+}
+
+/// Print as Bitmap cuts a large transparent Bitmap Rasterize off on the image's own pixels: the
+/// 40% black art leaves the printed image white.
+#[test]
+fn print_as_bitmap_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let s = large_transparent_bitmap(false);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"advanced": {"printAsBitmap": true}})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let bitmap = crate::cmd::printadvanced::prepare("file.print", doc, &set, &s.prefs.flattener_presets, false).unwrap().unwrap();
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let img = vectorcraft_render::Renderer::new().render_region_with(&bitmap, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
+    let at = (50 * img.width as usize + 50) * 4;
+    let printed: [u8; 4] = img.pixels[at..at + 4].try_into().unwrap();
+    let [r, g, b, a] = printed;
+    assert!(r.min(g).min(b).min(a) >= 250, "Print as Bitmap cuts the art off on the image's own pixels: {printed:?}");
+    let at = (10 * img.width as usize + 10) * 4;
+    let printed = &img.pixels[at..at + 4];
+    assert!(printed[..3].iter().all(|&c| c <= 5) && printed[3] == 255, "Print as Bitmap keeps the opaque art: {printed:?}");
+}
+
+fn rasterize_with_incomplete_mask() -> Session {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, OpacityMask};
+
+    let mut s = session(100.0, 100.0, 1);
+    let mask = crate::tests_menucmds::place_undecodable_png(&mut s);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    // The mask belongs to the child, so the bands must render it as part of the Rasterize source.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mask = doc.remove(mask).unwrap();
+    doc.node_mut(NodeId(art)).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new((*mask).clone(), false)));
+    s
+}
+
+#[test]
+fn a_raster_export_warns_when_an_incomplete_mask_discards_rasterize_bands() {
+    let mut s = rasterize_with_incomplete_mask();
+    let out = s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap();
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "an export reports a Rasterize band fallback: {warnings:?}"
+    );
+}
+
+#[test]
+fn export_pdf_warns_when_an_incomplete_mask_discards_rasterize_bands() {
+    let mut s = rasterize_with_incomplete_mask();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+
+    let out = s.execute("document.exportPdf", &json!({"preserveEditing": false})).unwrap();
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "document.exportPdf warns when an incomplete mask makes a baked Rasterize image use the surrounding drawing's resolution: {warnings:?}"
+    );
+}
+
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
 /// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
 /// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same
@@ -191,9 +828,8 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
     assert_eq!(centre(&mut s), rich, "a rich black shows the same either way");
 }
 
-/// Output All Blacks as Rich Black reaches a CMYK document composed from ink planes (one with a
-/// blending mode) as it does one drawn directly, and leaves CMYK-model exports alone: only RGB
-/// output changes.
+/// Output All Blacks as Rich Black reaches a CMYK document, which is composed from ink planes (here
+/// with a blending mode), and leaves CMYK-model exports alone: only RGB output changes.
 #[test]
 fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() {
     let mut s = Session::new();

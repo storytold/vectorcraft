@@ -30,6 +30,7 @@ mod import_layers;
 mod import_lines;
 mod import_options;
 mod import_overprint;
+pub(crate) mod jpegimages;
 mod layers;
 mod links;
 pub(super) mod live_text;
@@ -1308,8 +1309,10 @@ fn stroke_alignment_and_arrowheads_export() {
         }
     });
     assert!(widths.iter().any(|w| (w - 12.0).abs() < 1e-3), "inside stroke doubled and clipped: {widths:?}");
-    // The arrowhead is an extra filled object.
-    assert!(leaves(&out).len() >= 3);
+    // The arrowed line is one filled object, its head higher than its 2 pt line.
+    let filled = |n: &&Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none()));
+    let boxes: Vec<Rect> = leaves(&out).into_iter().filter(filled).filter_map(Node::geometric_bounds).collect();
+    assert!(matches!(boxes[..], [b] if b.height() > 4.0 && b.x0 < 11.0 && b.x1 > 149.0), "{boxes:?}");
 }
 
 #[test]

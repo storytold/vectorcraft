@@ -122,29 +122,131 @@ fn an_older_version_is_pretty_only_when_its_own_json_fits() {
 }
 
 #[test]
-fn preview_is_at_most_256_pixels() {
+fn preview_is_at_most_1024_pixels() {
     let mut s = session();
     let bytes = saved(&mut s, json!({"preview": true, "compress": true}));
     let png = vectorcraft_format::preview(&bytes).expect("a preview");
-    let img = craft_image_codecs::decode(&png)
-        .map(|__cimg| {
-            let (__w, __h) = __cimg.dimensions();
-            match (__cimg.layout(), __cimg.sample_type()) {
-                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
-            }
-        })
-        .unwrap();
-    assert_eq!((img.width(), img.height()), (256, 128), "the 400×200 artboard fitted into 256 px");
-    assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "off by default");
+    let img = craft_image_codecs::decode(&png).unwrap();
+    assert_eq!(img.dimensions(), (1024, 512), "the 400×200 artboard fitted into 1024 px");
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({"preview": false}))).is_none(), "false leaves it out");
+}
+
+#[test]
+fn a_save_embeds_the_preview_unless_told_not_to() {
+    let mut s = session();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!((&options["options"]["preview"]["default"], &options["options"]["preview"]["value"]), (&json!(true), &json!(true)));
+    let by_default = saved(&mut s, json!({}));
+    assert!(vectorcraft_format::preview(&by_default).is_some(), "a save without options embeds it");
+    let template = bytes_of(&s.execute("file.saveAsTemplate", &json!({})).unwrap());
+    assert!(vectorcraft_format::preview(&template).is_some(), "so does a template");
+    let without = saved(&mut s, json!({"preview": false}));
+    assert!(vectorcraft_format::preview(&without).is_none());
+    assert!(without.len() < by_default.len(), "{} bytes against {}", without.len(), by_default.len());
+    let other = saved(&mut s, json!({"useRememberedOptions": false}));
+    assert!(vectorcraft_format::preview(&other).is_some(), "the format default");
+    let serialized = bytes_of(&s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap());
+    assert!(vectorcraft_format::preview(&serialized).is_some(), "the encoder's default too");
+    let bare = bytes_of(&s.execute("document.serialize", &json!({"format": "vectorcraft", "preview": false})).unwrap());
+    assert!(vectorcraft_format::preview(&bare).is_none());
+    for bad in [json!({"preview": "yes"}), json!({"preview": 1})] {
+        assert!(s.execute("document.save", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_remembered_preview_choice_is_kept() {
+    let dir = tmp_dir("preview-remembered");
+    let mut s = session();
+    let path = dir.join("a.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "preview": false})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none(), "the next Save keeps false");
+    s.execute("document.save", &json!({"compress": true})).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none(), "so does a Save given other options");
+    // A new document starts from the last native save's choice.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["preview"]["value"], false);
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "and saves as it shows");
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({"useRememberedOptions": false}))).is_some(), "unless told to use the defaults");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reopening_a_native_file_keeps_its_preview() {
+    let dir = tmp_dir("preview-reopen");
+    let mut s = session();
+    let a = dir.join("a.vectorcraft");
+    let b = dir.join("b.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": a, "preview": true})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("file.saveAs", &json!({"path": b, "preview": false})).unwrap();
+    s.execute("document.open", &json!({"path": a})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({})).unwrap();
+    assert_eq!(options["options"]["preview"]["value"], true, "the file's own choice, not the last save's");
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(&a).unwrap()).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_native_file_without_a_preview_leaves_the_choice_unset() {
+    let bytes = saved(&mut session(), json!({"preview": false}));
+    let mut s = Session::new();
+    open(&mut s, "a.vectorcraft", &bytes);
+    assert!(!s.doc().unwrap().save_options.contains_key("preview"));
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_some());
+}
+
+#[test]
+fn reverting_to_a_native_file_without_a_preview_clears_the_choice() {
+    let dir = tmp_dir("preview-revert");
+    let mut s = session();
+    let path = dir.join("a.vectorcraft");
+    let copy = dir.join("b.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "preview": true})).unwrap();
+    s.execute("file.saveCopy", &json!({"path": copy, "preview": false})).unwrap();
+    std::fs::write(&path, std::fs::read(&copy).unwrap()).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().save_options.contains_key("preview"));
+
+    s.prefs.native_save_options.insert("preview".into(), json!(false));
+    let result = s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(result["path"], json!(path));
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reverting_to_a_native_file_without_a_preview_preserves_an_explicit_false() {
+    let dir = tmp_dir("preview-revert-false");
+    let mut s = session();
+    let path = dir.join("a.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "preview": false})).unwrap();
+    s.prefs.native_save_options.insert("preview".into(), json!(true));
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().save_options["preview"], json!(false));
+
+    let result = s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(result["path"], json!(path));
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_is_compressed_at_the_fast_effort() {
+    let mut s = session();
+    let png = vectorcraft_format::preview(&saved(&mut s, json!({"preview": true}))).expect("a preview");
+    let drawn = vectorcraft_render::encode::first_artboard(&s.doc().unwrap().doc, vectorcraft_format::PREVIEW_SIDE).unwrap();
+    let fast = drawn.to_png_with(craft_image_codecs::PngCompression::Fast).unwrap();
+    assert_ne!(fast, drawn.to_png().unwrap(), "the fast effort writes other bytes than the default one");
+    assert_eq!(png, fast);
+    assert_eq!(craft_image_codecs::decode(&png).unwrap().to_rgba8(), drawn.to_straight(), "the same pixels");
 }
 
 #[test]

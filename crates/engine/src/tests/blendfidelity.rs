@@ -204,3 +204,83 @@ fn object_expand_expands_blends_inside_the_selection() {
     let _ = Paint::None;
     let _ = Point::ZERO;
 }
+
+#[test]
+fn object_expand_expands_generated_steps_of_nested_blends() {
+    let mut s = session();
+    let mut blend = |y| {
+        let (a, b) = (rect(&mut s, 0.0, y, 10.0, 10.0), rect(&mut s, 100.0, y, 10.0, 10.0));
+        let blend = make(&mut s, &[a, b], 1);
+        // Grouping makes the blend a key itself, instead of adding its rectangles to the outer blend.
+        s.execute("select.set", &json!({"ids": [blend.0]})).unwrap();
+        id_of(&s.execute("object.group", &json!({})).unwrap())
+    };
+    let (a, b) = (blend(0.0), blend(100.0));
+    let outer = make(&mut s, &[a, b], 2);
+    let drawn = steps(&s, outer);
+    assert!(drawn.len() > 2, "the outer blend draws intermediate steps");
+    let child_blend = |step: &Node| step.children().and_then(|children| children.first()).cloned().unwrap();
+    let step_sizes: Vec<_> = drawn.iter().map(|step| vectorcraft_render::expand_live(&child_blend(step)).len()).collect();
+    assert!(step_sizes.iter().all(|&size| size > 2), "every outer step is itself a blend of rectangles");
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("object.expand", &json!({"object": true, "fill": false, "stroke": false})).unwrap();
+    let expanded = node(&s, outer);
+    let mut live = 0;
+    expanded.walk(&mut |n| live += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+    assert_eq!(live, 0, "Expand must also expand the live blends created as intermediate steps");
+    let NodeKind::Group { children, .. } = expanded.kind else { panic!("the outer blend became a group") };
+    assert_eq!(children.len(), step_sizes.len());
+    for (step, expected) in children.iter().zip(step_sizes) {
+        let blend = child_blend(step);
+        let NodeKind::Group { children, .. } = &blend.kind else { panic!("each step's blend became a group") };
+        assert_eq!(children.len(), expected, "the expanded step keeps all its rectangles");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, outer).kind, NodeKind::Blend { .. }), "one undo restores the live blend");
+}
+
+#[test]
+fn object_expand_keeps_all_blends_live_if_they_exceed_the_shared_budget() {
+    let mut s = session();
+    let mut blend = |y| {
+        let (a, b) = (rect(&mut s, 0.0, y, 10.0, 10.0), rect(&mut s, 100.0, y, 10.0, 10.0));
+        make(&mut s, &[a, b], 1)
+    };
+    let (a, b) = (blend(0.0), blend(100.0));
+    let first = node(&s, a);
+    let second = node(&s, b);
+    let one_blend = steps(&s, a).len() + 1;
+    assert!(one_blend > 1, "a blend fits on its own");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let result = vectorcraft_doc::live::with_generation_budget(one_blend, || {
+        s.execute("object.expand", &json!({"object": true, "fill": false, "stroke": false}))
+    });
+    assert!(result.unwrap_err().to_string().contains("the blends would make too many objects"));
+    assert_eq!(node(&s, a), first, "a blend that fit before the refusal is restored");
+    assert_eq!(node(&s, b), second, "the other blend stays live");
+}
+
+#[test]
+fn failed_object_expand_preview_puts_back_a_lifted_dimension() {
+    let mut s = session();
+    let shape = rect(&mut s, 0.0, 300.0, 100.0, 100.0);
+    let source = json!({"kind": "segment", "edge": {"node": shape.0, "subpath": 0, "segment": 0}});
+    let dimension = id_of(&s.execute("dimension.create", &json!({"source": source})).unwrap());
+    let mut blend = |y| {
+        let (a, b) = (rect(&mut s, 0.0, y, 10.0, 10.0), rect(&mut s, 100.0, y, 10.0, 10.0));
+        make(&mut s, &[a, b], 1)
+    };
+    let (a, b) = (blend(0.0), blend(100.0));
+    let one_blend = steps(&s, a).len() + 1;
+    s.execute("select.set", &json!({"ids": [dimension.0, shape.0, a.0, b.0]})).unwrap();
+    let measured = node(&s, dimension);
+    let (first, second) = (node(&s, a), node(&s, b));
+    s.begin_interaction("Expand").unwrap();
+    let result = vectorcraft_doc::live::with_generation_budget(one_blend, || {
+        s.preview("object.expand", &json!({"object": true, "fill": false, "stroke": false}))
+    });
+    assert!(result.unwrap_err().to_string().contains("the blends would make too many objects"));
+    assert_eq!(s.doc().unwrap().doc.node(dimension).cloned(), Some(measured), "the failed preview puts the dimension back");
+    assert_eq!(node(&s, a), first, "a blend that fit before the refusal is restored");
+    assert_eq!(node(&s, b), second, "the other blend stays live");
+}

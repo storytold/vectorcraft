@@ -350,7 +350,7 @@ fn layers_guides_and_images_that_draw_nothing_are_left_out() {
         if let NodeKind::Path { guide, .. } = &mut guide.kind {
             *guide = true;
         }
-        let ruler = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, artboard: None });
+        let ruler = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, angle: 0.0, artboard: None });
         let image = vectorcraft_doc::ImageObject {
             key: "raster-1".into(),
             width: 4,
@@ -496,6 +496,23 @@ fn a_pattern_takes_the_color_of_its_first_visible_fill() {
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, path).unwrap();
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255]]);
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = filled(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n, stroked(d, line((70.0, 20.0), (150.0, 80.0)), Color::BLACK)]
+        });
+        let warnings = plot(&d, &opts(&d)).warnings;
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible, "{warnings:?}");
+    }
 }
 
 #[test]
@@ -1328,6 +1345,46 @@ fn plots_read_back_as_the_same_lines() {
                 colors,
                 [Paint::solid(Color::rgb8(0, 0, 0)), Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255))].map(Some)
             );
+        }
+    }
+}
+
+/// A frame plots once behind clipping text, including text whose characters have strokes.
+#[test]
+fn review10_clip_frame_background_matches_separate_art() {
+    for content in ["", "H"] {
+        for character_stroke in [false, true] {
+            let d = doc_with(|d| {
+                let style = CharStyle {
+                    stroke: if character_stroke { Paint::solid(Color::BLACK) } else { Paint::None },
+                    stroke_width: 1.0,
+                    ..CharStyle::default()
+                };
+                let mut t = TextObject::point(Point::ZERO, content, style);
+                t.kind = vectorcraft_doc::TextKind::Area { frame: rect(20.0, 20.0, 180.0, 90.0) };
+                t.type_path_paint =
+                    Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0)));
+                let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                group.set_clips(true);
+                vec![group]
+            });
+            let mut expected = d.clone();
+            let group_id = expected.layers[0].children().unwrap()[0].id;
+            let mut group = expected.node(group_id).unwrap().clone();
+            let mut clip = (**group.children().unwrap().first().unwrap()).clone();
+            let mut frame = clip.type_path_shape().unwrap();
+            frame.id = expected.alloc_id();
+            group.id = expected.alloc_id();
+            let NodeKind::Text(t) = &mut clip.kind else { panic!("expected text") };
+            t.type_path_paint = None;
+            *group.children_mut().unwrap() = vec![Arc::new(clip)];
+            *expected.node_mut(group_id).unwrap() = Node::group(group_id, vec![Arc::new(frame), Arc::new(group)]);
+            let out = plot(&d, &opts(&d));
+            let reference = plot(&expected, &opts(&expected));
+            assert!(!reference.pens.is_empty());
+            assert_eq!(out.pens, reference.pens, "{content:?}, character stroke={character_stroke}");
+            assert_eq!(text(&out), text(&reference), "{content:?}, character stroke={character_stroke}");
         }
     }
 }

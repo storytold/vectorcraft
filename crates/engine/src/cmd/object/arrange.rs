@@ -32,16 +32,24 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             }
         }
         for (par, mut group) in by_parent {
-            // In a clip group or a clipping layer the bottom child is the clipping path: it stays
-            // there, and the art above it never goes below it (#3188).
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(vectorcraft_doc::Node::clips));
+            // In a clip group or a clipping layer the bottom child is the clipping path, and in a
+            // Shaper Group it is the group's original shapes: it stays there, and the art above it
+            // never goes below it (#3188).
+            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.clips() || n.extras().shaper.is_some()));
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
+            // The boundary stays last and never consumes a selected source's destination slot.
+            let boundary = par.and_then(|p| d.node(p)).and_then(|n| match &n.kind {
+                NodeKind::Repeat(r) => r.boundary().map(|b| b.id),
+                _ => None,
+            });
+            // The parent's art, without the ruler guides that stay above it.
+            let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
+            let len = len.saturating_sub(usize::from(boundary.is_some()));
+            group.retain(|id| Some(*id) != boundary && d.position(*id).is_some_and(|(_, idx, _)| idx < len));
             for (k, id) in group.iter().enumerate() {
                 let Some((_, idx, _)) = d.position(*id) else { continue };
-                // The parent's art, without the ruler guides that stay above it.
-                let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
                 if len <= floor {
                     continue;
                 }
@@ -182,14 +190,12 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             };
             let mut out = Vec::with_capacity(children.len());
-            for (k, c) in children.iter().enumerate() {
+            for c in children {
                 let mut c = (**c).clone();
-                // The clipping path keeps its paint (none, unless painted after Make).
-                if *clip
-                    && k == 0
-                    && let NodeKind::Path { clipping, .. } = &mut c.kind
-                {
-                    *clipping = false;
+                // The clipping path keeps its paint (none, unless painted after Make) and loses the
+                // mark only a clip holds.
+                if *clip {
+                    c.set_clipping_path(false);
                 }
                 // Each member keeps its own opacity; the group's opacity goes with the group.
                 new_sel.push(c.id);
@@ -416,7 +422,7 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, prev);
     }
     let st = s.doc_mut()?;
-    st.isolation = Some(isolation);
+    st.choose_isolation(Some(isolation));
     st.selection.clear();
     // New art on a locked artboard, now deselected, is protected.
     st.sync_new_art();
@@ -459,7 +465,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         let left = add_drawn_live_paint(s, inner, Some(layer))?.unwrap_or(inner);
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, inner);
-        st.isolation = Some(layer);
+        st.choose_isolation(Some(layer));
         st.selection.set([left]);
         st.selections = st.selections.wrapping_add(1);
         st.revision += 1;
@@ -506,6 +512,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         st.protect_locked_artboards(&[], &Default::default(), None);
     }
     let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     st.revision += 1;
     ok()
 }

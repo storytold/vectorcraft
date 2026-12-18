@@ -28,11 +28,12 @@ mod tabs;
 pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
-pub(crate) use control_bar::{control_bar_place, rank, set_control_bar_place};
+pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
 #[cfg(test)]
 use hints::hint_segments;
-pub(crate) use hints::tool_hint;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
+pub(crate) use hints::{hint_version, tool_hint};
+pub(crate) use status_bar::status_version;
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
@@ -105,11 +106,16 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
     // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
     ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
-    if home != before {
+    // A second click returns to the active document; with no document open the Home screen stays.
+    if home && !before {
         app.run("app.home", json!({})).ok();
+    } else if !home && before && app.session.active().is_some() {
+        app.ui.home = None;
     }
-    // With the macOS menu bar the menus are at the top of the screen instead.
-    if app.services.native_menu.is_none() && MenuBarUi::new(&app.menus.laid).show(ui).opened {
+    // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
+    // decides whether a lone Alt and Alt with a letter reach this bar; F10 and clicks reach it either way.
+    let alt_keys = app.session.prefs.alt_selects_menu_bar;
+    if app.services.native_menu.is_none() && MenuBarUi::new(&app.menus.laid).alt_keys(alt_keys).show(ui).opened {
         // A menu opened: File › Scripts lists the Scripts folder as it is now.
         crate::scripts_menu::refresh(app, ui.ctx());
     }
@@ -132,6 +138,46 @@ fn trailing(ui: &mut Ui, app: &mut VectorcraftApp) {
     });
 }
 
+fn caption_title() -> &'static str {
+    if crate::os_window::stable_services_allowed() { tl!("VectorCraft") } else { crate::os_window::name() }
+}
+
+/// The raw title-bar values beyond the shell's layout and routed command state.
+pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    let native_menu = app.services.native_menu.is_some();
+    let (alt, menu_key) = ctx.input(|input| (input.modifiers.alt, input.key_pressed(egui::Key::F10)));
+    let alt_id = egui::Id::unique(("title-bar-alt", ctx.viewport_id()));
+    let was_alt = ctx.data_mut(|data| {
+        let was_alt = data.get_temp::<bool>(alt_id).unwrap_or(false);
+        data.insert_temp(alt_id, alt);
+        was_alt
+    });
+    // Alt and F10 can reach the menu from outside the title bar. Keep the same widget IDs
+    // when the key is pressed and released.
+    let menu_pass = (!native_menu && (alt || was_alt || menu_key)).then(|| ctx.cumulative_pass_nr());
+    let host = WindowHost::of(ctx);
+    let shell = host.shell();
+    let set = &app.ui.workspaces.set;
+    let listed = set.listed().into_iter().map(|w| (w.id.clone(), w.title().to_owned(), set.edited.contains_key(&w.id))).collect::<Vec<_>>();
+    Some(crate::dock::inputs::generation(
+        ctx,
+        "title-slot",
+        (
+            (host.frame(), shell.window.state, shell.double_click),
+            native_menu,
+            menus::home_showing(app),
+            app.session.prefs.alt_selects_menu_bar,
+            vectorcraft_plugins::safe_mode::active(),
+            app.menus.laid.revision(),
+            craft::ui::runtime::commands::keymap_generation(ctx),
+            caption_title(),
+            set.current.clone(),
+            listed,
+            menu_pass,
+        ),
+    ))
+}
+
 /// The application bar, the body of the shell's title bar: brand mark, Home and menus, then Discord,
 /// the search and the workspace switcher at the end. The title bar draws
 /// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
@@ -143,7 +189,7 @@ pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     let start = |ui: &mut Ui, _: &mut BodyCx<'_>| leading(ui, &mut app.borrow_mut());
     let end = |ui: &mut Ui, _: &mut BodyCx<'_>| trailing(ui, &mut app.borrow_mut());
     // A nightly's window and Dock entry carry its own name, so they never read as the stable app's.
-    let title = if crate::os_window::stable_services_allowed() { tl!("VectorCraft") } else { crate::os_window::name() };
+    let title = caption_title();
     let out = if titled {
         TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(title), start, end)
     } else {
@@ -178,3 +224,265 @@ fn window_title_named(app: &VectorcraftApp, app_name: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod slot_tests {
+    use craft::ui::runtime::env::WindowKey;
+    use craft::ui::shell::{AppShell, Slot};
+
+    use serde_json::json;
+
+    use super::{HINT_SLOT, StatusBarShow, app_bar, control_bar, control_version, hint_bar, hint_version, status_bar, status_version, title_version};
+    use crate::tests::panel_harness::Panel;
+    use crate::{VectorcraftApp, menus};
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        AppShell::new(WindowKey::main())
+            .title_bar_if(true, |app| title_version(app, &ctx), app_bar)
+            .options_bar(true, |app| control_version(app, &ctx), |ui, _, app| control_bar(app, ui))
+            .status(true, |app| status_version(app, &ctx), |ui, _, app| status_bar(app, ui))
+            .bottom(Slot::new(HINT_SLOT), |app| hint_version(app, &ctx), |ui, _, app| hint_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+    }
+
+    #[test]
+    fn versioned_shell_slots_route_home_options_and_status_controls() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("circle");
+        app.session.set_tool_option("roundSizes", &json!(false));
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        for _ in 0..8 {
+            panel.frame();
+        }
+        assert!(!menus::home_showing(&panel.app()));
+        panel.click("Home");
+        assert!(menus::home_showing(&panel.app()));
+        // Home opens the screen; the registered document-navigation command returns to the drawing.
+        panel.app().run("window.nextDocument", json!({})).unwrap();
+        panel.frame();
+        assert!(!menus::home_showing(&panel.app()));
+
+        panel.click("Round Sizes");
+        assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+        panel.click("Show");
+        panel.click("Number of Undos");
+        assert_eq!(panel.app().ui.status_bar_show, StatusBarShow::Undos);
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text.starts_with("Undos:")));
+    }
+
+    enum SlotChange {
+        Initial,
+        Home,
+        RoundSizes,
+        Undos,
+        Selection,
+    }
+
+    fn change_slot(app: &mut VectorcraftApp, change: SlotChange) {
+        match change {
+            SlotChange::Initial => {}
+            SlotChange::Home => {
+                app.run("app.home", json!({})).unwrap();
+            }
+            SlotChange::RoundSizes => {
+                app.session.set_tool_option("roundSizes", &json!(true));
+                assert_eq!(app.session.tool_options()["roundSizes"], json!(true));
+            }
+            SlotChange::Undos => {
+                app.run("view.statusBarShow", json!({"show": "undos"})).unwrap();
+            }
+            SlotChange::Selection => {
+                app.select_tool("selection");
+            }
+        }
+    }
+
+    /// Unchanged shell slots replay, and their actual pixels match fresh callbacks in the same scope.
+    #[test]
+    fn versioned_shell_slots_preserve_pixels_and_refresh_visible_settings() {
+        use std::collections::HashSet;
+
+        use craft::ui::testing::{MemoRun, audit_replays, last_pass_memo_runs};
+        use egui_kittest::TestRenderer as _;
+
+        struct Audit(egui::Context);
+        impl Drop for Audit {
+            fn drop(&mut self) {
+                audit_replays(&self.0, false);
+            }
+        }
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        vectorcraft_text::FontDb::global().family_list();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("circle");
+        app.session.set_tool_option("roundSizes", &json!(false));
+        let mut panel = Panel::recording(app, draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        let mut renderer = egui_kittest::wgpu::WgpuTestRenderer::new();
+        let mut previous = None;
+        for (step, change) in
+            [SlotChange::Initial, SlotChange::Home, SlotChange::RoundSizes, SlotChange::Undos, SlotChange::Selection].into_iter().enumerate()
+        {
+            let versions = |panel: &Panel| {
+                let app = panel.app();
+                [
+                    title_version(&app, panel.ctx()),
+                    control_version(&app, panel.ctx()),
+                    status_version(&app, panel.ctx()),
+                    hint_version(&app, panel.ctx()),
+                ]
+            };
+            let before = versions(&panel);
+            change_slot(&mut panel.app(), change);
+            let after = versions(&panel);
+            assert_eq!(after.into_iter().flatten().count(), 4, "the ordinary fixture versions all four slots");
+            if step != 0 {
+                assert_ne!(before[step - 1], after[step - 1], "the visible setting changes its slot version");
+                panel.frame();
+                let updated: Vec<_> =
+                    last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).collect();
+                assert!(!updated.is_empty(), "the update reaches real shell slots");
+                assert!(updated.iter().any(|(_, _, run)| matches!(run, MemoRun::Ran)), "the update reruns a shell callback");
+            }
+            for _ in 0..12 {
+                panel.frame();
+            }
+            let mut quiet = 0;
+            for _ in 0..256 {
+                panel.frame();
+                quiet = if panel.next_frame_asked() { 0 } else { quiet + 1 };
+                if quiet == 2 {
+                    break;
+                }
+            }
+            assert_eq!(quiet, 2, "the shell settles before measuring replay");
+            panel.frame();
+            let slots: Vec<_> = last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).collect();
+            assert_eq!(slots.len(), 4, "all four configured shell slots are visible");
+            let ids: HashSet<_> = slots.iter().map(|(_, id, _)| *id).collect();
+            assert_eq!(ids.len(), 4, "the four slot records name distinct callbacks");
+            for (_, _, run) in slots {
+                assert!(matches!(run, MemoRun::Replayed), "an unchanged slot replays its real body");
+            }
+            let mut paint = panel.take_paint();
+            renderer.handle_delta(&mut paint.textures_delta);
+            let replay = renderer.render(panel.ctx(), &paint).expect("the shell replay renders");
+            assert!(replay.width() > 0 && replay.height() > 0);
+            assert!(replay.pixels().any(|pixel| pixel.0[3] != 0), "the shell paints visible pixels");
+            if let Some(previous) = &previous {
+                assert!(replay.as_raw() != previous, "each setting changes visible shell pixels");
+            }
+            let fresh = {
+                let _reset = Audit(panel.ctx().clone());
+                audit_replays(panel.ctx(), true);
+                panel.frame();
+                let mut paint = panel.take_paint();
+                renderer.handle_delta(&mut paint.textures_delta);
+                renderer.render(panel.ctx(), &paint).expect("the fresh shell callbacks render")
+            };
+            assert_eq!(replay.dimensions(), fresh.dimensions());
+            assert!(replay.as_raw() == fresh.as_raw(), "shell replay and fresh pixels differ at step {step}");
+            previous = Some(replay.into_raw());
+            eprintln!("perf19562 shell_step={step} replayed_slots=4 differing_channels=0");
+        }
+        assert!(menus::home_showing(&panel.app()));
+        assert_eq!(panel.app().ui.status_bar_show, StatusBarShow::Undos);
+        assert_eq!(panel.app().session.tool_id(), "selection");
+        assert!(panel.texts().iter().any(|(text, _)| text.starts_with("Undos:")));
+        panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        assert!(control_version(&panel.app(), panel.ctx()).is_none(), "the default Graphic Style controls keep their live fallback");
+        panel.frame();
+        assert!(panel.shows("Graphic Styles"), "the live fallback still draws its controls");
+    }
+    fn draw_plain(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        AppShell::new(WindowKey::main())
+            .title_bar_if(true, |_| None, app_bar)
+            .options_bar(true, |_| None, |ui, _, app| control_bar(app, ui))
+            .status(true, |_| None, |ui, _, app| status_bar(app, ui))
+            .bottom(Slot::new(HINT_SLOT), |_| None, |ui, _, app| hint_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+    }
+
+    /// Both histories use their own app and layout caches from their first frame. The original
+    /// unversioned shell must paint exactly like the newly versioned shell after visible changes.
+    #[test]
+    fn versioned_shell_pixels_match_the_plain_shell_through_visible_changes() {
+        use craft::ui::testing::{MemoRun, last_pass_memo_runs};
+        use egui_kittest::TestRenderer as _;
+
+        struct Picture {
+            size: (u32, u32),
+            bytes: Vec<u8>,
+        }
+
+        fn pictures(versioned: bool) -> Vec<Picture> {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            vectorcraft_text::FontDb::global().family_list();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.select_tool("circle");
+            app.session.set_tool_option("roundSizes", &json!(false));
+            let draw = if versioned { draw as fn(&mut VectorcraftApp, &mut egui::Ui) } else { draw_plain };
+            let mut panel = Panel::recording(app, draw);
+            panel.room(egui::vec2(1600.0, 500.0));
+            let mut renderer = egui_kittest::wgpu::WgpuTestRenderer::new();
+            let mut pictures = Vec::new();
+            for change in [SlotChange::Initial, SlotChange::Home, SlotChange::RoundSizes, SlotChange::Undos, SlotChange::Selection] {
+                change_slot(&mut panel.app(), change);
+                for _ in 0..12 {
+                    panel.frame();
+                }
+                let mut quiet = 0;
+                for _ in 0..256 {
+                    panel.frame();
+                    quiet = if panel.next_frame_asked() { 0 } else { quiet + 1 };
+                    if quiet == 2 {
+                        break;
+                    }
+                }
+                assert_eq!(quiet, 2, "the shell history settles before capture");
+                panel.frame();
+                let slots: Vec<_> =
+                    last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).collect();
+                if versioned {
+                    assert_eq!(slots.len(), 4, "all versioned slots remain present");
+                    for (_, _, run) in slots {
+                        assert!(matches!(run, MemoRun::Replayed), "the versioned shell captures a replay");
+                    }
+                } else {
+                    assert!(slots.is_empty(), "the plain shell has no outer SlotView");
+                }
+                let mut paint = panel.take_paint();
+                renderer.handle_delta(&mut paint.textures_delta);
+                let image = renderer.render(panel.ctx(), &paint).expect("the independent shell fixture renders");
+                assert!(image.width() > 0 && image.height() > 0);
+                assert!(image.pixels().any(|pixel| pixel.0[3] != 0), "the shell paints visible pixels");
+                pictures.push(Picture { size: image.dimensions(), bytes: image.into_raw() });
+            }
+            pictures
+        }
+
+        let plain = pictures(false);
+        let memo = pictures(true);
+        assert_eq!(plain.len(), 5, "the plain history includes each visible setting");
+        assert_eq!(memo.len(), plain.len(), "the versioned shell runs the same full history");
+        for pair in plain.windows(2) {
+            assert!(pair[0].bytes != pair[1].bytes, "each real setting changes the plain shell's visible pixels");
+        }
+        for (step, (plain, memo)) in plain.iter().zip(&memo).enumerate() {
+            assert_eq!(memo.size, plain.size, "the shell keeps its plain image dimensions at step {step}");
+            assert!(
+                memo.bytes == plain.bytes,
+                "the shell changes its plain pixels at step {step}; first differing channel {:?}",
+                memo.bytes.iter().zip(&plain.bytes).position(|(left, right)| left != right),
+            );
+            eprintln!("perf19562 plain_shell_step={step} pixels={} differing_channels=0", memo.size.0 * memo.size.1);
+        }
+    }
+}

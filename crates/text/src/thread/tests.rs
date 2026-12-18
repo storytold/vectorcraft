@@ -446,8 +446,11 @@ fn a_mixed_size_paragraph_continued_from_a_shaped_frame_is_composed_in_both() {
         let shown = |p: &Slice| p.runs.iter().map(|r| r.text.as_str()).collect::<String>();
         let lays: Vec<_> = [&a, &b].iter().zip(&parts).map(|(f, p)| laid(db, f, p)).collect();
         assert!(lays.iter().all(|l| !l.overflow), "{composer:?}: each frame holds its share");
-        let whole =
-            laid(db, &tall, &Slice { runs: story.clone(), paras: paras.to_vec(), list_count: 0, list_level_counts: vec![], continues: false });
+        let whole = laid(
+            db,
+            &tall,
+            &Slice { ruby: vec![], runs: story.clone(), paras: paras.to_vec(), list_count: 0, list_level_counts: vec![], continues: false },
+        );
         let first = texts(&lays[0], &shown(&parts[0]));
         // The first frame takes the text of the lines it sets.
         assert_eq!(shown(&parts[0]).split_whitespace().collect::<Vec<_>>(), first.join(" ").split_whitespace().collect::<Vec<_>>());
@@ -599,7 +602,7 @@ fn whole_rest_shares(
         let starts_continued = continues;
         continues = continues_after(head.iter().rev().find_map(|r| r.text.bytes().last()), continues);
         let (list_count, list_level_counts) = counts.parts();
-        out.push(Slice { runs: head, paras: head_paras, list_count, list_level_counts, continues: starts_continued });
+        out.push(Slice { ruby: vec![], runs: head, paras: head_paras, list_count, list_level_counts, continues: starts_continued });
         counts = next_counts;
     }
     out
@@ -1082,4 +1085,101 @@ fn short_story_leaves_later_frames_empty_with_a_style() {
         distribute(db, &[&a, &b], &[TextRun { text: "Hi".into(), style: st, inline: None }], &[]).into_iter().map(|s| s.runs).collect();
     assert_eq!(parts[0][0].text, "Hi");
     assert_eq!((parts[1][0].text.as_str(), parts[1][0].style.size), ("", 20.0));
+}
+
+#[test]
+fn ruby_moves_with_its_whole_base_across_frames() {
+    let db = FontDb::global();
+    let a = path_frame(70.0);
+    let b = frame(200.0);
+    let runs = vec![TextRun::new("abcdefghijklmno", CharStyle::default())];
+    let plain = distribute(db, &[&a, &b], &runs, &[]);
+    let split = runs_len(&plain[0].runs);
+    assert!(split > 1 && split + 1 < runs_len(&runs));
+    let ruby = RubySpan::new(split - 1, split + 1, "reading");
+    let fragment = TypeFragment { runs: runs.clone(), ruby: vec![ruby.clone()], ..Default::default() };
+    let parts = distribute_fragment(db, &[&a, &b], &fragment, false, ListCounts::default());
+    let offset = runs_len(&parts[0].runs);
+    assert!(offset <= ruby.start);
+    assert!(parts[0].ruby.is_empty());
+    assert_eq!(parts[1].ruby, [RubySpan { start: ruby.start - offset, end: ruby.end - offset, ..ruby }]);
+    assert_eq!(parts.iter().flat_map(|p| p.runs.iter().map(|r| r.text.as_str())).collect::<String>(), fragment.text());
+    let empty = TypeFragment { runs, ..Default::default() };
+    assert_eq!(distribute_fragment(db, &[&a, &b], &empty, false, ListCounts::default()), plain);
+    assert!(distribute_fragment(db, &[], &fragment, false, ListCounts::default()).is_empty());
+    let mut overlapping = fragment.clone();
+    overlapping.ruby.push(RubySpan::new(0, split, "overlapping"));
+    let overlap = distribute_fragment(db, &[&a, &b], &overlapping, false, ListCounts::default());
+    assert_eq!(runs_len(&overlap[0].runs), 0);
+    assert_eq!(overlap[1].ruby, overlapping.ruby);
+    let mut invalid = empty.clone();
+    invalid.ruby = vec![RubySpan::new(0, 0, "empty"), RubySpan::new(3, 2, "reversed"), RubySpan::new(0, runs_len(&invalid.runs) + 1, "outside")];
+    assert_eq!(distribute_fragment(db, &[&a, &b], &invalid, false, ListCounts::default()), plain);
+    let last = distribute_fragment(db, &[&a], &fragment, false, ListCounts::default());
+    assert_eq!(last[0].ruby, fragment.ruby, "the final frame retains overflow annotations");
+}
+
+#[test]
+fn ruby_inside_multibyte_characters_flows_past_an_empty_frame() {
+    let db = FontDb::global();
+    let (a, mut b, c) = (path_frame(70.0), frame(200.0), frame(400.0));
+    b.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(200.0, 0.0, 201.0, 1.0)) };
+    let text = "é".repeat(80);
+    let runs = vec![TextRun::new(text.clone(), CharStyle::default())];
+    let plain = distribute(db, &[&a, &b, &c], &runs, &[]);
+    let split = runs_len(&plain[0].runs);
+    assert!(split > 2 && split + 4 < text.len());
+    assert_eq!(runs_len(&plain[1].runs), 0, "the middle frame cannot hold text");
+    let valid = RubySpan::new(text.len() - 2, text.len(), "reading");
+    let fragment = TypeFragment {
+        runs,
+        ruby: vec![RubySpan::new(0, split - 1, "ending inside a character"), RubySpan::new(split - 1, split + 3, "inside characters"), valid.clone()],
+        ..Default::default()
+    };
+    let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, false, ListCounts::default());
+    assert_eq!(parts.iter().flat_map(|p| &p.runs).map(|r| r.text.as_str()).collect::<String>(), text);
+    assert_eq!(runs_len(&parts[1].runs), 0);
+    assert_eq!(parts.len(), 3);
+    for (part, expected_ruby_count) in parts.iter().zip([0, 0, 1]) {
+        assert_eq!(part.ruby.len(), expected_ruby_count);
+        let text: String = part.runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(part.ruby.iter().all(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)));
+    }
+    let mut frames = filled(&[&a, &b, &c], &parts);
+    for (frame, part) in frames.iter_mut().zip(&parts) {
+        frame.ruby = part.ruby.clone();
+    }
+    assert_eq!(story_ruby(&frames.iter().collect::<Vec<_>>()), [valid], "valid ruby survives reflow");
+}
+
+#[test]
+fn ruby_base_longer_than_a_frame_stays_in_last_frame_overflow() {
+    let db = FontDb::global();
+    let (a, b, c) = (path_frame(70.0), path_frame(70.0), path_frame(70.0));
+    let text = "é".repeat(80);
+    let runs = vec![TextRun::new(text.clone(), CharStyle::default())];
+    let plain = distribute(db, &[&a, &b, &c], &runs, &[]);
+    assert!(runs_len(&plain[0].runs) > 0 && runs_len(&plain[0].runs) < text.len());
+    let ruby = RubySpan::new(0, text.len(), "reading");
+    let fragment = TypeFragment { runs, ruby: vec![ruby.clone()], ..Default::default() };
+    let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, false, ListCounts::default());
+    assert!(parts[..2].iter().all(|p| runs_len(&p.runs) == 0 && p.ruby.is_empty()));
+    assert_eq!(parts[2].runs.iter().map(|r| r.text.as_str()).collect::<String>(), text);
+    assert_eq!(parts[2].ruby, [ruby]);
+}
+
+#[test]
+fn joining_frame_ruby_uses_story_byte_offsets() {
+    let mut a = frame(0.0);
+    a.runs = vec![TextRun::new("漢!", CharStyle::default())];
+    a.ruby = vec![RubySpan::new(0, 3, "かん")];
+    let mut b = frame(200.0);
+    b.runs = vec![TextRun::new("字", CharStyle::default())];
+    b.ruby = vec![RubySpan::new(0, 3, "じ"), RubySpan::new(usize::MAX, 0, "invalid"), RubySpan::new(0, 4, "outside")];
+    let ruby = story_ruby(&[&a, &b]);
+    assert_eq!(ruby, [a.ruby[0].clone(), RubySpan { start: 4, end: 7, ..b.ruby[0].clone() }]);
+    let fragment = TypeFragment { runs: story(&[&a, &b]), ruby: ruby.clone(), ..Default::default() };
+    let parts = distribute_fragment(FontDb::global(), &[&a], &fragment, false, ListCounts::default());
+    assert_eq!(parts[0].ruby, ruby);
+    assert!(story_ruby(&[]).is_empty());
 }

@@ -21,12 +21,17 @@
 //! would leave it out.
 //!
 //! The style sheets' rules are matched against each element once, as usvg matches them against
-//! each copy. usvg tests a selector against an element without keeping what it found, so a
-//! selector whose leftmost part matches nothing can test every set of ancestors in turn: the tests
-//! usvg makes for each copy are counted, and an SVG past [`MAX_SELECTOR_TESTS`] of them is refused.
-//! A look at an attribute counts one test for every 16 attributes of the element it scans, and one
-//! for every 16 bytes of the value it compares. Matching stops once the tests pass what is left of
-//! the limit.
+//! each copy. The tests usvg makes for each copy are counted in two parts. usvg tests every rule
+//! against every element: each rule and the tests of the element itself count toward
+//! [`MAX_RULE_TESTS`], and grow with the rules times the elements. usvg tests a selector against an
+//! element without keeping what it found, so a selector whose leftmost part matches nothing can
+//! test every set of ancestors in turn: each step to a parent or sibling, found or not, and the
+//! tests of the elements a selector steps to count toward [`MAX_SELECTOR_TESTS`]. An SVG past
+//! either limit is refused, and one whose elements times its rules are already past
+//! [`MAX_RULE_TESTS`] is refused without matching. A look at an attribute counts one test for every 16 attributes of the element it scans,
+//! and one for every 16 bytes of the value it compares: the first of each where the element's
+//! tests count, the others toward [`MAX_SELECTOR_TESTS`]. Matching stops once the tests pass what
+//! is left of either limit.
 //!
 //! The import's own style cascade (`css::Styles`) keeps the declarations of the rules that match
 //! each element, once per element, and reads selectors usvg drops (`:not()`). What it keeps and the
@@ -74,9 +79,17 @@ fn too_many_elements() -> SvgError {
 /// shows, all together: VectorCraft's own limit.
 pub(crate) const MAX_COPIED_STYLES: u64 = 64 << 20;
 
-/// Most tests of a style sheet selector's parts against elements an SVG and the SVG images it
-/// shows may take, all together: VectorCraft's own limit.
+/// Most tests in the step part an SVG and the SVG images it shows may take, all together:
+/// VectorCraft's own limit. It counts each step to a parent or sibling, found or not (the
+/// `:first-child` lookup included), the tests of the elements stepped to, the tests past the first
+/// of each scan of attributes or a value on any element, and the import's own cascade's tests.
 pub(crate) const MAX_SELECTOR_TESTS: u64 = 50_000_000;
+
+/// Most tests of style sheet rules against the elements they are tested on, each rule against each
+/// element and copy as usvg tests them, an SVG and the SVG images it shows may take, all together:
+/// VectorCraft's own limit. They grow with the rules times the elements: 100,000 paths tested
+/// against 3,000 one-class rules take about 900,000,000.
+pub(crate) const MAX_RULE_TESTS: u64 = 1_000_000_000;
 
 /// What usvg keeps for each value it copies besides its bytes (the count and length of a shared
 /// string).
@@ -160,31 +173,64 @@ fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
 #[cfg(test)]
 thread_local! {
     /// The selector tests the last measurement on this thread made as usvg matches the style
-    /// sheets, as far as it got.
-    static USVG_TESTS: Cell<u64> = const { Cell::new(0) };
+    /// sheets, as far as it got: (rule tests, step tests).
+    static USVG_TESTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// The selector tests made as usvg matches the style sheets, in the two parts the module docs
+/// describe, each with the most that is left of it.
+#[derive(Default)]
+struct Tests {
+    /// Each rule, and the tests of the element it is tested on.
+    rules: Cell<u64>,
+    most_rules: u64,
+    /// Each step to a parent or sibling, found or not, the tests of the elements stepped to, and
+    /// the tests past the first of each scan on any element.
+    steps: Cell<u64>,
+    most_steps: u64,
+}
+
+impl Tests {
+    /// Have the tests made so far passed what is left of either part?
+    fn past(&self) -> bool {
+        self.rules.get() > self.most_rules || self.steps.get() > self.most_steps
+    }
 }
 
 /// An element as the style sheets' selectors see it, as usvg matches them. Each look at it counts
-/// as tests in `tests`; past `most` it has no parent or sibling and matches nothing, so the
-/// matching ends.
+/// as tests in `tests`: in its rule part when it is the element the rule is tested on (`subject`),
+/// else in its step part, and each step from it to its parent or sibling in its step part. Once
+/// either part is past what is left of it, it has no parent or
+/// sibling and matches nothing, so the matching ends.
 struct Element<'a, 'i, 't> {
     node: XNode<'a, 'i>,
-    tests: &'t Cell<u64>,
-    most: u64,
+    tests: &'t Tests,
+    subject: bool,
 }
 
 impl<'a, 'i, 't> Element<'a, 'i, 't> {
-    /// Counts `n` tests: false past `most`.
+    /// Counts `n` tests in their part: false once either part is past what is left of it.
     fn test(&self, n: u64) -> bool {
-        let tests = self.tests.get().saturating_add(n);
-        self.tests.set(tests);
-        #[cfg(test)]
-        USVG_TESTS.set(tests);
-        tests <= self.most
+        self.test_scan(n, 0)
     }
 
+    /// Counts `n` tests in their part and `longer` more in the step part, which a scan of many
+    /// attributes or a long value makes past its first test, so long class lists stay under
+    /// [`MAX_SELECTOR_TESTS`]: false once either part is past what is left of it.
+    fn test_scan(&self, n: u64, longer: u64) -> bool {
+        let count = if self.subject { &self.tests.rules } else { &self.tests.steps };
+        count.set(count.get().saturating_add(n));
+        self.tests.steps.set(self.tests.steps.get().saturating_add(longer));
+        #[cfg(test)]
+        USVG_TESTS.set((self.tests.rules.get(), self.tests.steps.get()));
+        !self.tests.past()
+    }
+
+    /// The parent or sibling `node` a selector steps to: the step counts one test in the step
+    /// part, found or not, whichever element it starts from.
     fn of(&self, node: Option<XNode<'a, 'i>>) -> Option<Self> {
-        node.filter(|_| self.test(1)).map(|node| Element { node, tests: self.tests, most: self.most })
+        let within = self.test_scan(0, 1);
+        node.filter(|_| within).map(|node| Element { node, tests: self.tests, subject: false })
     }
 }
 
@@ -202,14 +248,19 @@ impl simplecss::Element for Element<'_, '_, '_> {
     }
 
     fn attribute_matches(&self, name: &str, operator: simplecss::AttributeOperator<'_>) -> bool {
-        // The lookup scans the element's attributes, and the match the value.
+        // The lookup scans the element's attributes, and the match the value: one test each, and
+        // the tests past the first of each scan.
         let value = self.node.attribute(name);
-        let scanned = css::scan_tests(self.node.attributes().len()).saturating_add(value.map_or(0, |v| css::scan_tests(v.len())));
-        self.test(scanned) && value.is_some_and(|value| operator.matches(value))
+        let scans = [Some(self.node.attributes().len()), value.map(str::len)];
+        let (first, longer) = scans
+            .into_iter()
+            .flatten()
+            .fold((0u64, 0u64), |(first, longer), len| (first.saturating_add(1), longer.saturating_add(css::scan_tests(len) - 1)));
+        self.test_scan(first, longer) && value.is_some_and(|value| operator.matches(value))
     }
 
     fn pseudo_class_matches(&self, class: simplecss::PseudoClass<'_>) -> bool {
-        self.test(1) && matches!(class, simplecss::PseudoClass::FirstChild) && self.node.prev_sibling_element().is_none()
+        self.test(1) && matches!(class, simplecss::PseudoClass::FirstChild) && self.test_scan(0, 1) && self.node.prev_sibling_element().is_none()
     }
 }
 
@@ -226,18 +277,21 @@ fn copied(declaration: &simplecss::Declaration) -> u64 {
 }
 
 /// What usvg makes of an element or an SVG: elements (text nodes included), bytes of copied
-/// styles and selector tests.
+/// styles and selector tests, in the two parts the module docs describe.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Cost {
     pub(crate) elements: u64,
     pub(crate) bytes: u64,
+    /// The tests in the step part ([`MAX_SELECTOR_TESTS`]), the import's own cascade's included.
     pub(crate) tests: u64,
+    /// The tests of each rule against the element it is tested on.
+    pub(crate) rule_tests: u64,
 }
 
 impl Cost {
     /// The most an SVG and the SVG images it shows may cost together.
     pub(crate) fn limits() -> Cost {
-        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS }
+        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS, rule_tests: MAX_RULE_TESTS }
     }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
@@ -245,6 +299,7 @@ impl Cost {
             elements: self.elements.saturating_add(other.elements),
             bytes: self.bytes.saturating_add(other.bytes),
             tests: self.tests.saturating_add(other.tests),
+            rule_tests: self.rule_tests.saturating_add(other.rule_tests),
         }
     }
 
@@ -254,7 +309,13 @@ impl Cost {
             elements: self.elements.saturating_sub(spent.elements),
             bytes: self.bytes.saturating_sub(spent.bytes),
             tests: self.tests.saturating_sub(spent.tests),
+            rule_tests: self.rule_tests.saturating_sub(spent.rule_tests),
         }
+    }
+
+    /// Are the tests of `self` past those of `left`, in either part?
+    fn tests_past(self, left: Cost) -> bool {
+        self.tests > left.tests || self.rule_tests > left.rule_tests
     }
 }
 
@@ -270,10 +331,9 @@ struct Measure<'a, 'i> {
     /// The first element of each id.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     sheet: simplecss::StyleSheet<'a>,
-    /// The selector tests made of `sheet` so far, each element once.
-    tests: Cell<u64>,
-    /// The most selector tests of `sheet` that are left: matching stops past them.
-    most_tests: u64,
+    /// The selector tests made of `sheet` so far, each element once, and the most of them that are
+    /// left: matching stops past them.
+    tests: Tests,
     /// The selector tests the import's own cascade made ([`Measure::cascade`]).
     cascade_tests: Cell<u64>,
     /// The import's own style cascade of the same style sheets.
@@ -284,10 +344,15 @@ struct Measure<'a, 'i> {
     used_by: HashMap<roxmltree::NodeId, Vec<XNode<'a, 'i>>>,
     /// The bytes of text in each element a `<tref>` shows.
     tref_text: HashMap<roxmltree::NodeId, u64>,
+    /// Whether the style sheets' rules are matched: not once the SVG is known to be past the rule
+    /// limit, while the walk still looks for the other limits.
+    matching: bool,
 }
 
 impl<'a, 'i> Measure<'a, 'i> {
     fn new(xml: &'a roxmltree::Document<'i>) -> Self {
+        #[cfg(test)]
+        USVG_TESTS.set((0, 0));
         let mut ids = HashMap::new();
         for n in xml.descendants() {
             if let Some(id) = n.attribute("id") {
@@ -307,13 +372,13 @@ impl<'a, 'i> Measure<'a, 'i> {
         let mut m = Measure {
             ids,
             sheet,
-            tests: Cell::new(0),
-            most_tests: MAX_SELECTOR_TESTS,
+            tests: Tests { most_rules: MAX_RULE_TESTS, most_steps: MAX_SELECTOR_TESTS, ..Tests::default() },
             cascade_tests: Cell::new(0),
             cascade: css::Styles::new(xml),
             holds_use_of_itself: HashSet::new(),
             used_by: HashMap::new(),
             tref_text: HashMap::new(),
+            matching: true,
         };
         for u in xml.descendants().filter(|n| n.has_tag_name((SVG_NS, "use"))) {
             let Some(target) = m.target(u) else { continue };
@@ -352,25 +417,26 @@ impl<'a, 'i> Measure<'a, 'i> {
     }
 
     /// Element `n` alone, as usvg makes one copy of it: the bytes of style values it copies into
-    /// it, and the selector tests usvg makes to find them (each rule tested counts as one too).
+    /// it, and the selector tests usvg makes to find them (each rule tested counts as one rule test
+    /// too). Its rules stop once the tests are past what is left of them.
     fn own(&self, n: XNode) -> Cost {
-        let before = self.tests.get();
+        let (rules, steps) = (self.tests.rules.get(), self.tests.steps.get());
         let mut bytes = 0u64;
         for rule in &self.sheet.rules {
-            self.tests.set(self.tests.get().saturating_add(1));
-            if rule.selector.matches(&Element { node: n, tests: &self.tests, most: self.most_tests }) {
+            if !self.matching || self.tests.past() {
+                break;
+            }
+            self.tests.rules.set(self.tests.rules.get().saturating_add(1));
+            #[cfg(test)]
+            USVG_TESTS.set((self.tests.rules.get(), self.tests.steps.get()));
+            if rule.selector.matches(&Element { node: n, tests: &self.tests, subject: true }) {
                 bytes = rule.declarations.iter().map(copied).fold(bytes, u64::saturating_add);
             }
         }
         if let Some(style) = n.attribute("style") {
             bytes = simplecss::DeclarationTokenizer::from(style).map(|d| copied(&d)).fold(bytes, u64::saturating_add);
         }
-        Cost { elements: 1, bytes, tests: self.tests.get().saturating_sub(before) }
-    }
-
-    /// Have the selector tests made so far passed what is left of them?
-    fn tests_past(&self) -> bool {
-        self.tests.get() > self.most_tests
+        Cost { elements: 1, bytes, tests: self.tests.steps.get().saturating_sub(steps), rule_tests: self.tests.rules.get().saturating_sub(rules) }
     }
 
     /// What the import's own style cascade keeps for the elements of `xml`, each once, up to
@@ -405,11 +471,11 @@ impl<'a, 'i> Measure<'a, 'i> {
         for d in t.descendants().skip(1) {
             if d.is_text() {
                 let len = d.text().map_or(0, str::len) as u64;
-                cost = cost.add(Cost { elements: 1, bytes: COPY + len, tests: 0 });
+                cost = cost.add(Cost { elements: 1, bytes: COPY + len, ..Cost::default() });
             } else if svg_name(d).is_some() {
                 cost = cost.add(self.own(d));
                 if svg_name(d) == Some("tref") {
-                    cost = cost.add(Cost { elements: 1, bytes: COPY + self.tref(d), tests: 0 });
+                    cost = cost.add(Cost { elements: 1, bytes: COPY + self.tref(d), ..Cost::default() });
                 }
             }
         }
@@ -433,8 +499,9 @@ pub(super) fn check(xml: &roxmltree::Document, left: Cost, depth: usize) -> Resu
     check_spending(xml, left, depth).0
 }
 
-/// [`check`], with the selector tests it made, as far as it got.
-pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, SvgError>, u64) {
+/// [`check`], with the selector tests it made, as far as it got: in `tests` and `rule_tests` of
+/// the second [`Cost`], its elements and bytes 0.
+pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, SvgError>, Cost) {
     let (result, tests) = measure_spending(xml, left, depth);
     let result = result.map_err(|past| match past {
         Past::Elements => too_many_elements(),
@@ -462,11 +529,35 @@ fn measure(xml: &roxmltree::Document, left: Cost, depth: usize) -> Result<Cost, 
     measure_spending(xml, left, depth).0
 }
 
-/// [`measure`], with the selector tests it made, as far as it got.
-fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, u64) {
+/// [`measure`], with the selector tests it made, as far as it got ([`check_spending`]).
+fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, Cost) {
     let mut m = Measure::new(xml);
     let result = walk(&mut m, xml, left, depth);
-    (result, m.cascade_tests.get().saturating_add(m.tests.get()))
+    let tests = m.cascade_tests.get().saturating_add(m.tests.steps.get());
+    (result, Cost { tests, rule_tests: m.tests.rules.get(), ..Cost::default() })
+}
+
+/// A lower bound on the elements [`walk`] measures from `root`. Counts the elements usvg reads,
+/// skips `<style>` and unread elements with their contents, and counts `<text>` and `<use>` alone.
+fn reached(root: XNode) -> usize {
+    let Some(name) = svg_name(root).filter(|name| *name != "style") else { return 0 };
+    if matches!(name, "text" | "use") {
+        return 1;
+    }
+    let mut count = 1;
+    let mut stack = vec![root.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(n) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let Some(name) = svg_name(n).filter(|name| *name != "style") else { continue };
+        count += 1;
+        if !matches!(name, "text" | "use") {
+            stack.push(n.children());
+        }
+    }
+    count
 }
 
 /// [`measure`] with `m`, made of `xml`.
@@ -474,7 +565,12 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
     // First: its tests are bounded by what it finds, usvg's are not.
     let cascade = m.cascade(xml, left)?;
     let left = left.less(cascade);
-    m.most_tests = left.tests;
+    (m.tests.most_steps, m.tests.most_rules) = (left.tests, left.rule_tests);
+    // Each element measured below is tested against every rule at least once: past the limit
+    // before matching any of them, the SVG is refused without matching, once the walk has found
+    // none of the other limits passed (a nested SVG image too deep is left out, not refused).
+    let past_rules = !m.sheet.rules.is_empty() && (reached(xml.root_element()) as u64).saturating_mul(m.sheet.rules.len() as u64) > left.rule_tests;
+    m.matching = !past_rules;
     let (elements, bytes) = (left.elements, left.bytes);
     let mut costs: HashMap<roxmltree::NodeId, Cost> = HashMap::new();
     // The elements entered and not yet left: one entered again is a loop.
@@ -531,12 +627,15 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
                 if cost.bytes > bytes {
                     return Err(Past::Bytes);
                 }
-                if m.tests_past() || cost.tests > left.tests {
+                if m.tests.past() || cost.tests_past(left) {
                     return Err(Past::Tests);
                 }
                 costs.insert(n.id(), cost);
             }
         }
+    }
+    if past_rules {
+        return Err(Past::Tests);
     }
     let usvg = costs.get(&root.id()).copied().unwrap_or_default();
     Ok(usvg.add(cascade))
@@ -550,7 +649,7 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#)
     }
 
-    const NO_LIMITS: Cost = Cost { elements: u64::MAX, bytes: u64::MAX, tests: u64::MAX };
+    const NO_LIMITS: Cost = Cost { elements: u64::MAX, bytes: u64::MAX, tests: u64::MAX, rule_tests: u64::MAX };
 
     /// What [`measure`] makes of `text` with no limits, as (elements, bytes).
     fn cost(text: &str) -> (u64, u64) {
@@ -560,7 +659,7 @@ mod tests {
     }
 
     fn past(text: &str, elements: u64, bytes: u64) -> Option<Past> {
-        measure(&roxmltree::Document::parse(text).unwrap(), Cost { elements, bytes, tests: u64::MAX }, usize::MAX).err()
+        measure(&roxmltree::Document::parse(text).unwrap(), Cost { elements, bytes, ..NO_LIMITS }, usize::MAX).err()
     }
 
     /// Groups `g0` to `g{levels}`: `g0` a rectangle styled `style`, each other two `<use>`s of the
@@ -762,8 +861,113 @@ mod tests {
         let xml = roxmltree::Document::parse(&never).unwrap();
         let cascade = Measure::new(&xml).cascade(&xml, NO_LIMITS).unwrap_or_else(|p| panic!("{p:?}")).tests;
         assert_eq!(measure(&xml, Cost { tests: cascade + 1000, ..NO_LIMITS }, usize::MAX).err(), Some(Past::Tests));
-        let made = USVG_TESTS.get();
-        assert!((1000..1100).contains(&made), "{made}");
+        let (_, steps) = USVG_TESTS.get();
+        assert!((1000..1100).contains(&steps), "{steps}");
+        // The rule tests stop at what is left of theirs as well, inside a text too, which is
+        // measured as one element.
+        let spans = "<tspan class='cls-1'>a</tspan>".repeat(1000);
+        for text in [class_rules(10, 100), class_rules(10, 0).replace("</svg>", &format!("<text>{spans}</text></svg>"))] {
+            let xml = roxmltree::Document::parse(&text).unwrap();
+            let most = reached(xml.root_element()) as u64 * 10 + 50;
+            assert_eq!(measure(&xml, Cost { rule_tests: most, ..NO_LIMITS }, usize::MAX).err(), Some(Past::Tests));
+            let (rules, _) = USVG_TESTS.get();
+            assert!((most..most + 20).contains(&rules), "{rules} {most}");
+        }
+    }
+
+    /// `rules` one-class rules, as an SVG export with internal CSS writes them, and `paths` paths
+    /// of those classes in turn.
+    fn class_rules(rules: usize, paths: usize) -> String {
+        let sheet: String = (1..=rules).map(|i| format!(".cls-{i}{{fill:#{:06x};stroke:none}}", i * 997)).collect();
+        let shapes: String = (0..paths).map(|i| format!("<path class='cls-{}' d='M{i} 0h1v1z'/>", i % rules + 1)).collect();
+        svg(&format!("<defs><style>{sheet}</style></defs>{shapes}"))
+    }
+
+    /// The rule tests count for each copy a `<use>` shows: an SVG whose elements, each matched
+    /// once, fit what is left of the rule limit is refused when its copies do not.
+    #[test]
+    fn rule_tests_count_for_each_copy() {
+        let rules = 5;
+        let uses = "<use href='#shapes'/>".repeat(100);
+        let text = class_rules(rules, 3).replace("</defs>", "</defs><g id='shapes'>").replace("</svg>", &format!("</g>{uses}</svg>"));
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let total = measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}")).rule_tests;
+        let (direct, _) = USVG_TESTS.get();
+        let least = reached(xml.root_element()) as u64 * rules as u64;
+        assert!(least < direct && direct < total, "{least} {direct} {total}");
+
+        let left = Cost { rule_tests: direct, ..NO_LIMITS };
+        assert_eq!(measure(&xml, left, usize::MAX).err(), Some(Past::Tests));
+        let (matched, _) = USVG_TESTS.get();
+        assert!(matched > 0 && matched <= direct, "{matched} {direct}");
+    }
+
+    /// usvg tests every rule against every element: those tests count toward the rule limit, and
+    /// one-class rules step to no other element, so many of them on many paths stay within the
+    /// limit on steps (#12071). 60,000 paths and 300 rules, thirty times these, fit both limits.
+    #[test]
+    fn rules_tested_on_every_element_count_toward_the_rule_limit() {
+        let (rules, paths) = (300, 2000);
+        let text = class_rules(rules, paths);
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let c = measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
+        assert!(c.rule_tests >= (rules * paths) as u64, "{c:?}");
+        // The import's own cascade tests only the rule filed under each path's class.
+        assert!(c.tests < 10 * paths as u64, "{c:?}");
+        assert!(30 * c.rule_tests <= MAX_RULE_TESTS && 30 * c.tests <= MAX_SELECTOR_TESTS, "{c:?}");
+        assert_eq!(measure(&xml, Cost { rule_tests: c.rule_tests - 1, ..NO_LIMITS }, usize::MAX).err(), Some(Past::Tests));
+        assert_eq!(measure(&xml, Cost { tests: c.tests, rule_tests: c.rule_tests, ..NO_LIMITS }, usize::MAX), Ok(c));
+        // Every element is tested against every rule at least once: an SVG whose elements times
+        // its rules pass the limit is refused before any matching.
+        let least = reached(xml.root_element()) as u64 * rules as u64;
+        assert!(least >= (rules * paths) as u64 && least <= c.rule_tests, "{least} {c:?}");
+        let (result, spent) = measure_spending(&xml, Cost { rule_tests: least - 1, ..NO_LIMITS }, usize::MAX);
+        assert_eq!((result.err(), spent.rule_tests), (Some(Past::Tests), 0));
+    }
+
+    /// An SVG of 60,000 paths styled by 300 one-class rules fits the reader's own limits (#12071).
+    #[test]
+    fn many_paths_with_many_class_rules_fit_the_limits() {
+        let text = class_rules(300, 60_000);
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        // Any number of elements, as on a machine with room for them.
+        let c = check(&xml, Cost { elements: u64::MAX, ..Cost::limits() }, usize::MAX).unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.rule_tests >= 300 * 60_000, "{c:?}");
+    }
+
+    /// Each step a selector takes to a sibling counts toward the limit on steps, also from the
+    /// element the rule is tested on and when there is no sibling to step to.
+    #[test]
+    fn steps_to_siblings_count_toward_the_step_limit() {
+        let paths = 50;
+        let text = svg(&format!("{}<defs><style>* + path{{fill:red}}</style></defs>", "<path d='M0 0h1'/>".repeat(paths)));
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
+        let (_, steps) = USVG_TESTS.get();
+        assert!(steps >= paths as u64, "{steps}");
+    }
+
+    /// Each `:first-child` sibling lookup counts toward the step limit, even on the first child.
+    #[test]
+    fn first_child_lookups_count_toward_the_step_limit() {
+        let paths = 50;
+        let text = svg(&format!("{}<defs><style>path:first-child{{fill:red}}</style></defs>", "<path d='M0 0h1'/>".repeat(paths)));
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
+        let (_, steps) = USVG_TESTS.get();
+        assert!(steps >= paths as u64, "{steps}");
+    }
+
+    /// An SVG past the rule limit before any matching is still too deep when its copies nest past
+    /// the depth, as an SVG image it is then left out instead of refusing the SVG showing it.
+    #[test]
+    fn copies_too_deep_are_found_before_the_rule_limit_refuses() {
+        let text = class_rules(10, 100).replace("</svg>", "<use id='u' href='#p'/><use href='#u'/><path id='p' d='M0 0h1'/></svg>");
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let few = Cost { rule_tests: 50, ..NO_LIMITS };
+        assert_eq!(measure(&xml, few, 2).err(), Some(Past::Depth));
+        assert_eq!(measure(&xml, few, usize::MAX).err(), Some(Past::Tests));
+        assert_eq!(measure(&xml, NO_LIMITS, 2).err(), Some(Past::Depth));
     }
 
     /// Each class of a compound is looked for in the element's class list, so the tests grow with
@@ -782,7 +986,9 @@ mod tests {
         let cascade = tests(&format!("g:not(.x{classes})"));
         assert!(cascade >= scans, "{cascade} {scans}");
         tests(&format!("g{classes}"));
-        let usvg = USVG_TESTS.get();
-        assert!(usvg >= scans, "{usvg} {scans}");
+        let (rules, steps) = USVG_TESTS.get();
+        assert!(rules + steps >= scans, "{rules} {steps} {scans}");
+        // Past the first test of each scan, the list's length counts toward the tighter limit.
+        assert!(steps >= scans - 100, "{steps} {scans}");
     }
 }
