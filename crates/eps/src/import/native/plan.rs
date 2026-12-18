@@ -374,7 +374,10 @@ fn plain_text(n: &Node) -> String {
 }
 
 fn has_private_use(o: &[Arc<Node>]) -> bool {
-    o.iter().any(|n| plain_text(n).chars().any(private_use))
+    o.iter().any(|n| match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().any(|run| run.text.chars().any(private_use)),
+        _ => false,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -384,11 +387,17 @@ enum PageTextDisposition {
     Spare,
 }
 
-fn page_text_disposition(object: &[Arc<Node>], matches_made: impl FnOnce() -> bool, matches_hidden: impl FnOnce() -> bool) -> PageTextDisposition {
+#[derive(Clone, Copy)]
+enum TextMatch {
+    Made,
+    Hidden,
+}
+
+fn page_text_disposition(object: &[Arc<Node>], mut matches: impl FnMut(TextMatch) -> bool) -> PageTextDisposition {
     let has_private_use = has_private_use(object);
-    if !has_private_use && matches_made() {
+    if !has_private_use && matches(TextMatch::Made) {
         PageTextDisposition::Made
-    } else if !has_private_use && matches_hidden() {
+    } else if !has_private_use && matches(TextMatch::Hidden) {
         PageTextDisposition::Hidden
     } else {
         PageTextDisposition::Spare
@@ -667,22 +676,19 @@ pub(super) fn plan(
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
-                let disposition = page_text_disposition(
-                    object,
-                    || {
+                let disposition = page_text_disposition(object, |kind| match kind {
+                    TextMatch::Made => {
                         covered(object, &content, |_| true)
                             && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
                                 unchecked = true;
                                 true
                             })
-                    },
-                    || {
-                        hidden_type(object, &mut checks).unwrap_or_else(|| {
-                            unchecked = true;
-                            false
-                        })
-                    },
-                );
+                    }
+                    TextMatch::Hidden => hidden_type(object, &mut checks).unwrap_or_else(|| {
+                        unchecked = true;
+                        false
+                    }),
+                });
                 if disposition == PageTextDisposition::Spare {
                     spare.push(object.clone());
                 }
@@ -876,24 +882,23 @@ mod tests {
         let mut hidden_checked = false;
 
         assert!(has_made_words(&object, &content, &spelled, &mut checks).unwrap());
-        let disposition = page_text_disposition(
-            &object,
-            || {
+        let disposition = page_text_disposition(&object, |kind| match kind {
+            TextMatch::Made => {
                 made_checked = true;
                 true
-            },
-            || {
+            }
+            TextMatch::Hidden => {
                 hidden_checked = true;
                 true
-            },
-        );
+            }
+        });
         assert_eq!(disposition, PageTextDisposition::Spare);
         assert!(!made_checked && !hidden_checked);
 
         let ordinary = vec![Arc::new(text(3, "Quality"))];
-        let disposition = page_text_disposition(&ordinary, || true, || false);
+        let disposition = page_text_disposition(&ordinary, |kind| matches!(kind, TextMatch::Made));
         assert_eq!(disposition, PageTextDisposition::Made);
-        let disposition = page_text_disposition(&ordinary, || false, || true);
+        let disposition = page_text_disposition(&ordinary, |kind| matches!(kind, TextMatch::Hidden));
         assert_eq!(disposition, PageTextDisposition::Hidden);
     }
 
