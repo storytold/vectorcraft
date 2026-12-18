@@ -616,8 +616,12 @@ impl Drop for RestoreWriteGuard {
 
 /// Runs `f` with `guard` checked on every write it makes on this thread, again at the moment each
 /// checked write commits, so a destination that is changed after an earlier check is checked as it
-/// is then.
+/// is then. A guard already in force is checked too, after `guard`, so a write must pass both.
 pub(crate) fn with_write_guard<T>(guard: WriteGuard, f: impl FnOnce() -> T) -> T {
+    let guard = match WRITE_GUARD.with(|g| g.borrow().clone()) {
+        Some(outer) => std::rc::Rc::new(move |path: &Path| guard(path).and_then(|()| outer(path))) as WriteGuard,
+        None => guard,
+    };
     let _restore = RestoreWriteGuard(WRITE_GUARD.with(|g| g.replace(Some(guard))));
     f()
 }

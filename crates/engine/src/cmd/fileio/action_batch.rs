@@ -2180,6 +2180,26 @@ mod tests {
         assert_eq!(file_names(&dest), ["a-Cover.png"], "{r}");
     }
 
+    /// A save step that Override Save points into the destination folder checks the later steps'
+    /// writes for files of earlier steps; the export after it still fails instead of replacing a file
+    /// that was in the destination folder before the batch.
+    #[test]
+    fn batch_with_a_redirected_save_keeps_a_file_named_like_a_renamed_artboard() {
+        let src = native_source("keep-renamed-save-src", 2);
+        let dest = tmp("keep-renamed-save-out");
+        std::fs::write(dest.join("a-Cover.png"), b"keep").unwrap();
+        let commands = json!([
+            {"command": "artboard.setProps", "params": {"index": 0, "name": "Cover"}},
+            {"command": "document.save", "params": {}},
+            {"command": "document.export", "params": {"format": "png", "useArtboards": true}}
+        ]);
+        let r = batch_into(&src, &dest, json!({}), commands);
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("a-Cover.png was in the destination folder before the batch"), "{r}");
+        assert_eq!(std::fs::read(dest.join("a-Cover.png")).unwrap(), b"keep", "{r}");
+    }
+
     /// An SVG export that links its images writes each beside the SVG, named after its bytes: a
     /// file by that name with other bytes stays and the export fails, and a file with the same bytes
     /// is written again.
