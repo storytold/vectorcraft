@@ -172,10 +172,13 @@ impl crate::Document {
     }
 }
 
+/// Visits the attributes of every object with tags in some art, calling the function it's given.
+type EachTagged<'a> = dyn FnMut(&mut dyn FnMut(&mut ObjectAttributes)) + 'a;
+
 /// Keeps the tags `each` visits within the limits ([`ObjectAttributes::tidy_tags`]), with distinct
 /// ids, as [`crate::Document::tidy_tags`] describes, the next node id being `next`. → the next node
 /// id, past every tag id below the limit.
-fn tidy_tags_in(mut next: u64, each: &mut dyn FnMut(&mut dyn FnMut(&mut ObjectAttributes))) -> u64 {
+fn tidy_tags_in(mut next: u64, each: &mut EachTagged<'_>) -> u64 {
     fn keeps(t: &ObjectTag, earlier: &[ObjectTag]) -> bool {
         (1..crate::limits::MAX_NEXT_ID).contains(&t.id) && !earlier.iter().any(|o| o.id == t.id)
     }
