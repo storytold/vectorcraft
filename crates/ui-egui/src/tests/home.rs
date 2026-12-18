@@ -208,6 +208,24 @@ fn home_lists_recent_files_and_a_click_opens_one() {
     assert!(!app.ui.status.is_empty(), "a file that can't be opened says so");
 }
 
+/// Removing a recent file on the Home screen removes its resolved path too.
+#[test]
+fn home_remove_recent_drops_the_resolved_path() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Drawing.svg").to_string_lossy().into_owned();
+    std::fs::write(&path, "<svg/>").unwrap();
+    crate::io::note_recent(&mut app, &path);
+    assert!(app.ui.recent_keys.contains_key(&path));
+
+    let mut home = home_screen(app);
+    home.hover(&format!("Drawing.svg, {}", dir.path().display()));
+    home.click("Remove Drawing.svg from Recent");
+    let app = home.app();
+    assert!(!app.ui.recent_files.contains(&path));
+    assert!(!app.ui.recent_keys.contains_key(&path));
+}
+
 /// The Home screen heads its recent files "Recent Files", in the interface language where the catalog translates it.
 #[test]
 fn home_heads_the_recent_files_recent_files() {
