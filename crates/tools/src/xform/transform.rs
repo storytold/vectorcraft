@@ -30,7 +30,7 @@ use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{PointSnap, Targets, snap_pick};
-use crate::select::{matrix_json, selection_bounds, selection_box};
+use crate::select::{matrix_json, transform_selection_bounds, transform_selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Readout, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,8 +173,11 @@ fn about(o: Point, a: Affine) -> Affine {
 
 /// The transform `m` of the selection (of a copy with `copy`): of the anchors selected with Direct
 /// Selection alone, when there are some.
-fn preview(m: Affine, copy: bool, backquote: bool) -> Action {
+fn preview(m: Affine, copy: bool, backquote: bool, key_object_each: bool) -> Action {
     let mut params = json!({ "matrix": matrix_json(m), "copy": copy, "anchors": true });
+    if key_object_each && !copy && !backquote {
+        params["keyObjectEach"] = json!(true);
+    }
     if backquote {
         params["objects"] = json!(false);
         params["patterns"] = json!(true);
@@ -226,9 +229,9 @@ impl TransformTool {
             return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
-        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
-            .map(|b| b.center())
-            .or_else(|| if self.guide_lines(cx).is_empty() { selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) })
+        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).map(|b| b.center()).or_else(|| {
+            if self.guide_lines(cx).is_empty() { transform_selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) }
+        })
     }
 
     /// The selected ruler guides the tool transforms, as the boxes of the lines they stand for
@@ -245,7 +248,7 @@ impl TransformTool {
 
     /// The bounding box of the selected objects and the lines of the guides the tool transforms.
     fn bounds(&self, cx: &ToolContext) -> Option<Rect> {
-        self.guide_lines(cx).into_iter().fold(selection_bounds(cx), |acc, r| Some(acc.map_or(r, |acc| acc.union(r))))
+        self.guide_lines(cx).into_iter().fold(transform_selection_bounds(cx), |acc, r| Some(acc.map_or(r, |acc| acc.union(r))))
     }
 
     /// Is there anything selected for the tool to transform?
@@ -427,7 +430,7 @@ impl Tool for TransformTool {
                 let pivot = self.on_reference_point(cx, p);
                 let origin = self.axis_first(cx).or_else(|| self.reference_point(cx)).unwrap_or(bounds.center());
                 let anchors = vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).is_some();
-                let angle = selection_box(cx).map_or(0.0, |b| b.angle);
+                let angle = transform_selection_box(cx).map_or(0.0, |b| b.angle);
                 self.drag = Some(Drag {
                     start: p,
                     pick,
@@ -497,7 +500,7 @@ impl Tool for TransformTool {
                 self.drag = Some(d);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                out.push(preview(m, ev.mods.alt, ev.backquote));
+                out.push(preview(m, ev.mods.alt, ev.backquote, crate::select::key_object_each_enabled(cx)));
                 out
             }
             PointerKind::Up => {
@@ -533,7 +536,7 @@ impl Tool for TransformTool {
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
                     self.drop_axis();
-                    vec![preview(m, ev.mods.alt, ev.backquote), Action::Commit]
+                    vec![preview(m, ev.mods.alt, ev.backquote, crate::select::key_object_each_enabled(cx)), Action::Commit]
                 } else if d.revision != cx.revision {
                     // The document or the selection changed since the press, as for a drag: the
                     // release sets no reference point or Reflect axis.
@@ -553,7 +556,11 @@ impl Tool for TransformTool {
                         first,
                         SolveDrag { start: first, p: d.pick, moved: d.pick - first, shift: false, bounds: d.bounds, ticks: TickSnap::NONE },
                     );
-                    vec![Action::Begin(self.kind.label().into()), preview(m, copy, ev.backquote), Action::Commit]
+                    vec![
+                        Action::Begin(self.kind.label().into()),
+                        preview(m, copy, ev.backquote, crate::select::key_object_each_enabled(cx)),
+                        Action::Commit,
+                    ]
                 } else {
                     // A click sets the reference point; with Alt, it opens the dialog too. With the
                     // Reflect tool, a plain click also sets the first point of an axis.

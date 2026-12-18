@@ -292,7 +292,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional", "interpolate", "clampPreview"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate", "clampPreview", "keyObjectEach"], "object.setBounds")?;
     let page = page_basis(p)?;
     check_origin(p, "object.setBounds")?;
     let origin = point_param(p, "origin");

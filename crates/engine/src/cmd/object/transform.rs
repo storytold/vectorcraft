@@ -226,10 +226,13 @@ fn apply_transform_moving_guides(
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
     sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
-    // Transform Each is deliberately opt-in. Keep explicit-ID commands, copies, anchor edits and
-    // selections without a key on the established single-matrix path.
+    // Only an eligible transform-tool drag opts into Transform Each. Explicit commands without
+    // this preview marker, explicit-ID commands, copies, anchor edits and selections without a key
+    // retain the established single-matrix path.
     let has_selected_anchors = objects && !copy && !s.doc()?.selection.anchors.is_empty();
     let each_key = s.prefs.transform_key_object_each
+        && bool_or(p, "keyObjectEach", false)
+        && objects
         && p.get("ids").is_none_or(Value::is_null)
         && !copy
         && !has_selected_anchors
@@ -531,7 +534,7 @@ pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 /// For a Set Bounds preview rewritten to a matrix, keep the warning context of the original edit.
 pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_snap: bool) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transform")?;
-    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind"], "object.transform")?;
+    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind", "keyObjectEach"], "object.transform")?;
     // An Alt-drag copy in Draw Behind goes directly below its original.
     let below = bool_or(p, "drawBehind", false) && bool_or(p, "copy", false) && s.draw_mode == crate::DrawMode::Behind;
     let m = matrix_param(p, "matrix").ok_or_else(|| bad("object.transform", "missing matrix [a,b,c,d,e,f]"))?;

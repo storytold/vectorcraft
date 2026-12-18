@@ -567,6 +567,8 @@ struct Measured {
     measure: vectorcraft_effects::preview::Measure,
     bounds: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
+    key_bounds: Option<Option<Rect>>,
+    key_oriented: Option<Option<OrientedBox>>,
     by_object: HashMap<NodeId, Option<Option<Rect>>>,
     /// Visual source bounds by node address and optional appearance item, independent of Use Preview Bounds.
     raster_sources: HashMap<(usize, Option<usize>), Option<Rect>>,
@@ -686,6 +688,8 @@ impl PreviewMemo {
             measure: cx.bounds_measure(),
             bounds: None,
             oriented: None,
+            key_bounds: None,
+            key_oriented: None,
             by_object: HashMap::new(),
             raster_sources: HashMap::new(),
             raster_art: HashMap::new(),
@@ -737,29 +741,41 @@ fn remembered<T: Clone>(cx: &ToolContext, slot: impl Fn(&mut Measured) -> &mut O
 /// ([`vectorcraft_effects::preview`]), else geometric bounds, with point type measured by its
 /// glyphs with Measure Type by Glyph Bounds ([`ToolContext::bounds_measure`]).
 pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
-    remembered(cx, |m| &mut m.bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, key_object_box_ids(cx), cx.bounds_measure()))
+    remembered(cx, |m| &mut m.bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, &cx.selection.objects, cx.bounds_measure()))
 }
 
 /// [`selection_bounds`] square to the selection's own angle: the bounding box the Selection tool
 /// shows and drags (rotated after a rotation).
 pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
-    remembered(cx, |m| &mut m.oriented, || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, key_object_box_ids(cx), cx.bounds_measure()))
+    remembered(cx, |m| &mut m.oriented, || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, cx.bounds_measure()))
 }
 
-/// The Selection and transform-tool box follows the key object only when the opt-in behavior can
-/// transform the other selected objects around their own centers. Direct Selection anchors and
-/// selections without a selected key retain the ordinary selection-wide box.
-fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
-    if cx.transform_key_object_each
+/// Whether the opt-in key-object behavior applies to an ordinary multi-object transform drag.
+pub fn key_object_each_enabled(cx: &ToolContext) -> bool {
+    cx.transform_key_object_each
         && cx.selection.anchors.is_empty()
         && cx.selection.guides.is_empty()
         && cx.selection.objects.len() > 1
-        && let Some(key) = cx.selection.key.filter(|key| cx.selection.objects.contains(key))
-    {
-        vec![key]
-    } else {
-        cx.selection.objects.clone()
-    }
+        && cx.selection.key.is_some_and(|key| cx.selection.objects.contains(&key))
+}
+
+fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
+    if key_object_each_enabled(cx) { vec![cx.selection.key.expect("checked above")] } else { cx.selection.objects.clone() }
+}
+
+/// Bounds for the Selection box and transform tools when key-object mode applies. Other consumers
+/// of [`selection_bounds`] keep the complete selected-object bounds.
+pub fn transform_selection_bounds(cx: &ToolContext) -> Option<Rect> {
+    remembered(cx, |m| &mut m.key_bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, key_object_box_ids(cx), cx.bounds_measure()))
+}
+
+/// The key-aware box for the Selection handle and Rotate/Scale/Shear/Reflect tools only.
+pub fn transform_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
+    remembered(
+        cx,
+        |m| &mut m.key_oriented,
+        || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &key_object_box_ids(cx), cx.bounds_measure()),
+    )
 }
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art
@@ -878,7 +894,7 @@ pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::A
 /// anchor selected, so Cmd/Ctrl lending the Selection tool doesn't scale it by hidden handles (#4980).
 /// The shape tools press it too (#5477).
 pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
-    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| selection_box(cx)).flatten()
+    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| transform_selection_box(cx)).flatten()
 }
 
 /// The selected object whose centre point (Attributes panel › Show Center), drawn while it is
@@ -1996,6 +2012,9 @@ impl Tool for SelectionTool {
                 } else {
                     ("object.transform", json!({ "matrix": matrix_json(bx.conjugate(a)), "copy": false }))
                 };
+                if crate::select::key_object_each_enabled(cx) && !ev.backquote {
+                    params["keyObjectEach"] = json!(true);
+                }
                 if areas {
                     params["typeAreas"] = json!(true);
                 }
@@ -2017,6 +2036,9 @@ impl Tool for SelectionTool {
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
                 let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
+                if crate::select::key_object_each_enabled(cx) && !ev.backquote && !m.alt {
+                    params["keyObjectEach"] = json!(true);
+                }
                 if m.alt {
                     params["drawBehind"] = json!(true);
                 }
@@ -2045,6 +2067,9 @@ impl Tool for SelectionTool {
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
+                if crate::select::key_object_each_enabled(cx) && !ev.backquote {
+                    params["keyObjectEach"] = json!(true);
+                }
                 if ev.backquote {
                     params["objects"] = json!(false);
                     params["patterns"] = json!(true);

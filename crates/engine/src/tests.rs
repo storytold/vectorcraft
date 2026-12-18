@@ -307,14 +307,14 @@ fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
 
     let (mut off, a, b) = make();
     assert!(!off.prefs.transform_key_object_each);
-    off.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    off.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
     let off_b = bounds(&off, b);
     assert_eq!(((off_b.x0 + off_b.x1) / 2.0, (off_b.y0 + off_b.y1) / 2.0), (10.0, 50.0));
     assert_eq!(bounds(&off, a).width(), 20.0);
 
     let (mut on, a, b) = make();
     on.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
-    on.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    on.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
     let on_b = bounds(&on, b);
     assert_eq!(((on_b.x0 + on_b.x1) / 2.0, (on_b.y0 + on_b.y1) / 2.0), (50.0, 10.0));
     assert_eq!(on_b.width(), 20.0);
@@ -329,7 +329,7 @@ fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
     on.execute("edit.undo", &json!({})).unwrap();
     let restored = bounds(&on, b);
     assert_eq!((restored.x0, restored.y0, restored.x1, restored.y1), (40.0, 0.0, 60.0, 20.0));
-    on.execute("object.transform", &json!({"matrix": [2, 0, 0, 0.5, -10, 5]})).unwrap();
+    on.execute("object.transform", &json!({"matrix": [2, 0, 0, 0.5, -10, 5], "keyObjectEach": true})).unwrap();
     let scaled = bounds(&on, b);
     assert_eq!((scaled.x1 - scaled.x0, scaled.y1 - scaled.y0), (40.0, 10.0));
     assert_eq!(((scaled.x0 + scaled.x1) / 2.0, (scaled.y0 + scaled.y1) / 2.0), (50.0, 10.0));
@@ -337,21 +337,21 @@ fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
     let restored = bounds(&on, b);
     assert_eq!((restored.x0, restored.y0, restored.x1, restored.y1), (40.0, 0.0, 60.0, 20.0));
     for matrix in [[1.0, 0.0, 0.5, 1.0, -5.0, 0.0], [-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]] {
-        on.execute("object.transform", &json!({"matrix": matrix})).unwrap();
+        on.execute("object.transform", &json!({"matrix": matrix, "keyObjectEach": true})).unwrap();
         let bounds = bounds(&on, b);
         assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
     }
 }
 
 #[test]
-fn named_key_object_transform_tools_use_each_centers_but_anchor_selection_and_copies_do_not() {
-    let make = || {
+fn named_transform_commands_keep_explicit_origins_while_tool_previews_use_key_centers() {
+    let make = |enabled: bool| {
         let mut s = session();
         let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
         let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
         s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
         s.execute("select.key", &json!({"id": a.0})).unwrap();
-        s.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
+        s.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": enabled})).unwrap();
         (s, a, b)
     };
     for (cmd, params) in [
@@ -360,39 +360,42 @@ fn named_key_object_transform_tools_use_each_centers_but_anchor_selection_and_co
         ("object.reflect", json!({"axis": "vertical", "origin": [10, 10]})),
         ("object.shear", json!({"angle": 45, "axis": "horizontal", "origin": [10, 10]})),
     ] {
-        let (mut s, _, b) = make();
+        let (mut s, _, b) = make(true);
+        let (mut baseline, _, baseline_b) = make(false);
         s.execute(cmd, &params).unwrap();
+        baseline.execute(cmd, &params).unwrap();
         let bounds = s.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
-        assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0), "{cmd}");
+        let baseline_bounds = baseline.doc().unwrap().doc.bounds_of(&[baseline_b], false).unwrap();
+        assert_eq!(bounds, baseline_bounds, "named {cmd} preserves explicit-origin behavior");
     }
 
     // Selection-tool bounding-box drags send a matrix through the preview path.
-    let (mut preview, _, b) = make();
+    let (mut preview, _, b) = make(true);
     preview.begin_interaction("Bounding Box").unwrap();
-    preview.preview("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    preview.preview("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
     let bounds = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
     assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
     preview.commit_interaction().unwrap();
 
     // A direct-selected anchor keeps the established shared-matrix behavior.
-    let (mut anchors, a, b) = make();
+    let (mut anchors, a, b) = make(true);
     anchors.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]]})).unwrap();
     anchors.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10]})).unwrap();
     let bounds = anchors.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
     assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
 
     // Pure moves retain their common delta, and explicit-ID transforms keep their command scope.
-    let (mut moved, _, b) = make();
+    let (mut moved, _, b) = make(true);
     moved.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 7]})).unwrap();
     let bounds = moved.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
     assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (55.0, 17.0));
-    let (mut explicit, a, b) = make();
+    let (mut explicit, a, b) = make(true);
     explicit.execute("object.transform", &json!({"ids": [a.0, b.0], "matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
     let bounds = explicit.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
     assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
 
     // Alt-copy style commands do not opt into per-root pivot behavior.
-    let (mut copy, _, b) = make();
+    let (mut copy, _, b) = make(true);
     let reply = copy.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10], "copy": true})).unwrap();
     let ids = reply["ids"].as_array().unwrap();
     let copied_b = NodeId(ids[1].as_u64().unwrap());
