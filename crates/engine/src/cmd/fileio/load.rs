@@ -817,9 +817,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 // copies of a font apart: read once, when the editing copy is.
                 let page_widths = std::cell::OnceCell::new();
                 let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
-                // Type all from the text document and nothing that needs the PDF part: the layers
-                // alone, the PDF part not imported. Else what was read of the layers is kept for
-                // reading them with the PDF part.
+                // Read the layers alone when the editing copy supplies all the art. Import the
+                // PDF part if its resources name an embedded font the type needs. If the layers
+                // alone are incomplete, keep what was read for reading them with the PDF part.
                 let mut layers = None;
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
