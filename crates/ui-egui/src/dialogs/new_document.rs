@@ -317,7 +317,7 @@ impl DocumentSettings for VcNewDocument {
         let (mut turned, mut picked, mut action) = (false, None, None);
 
         let s = &mut values.settings;
-        let units: Vec<Entry<Unit>> = UNITS.iter().map(|u| Entry::new(*u, Label::from(u.label()))).collect();
+        let units: Vec<Entry<Unit>> = UNITS.iter().map(|u| Entry::new(*u, Label::from(tl!(u.label())))).collect();
         // Each label stands above its field, and the fields fill the column, as Name above them does.
         Field::new(width.clone()).layout(FieldLayout::Above).id_salt("width").show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
@@ -1233,6 +1233,28 @@ mod tests {
 
     /// The dialog reads rows as `file.new` does: a whole number from 1 to the artboard limit,
     /// `4.0` included, and a fractional, zero or larger count is refused with nothing changed.
+    /// In a translated interface the Units menu shows the units in that language, and a unit picked from it is filed
+    /// under its English name.
+    #[test]
+    fn the_units_menu_shows_the_units_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let shown = (panel.shows_value("Pontos"), panel.shows_value("Points"));
+        panel.click_role("Unidades", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!(fields(&panel.app())["units"], json!("Picas"));
+    }
+
     #[test]
     fn the_dialog_reads_rows_as_file_new_does() {
         let mut app = app();

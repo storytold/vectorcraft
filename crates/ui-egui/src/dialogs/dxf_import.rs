@@ -301,7 +301,7 @@ impl StackDialog for DxfImportDialog {
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
         let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
+        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let (revision, image) = match &self.preview {
             Some((revision, image)) => (*revision, Some(image.clone())),
             None => (Revision::default(), None),
@@ -1040,6 +1040,18 @@ mod tests {
     #[test]
     fn actual_unit_popup_escape_restores_the_import_unit() {
         canceled_choice_keeps_the_original_import("Unit");
+    }
+
+    /// In a translated interface the Unit menu shows the units in that language, and the field keeps the English name.
+    #[test]
+    fn the_unit_menu_shows_the_units_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let panel = actual_dialog();
+        let shown = (panel.shows_value("Milímetros"), panel.shows_value("Millimeters"));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Millimeters");
     }
 
     #[test]
