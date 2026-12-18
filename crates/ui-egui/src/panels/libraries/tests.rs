@@ -638,6 +638,19 @@ fn library_color_picker_and_label_edit_the_stored_entry() {
     crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
     assert_eq!(panel.app().session.libraries.get("Brand").unwrap().colors[0].color.to_hex(), "#0044aa");
 
+    let (shapes, _) = panel.paint_at(1.0);
+    let chip = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(0, 68, 170) => Some(rect.rect.center()),
+            _ => None,
+        })
+        .expect("the Blue color thumbnail is painted");
+    panel.double_click_at(chip);
+    let id = panel.app().color_dialogs.pickers.last().unwrap().id;
+    assert!(dialogs.with(|h| h.cancel_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
+
     panel.secondary_click("Blue");
     panel.click("Edit…");
     let id = panel.app().color_dialogs.pickers.last().unwrap().id;
