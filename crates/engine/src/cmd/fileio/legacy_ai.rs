@@ -147,6 +147,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     }
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     for b in boards {
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
@@ -192,6 +193,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     // Expanding raster effects and flattening images draw the art, and an image the renderer
     // couldn't decode drew nothing there.
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
+        note(&mut enc.warnings, w);
+    }
+    if let Some(w) = super::super::rasterfx::rasterize_band_warning(band_fallbacks) {
         note(&mut enc.warnings, w);
     }
     Ok(enc)
@@ -336,8 +340,9 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
     let mut without = with.clone();
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::new();
-    let shown = r.render_region(&with, region, scale, true);
-    let under = r.render_region(&without, region, scale, true);
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let shown = r.render_region_with(&with, region, scale, &opts);
+    let under = r.render_region_with(&without, region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);

@@ -348,3 +348,17 @@ pub(crate) fn open_files(app: &mut VectorcraftApp, files: Vec<String>) {
         }
     }
 }
+
+/// Why command-line files whose paths are not valid Unicode did not open.
+pub(crate) const NOT_UNICODE: &str =
+    "a path that is not valid Unicode can't be opened. Rename the file or folder shown with \u{FFFD} and open it again";
+
+/// Report the command-line files whose paths are not valid Unicode (`names`, with U+FFFD in place
+/// of what could not be read) as one failed open, so a long list fits one dialog. Each whole path
+/// is shown: the part that is not valid Unicode may be a folder's name. An empty list reports
+/// nothing.
+pub(crate) fn report_not_unicode(app: &mut VectorcraftApp, names: &[String]) {
+    if !names.is_empty() {
+        vectorcraft_ui_egui::io::report_open_error(app, &names.join(", "), NOT_UNICODE);
+    }
+}
