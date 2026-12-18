@@ -734,15 +734,26 @@ impl Cache {
         Some(e.e.clone())
     }
 
-    fn insert(&mut self, e: Arc<ReadDocument>) {
-        self.insert_with_limits(e, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
+    fn insert(&mut self, e: Arc<ReadDocument>, retained_cost: usize) {
+        self.insert_with_cost_limits(e, retained_cost, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
     }
 
     fn insert_with_limits(&mut self, e: Arc<ReadDocument>, max_entries: usize, max_bytes: usize, max_retained_cost: usize) {
+        let retained_cost = retained_cost(&e);
+        self.insert_with_cost_limits(e, retained_cost, max_entries, max_bytes, max_retained_cost);
+    }
+
+    fn insert_with_cost_limits(
+        &mut self,
+        e: Arc<ReadDocument>,
+        retained_cost: usize,
+        max_entries: usize,
+        max_bytes: usize,
+        max_retained_cost: usize,
+    ) {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let key = (e.key.clone(), e.preview);
-        let retained_cost = retained_cost(&e);
         if e.bytes.len() > max_bytes || retained_cost > max_retained_cost {
             self.entries.remove(&key);
             return;
@@ -841,9 +852,9 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     let loader = LOADER.get()?;
     let (doc, art, frame) = loader(p, bytes)?;
     let e = Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
-    let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone());
+    let cost = retained_cost(&e);
+    cache().insert(e.clone(), cost);
     Some(e)
 }
 
@@ -870,9 +881,9 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
     let art = Node::new(art_id(), NodeKind::Group { children: vec![Arc::new(Node::new(art_id(), NodeKind::Image(Box::new(im))))], clip: false });
     let e = Arc::new(ReadDocument { key: p.key.clone(), preview: true, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
-    let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone());
+    let cost = retained_cost(&e);
+    cache().insert(e.clone(), cost);
     Some(e)
 }
 
