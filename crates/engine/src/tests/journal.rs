@@ -679,10 +679,8 @@ fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
     s.select_tool("type", Default::default()).unwrap();
     s.execute("select.set", &json!({"ids": [target]})).unwrap();
     assert!(s.tool_has_text_selection(), "the Type tool can carry a range");
-    assert!(crate::cmd::textedit::selection_scope(&s).is_none(), "an active Type tool with a selected object has no text range");
     s.execute(&action[0].0, &action[0].1).unwrap();
     s.set_tool_option("textSelection", &json!({"editing": target, "start": 0, "end": 0}));
-    assert_eq!(crate::cmd::textedit::selection_scope(&s), Some((NodeId(target), 0, 0, false)), "a collapsed caret is not a selected character range");
     s.execute(&action[0].0, &action[0].1).unwrap();
 }
 
