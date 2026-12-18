@@ -28,7 +28,8 @@ pub(crate) struct Members {
     /// The last frame that drew the group or layer. The entries of its members share it
     /// ([`crate::GeomEntry::within`]).
     pub(crate) drawn: Rc<Cell<u64>>,
-    /// How many shared `drawn` when the members were measured: this and the entries of the members.
+    /// How many shared `drawn` when the members were measured: this and the entries measured with it,
+    /// in `geom` and `outline_plain`.
     shared: Cell<usize>,
     /// The box of each member, in stacking order ([`box_of`]).
     boxes: OnceCell<Vec<Rect>>,
