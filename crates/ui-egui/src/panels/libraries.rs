@@ -575,13 +575,13 @@ impl<'a> View<'a> {
     /// What the collection of `kind` in `group` (showing `keys`, in order) reported: a move within
     /// it, a drop from elsewhere, a click or double click that uses an item, and a request for an
     /// item's menu, which the menu shown after the collection reads.
-    fn handle<E>(
+    fn handle(
         &self,
         cx: &mut BodyCx<'_>,
         kind: ItemKind,
         keys: &[&str],
         group: Option<usize>,
-        events: Vec<CollectionEvent<String, E>>,
+        events: Vec<CollectionEvent<String, RowEvent>>,
         acts: &RefCell<Vec<Act>>,
     ) {
         for event in events {
