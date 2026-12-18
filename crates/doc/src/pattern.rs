@@ -1664,7 +1664,7 @@ impl RepeatSpec {
     }
 
     /// Whether the boundary's distortion effects apply to the expanded copies as one group.
-    pub(crate) fn distorted(&self) -> bool {
+    pub fn distorted(&self) -> bool {
         self.distortion_effects().is_some()
     }
 

@@ -61,6 +61,7 @@ pub fn needs_bake(n: &Node) -> bool {
         || has_pathfinder(n)
         || has_own_paint(n)
         || has_geometry(&n.appearance.effects)
+        || is_distorted_repeater(n)
         || n.projection().is_some()
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
@@ -141,6 +142,68 @@ thread_local! {
     /// Whether [`bake_node`] is baking inside an object the export does not write ([`unwritten`]),
     /// where no instance is placed.
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
+    /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
+    /// generate ([`bake_distorted_repeater`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
+    static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether [`bake_distorted_repeater`] is baking a distorted Repeater's copies, whose own
+    /// distorted Repeaters are charged to that Repeater's allowance.
+    static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts [`REPEATER_LEFT`] for the outermost bake on this thread and ends it with that bake.
+struct RepeaterBudget(bool);
+
+impl RepeaterBudget {
+    fn enter() -> Self {
+        Self(REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none()))
+    }
+}
+
+impl Drop for RepeaterBudget {
+    fn drop(&mut self) {
+        if self.0 {
+            REPEATER_LEFT.with(|c| c.set(None));
+        }
+    }
+}
+
+/// Whether `n` is a Repeater that applies its boundary's effects to its copies.
+fn is_distorted_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+}
+
+/// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
+/// boundary's effects, followed by the Repeater's own, with its attributes, and the knockout
+/// between the copies off, as the canvas draws them. Writers expand a Repeater without the
+/// boundary's effects. The objects generated for it, the live objects in its copies included, are
+/// charged to [`REPEATER_LEFT`]. `None` for other objects, inside an object the export leaves out
+/// ([`UNWRITTEN`]), and when they do not fit there; the Repeater then stays as it is.
+fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
+    if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
+        return None;
+    }
+    let build = |d: &mut Document| {
+        let mut m = crate::expanded_live_group(Some(d), n);
+        m.appearance.effects.extend(n.appearance.effects.iter().cloned());
+        m.extras_mut().attrs = n.extras().attrs.clone();
+        m.knockout = Knockout::Off;
+        bake_node(d, &m).unwrap_or(m)
+    };
+    if IN_REPEATER.with(std::cell::Cell::get) {
+        return Some(build(d));
+    }
+    let _budget = RepeaterBudget::enter();
+    let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
+    IN_REPEATER.with(|c| c.set(true));
+    let baked = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        let m = build(d);
+        let used = m.count_with_masks();
+        (m, used)
+    });
+    IN_REPEATER.with(|c| c.set(false));
+    REPEATER_LEFT.with(|c| c.set(Some(left)));
+    baked.map(|(m, _)| m)
 }
 
 /// `f` run for an object one level deeper ([`LEVEL`]) than the one being baked.
@@ -483,6 +546,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // fills' and strokes' art) get ids of their own.
     if let Some(m) = container_keeping_type(d, n).or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
+    }
+    if let Some(m) = bake_distorted_repeater(d, n) {
+        return Some(m);
     }
     if let Some(ch) = n.children() {
         if matches!(n.kind, NodeKind::Compound { .. })
@@ -1209,6 +1275,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
         LEVEL.with(|c| c.replace(1)),
         UNWRITTEN.with(|c| c.replace(false)),
     );
+    let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     bake_node(doc, n)
@@ -1265,6 +1332,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         LEVEL.with(|c| c.replace(1)),
         UNWRITTEN.with(|c| c.replace(false)),
     );
+    let _repeaters = RepeaterBudget::enter();
     if !placed.layers.iter().any(|l| needs_bake(l) || holds_placed_symbol(l)) {
         return match placed {
             std::borrow::Cow::Owned(d) => Some(d),
