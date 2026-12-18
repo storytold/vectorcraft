@@ -2070,6 +2070,10 @@ fn a_kept_subset_missing_a_glyph_leaves_the_first_editing_read_as_it_is() {
     let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("a subset missing i must not trigger a second read"));
 
     assert!(refitted.is_none());
+
+    let default_open = load_with("partial.ai", &file, &opts).unwrap();
+    assert!(default_open.editing_data);
+    assert_eq!(default_open.doc, first.doc);
 }
 
 /// An editing-data area frame keeps its original height when the PDF font fits its text.
@@ -3326,8 +3330,15 @@ fn a_thread_no_subset_covers_stays_in_the_substitute() {
 #[test]
 fn a_thread_measures_and_draws_in_the_subset_covering_the_story() {
     let first_part = "H ".repeat(120);
-    let (mut doc, a, b) = thread_with_two_subsets(&first_part, "iiii", 400.0);
+    let (mut doc, a, b) = thread_with_two_subsets(&first_part, "iiii", 1400.0);
     let second = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    let mut unbound = doc.clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut unbound.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+    crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut unbound);
+
     let mut only_complete = doc.clone();
     let NodeKind::Text(t) = &mut only_complete.node_mut(a).unwrap().kind else { panic!("not text") };
     t.file_fonts = None;
@@ -3337,6 +3348,8 @@ fn a_thread_measures_and_draws_in_the_subset_covering_the_story() {
     let first = imported_frame(&doc, a);
     let flowed = first.plain_text();
     assert!(!flowed.is_empty() && flowed.chars().all(|ch| ch == 'H' || ch == ' '), "{flowed:?}");
+    let substitute = imported_frame(&unbound, a).plain_text();
+    assert!(flowed.len() < substitute.len(), "the wider subset fits less text in the first frame: {flowed:?} vs. {substitute:?}");
     assert_eq!(flowed, imported_frame(&only_complete, a).plain_text(), "the complete subset determines where the first frame breaks");
     assert_eq!(first.file_fonts_in_use(), [second], "the first frame draws in the same subset used to measure it");
 }

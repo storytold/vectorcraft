@@ -281,9 +281,10 @@ impl PageFonts {
         !fonts.is_empty() && document_art(doc).any(|root| visit(root, &fonts))
     }
 
-    /// Does any type in `doc` qualify for one of the recovered subsets?
+    /// Does any font group in `doc` contain nonempty text, including whitespace, that a
+    /// recovered subset can cover? Inline graphics do not count as text.
     pub fn can_bind_to(&self, doc: &Document) -> bool {
-        !self.fonts.is_empty() && document_art(doc).any(|root| self.wants(root))
+        !self.fonts.is_empty() && document_art(doc).any(|root| self.wants(root, true))
     }
 
     /// Give the type of `doc` (read from the same file's editing data) whose runs are set in a font
@@ -306,22 +307,23 @@ impl PageFonts {
             .chain(graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(patterns.iter_mut().flat_map(|p| &mut p.art));
         for root in roots {
-            if self.wants(root) {
+            if self.wants(root, false) {
                 self.keep_node(Arc::make_mut(root), images, bindings);
             }
         }
     }
 
-    /// Does `n`, or anything it holds, hold type without a file's fonts set in a font kept here?
-    fn wants(&self, n: &Node) -> bool {
-        matches!(&n.kind, NodeKind::Text(t) if t.file_fonts.is_none() && !self.taken(t).is_empty())
-            || n.extras().mask.as_ref().is_some_and(|mask| self.wants(&mask.art))
-            || n.children().is_some_and(|c| c.iter().any(|c| self.wants(c)))
+    /// Does `n` or its contents have type that can use a recovered font? With `require_text`,
+    /// a matching font group must contain nonempty text outside inline graphics.
+    fn wants(&self, n: &Node, require_text: bool) -> bool {
+        matches!(&n.kind, NodeKind::Text(t) if t.file_fonts.is_none() && !self.taken(t, require_text).is_empty())
+            || n.extras().mask.as_ref().is_some_and(|mask| self.wants(&mask.art, require_text))
+            || n.children().is_some_and(|c| c.iter().any(|c| self.wants(c, require_text)))
     }
 
-    /// The fonts kept here that type `t` is set in and that cover the glyphs it needs. The PDF
-    /// part's copy holds only the glyphs its pages draw, and type with others stays in the substitute.
-    fn taken(&self, t: &TextObject) -> Vec<(&FontStyle, &PageFont)> {
+    /// The fonts kept here that cover the glyphs type `t` needs. With `require_text`,
+    /// count only groups with a nonempty, non-inline run, including whitespace-only runs.
+    fn taken(&self, t: &TextObject, require_text: bool) -> Vec<(&FontStyle, &PageFont)> {
         let mut groups = vec![];
         let mut indices = HashMap::new();
         for r in &t.runs {
@@ -329,16 +331,20 @@ impl PageFonts {
             let Some(index) = *indices.entry((family, style)).or_insert_with(|| {
                 let (name, candidates) = self.fonts.get_key_value(&(family.to_owned(), style.to_owned()))?;
                 let index = groups.len();
-                groups.push((name, candidates, HashSet::new()));
+                groups.push((name, candidates, HashSet::new(), false));
                 Some(index)
             }) else {
                 continue;
             };
-            groups[index].2.extend(subset_chars(r));
+            let (_, _, chars, has_text) = &mut groups[index];
+            chars.extend(subset_chars(r));
+            *has_text |= r.inline.is_none() && !r.text.is_empty();
         }
         let mut out = vec![];
-        for (name, candidates, chars) in groups {
-            if let Some(font) = candidates.iter().find(|(_, face)| chars.iter().all(|&ch| face.covers(ch))) {
+        for (name, candidates, chars, has_text) in groups {
+            if (!require_text || has_text)
+                && let Some(font) = candidates.iter().find(|(_, face)| chars.iter().all(|&ch| face.covers(ch)))
+            {
                 out.push((name, font));
             }
         }
@@ -353,12 +359,12 @@ impl PageFonts {
             remeasure(t);
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-            && self.wants(&mask.art)
+            && self.wants(&mask.art, false)
         {
             self.keep_node(Arc::make_mut(&mut mask.art), images, bindings);
         }
         for child in n.children_mut().into_iter().flatten() {
-            if self.wants(child) {
+            if self.wants(child, false) {
                 self.keep_node(Arc::make_mut(child), images, bindings);
             }
         }
@@ -371,7 +377,7 @@ impl PageFonts {
         }
         let PageFontBindings { keys, added } = bindings;
         let mut fonts = vec![];
-        for ((family, style), (blob, face)) in self.taken(t) {
+        for ((family, style), (blob, face)) in self.taken(t, false) {
             let key = keys
                 .entry(face.id())
                 .or_insert_with(|| {

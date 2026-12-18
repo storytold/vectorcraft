@@ -123,6 +123,38 @@ fn type_from_the_editing_data_takes_a_subset_without_a_variation_selector_glyph(
 }
 
 #[test]
+fn an_empty_run_does_not_make_an_incomplete_subset_bindable() {
+    let postscript = "PageOnlySans-Bold";
+    let (mut doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
+    let style = texts(&doc)[0].runs[0].style.clone();
+    let empty = type_node(&mut doc, Point::new(58.5, 58.5), "", style, None);
+    doc.insert(Some(doc.layers[0].id), usize::MAX, empty).unwrap();
+
+    assert!(!PageFonts::of(&page(postscript, "H")).can_bind_to(&doc));
+    assert!(PageFonts::of(&page(postscript, "Hi")).can_bind_to(&doc));
+}
+
+#[test]
+fn a_whitespace_only_run_takes_the_page_font() {
+    let postscript = "PageOnlySans-Bold";
+    let page = page(postscript, "Hi ");
+    let key = page.images.keys().next().unwrap();
+    let (family, style, _) = crate::import::document_font(postscript, None, None);
+    let missing = CharStyle { font_family: family, font_style: style, ..Default::default() };
+    let mut doc = Document::new(100.0, 100.0);
+    let space = type_node(&mut doc, Point::new(10.0, 40.0), " ", missing, None);
+    doc.insert(Some(doc.layers[0].id), usize::MAX, space).unwrap();
+
+    let fonts = PageFonts::of(&page);
+    assert!(fonts.can_bind_to(&doc));
+    fonts.keep_in(&mut doc);
+
+    let [t] = texts(&doc)[..] else { panic!("expected one text object") };
+    let [font] = t.file_fonts_in_use() else { panic!("expected the space to use the page font") };
+    assert_eq!(&font.key, key);
+}
+
+#[test]
 fn type_with_inline_art_takes_a_subset_covering_its_text() {
     let postscript = "PageOnlySans-Bold";
     let page = page(postscript, "Hi");
