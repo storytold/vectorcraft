@@ -3850,6 +3850,8 @@ A byte offset must be a whole number of at least 0. `at` in `text.startList`, an
 `text.setGlyphAlternate`, and `start` and `end` in `type.step` and `addon.type.textTweaker` given an `id`,
 refuse a negative or fractional number with
 `` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
+`start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
+`` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 
 A step can use an earlier step's result, in `run` as in the `command_batch` tool. A parameter string that is exactly
 `$N` or `$N.path` takes that value from the result of step `N` (counting from 0, in the order they ran; `run --in`'s
@@ -7149,7 +7151,10 @@ Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", v
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
 `classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
 Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
-Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+Slice's. Every tool shows an icon no other tool shows: the Symbolism tools other than the Symbol Sprayer, the Graph
+tools other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
+Anchor and Shared Edge tools show their current icons instead of sharing another tool's. The tools added since 0.24
+and the 3D Box tool show their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
@@ -8256,6 +8261,9 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
+  Such a Save or Save As step fails before it writes when one of its files, named with the artboard names it has
+  when it runs, is a file that an export step pointed there wrote earlier in the batch, or that such a save step
+  wrote for another file or data set.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -11089,6 +11097,8 @@ Rename… and Delete Profile for it; Rename… opens a field over the row, and E
 but Uniform's moves it.
 The Control bar's Profile drop-down shows only the selected profile's picture and names it in the tooltip, while the
 Stroke and Properties panels show the name on the drop-down itself.
+When a document opens while the Profile list is open and was browsed with no document open, or stayed open as the
+last document closed during a preview, the list closes and the new document's stroke defaults stay as they were.
 
 ```json
 {"name":"run_command","arguments":{"command":"stroke.widthProfile.add","params":{"name":"Ribbon"}}}
