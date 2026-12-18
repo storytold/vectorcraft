@@ -8278,7 +8278,8 @@ already walks Image Trace. Short agent entry points:
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
   `overrideExport` also points recorded `document.exportFont` steps there, ending the name in the step's `format`
   (`ttf`, `otf`, `woff`, `woff2`, `svg`, `ufoz`, `png` or `csv`, and `.zip` for `web`), and `document.exportFontSpecimen` steps, ending it in
-  `.pdf`. With `overrideExport` off, a recorded font or specimen export with a `path` writes the same file for every
+  `.pdf`. A later redirected export in the same pass numbers its name past an earlier `web` package's `.zip`.
+  With `overrideExport` off, a recorded font or specimen export with a `path` writes the same file for every
   source file or data set, and a Data Sets batch warns about it as it does for the other exports.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
@@ -13363,7 +13364,7 @@ without a command, with a command the engine does not have, with params its comm
 `commands` of an Unlock All and a `prefs.import`, the error is
 ``invalid parameters for `action.batch`: action step 2 (`prefs.import`) failed: `prefs.import` runs on its own, not as a batch step``.
 Batch checks explicit options for `document.exportFont` and `document.exportFontSpecimen`, including the font format,
-specimen sizes, family names, and kerning pair syntax, before opening a source file or selecting a data set. It reports
+specimen sizes, the line and length limits of an explicit sample, family names, and kerning pair syntax, before opening a source file or selecting a data set. It reports
 the command's error with the step number. Each step checks saved font settings, glyphs, and the output path when it runs.
 Override Open skips `document.open` steps, and Override Save points `document.save` and `file.saveAs` steps at the
 destination folder. `file.open` and `file.save` are the app's commands, not the engine's, so a step with one is

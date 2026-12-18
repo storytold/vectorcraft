@@ -214,7 +214,7 @@ fn wrap(text: &str, mut fits: impl FnMut(&WrappedLine) -> Result<bool, String>) 
     let mut pending_start = None;
     let mut standalone_break = None;
     let mut break_index = 0;
-    while let Some(&end) = breaks.get(break_index) {
+    'breaks: while let Some(&end) = breaks.get(break_index) {
         break_index += 1;
         let mut span = WrappedLine {
             range: span_start..trim_separators(text, span_start, end),
@@ -261,8 +261,17 @@ fn wrap(text: &str, mut fits: impl FnMut(&WrappedLine) -> Result<bool, String>) 
             let end = next_cluster(text, piece.range.end);
             let mut candidate = WrappedLine { range: piece.range.start..end, hyphenated: false };
             if !piece.range.is_empty() && !fits(&candidate)? {
-                candidate.range.start = piece.range.end;
+                let start = piece.range.end;
                 lines.push(piece);
+                // A soft break later in the span can fit from the new line start, so break selection
+                // starts again there.
+                let next = breaks.partition_point(|&end| end <= start);
+                if next + 1 < break_index {
+                    span_start = start;
+                    break_index = next;
+                    continue 'breaks;
+                }
+                candidate.range.start = start;
             }
             piece = candidate;
         }

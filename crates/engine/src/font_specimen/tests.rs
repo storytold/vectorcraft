@@ -297,6 +297,19 @@ fn wrapping_reconsiders_soft_breaks_after_a_taken_soft_break() -> Result<(), Str
 }
 
 #[test]
+fn wrapping_reconsiders_soft_breaks_after_splitting_a_span() -> Result<(), String> {
+    let text = "AAAA\u{ad}BBB";
+    let lines = wrap(text, |line| {
+        let width = text[line.range.clone()].chars().filter(|&ch| ch != SOFT_HYPHEN).count();
+        let hyphen = if line.hyphenated { 1 } else { 0 };
+        Ok(width + hyphen <= 3)
+    })?;
+    let shown: Vec<_> = lines.iter().map(|line| (&text[line.range.clone()], line.hyphenated)).collect();
+    assert_eq!(shown, [("AAA", false), ("A\u{ad}", true), ("BBB", false)]);
+    Ok(())
+}
+
+#[test]
 fn samples_measure_and_draw_a_hyphen_only_at_a_taken_soft_break() -> Result<(), String> {
     for hyphen in ['\u{2010}', '-'] {
         let mut letters = Letters::from([('A', (block(300.), 500)), ('-', (block(100.), 200))]);

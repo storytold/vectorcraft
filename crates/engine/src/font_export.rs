@@ -1587,6 +1587,16 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
     const C: &str = "document.exportFont";
     let format = parse_export_format(p, C, false)?;
     let options = parse_font_options(p, None, C, false, matches!(format, "png" | "csv" | "web"))?;
+    // The sample limits the export applies to an explicit sample.
+    if (format == "csv" && p.get("sample").is_some()) || !options.sample.is_empty() {
+        let checked = match format {
+            "png" => validate_png_sample(options.sample),
+            "csv" => proof_lines(options.sample, false).map(|_| ()),
+            "web" => validate_web_sample(options.sample),
+            _ => Ok(()),
+        };
+        checked.map_err(|e| bad(C, e))?;
+    }
     check_font_option_syntax(&options, C)
 }
 

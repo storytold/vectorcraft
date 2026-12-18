@@ -1034,9 +1034,11 @@ fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// The assigned file name for a single write, or the reported files beside it for a multi-artboard write.
+/// A web font package writes one archive, and its `files` lists the archive's members.
 #[cfg(not(target_arch = "wasm32"))]
 fn written_names(assigned: &Path, result: &Value) -> Vec<String> {
-    let Some(files) = result.get("files").and_then(Value::as_array) else {
+    let web_package = result.get("format").and_then(Value::as_str) == Some("web");
+    let Some(files) = result.get("files").and_then(Value::as_array).filter(|_| !web_package) else {
         let name = assigned.file_name().and_then(|name| name.to_str());
         return result.get("path").and_then(Value::as_str).and(name).map(str::to_lowercase).into_iter().collect();
     };
@@ -2997,6 +2999,35 @@ mod tests {
     }
 
     #[test]
+    fn batch_numbers_a_second_web_font_package_by_its_archive() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-web-font-packages");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 1000})).unwrap();
+        s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 50, "y": 200, "width": 450, "height": 600})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alpha"})).unwrap();
+        let web = |family: &str| json!({"command": "document.exportFont", "params": {"format": "web", "family": family, "sample": "A"}});
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [web("Proof"), web("Other")],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        let results = &result["processed"][0]["result"]["results"];
+        for (index, name) in ["Alpha.zip", "Alpha-2.zip"].into_iter().enumerate() {
+            assert_eq!(results[index]["path"], json!((dest.join(name))), "{result}");
+            assert!(std::fs::read(dest.join(name)).unwrap().starts_with(b"PK"), "{name}");
+        }
+        assert_eq!(written_names(&dest.join("Alpha.zip"), &results[0]), ["alpha.zip"]);
+    }
+
+    #[test]
     fn batch_font_proof_keeps_artboard_exports_after_a_rename() {
         let dest = vectorcraft_testkit::TempDir::new("batch-renamed-artboard");
         let mut s = Session::new();
@@ -3797,6 +3828,21 @@ mod tests {
             ("document.exportFont", json!({"format": "ttf", "autoSpace": 1}), "autoSpace must be a boolean."),
             ("document.exportFont", json!({"format": "ttf", "acknowledgeLoss": "true"}), "acknowledgeLoss must be a boolean."),
             ("document.exportFont", json!({"format": "unknown"}), "Unknown font format."),
+            (
+                "document.exportFont",
+                json!({"format": "web", "family": "Proof", "sequence": "A", "sample": (["A"; 21].join("\r"))}),
+                "Use 1 to 20 proof lines of up to 80 characters each.",
+            ),
+            (
+                "document.exportFont",
+                json!({"format": "png", "family": "Proof", "sequence": "A", "sample": (["A"; 21].join("\n"))}),
+                "Use 1 to 20 proof lines of up to 80 characters each.",
+            ),
+            (
+                "document.exportFont",
+                json!({"format": "csv", "family": "Proof", "sequence": "A", "sample": ("A".repeat(81))}),
+                "Use 1 to 20 proof lines of up to 80 characters each.",
+            ),
             (
                 crate::font_specimen::COMMAND,
                 json!({"family": "Bad/Name", "sequence": "A"}),
