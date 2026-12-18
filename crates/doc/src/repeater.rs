@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 mod backdrop;
 mod path_layout;
 mod radial_layout;
+mod scatter_layout;
 
 pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
 pub use path_layout::{GuideShape, MIN_FIXED_SEGMENT_GAP, PathMode, RepeaterPath};
 pub use radial_layout::{RepeaterRadial, SpiralShape, SpiralSide};
+pub use scatter_layout::RepeaterScatter;
 
 fn hundred() -> f64 {
     100.0
@@ -56,11 +58,20 @@ pub enum RepeaterGeometry {
     PolygonalSpiral,
     SwirlingLines,
     Sunflower,
+    Random,
+    Dispersed,
+    Halton,
+    Hammersley,
+    Scattered,
 }
 
 impl RepeaterGeometry {
     pub fn is_radial(self) -> bool {
         matches!(self, Self::Concentric | Self::Spiral | Self::OffsetSpiral | Self::PolygonalSpiral | Self::SwirlingLines | Self::Sunflower)
+    }
+
+    pub fn is_scatter(self) -> bool {
+        matches!(self, Self::Random | Self::Dispersed | Self::Halton | Self::Hammersley | Self::Scattered)
     }
 }
 
@@ -93,6 +104,8 @@ pub struct RepeaterGrid {
     pub path_options: Box<RepeaterPath>,
     #[serde(default, skip_serializing_if = "RepeaterRadial::is_default")]
     pub radial_options: Box<RepeaterRadial>,
+    #[serde(default, skip_serializing_if = "RepeaterScatter::is_default")]
+    pub scatter_options: Box<RepeaterScatter>,
     /// The orientation already applied to the source by transforms of the whole Repeater.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub guide_art_angle: f64,
@@ -148,6 +161,7 @@ impl RepeaterGrid {
             geometry: RepeaterGeometry::Grid,
             path_options: Box::default(),
             radial_options: Box::default(),
+            scatter_options: Box::default(),
             guide_art_angle: 0.0,
             extent_w: w,
             extent_h: h,
@@ -185,6 +199,7 @@ impl RepeaterGrid {
             && self.path_options.valid()
             && (!self.fixes_path_gap() || self.path_options.gap >= MIN_FIXED_SEGMENT_GAP)
             && self.radial_options.valid()
+            && self.scatter_options.valid()
             && self.guide_art_angle.is_finite()
     }
 
@@ -259,6 +274,9 @@ impl RepeaterGrid {
                 self.radial_options.inner_radius = (self.radial_options.inner_radius * radius_scale).clamp(0.0, 1e6);
                 self.radial_options.gap = (self.radial_options.gap * radius_scale).clamp(0.001, 1e6);
             }
+            if self.geometry.is_scatter() {
+                self.scatter_options.minimum_separation = (self.scatter_options.minimum_separation * (sx * sy).sqrt()).clamp(0.0, 1e6);
+            }
         }
         // The across axis sets the angle, so a reflection reverses the remaining down axis.
         if reflected {
@@ -322,17 +340,21 @@ thread_local! { static SEGMENT_QUERIES: std::cell::Cell<usize> = const { std::ce
 struct LayoutWork<'a> {
     left: usize,
     shared: Option<&'a dyn Fn(u64) -> Option<()>>,
+    /// Set when the shared allowance, not the local one, refused a charge.
+    interrupted: bool,
 }
 
 impl<'a> LayoutWork<'a> {
     fn new(left: usize, shared: Option<&'a dyn Fn(u64) -> Option<()>>) -> Self {
-        Self { left, shared }
+        Self { left, shared, interrupted: false }
     }
 
     fn charge(&mut self, amount: usize) -> Option<()> {
         // A scan that reaches the renderer's own cap draws no copies.
         self.left = self.left.checked_sub(amount)?;
-        self.prepare(amount)
+        let charged = self.prepare(amount);
+        self.interrupted |= charged.is_none();
+        charged
     }
 
     fn prepare(&self, amount: usize) -> Option<()> {
@@ -908,7 +930,11 @@ fn guide_instances(
         let at = local_to_guide * place.at;
         let center = frame * at;
         let (scale, rotation, color) = backdrop_at(grid, center);
-        let tangent = if p.rotate_by_path { (grid.angle - grid.guide_art_angle).to_radians() + handedness * place.angle } else { 0.0 };
+        let tangent = if p.rotate_by_path && !grid.geometry.is_scatter() {
+            (grid.angle - grid.guide_art_angle).to_radians() + handedness * place.angle
+        } else {
+            0.0
+        };
         // A tone turn follows the grid axes' stretch, as in the Grid layout.
         let turn = grid_axes
             * Affine::scale_non_uniform(aspect, 1.0)
@@ -931,7 +957,36 @@ fn guide_instances(
         result.extend(instance(place, work)?);
         Some(result.len() < MAX_REPEATER_CELLS)
     };
-    if grid.geometry == RepeaterGeometry::Sunflower {
+    if grid.geometry.is_scatter() {
+        let backdrop = &grid.backdrop;
+        let tone_scale = if backdrop.scaling == BackdropMode::BackdropContent { backdrop.scale_min.max(backdrop.scale_max) / 100.0 } else { 1.0 };
+        // A tone turn in stretched grid axes can widen a copy by the stretch ratio.
+        let tone_stretch = if backdrop.rotate_by_tone && backdrop.tone_rotation != 0.0 { aspect.max(aspect.recip()) } else { 1.0 };
+        let footprint = source.width().hypot(source.height()) * p.scaling / 100.0 * tone_scale * tone_stretch;
+        // A candidate counts toward the scatter count only once it passes the boundary test. The
+        // first `count` candidates judged must fit the work limit; running out of work on the
+        // later ones, which replace candidates the boundary rejected, keeps the copies placed so far.
+        let required = grid.scatter_options.count as usize;
+        let mut judged = 0usize;
+        let finished = grid.scatter_options.visit(grid.geometry, bounds, footprint, |place| {
+            // A candidate the minimum separation rejects is still charged.
+            let Some(place) = place else {
+                work.charge(1)?;
+                return Some(false);
+            };
+            judged += 1;
+            let accepted = instance(place, &mut work)?;
+            let kept = accepted.is_some();
+            result.extend(accepted);
+            Some(kept)
+        });
+        // An exhausted shared allowance interrupts the measurement, so the copies found so far are
+        // not a finished layout.
+        if finished.is_none() && (judged <= required || work.interrupted) {
+            return None;
+        }
+        return Some(result);
+    } else if grid.geometry == RepeaterGeometry::Sunflower {
         // The selection keeps the copies it tested, so no candidate is measured twice.
         let mut exhausted = false;
         let mut kept = grid.radial_options.sunflower_select(bounds, p, source.height(), |place| {
@@ -1653,6 +1708,125 @@ mod tests {
         assert!(fit_scale(&g, src).is_none());
         assert!(repeater_transforms(&g, src, &square(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::NonZero).is_empty());
         assert!(!repeater_transforms(&grid(10.0, 0.0), src, &square(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::NonZero).is_empty());
+    }
+
+    #[test]
+    fn scattering_uses_the_same_centers_after_a_rotation_or_reflection() {
+        let source = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let boundary = square(Rect::new(0.0, 0.0, 100.0, 60.0));
+        for geometry in [
+            RepeaterGeometry::Random,
+            RepeaterGeometry::Dispersed,
+            RepeaterGeometry::Halton,
+            RepeaterGeometry::Hammersley,
+            RepeaterGeometry::Scattered,
+        ] {
+            let grid = RepeaterGrid { geometry, ..RepeaterGrid::for_source(source) };
+            let initial = centers(&repeater_transforms(&grid, source, &boundary, FillRule::NonZero), source);
+            assert!(initial.len() > 1);
+            for movement in [Affine::rotate(std::f64::consts::FRAC_PI_4), Affine::scale_non_uniform(-1.0, 1.0)] {
+                let mut turned = grid.clone();
+                turned.transform(movement);
+                let bounds = (turned.source_frame() * movement).transform_rect_bbox(source);
+                let copies = repeater_transforms(&turned, bounds, &(movement * boundary.clone()), FillRule::NonZero);
+                assert_eq!(copies.len(), initial.len(), "{geometry:?} keeps the same candidate count");
+                for (copy, center) in copies.iter().zip(&initial) {
+                    assert!((*copy * (movement * source.center()) - movement * *center).hypot() < 1e-7, "{geometry:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scattering_keeps_searching_until_copies_pass_the_boundary_test() {
+        let source = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let triangle = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 100.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        for geometry in [
+            RepeaterGeometry::Random,
+            RepeaterGeometry::Dispersed,
+            RepeaterGeometry::Halton,
+            RepeaterGeometry::Hammersley,
+            RepeaterGeometry::Scattered,
+        ] {
+            for count in [1, 40] {
+                let mut grid = RepeaterGrid { geometry, clipped: false, ..RepeaterGrid::for_source(source) };
+                grid.scatter_options.seed = 1;
+                grid.scatter_options.count = count;
+                let copies = repeater_transforms(&grid, source, &triangle, FillRule::NonZero);
+                assert_eq!(copies.len(), count as usize, "{geometry:?} places {count} copies inside the triangle");
+            }
+        }
+        // A candidate inside the triangle costs about 6 work units and one outside it about 26, so
+        // the first 45,000 candidates fit the work limit, and the retries that replace the rejected
+        // ones run out of work. The copies placed before that are kept.
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Random, clipped: false, ..RepeaterGrid::for_source(source) };
+        grid.scatter_options.seed = 1;
+        grid.scatter_options.count = 45_000;
+        let copies = checked_repeater_transforms(&grid, source, &triangle, FillRule::NonZero).unwrap_or_default();
+        assert!(copies.len() >= 22_500 && copies.len() < 45_000, "{} copies", copies.len());
+    }
+
+    #[test]
+    fn a_shared_allowance_that_runs_out_during_scatter_retries_interrupts_the_layout() {
+        let source = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let triangle = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 100.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Random, clipped: false, ..RepeaterGrid::for_source(source) };
+        grid.scatter_options.seed = 1;
+        grid.scatter_options.count = 40;
+        let used = std::cell::Cell::new(0u64);
+        let count: &dyn Fn(u64) -> Option<()> = &|amount| {
+            used.set(used.get() + amount);
+            Some(())
+        };
+        let all = measured_repeater_transforms(&grid, source, &triangle, FillRule::NonZero, Some(count)).map(|copies| copies.len());
+        assert_eq!(all, Some(40));
+        // The last charge belongs to a retry, after the first 40 candidates were judged.
+        let limit = used.get() - 1;
+        let spent = std::cell::Cell::new(0u64);
+        let short: &dyn Fn(u64) -> Option<()> = &|amount| {
+            spent.set(spent.get() + amount);
+            (spent.get() <= limit).then_some(())
+        };
+        assert_eq!(measured_repeater_transforms(&grid, source, &triangle, FillRule::NonZero, Some(short)), None);
+    }
+
+    #[test]
+    fn scattered_separation_covers_a_tone_turn_in_stretched_axes() {
+        let source = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let square = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 100.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 100.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Scattered, clipped: false, ..RepeaterGrid::for_source(source) };
+        grid.scatter_options.seed = 1;
+        grid.scatter_options.count = 200;
+        grid.backdrop.rotate_by_tone = true;
+        grid.backdrop.tone_aspect = 10.0;
+        let centers: Vec<_> =
+            repeater_transforms(&grid, source, &square, FillRule::NonZero).iter().map(|t| Point::new(t.as_coeffs()[4], t.as_coeffs()[5])).collect();
+        assert!(centers.len() > 1);
+        // The copy's diagonal, widened by the stretch ratio of 10.
+        let separation = 2f64.sqrt() * 10.0;
+        for (i, a) in centers.iter().enumerate() {
+            assert!(centers[i + 1..].iter().all(|b| a.distance(*b) >= separation - 1e-9), "copies closer than {separation}");
+        }
+        // Without a tone turn the stretch cannot widen a copy, so the plain diagonal applies.
+        grid.backdrop.tone_rotation = 0.0;
+        let unturned = repeater_transforms(&grid, source, &square, FillRule::NonZero);
+        assert_eq!(unturned.len(), 200, "{} copies", unturned.len());
     }
 
     #[test]
