@@ -99,6 +99,23 @@ pub fn write_atomic_checked(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_checked_in(path, fill, allowed, false)
+}
+
+/// Exclusive creation with the same open-folder checks as [`write_atomic_checked`]. Existing
+/// entries, including symbolic links, are never followed or replaced.
+#[cfg(unix)]
+pub fn write_new_checked(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, allowed: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    write_checked_in(path, fill, allowed, true)
+}
+
+#[cfg(unix)]
+fn write_checked_in(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
+    exclusive: bool,
+) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
     // A path written as a folder (`draft.svg/`, `draft.svg/.`) is not a file path: `file_name`
     // would drop the slash and save `draft.svg`.
@@ -106,7 +123,7 @@ pub fn write_atomic_checked(
     if spelled.ends_with(b"/") || spelled.ends_with(b"/.") || spelled == b"." {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", path.display())));
     }
-    let resolved = resolve_link(path)?;
+    let resolved = if exclusive { path.to_path_buf() } else { resolve_link(path)? };
     let name = resolved
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", resolved.display())))?
@@ -178,6 +195,36 @@ pub fn write_atomic_checked(
                 remove_tmp();
                 return Err(e);
             }
+            if exclusive {
+                drop(f);
+                // Both names are relative to the validated open folder. A name taken meanwhile
+                // is reported to the caller so it can ask before replacing it.
+                #[cfg(test)]
+                let refuse = LINK_REFUSED.with(std::cell::Cell::get);
+                #[cfg(not(test))]
+                let refuse = false;
+                let linked =
+                    if refuse { Err(rustix::io::Errno::OPNOTSUPP) } else { rustix::fs::linkat(&dir, &tmp_name, &dir, &name, AtFlags::empty()) };
+                let placed = match linked {
+                    Ok(()) => Ok(()),
+                    Err(e) if e == rustix::io::Errno::EXIST => Err(e.into()),
+                    Err(_) => (|| {
+                        let mut from =
+                            File::from(rustix::fs::openat(&dir, &tmp_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+                        still_allowed()?;
+                        let mut to = create_target()?;
+                        let copied = io::copy(&mut from, &mut to).and_then(|_| sync_file(&to));
+                        drop(to);
+                        if copied.is_err() {
+                            // Best effort: remove only the incomplete new output.
+                            let _ = rustix::fs::unlinkat(&dir, &name, AtFlags::empty());
+                        }
+                        copied
+                    })(),
+                };
+                remove_tmp();
+                return placed.and_then(|()| synced());
+            }
             // The file's permissions as they are now, after `fill`, as in `write_atomic_with`: a
             // change made to them meanwhile is kept. Best effort; a file that can't be looked at
             // leaves the replacement owner-only.
@@ -237,6 +284,7 @@ pub fn write_atomic_checked(
         Err(e) if matches!(io::Error::from(e).kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
             Err(e.into())
         }
+        Err(refused) if exclusive => Err(refused.into()),
         Err(refused) => {
             // The folder takes no temporary file: it is written in the system's folder and copied in.
             let elsewhere = std::env::temp_dir().join(&tmp_name);
@@ -309,6 +357,21 @@ pub fn write_atomic_checked(
     let replacing = path.exists();
     let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
     write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
+}
+
+/// Exclusive creation checked before staging and again before placement. Off Unix these checks
+/// have the same pathname-based limits as [`write_atomic_checked`].
+#[cfg(not(unix))]
+pub fn write_new_checked(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, allowed: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    allowed(path)?;
+    write_new_linking(
+        path,
+        |f| {
+            fill(f)?;
+            allowed(path)
+        },
+        |tmp, path| std::fs::hard_link(tmp, path),
+    )
 }
 
 /// The path folder `dir` has now, which `parent` named when it was opened: `parent` with its links
@@ -812,6 +875,9 @@ thread_local! {
     static FLUSHES_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Tests: how many plain `fsync` fallbacks were made on this thread.
     static PLAIN_FSYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: force exclusive creation through the copy fallback.
+    #[cfg(unix)]
+    static LINK_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`write_atomic_checked`]'s folder refuses the rename.
     #[cfg(unix)]
     static RENAME_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -833,7 +899,10 @@ fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = target.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())))?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    Ok(target.with_file_name(format!(".{}.{}-{n}.tmp", name.to_string_lossy(), std::process::id())))
+    // Leave room for the process id and counter even at their maximum lengths.
+    let name = name.to_string_lossy();
+    let name = if name.len() > 180 { "vectorcraft" } else { &name };
+    Ok(target.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id())))
 }
 
 /// The replacement keeps the replaced file's permissions, group and (Linux) access ACL: the same
@@ -888,6 +957,24 @@ pub fn keep_permissions(_: &Path, _: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_supports_maximum_length_destination_names() {
+        let dir = vectorcraft_testkit::TempDir::new("long-write-name");
+        let path = dir.join(format!("{}.ase", "a".repeat(251)));
+        write_new_with(&path, |f| f.write_all(b"library")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"library");
+        assert_eq!(write_new_with(&path, |f| f.write_all(b"replacement")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"library");
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_new_with(&path, |_| Err(io::Error::other("fill refused"))).unwrap_err().to_string().contains("fill refused"));
+        assert!(!path.exists());
+        #[cfg(unix)]
+        {
+            write_new_checked(&path, |f| f.write_all(b"checked"), |_| Ok(())).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"checked");
+        }
+    }
 
     #[test]
     fn readonly_classification_uses_the_terminal_kind_and_excludes_recovery() {
@@ -983,6 +1070,116 @@ mod tests {
     #[cfg(unix)]
     fn under(root: &Path) -> impl Fn(&Path) -> io::Result<()> + '_ {
         move |p: &Path| if p.starts_with(root) { Ok(()) } else { Err(io::Error::other(format!("{} is outside", p.display()))) }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_exclusive_creation_validates_the_opened_folder_before_filling() {
+        let (d, root, outside) = checked_folders("checked-exclusive-before");
+        std::fs::remove_dir(root.join("inside")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("inside")).unwrap();
+        let filled = std::cell::Cell::new(false);
+        let result = write_new_checked(
+            &root.join("inside/doc.txt"),
+            |_| {
+                filled.set(true);
+                Ok(())
+            },
+            under(&root),
+        );
+        assert!(result.is_err());
+        assert!(!filled.get(), "the opened folder is validated before staging");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_exclusive_creation_keeps_collisions_and_cleans_failed_writes() {
+        for fallback in [false, true] {
+            let (d, root, outside) = checked_folders("checked-exclusive-collisions");
+            let path = root.join("inside/doc.txt");
+            LINK_REFUSED.with(|v| v.set(fallback));
+            write_new_checked(&path, |f| f.write_all(b"new"), under(&root)).unwrap();
+            let collision = write_new_checked(&path, |f| f.write_all(b"other"), under(&root));
+            assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            std::fs::remove_file(&path).unwrap();
+            let failed = write_new_checked(
+                &path,
+                |f| {
+                    f.write_all(b"partial")?;
+                    Err(io::Error::other("encoding failed"))
+                },
+                under(&root),
+            );
+            assert!(failed.is_err());
+            assert!(!path.exists());
+            let late = write_new_checked(
+                &path,
+                |f| {
+                    std::fs::write(&path, b"arrived meanwhile")?;
+                    f.write_all(b"other")
+                },
+                under(&root),
+            );
+            assert_eq!(late.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&path).unwrap(), b"arrived meanwhile");
+            std::fs::remove_file(&path).unwrap();
+            if fallback {
+                FLUSHES_LEFT.with(|v| v.set(Some(1)));
+                let failed_copy = write_new_checked(&path, |f| f.write_all(b"new"), under(&root));
+                FLUSHES_LEFT.with(|v| v.set(None));
+                assert!(failed_copy.is_err());
+                assert!(!path.exists(), "a failed exclusive copy is removed");
+            }
+            // A link appearing after validation is a collision too, including a dangling link.
+            let collision = write_new_checked(
+                &path,
+                |f| {
+                    std::os::unix::fs::symlink(outside.join("absent"), &path)?;
+                    f.write_all(b"other")
+                },
+                under(&root),
+            );
+            LINK_REFUSED.with(|v| v.set(false));
+            assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+            assert!(leftovers(&root.join("inside"), "doc.txt").is_empty());
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_exclusive_creation_refuses_moved_folders_and_uses_the_open_folder() {
+        for fallback in [false, true] {
+            for leave_root in [false, true] {
+                let (d, root, outside) = checked_folders("checked-exclusive-move");
+                let moved = if leave_root { outside.join("moved") } else { root.join("moved") };
+                LINK_REFUSED.with(|v| v.set(fallback));
+                let result = write_new_checked(
+                    &root.join("inside/doc.txt"),
+                    |f| {
+                        f.write_all(b"new")?;
+                        std::fs::rename(root.join("inside"), &moved)?;
+                        std::os::unix::fs::symlink(&outside, root.join("inside"))
+                    },
+                    under(&root),
+                );
+                LINK_REFUSED.with(|v| v.set(false));
+                if leave_root || !reports_open_folder_paths() {
+                    assert!(result.is_err(), "{result:?}");
+                    assert!(std::fs::read_dir(&moved).unwrap().next().is_none());
+                } else {
+                    result.unwrap();
+                    assert_eq!(std::fs::read(moved.join("doc.txt")).unwrap(), b"new");
+                }
+                assert!(!outside.join("doc.txt").exists());
+                std::fs::remove_dir_all(d).unwrap();
+            }
+        }
     }
 
     /// A folder on the path that is a link to a folder outside when the write starts fails the check

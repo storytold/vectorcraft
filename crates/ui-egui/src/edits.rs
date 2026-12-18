@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId};
 use craft::ui::contract::EditResponse;
-use vectorcraft_doc::{Document, Selection};
+use vectorcraft_doc::{Document, NodeId, Selection};
 use vectorcraft_engine::UndoScope;
 use vectorcraft_engine::journal::JournalEntry;
 
@@ -37,24 +37,50 @@ pub(crate) struct OpenScope {
 pub(crate) struct OpenPreview {
     /// The interaction's document ([`vectorcraft_engine::DocState::uid`]).
     uid: u64,
-    /// The interaction's selection snapshot, which no other interaction shares.
+    /// The interaction ([`vectorcraft_engine::Interaction::id`]).
+    interaction: u64,
+    /// The snapshot the engine uses to identify this interaction in its cancellation records.
     selection: Weak<Selection>,
     /// The session's preview count after the gesture's last preview in this interaction.
     preview: u64,
+    /// The Type tool's frame, byte range, and whole-story selection state when the gesture opens.
+    text_target: Option<(NodeId, usize, usize, bool)>,
+}
+
+impl OpenPreview {
+    pub(crate) fn matches_text_target(&self, app: &VectorcraftApp) -> bool {
+        self.text_target == text_target(app)
+    }
+
+    pub(crate) fn was_canceled(&self, state: &vectorcraft_engine::DocState) -> bool {
+        state.uid == self.uid && state.was_canceled(&self.selection)
+    }
+}
+
+/// The Type tool's target, measured against the text the gesture edits.
+fn text_target(app: &VectorcraftApp) -> Option<(NodeId, usize, usize, bool)> {
+    use crate::panels::character::{text_editing, text_story};
+
+    let (id, start, end) = text_editing(app)?;
+    Some((id, start, end, text_story(app).is_some()))
 }
 
 /// The active document's open interaction, as an [`OpenPreview`].
 fn open_preview(app: &VectorcraftApp) -> Option<OpenPreview> {
     let st = app.session.active()?;
     let interaction = st.interaction.as_ref()?;
-    Some(OpenPreview { uid: st.uid, selection: Arc::downgrade(&interaction.selection), preview: app.session.preview_count() })
+    Some(OpenPreview {
+        uid: st.uid,
+        interaction: interaction.id,
+        selection: Arc::downgrade(&interaction.selection),
+        preview: app.session.preview_count(),
+        text_target: text_target(app),
+    })
 }
 
 /// Whether `open` is the active document's open interaction.
 pub(crate) fn is_open(open: &OpenPreview, app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| {
-        st.uid == open.uid && st.interaction.as_ref().is_some_and(|interaction| open.selection.as_ptr() == Arc::as_ptr(&interaction.selection))
-    })
+    app.session.active().is_some_and(|st| st.uid == open.uid && st.interaction.as_ref().is_some_and(|it| it.id == open.interaction))
 }
 
 /// A command and the document effects it must reproduce when replayed without the gesture.
@@ -169,7 +195,7 @@ pub(crate) fn apply_edits<V: Clone>(
 /// Applies a number field's edits through `apply`, which previews a value or runs it ([`crate::panels::live_run`]): the
 /// art shows each value of a scrub, a wheel run and typing as it comes, and the gesture is one undo step. A blank field
 /// has no value to show or run: what the edit previewed goes, and the art is as the edit began with it. A blank value or
-/// a cancel leaves open an interaction the edit did not open, such as a canvas drag.
+/// a cancel leaves the interaction open if another edit has taken over, such as a canvas drag.
 pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, mut apply: impl FnMut(&mut VectorcraftApp, f64, Live)) {
     for event in edit.events.iter() {
         apply_number_event(app, event, &mut apply);
@@ -178,8 +204,8 @@ pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<
 
 /// Applies one event of a number field's edit, as [`apply_number`] does. A cancel clears its settled preview record
 /// even when the gesture no longer owns a preview.
-fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: &mut impl FnMut(&mut VectorcraftApp, f64, Live)) {
-    let owned = owns_preview(app, event);
+pub(crate) fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: &mut impl FnMut(&mut VectorcraftApp, f64, Live)) {
+    let owned = event.id().is_some_and(|id| removed_preview_may_commit(app, id));
     if let EditEvent::Cancel { id, .. } = event
         && !owned
     {
@@ -199,6 +225,18 @@ fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, 
     });
 }
 
+/// Whether `event` is a cancel whose gesture no longer owns the preview in progress. For one, it clears the gesture's
+/// preview records, and the caller leaves that preview running.
+pub(crate) fn discard_unowned_cancel<V>(app: &mut VectorcraftApp, event: &EditEvent<V>) -> bool {
+    let EditEvent::Cancel { id, .. } = event else { return false };
+    if owns_preview(app, event) {
+        return false;
+    }
+    app.edit_previews.remove(id);
+    app.settled_previews.remove(id);
+    true
+}
+
 /// Whether the gesture of `event` opened the preview in progress and still owns it.
 fn owns_preview<V>(app: &VectorcraftApp, event: &EditEvent<V>) -> bool {
     let (EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. }) = event else { return false };
@@ -209,10 +247,10 @@ fn owns_preview<V>(app: &VectorcraftApp, event: &EditEvent<V>) -> bool {
 /// or before a `Set` (`None`) applies, on either [`EditPath`]: that preview's value stays as its own undo step. A step
 /// arrow takes no focus, so a value typed in another field and not yet entered keeps its preview open when the arrow's
 /// `Set` arrives. The settled gesture's later values are ignored until it ends, so a relative value does not apply
-/// twice. A settled Gradient panel Location preview ends as a removed Location gesture does, which selects its moved
-/// stop. The undo scopes that other gestures hold open on the [`EditPath::Scope`] path end the same way, each keeping
-/// what it applied as its own undo step.
-fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
+/// twice. Gradient Location and Tabs X use the removal paths to find their moved stops. The undo
+/// scopes that other gestures hold open on the [`EditPath::Scope`] path end the same way, each
+/// keeping what it applied as its own undo step.
+pub(crate) fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
     let scopes: Vec<GestureId> = app.edit_scopes.keys().filter(|other| Some(*other) != id).copied().collect();
     let previews: Vec<GestureId> = app.edit_previews.keys().filter(|other| Some(*other) != id).copied().collect();
     for other in previews {
@@ -231,14 +269,19 @@ fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
 }
 
 /// Ends a gesture's preview as one undo step when it still owns the interaction and its last write.
-fn settle_open_preview(app: &mut VectorcraftApp, id: GestureId) {
+/// A gesture whose interaction is already closed is also settled, so its later events apply no values.
+pub(crate) fn settle_open_preview(app: &mut VectorcraftApp, id: GestureId) {
     if removed_preview_may_commit(app, id) {
         app.settled_previews.insert(id);
+        crate::panels::tabs::end_removed_position(app, &[id]);
         if crate::panels::gradient::location_gesture(app) == Some(id) {
             crate::panels::gradient::end_removed_location_scrub(app, &[id]);
         } else {
             end_preview(app, CancelReason::Removed);
         }
+    } else if app.edit_previews.get(&id).is_some_and(|open| !is_open(open, app)) {
+        app.settled_previews.insert(id);
+        crate::panels::tabs::end_removed_position(app, &[id]);
     }
     app.edit_previews.remove(&id);
 }
@@ -287,12 +330,12 @@ pub(crate) fn apply_event<V: Clone>(
                 // A gesture records only an interaction it opens or replaces. A preview the gesture writes in that
                 // same interaction refreshes its count; an update that writes nothing leaves it. A gesture that joins another interaction leaves the records alone.
                 if let Some(open) = open_preview(app) {
-                    let opened = before.is_none_or(|before| before.uid != open.uid || !before.selection.ptr_eq(&open.selection));
+                    let opened = before.is_none_or(|before| before.uid != open.uid || before.interaction != open.interaction);
                     if opened {
                         app.edit_previews.insert(*id, open);
                     } else if let Some(recorded) = app.edit_previews.get_mut(id)
                         && recorded.uid == open.uid
-                        && recorded.selection.ptr_eq(&open.selection)
+                        && recorded.interaction == open.interaction
                         && before_count != open.preview
                     {
                         recorded.preview = open.preview;
@@ -436,6 +479,23 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
         .is_some_and(|open| is_open(open, app) && app.session.preview_count() == open.preview && !app.session.interaction_joined_by_tool())
 }
 
+/// Keeps the open interaction and settles `owner`, the field that owns its latest preview write,
+/// ahead of the final widget event. Return the moved tab-stop pick resolved against the preview's
+/// starting Type range so the caller can apply it after handling a possible target change.
+pub(crate) fn commit_panel_preview(
+    app: &mut VectorcraftApp,
+    owner: Option<GestureId>,
+) -> vectorcraft_engine::Result<Option<crate::panels::tabs::PositionPick>> {
+    let picked = owner.and_then(|id| crate::panels::tabs::owned_position_pick(app, id));
+    app.session.commit_interaction()?;
+    if let Some(id) = owner {
+        app.edit_previews.remove(&id);
+        app.settled_previews.insert(id);
+        crate::panels::tabs::finish_position(app, id);
+    }
+    Ok(picked)
+}
+
 /// Ends gestures whose component disappears while they run (`FrameOutput::removed_gestures`),
 /// whose `Cancel` never arrives. The Layers panel's sweep of a removed gesture ends first. Removed undo scopes end
 /// next, keeping their edits as steps,
@@ -449,6 +509,7 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::layers::end_removed_sweep(app, removed);
     crate::panels::tabs::end_removed_ruler_drag(app, removed);
+    crate::panels::tabs::end_removed_position(app, removed);
     for id in removed {
         app.settled_previews.remove(id);
         if let Some(open) = app.edit_scopes.remove(id) {

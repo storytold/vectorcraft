@@ -175,7 +175,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     let stale = c.key != key || now - c.at > RECHECK;
     if stale {
         let same_doc = c.key == key;
-        let list = app.session.execute("links.list", &json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
+        let list = app.session.links_view_list(&json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
         // One pass over the stored art for the rows outside the layer tree and the objects whose
         // opacity masks hold them, not one per frame. An object in the layer tree is looked up by
         // its index when drawn.
@@ -203,7 +203,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     }
     let want = first.filter(|_| o.info);
     if stale || c.info.as_ref().map(|(id, _)| *id) != want {
-        let info = want.and_then(|id| Some((id, app.session.execute("links.info", &json!({ "id": id })).ok()?)));
+        let info = want.and_then(|id| Some((id, app.session.links_view_info(&json!({ "id": id })).ok()?)));
         Arc::make_mut(&mut c).info = info;
         app.ui.links.cache = Arc::clone(&c);
     }
@@ -411,6 +411,10 @@ fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// Select image `id` and scroll it into view; one outside the layer tree only says that it has no
 /// place on the canvas.
 pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
+    // The Home screen covers the document: the selection and the view it would change are not shown.
+    if crate::menus::home_covers_document(app) {
+        return;
+    }
     let Ok(r) = app.run("links.goTo", json!({ "id": id })) else { return };
     if r["onCanvas"] == false {
         app.status("The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
@@ -704,13 +708,26 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
         Act::Relink => any && crate::dialogs::relink::can_ask(app),
         Act::RelinkToFolder => (any || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::FindInFolder => (!f.linked().is_empty() || f.missing_any) && file_asks::can(app, PickKind::Folder),
-        Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
+        Act::GoTo => !crate::menus::home_covers_document(app) && row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
         Act::Update => !f.modified().is_empty(),
-        Act::Edit | Act::Reveal => editable,
+        Act::Edit => editable && !crate::menus::home_covers_document(app),
+        Act::Reveal => editable,
         Act::Embed | Act::BreakLink => !f.embeddable().is_empty(),
         Act::Unembed => can_unembed(app, f.embedded().len()),
         Act::Placement | Act::CopyInfo => any,
     }
+}
+
+/// Whether the panel's Edit Original can act on the selected rows of `list`.
+#[cfg(test)]
+pub(crate) fn can_edit_original(app: &VectorcraftApp, list: &Value) -> bool {
+    can(app, Act::Edit, &Facts::of(list, &selected_links(app)), None)
+}
+
+/// Whether the panel's Go To Link can act on the selected rows of `list`.
+#[cfg(test)]
+pub(crate) fn can_go_to(app: &VectorcraftApp, list: &Value) -> bool {
+    can(app, Act::GoTo, &Facts::of(list, &selected_links(app)), None)
 }
 
 /// Runs `act` on the selected rows; `target` is the row a menu opened on, which Go To, Edit

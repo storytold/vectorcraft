@@ -249,6 +249,10 @@ pub struct GestureTool {
     bristle_pen: Option<(PenPose, f64)>,
     /// A pen pressed less than fully at a point of the stroke whose pressure is kept.
     light: bool,
+    /// For the last released stroke that drew or erased with pressures from two or more points:
+    /// whether the pen read less than full pressure at any of them. `None` after any other release.
+    /// [`super::pressure_status`] reads it.
+    released_light: Option<bool>,
     /// Which way the pen leaned at the last point of the stroke where it leaned 1° or more from
     /// upright ([`super::pen_bearing`]), for the Eraser's tip outline.
     bearing: Option<f64>,
@@ -973,6 +977,7 @@ impl GestureTool {
             tip_alt: false,
             bristle_pen: None,
             light: false,
+            released_light: None,
             bearing: None,
             bearings: vec![],
             first_bearing: None,
@@ -1450,6 +1455,13 @@ impl GestureTool {
         self.light && self.pressures.len() == self.points.len()
     }
 
+    /// For the last release that drew or erased with the stroke's pressures, whether the pen read
+    /// less than full pressure at any point. Each release's answer is given once. Smoothing and
+    /// redraws leave the existing pressure profiles in place.
+    pub fn take_released_light(&mut self) -> Option<bool> {
+        self.released_light.take()
+    }
+
     /// Does the release read the stroke's tilts and rotations ([`Self::stroke_json`]): a pose for
     /// every point? A mode set to Tilt, Bearing or Rotation during the drag leaves the points
     /// before it without one.
@@ -1862,6 +1874,20 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
+                    // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
+                    // draws a dot where it pressed, as a new path. A move of less than a screen
+                    // pixel adds no sample, so a pen's jitter during a tap still counts as a
+                    // click; a release farther away without a drag step draws nothing, as before.
+                    if self.id == "paintbrush"
+                        && cx.paintbrush_click_dot
+                        && let [first] = pts.as_slice()
+                    {
+                        let points = self.samples_json(&[(0, *first)]);
+                        return vec![Action::Exec(
+                            "path.freehand".into(),
+                            json!({"points": points, "style": "brush", "dot": true, "fill": self.fill, "keepSelected": self.keep_selected}),
+                        )];
+                    }
                     return vec![];
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a
@@ -1988,6 +2014,7 @@ impl Tool for GestureTool {
                 self.start_shift = (p, start - p);
                 self.last_raw = p;
                 self.clear();
+                self.released_light = None;
                 self.pressed = p;
                 self.push(p, start, ev);
                 vec![]
@@ -2072,7 +2099,14 @@ impl Tool for GestureTool {
                 } else {
                     self.release_freehand(cx, p, end, ev);
                 }
-                let out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                let mut out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                // A continuation appends pen samples; a redraw keeps the old pressure profile.
+                let draws = out.iter().any(|a| matches!(a, Action::Exec(..) | Action::Preview(..) | Action::Commit));
+                let kept = draws && !self.smoothing && self.redraw.is_none() && self.points.len() > 1 && self.pressures.len() == self.points.len();
+                self.released_light = kept.then_some(self.light);
+                if self.tip_modes().contains(&Variation::Pressure) {
+                    out.extend(super::pressure_status(self.released_light));
+                }
                 self.active = false;
                 self.began = false;
                 self.near_start = false;

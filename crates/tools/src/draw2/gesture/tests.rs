@@ -4554,3 +4554,43 @@ fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
     t.set_option("sizeVariation", &json!(4));
     assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
 }
+
+/// The pressure message a release gives, if any.
+fn pressure_message(acts: &[Action]) -> Option<&Action> {
+    acts.iter().find(|a| matches!(a, Action::Status(m) | Action::ClearStatus(m) if m == crate::draw2::NO_PEN_PRESSURE))
+}
+
+/// A Blob Brush or Eraser stroke with Size on Pressure says in the status bar when the pen read full
+/// pressure at every point (a mouse, or a pen whose driver sends no pressure), and clears that
+/// message after a stroke that read pressure. A click, Size on Fixed and Size on Pressure with no
+/// Variation say nothing.
+#[test]
+fn a_pressure_stroke_without_pen_pressure_says_so() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let stroke = |t: &mut GestureTool, pressure: f32, to: f64| {
+        let at = |kind, x| PointerEvent { pressure, ..PointerEvent::new(kind, x, 100.0) };
+        t.pointer(&cx, &at(PointerKind::Down, 50.0));
+        t.pointer(&cx, &at(PointerKind::Drag, (50.0 + to) / 2.0));
+        t.pointer(&cx, &at(PointerKind::Drag, to));
+        t.pointer(&cx, &at(PointerKind::Up, to))
+    };
+    for tool in ["blobBrush", "eraser"] {
+        let mut t = GestureTool::new(tool);
+        t.set_option("sizeMode", &json!("pressure"));
+        t.set_option("sizeVariation", &json!(4));
+        let mouse = stroke(&mut t, 1.0, 150.0);
+        assert_eq!(pressure_message(&mouse), Some(&Action::Status(crate::draw2::NO_PEN_PRESSURE.into())), "{tool}: {mouse:?}");
+        let pen = stroke(&mut t, 0.4, 150.0);
+        assert_eq!(pressure_message(&pen), Some(&Action::ClearStatus(crate::draw2::NO_PEN_PRESSURE.into())), "{tool}: {pen:?}");
+        assert_eq!(pressure_message(&stroke(&mut t, 1.0, 50.0)), None, "{tool}: a click");
+
+        t.set_option("sizeVariation", &json!(0));
+        assert_eq!(pressure_message(&stroke(&mut t, 1.0, 150.0)), None, "{tool}: Pressure with no Variation");
+        t.set_option("sizeVariation", &json!(4));
+        t.set_option("sizeMode", &json!("fixed"));
+        assert_eq!(pressure_message(&stroke(&mut t, 1.0, 150.0)), None, "{tool}: Fixed");
+    }
+}

@@ -162,17 +162,25 @@ fn half_stroked_box(content: &[Arc<Node>]) -> Option<Rect> {
     }
     /// `r` grown by `by` on each side, where that is a distance.
     fn grown(r: Rect, by: f64) -> Rect {
-        if by.is_finite() && by > 0.0 { r.inflate(by, by) } else { r }
+        grown_xy(r, by, by)
+    }
+    /// `r` grown by `x` on its left and right and by `y` on its top and bottom, where each is a
+    /// distance.
+    fn grown_xy(r: Rect, x: f64, y: f64) -> Rect {
+        let side = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        r.inflate(side(x), side(y))
     }
     /// `n`'s box, with type that draws nothing given its laid-out box only with `blank`.
     fn walk(n: &Arc<Node>, acc: Option<Rect>, blank: bool) -> Option<Rect> {
         let one = std::slice::from_ref(n);
         match &n.kind {
-            NodeKind::Text(t) => {
+            NodeKind::Text(_) => {
                 let Some((_, ink)) = envelope_content_boxes_with(one, Affine::IDENTITY, blank) else { return acc };
                 // The characters' own strokes as the type's bounds with strokes measure them (they
-                // have no miter allowance there), and the strokes of its appearance along a side.
-                craft_geom::union_opt(acc, Some(grown(ink, t.char_stroke_outset().max(along(&n.appearance)))))
+                // have no miter allowance there, and a transform that stretches the type stretches
+                // them on each axis), and the strokes of its appearance along a side.
+                let (chars, own) = (n.char_stroke_outsets(), along(&n.appearance));
+                craft_geom::union_opt(acc, Some(grown_xy(ink, chars.x.max(own), chars.y.max(own))))
             }
             NodeKind::Group { children, clip: false } => {
                 let members = children.iter().fold(None, |acc, c| walk(c, acc, blank));
@@ -647,8 +655,11 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
 /// an edge drawn a little apart), and the pixels either inks. `None` when they can't be drawn.
 fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Option<(usize, usize, usize)> {
-    let x = vectorcraft_render::Renderer::new().render_region(live, region, scale, false);
-    let y = vectorcraft_render::Renderer::new().render_region(drawn, region, scale, false);
+    // As the page check draws them (`comparison_render`): black-and-white colorized images
+    // smoothed, as other images are.
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let x = vectorcraft_render::Renderer::new().render_region_with(live, region, scale, &opts);
+    let y = vectorcraft_render::Renderer::new().render_region_with(drawn, region, scale, &opts);
     if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
         return None;
     }

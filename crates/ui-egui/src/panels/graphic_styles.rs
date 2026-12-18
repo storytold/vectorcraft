@@ -322,9 +322,10 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
 }
 
 /// The version of the picture of a style with look hash `hash` shown as `look`: Override Character
-/// Color changes only how type takes a style.
+/// Color changes only how type takes a style, and stroke trimming changes how strokes draw.
 fn thumb_revision(hash: u64, look: ThumbLook) -> Revision {
-    Revision::of(&(hash, look.preview, look.preview == Preview::Text && look.override_chars))
+    let trim = vectorcraft_render::effects::stroke::trim_generation();
+    Revision::of(&(hash, look.preview, look.preview == Preview::Text && look.override_chars, trim))
 }
 
 /// The styles of a document version as the panel's presets and their thumbnails: the framework asks for a picture
@@ -386,11 +387,12 @@ fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, thumbs: &Thumbnails<StyleK
 /// Style `g` on a copy of the first selected object (else on the preview shape), `px` pixels square
 /// on white; a style with no fill and no stroke shows the object outlined in black and filled with
 /// white, under a red slash, as [`render`] shows it. One texture, made again only when the
-/// document, the style's look or the size changes.
+/// document, the style's look, the size or stroke trimming changes.
 fn object_preview(app: &VectorcraftApp, ctx: &egui::Context, g: &GraphicStyle, look: u64, preview: Preview, px: u32) -> Option<TextureHandle> {
     let st = app.session.active()?;
     let slot = egui::Id::unique("gs-large");
-    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color));
+    let trim = vectorcraft_render::effects::stroke::trim_generation();
+    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color, trim));
     if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(egui::Id, TextureHandle)>(slot))
         && k == key
     {
@@ -772,8 +774,10 @@ pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     let pass = ui.ctx().cumulative_pass_nr();
     let kept = ui.data(|d| d.get_temp::<(Option<StyleOpener>, u64)>(slot));
     let mut opener = kept.filter(|&(_, shown)| shown.saturating_add(1) >= pass).and_then(|(opener, _)| opener);
-    let link = super::option_link(tl!("Style:")).show(ui);
-    let Some(chip) = style_chip(app, ui) else {
+    // Both controls report the state the popover had when the pass began; a pass that changes it asks for another.
+    let declared = opener.is_some();
+    let link = super::option_link(tl!("Style:")).popup(PopupKind::Dialog).expanded(declared).show(ui);
+    let Some(chip) = style_chip(app, ui, declared) else {
         ui.data_mut(|d| d.remove::<(Option<StyleOpener>, u64)>(slot));
         return;
     };
@@ -796,20 +800,15 @@ pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .opener_anchor(Anchor::Rect(pair))
         })
         .show(ui, |ui, _| popover(app, ui));
-    for id in [link.response.id, chip.response.id] {
-        if ui.ctx().has_accesskit_node(id) {
-            ui.ctx().accesskit_node_builder(id, |node| {
-                node.set_has_popup(egui::accesskit::HasPopup::Dialog);
-                node.set_expanded(open);
-            });
-        }
+    if open != declared {
+        ui.ctx().request_repaint();
     }
     ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
 }
 
 /// The Style chip: the thumbnail of the style the selection is linked to, white while it is linked to none, beside the
-/// dropdown arrow. `None` without a document.
-fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<ButtonOutput> {
+/// dropdown arrow, which reports whether the popover it opens is `open`. `None` without a document.
+fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<ButtonOutput> {
     let doc = app.session.active().map(|d| d.doc.clone())?;
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
@@ -825,7 +824,9 @@ fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<ButtonOutput> {
         .painted("")
         .picture(ThumbAspect::SQUARE, face)
         .trailing_icon(IconId::new("chevron-down"))
-        .frame(ButtonFrame::Dropdown);
+        .frame(ButtonFrame::Dropdown)
+        .popup(PopupKind::Dialog)
+        .expanded(open);
     let chip = match linked {
         Some(name) => chip.description(name),
         None => chip,

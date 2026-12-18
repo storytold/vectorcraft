@@ -1,11 +1,12 @@
 use craft::behavior::{CanvasView, PixelSize};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::Tokens;
+use craft::theme::{Srgba, Tokens};
 use craft::ui::canvas::{AppPaint, CanvasSpace, RasterDisplay};
 use craft::ui::contract::Show as _;
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::frame;
+use craft::ui::style::StyleCx;
 use craft_geom::{Affine, Point, Rect};
 use egui::{Color32, Ui, pos2, vec2};
 
@@ -16,7 +17,9 @@ use super::grid::textured_quad;
 use super::guides::guide_color;
 use super::{BodyKind, in_gesture};
 use crate::doc_windows::Win;
-use crate::{CacheKey, VectorcraftApp};
+use crate::{CacheKey, VectorcraftApp, caches::PatchCache};
+
+const WORKER_PATCH_BUDGET_MS: f64 = 8.0;
 
 /// The raster `img` rendered in words ([`vectorcraft_render::Renderer::render_words`]) as an egui
 /// image, in the buffer `img` holds: a word and a [`egui::Color32`] are both four bytes aligned to
@@ -41,8 +44,9 @@ pub(crate) fn color_image_owned(img: vectorcraft_render::Rendered<Vec<u32>>) -> 
 /// in, and those the objects showing those bitmaps' files cover (`Some(None)`: none), grown to
 /// whole eighths of the frame, as long as they are at most half of it. None: render the whole
 /// frame. A frame the worker rendered is drawn again here too, so an edit (a Pen drag's curve)
-/// shows in the frame it is made in, when the part's share of the frame's last whole render time
-/// is at most 8 ms, and except when that frame drew raster effects from rasters made before their
+/// shows in the frame it is made in, subject to the measured UI patch budget ([`draw_frame`]).
+/// Until there is a UI patch sample, the part's share of the last whole render time must be at
+/// most 8 ms. Patching is also skipped when the frame drew raster effects from rasters made before their
 /// objects moved ([`crate::CanvasCache::moved`]) or holds pixels copied from the worker's last frame
 /// ([`crate::CanvasCache::reused`]): the worker's renderer keeps the rasters of the art's effects,
 /// and this thread's doesn't. A web frame with known view-sensitive output bounds can still be
@@ -86,8 +90,13 @@ pub(super) fn changed_pixels(
     // The placed documents' files whose bitmaps were made since the frame shown.
     let entry = app.session.documents().iter().find(|d| d.uid as usize == key.doc).and_then(|d| app.canvas.placed_keys.get(&d.uid));
     let placed = placed_changes(entry, shown_key.placed, key.placed, doc, vectorcraft_render::placed_document::made_between)?;
-    // Over a frame the worker rendered, the part's share of the whole frame's time is at most 8 ms.
-    let budget = if app.canvas.from_worker { 8.0 / app.canvas.last_ms } else { 0.5 };
+    // Estimate the first worker-frame patch from the whole render. With a sample, draw_frame
+    // applies the measured budget after the patch passes the visibility and area checks.
+    let budget = if app.canvas.from_worker && app.canvas.patch_renderer.as_ref().and_then(|cache| cache.last_ms).is_none() {
+        WORKER_PATCH_BUDGET_MS / app.canvas.last_ms
+    } else {
+        0.5
+    };
     match app.canvas.renderer.changed(shown, doc, opts).and(placed) {
         vectorcraft_render::Changed::Nothing => Some(None),
         vectorcraft_render::Changed::Area(area) => match vectorcraft_render::view_pixels(area, view, w, h) {
@@ -110,8 +119,8 @@ pub(super) fn changed_pixels(
     }
 }
 
-fn web_patch_renderer(slot: &mut Option<Box<vectorcraft_render::Renderer>>) -> &mut vectorcraft_render::Renderer {
-    slot.get_or_insert_with(|| {
+fn patch_renderer(slot: &mut Option<PatchCache>) -> &mut vectorcraft_render::Renderer {
+    slot.get_or_insert_with(PatchCache::default).renderer.get_or_insert_with(|| {
         let mut renderer = vectorcraft_render::Renderer::new();
         renderer.threads = 0;
         Box::new(renderer)
@@ -146,6 +155,7 @@ pub(crate) struct KeptFrame {
 /// A frame the render worker finished.
 pub(crate) struct WorkerFrame {
     pub(crate) img: vectorcraft_render::Rendered<Vec<u32>>,
+    pub(crate) contour_fallback: bool,
     /// [`vectorcraft_render::FrameStats::moved`] of the renders that made the frame.
     pub(crate) moved: usize,
     /// The frame holds pixels copied from the last frame.
@@ -165,6 +175,7 @@ pub(crate) struct WorkerFrame {
 /// of the art around an isolated group changes every pixel of the frame (#11360).
 pub(crate) struct IsolationFrame {
     texture: egui::TextureHandle,
+    contour_fallback: bool,
     key: CacheKey,
     shown: (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_render::RenderOptions),
     last_ms: f64,
@@ -180,6 +191,7 @@ impl IsolationFrame {
     fn of(canvas: &crate::CanvasCache) -> Option<Self> {
         Some(IsolationFrame {
             texture: canvas.texture.clone()?,
+            contour_fallback: canvas.contour_fallback,
             key: canvas.key.clone()?,
             shown: canvas.shown.clone()?,
             last_ms: canvas.last_ms,
@@ -194,6 +206,7 @@ impl IsolationFrame {
     /// Shows this frame on `canvas`.
     fn show(self, canvas: &mut crate::CanvasCache) {
         canvas.texture = Some(self.texture);
+        canvas.contour_fallback = self.contour_fallback;
         canvas.key = Some(self.key);
         canvas.shown = Some(self.shown);
         canvas.last_ms = self.last_ms;
@@ -227,14 +240,16 @@ fn isolation_changed(
     let back =
         app.canvas.isolation_frame.take_if(|kept| CacheKey { revision: kept.key.revision, placed: kept.key.placed, ..key.clone() } == kept.key);
     if let Some(kept) = back {
+        // The kept isolation must use its own whole-frame estimate.
+        let patch_cache = app.canvas.patch_renderer.take();
         kept.show(&mut app.canvas);
         if let Some(region) = changed_pixels(app, key, doc, opts, view, w, h) {
             app.canvas.isolation_frame = Some(current);
-            app.canvas.web_patch_renderer = None;
             return Some(region);
         }
         // Too much changed: the whole frame renders, and the frame shown stays until it is drawn.
         current.show(&mut app.canvas);
+        app.canvas.patch_renderer = patch_cache;
         app.canvas.isolation_frame = IsolationFrame::of(&app.canvas);
         return None;
     }
@@ -332,7 +347,7 @@ fn composed_frame(
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
         // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
-        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 {
+        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 {
             return None;
         }
         moved += r.stats.moved;
@@ -375,10 +390,12 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let view_sized = !reused && r.stats.view_sized > 0;
     // A copied frame's parts leave no stacks for later ([`composed_frame`]).
     let deferred = !reused && r.stats.stacks_deferred > 0;
+    let contour_fallback = !reused && r.stats.contour_fallbacks > 0;
     let keeps = job.may_keep
         && moved == 0
         && r.stats.view_sized == 0
         && !deferred
+        && !contour_fallback
         && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
         && (img.width, img.height) == (job.w, job.h);
     *kept = keeps.then(|| KeptFrame {
@@ -391,7 +408,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     r.set_stack_budget(u64::MAX);
-    WorkerFrame { img, moved, reused, view_sized, deferred }
+    WorkerFrame { img, contour_fallback, moved, reused, view_sized, deferred }
 }
 
 /// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
@@ -438,6 +455,12 @@ pub(super) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
     let longest = size.x.max(size.y) * ppp;
     let max = max_side.clamp(1, usize::from(u16::MAX)) as f32;
     if longest.round() <= max { ppp } else { ppp * (max / longest) }
+}
+
+fn frame_size(size: egui::Vec2, ppp: f32) -> (u32, u32) {
+    // Match Renderer::render_as before recording the cache extent or building its view.
+    let side = |length: f32| ((length * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX));
+    (side(size.x), side(size.y))
 }
 
 /// Where a frame drawn `size` points across from `min` goes on a display of `device_ppp` pixels a
@@ -493,11 +516,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let device_ppp = ui.ctx().pixels_per_point();
     let max_side = ui.ctx().input(|i| i.max_texture_side);
     let ppp = frame_ppp(rect.size(), device_ppp, max_side);
-    // Match Renderer::render_as before recording the cache extent or building its view.
-    let (w, h) = (
-        ((rect.width() * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)),
-        ((rect.height() * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)),
-    );
+    let (w, h) = frame_size(rect.size(), ppp);
     // View › Pixel Preview: the art as it rasterizes, one pixel per point, while a document pixel
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
@@ -603,6 +622,7 @@ pub(super) fn cache_key(
         anti_alias: app.session.prefs.anti_aliased_artwork,
         highlight_alternate_glyphs: app.session.prefs.highlight_alternate_glyphs,
         highlight_substituted_fonts: app.session.prefs.highlight_substituted_fonts,
+        trim_inner_stroke_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes(),
         placed,
         plugins,
         fonts,
@@ -784,16 +804,37 @@ pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
 /// command bursts) while ensuring obsolete out-of-order frames are dropped. A frame whose color key
 /// ([`CacheKey::color`]) is not the current one is dropped too: the worker converted its colors
 /// with the settings in force while it rendered, which may not be the ones in its key, and the next
-/// frame renders again with the current ones.
+/// frame renders again with the current ones. A frame drawn with a different stroke trimming
+/// setting ([`CacheKey::trim_inner_stroke_lobes`]) is also dropped.
 fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate::render_worker::Done, key_doc: usize) {
     let not_older = app.canvas.key.as_ref().filter(|k| k.doc == done.key.doc).is_none_or(|k| done.key.revision >= k.revision);
-    if done.key.doc != key_doc || !not_older || done.key.color != color_key() {
+    if done.key.doc != key_doc
+        || !not_older
+        || done.key.color != color_key()
+        || done.key.trim_inner_stroke_lobes != vectorcraft_render::effects::stroke::trims_inner_lobes()
+    {
         return;
     }
+    report_contour_fallback(app, done.key.doc, done.contour_fallback);
     upload(app, ctx, done.img, done.key.pixel.is_some());
     if let Some(d) = app.session.documents().iter().find(|d| d.uid as usize == done.key.doc) {
         d.plugin_effects.first_view_done();
     }
+    // Drop scratch rasters on a new worker frame, but keep the cost across edits in the same view.
+    app.canvas.patch_renderer = app.canvas.patch_renderer.take().and_then(|cache| {
+        let last_ms = cache.last_ms?;
+        let shown = app.canvas.key.as_ref()?;
+        (app.canvas.from_worker
+            && *shown
+                == CacheKey {
+                    revision: shown.revision,
+                    placed: shown.placed,
+                    interacting: shown.interacting,
+                    dragging: shown.dragging,
+                    ..done.key.clone()
+                })
+        .then_some(PatchCache { renderer: None, last_ms: Some(last_ms) })
+    });
     app.canvas.key = Some(done.key);
     app.canvas.shown = Some((done.doc, done.opts));
     app.perf.render_ms = done.ms;
@@ -807,7 +848,14 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     app.canvas.from_worker = true;
     app.canvas.whole_frames = done.view_sized;
     app.canvas.view_sized_bounds = None;
-    app.canvas.web_patch_renderer = None;
+}
+
+fn report_contour_fallback(app: &mut VectorcraftApp, doc: usize, fallback: bool) {
+    let same_doc = app.canvas.key.as_ref().is_some_and(|key| key.doc == doc);
+    if fallback && (!app.canvas.contour_fallback || !same_doc) {
+        app.status("A contour gradient could not be rasterized. The canvas displays its first color stop.");
+    }
+    app.canvas.contour_fallback = fallback;
 }
 
 /// The size and view matrix of the frame to render: the pixel region in Pixel Preview, else the whole canvas.
@@ -878,6 +926,65 @@ pub(super) fn frame_options(
         rich_black: key.rich_black,
         ..opts
     }
+}
+
+/// Samples one pixel of the canvas artwork and the paper under it in sRGB. Display monitor
+/// conversion, selection outlines, and other controls are outside the artwork composite.
+pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView, at: Point) -> Option<Srgba> {
+    if !view.rect.contains(view.to_screen(at)) {
+        return None;
+    }
+    let st = app.session.active()?;
+    let env = Env::of(ui);
+    let ppp = ui.ctx().pixels_per_point();
+    let max_side = ui.ctx().input(|i| i.max_texture_side);
+    let pixel = (app.ui.view.pixel_preview && view.zoom * f64::from(ppp) > 1.0).then(|| pixel_region(view, max_side)).flatten();
+    let ppp = frame_ppp(view.rect.size(), ppp, max_side);
+    let (w, h) = frame_size(view.rect.size(), ppp);
+    let smooth = smooth_images(&app.session.prefs, pixel.is_some());
+    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, (0, 0), 0));
+    let opts = frame_options(app, &key, st.shown_mask(), smooth);
+    let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
+    let point = matrix * at;
+    if !Rect::new(0.0, 0.0, f64::from(w), f64::from(h)).contains(point) {
+        return None;
+    }
+    let (x, y) = (point.x.floor() as u32, point.y.floor() as u32);
+    let paper = if key.outline {
+        [255; 3]
+    } else {
+        // Pixel Preview magnifies artwork texels but draws the paper separately in screen space.
+        let paper_at = if pixel.is_some() { at } else { matrix.inverse() * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5) };
+        sample_paper(&artwork_backdrop(app, st), view, paper_at).unwrap_or_else(|| {
+            let c = super::artboards::pasteboard_color(app, st, false)
+                .fill()
+                .map_or_else(|| StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.surface.canvas).egui(), |c| c.0);
+            [c.r(), c.g(), c.b()]
+        })
+    };
+    // Keep neighboring pixels for gradient mesh edges, which spread color out from their filled pixels.
+    const MARGIN: u32 = 3;
+    let (left, top) = (x.saturating_sub(MARGIN), y.saturating_sub(MARGIN));
+    let (right, bottom) = (w.min(x + MARGIN + 1), h.min(y + MARGIN + 1));
+    let sample = Affine::translate((-f64::from(left), -f64::from(top))) * matrix;
+    let renderer = patch_renderer(&mut app.canvas.patch_renderer);
+    let image = st.plugin_effects.view(|| canvas_render(renderer, |r| r.render(&st.doc, right - left, bottom - top, sample, &opts)));
+    let offset = (4 * ((y - top) * image.width + x - left)) as usize;
+    let &[r, g, b, a] = image.pixels.get(offset..)?.first_chunk::<4>()?;
+    let under = 255 - u32::from(a);
+    let mix = |art, paper| (u32::from(art) + (u32::from(paper) * under + 127) / 255).min(255) as f32 / 255.0;
+    Some(Srgba::rgb(mix(r, paper[0]), mix(g, paper[1]), mix(b, paper[2])))
+}
+
+fn sample_paper(backdrop: &crate::display_profile::Backdrop, view: &CanvasView, at: Point) -> Option<[u8; 3]> {
+    let Some((colors, cell)) = backdrop.grid else { return backdrop.paper_at(at, view.zoom) };
+    let Some((board, _)) = backdrop.artboards.iter().rev().find(|(board, _)| board.abs().contains(at)) else {
+        return backdrop.everywhere;
+    };
+    // The checker is anchored at the projected artboard origin, with cells along the screen axes.
+    let offset = view.to_screen(at) - view.to_screen(board.abs().origin());
+    let cells = (offset.x / cell).floor() + (offset.y / cell).floor();
+    Some(colors[usize::from(cells.rem_euclid(2.0) >= 1.0)])
 }
 
 /// A frame to render: here, or on the worker.
@@ -978,7 +1085,7 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
     if let (Some([x0, y0, x1, y1]), Some(tex)) = (region, &mut app.canvas.texture) {
         let part_view = Affine::translate((-f64::from(x0), -f64::from(y0))) * *view;
         let plain_patch = app.canvas.view_sized_bounds.is_some();
-        let renderer = if plain_patch { web_patch_renderer(&mut app.canvas.web_patch_renderer) } else { &mut app.canvas.renderer };
+        let renderer = if plain_patch { patch_renderer(&mut app.canvas.patch_renderer) } else { &mut app.canvas.renderer };
         let part = effects.view(|| {
             canvas_render(renderer, |renderer| {
                 if plain_patch {
@@ -995,6 +1102,8 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         if renderer.stats.view_sized > 0
             || renderer.stats.previewed > 0
             || renderer.stats.stacks_deferred > 0
+            || renderer.stats.contour_fallbacks > 0
+            || app.canvas.contour_fallback
             || app.canvas.from_worker && renderer.stats.moved > 0
         {
             app.canvas.whole_frames = true;
@@ -1059,6 +1168,7 @@ fn edit_in_frame_shown(
 
 fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let Frame { key, doc, effects, size: (w, h), view, opts, pixel } = frame;
+    let patch_start = monotonic_ms();
     // Going back to an isolation shows the frame kept from before it changed, when only a part of
     // it needs drawing again.
     let back = isolation_changed(app, key, doc, &opts, view, (w, h));
@@ -1069,7 +1179,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // part of the frame shown is drawn again here, unless that part would differ ([`draw_changed`]).
     let same_doc = app.canvas.key.as_ref().is_some_and(|k| k.doc == key.doc);
     if !same_doc {
-        app.canvas.web_patch_renderer = None;
+        app.canvas.patch_renderer = None;
     }
     let settling = app.canvas.moved && !key.interacting;
     let staying = key.interacting && app.canvas.from_worker;
@@ -1087,7 +1197,18 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // Only the document changed since the frame shown, in a part of it: that part is rendered
     // again, here, into the texture. `last_ms` stays the whole frame's.
     let part = Frame { key, doc, effects, size: (w, h), view, opts, pixel };
-    let drawn = changed.is_some_and(|region| draw_changed(app, &part, region));
+    // Consume the sample only for a nonempty patch that passed the existing guards. A skip
+    // clears its cost while retaining sampled state, so the next eligible edit can try again
+    // without reviving the whole-frame estimate.
+    let worker_patch = app.canvas.from_worker && changed.flatten().is_some();
+    let skip_patch =
+        worker_patch && app.canvas.patch_renderer.as_mut().and_then(|cache| cache.last_ms.replace(0.0)).is_some_and(|ms| ms > WORKER_PATCH_BUDGET_MS);
+    let drawn = !skip_patch && changed.is_some_and(|region| draw_changed(app, &part, region));
+    if worker_patch && !skip_patch {
+        // Even a patch rejected after drawing spent time here. Include change measurement,
+        // rasterization, display conversion and the texture update when it was accepted.
+        app.canvas.patch_renderer.get_or_insert_with(PatchCache::default).last_ms = Some(render_ms(patch_start));
+    }
     if back.is_some() && !drawn {
         // The part could not be drawn: the frame that was shown stays until the whole frame is drawn.
         let now = IsolationFrame::of(&app.canvas);
@@ -1097,7 +1218,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         app.canvas.isolation_frame = now;
     }
     let Frame { opts, .. } = part;
-    match (&mut app.canvas.worker, heavy, drawn) {
+    match (&mut app.canvas.worker, heavy || skip_patch, drawn) {
         (_, _, true) => {}
         (Some(worker), true, false) => {
             // The worker draws the frame: what this thread's renderer made to measure the edit
@@ -1130,6 +1251,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             let width = img.width;
             crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, view, key.over());
             upload(app, ui.ctx(), img, pixel.is_some());
+            let fallback = app.canvas.renderer.stats.contour_fallbacks > 0;
+            report_contour_fallback(app, key.doc, fallback);
             app.canvas.key = Some(key.clone());
             app.canvas.shown = Some((doc.clone(), opts.clone()));
             app.perf.render_ms = render_ms(t0);
@@ -1139,7 +1262,9 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             app.canvas.whole_frames = stats.view_sized > 0 || stats.previewed > 0;
             app.canvas.view_sized_bounds = if app.canvas.waits_for_still && stats.previewed == 0 { stats.view_sized_bounds() } else { None };
             if app.canvas.view_sized_bounds.is_none() {
-                app.canvas.web_patch_renderer = None;
+                app.canvas.patch_renderer = None;
+            } else if let Some(cache) = &mut app.canvas.patch_renderer {
+                cache.last_ms = None;
             }
             app.canvas.from_worker = false;
             // Stacks left for a later frame: rendered whole again once still.
@@ -1168,10 +1293,14 @@ pub(super) fn backdrop(
     if outline || app.display_profile.transform(app.session.prefs.monitor_profile_display).is_none() {
         return None;
     }
+    Some(std::sync::Arc::new(artwork_backdrop(app, st)))
+}
+
+fn artwork_backdrop(app: &VectorcraftApp, st: &vectorcraft_engine::DocState) -> crate::display_profile::Backdrop {
     let rgb = |c: Color32| [c.r(), c.g(), c.b()];
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
-    let b = if shows_artboards(app) {
+    if shows_artboards(app) {
         crate::display_profile::Backdrop {
             // In Overprint Preview the canvas around the artboards is white paper.
             everywhere: vectorcraft_render::proof::overprint_preview_on().then_some([255; 3]),
@@ -1183,8 +1312,7 @@ pub(super) fn backdrop(
         }
     } else {
         crate::display_profile::Backdrop { everywhere: Some(rgb(paper)), artboards: vec![], grid: None }
-    };
-    Some(std::sync::Arc::new(b))
+    }
 }
 
 /// The last rendered frame, placed through the current view `view` while a new one is on its way.
@@ -1231,5 +1359,133 @@ fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasV
                 textured_quad(painter, tex.id(), &q, (1.0, 1.0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use super::*;
+
+    /// Run the normal canvas caller and apply the actual egui uploads, counting partial updates.
+    fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, ms: f64, picture: &mut Option<egui::ColorImage>) -> usize {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
+        let previous = TEST_RENDER_MS.replace(ms);
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        TEST_RENDER_MS.set(previous);
+        let mut patches = 0;
+        if let Some(updates) = app.canvas.texture.as_ref().and_then(|tex| out.textures_delta.set.get(&tex.id())) {
+            for update in updates {
+                let egui::ImageData::Color(image) = &update.image;
+                if let Some([x, y]) = update.pos {
+                    patches += 1;
+                    let composed = picture.as_mut().expect("the worker's texture precedes its patches");
+                    for row in 0..image.height() {
+                        let start = (y + row) * composed.width() + x;
+                        let source = row * image.width();
+                        composed.pixels[start..start + image.width()].copy_from_slice(&image.pixels[source..source + image.width()]);
+                    }
+                } else {
+                    *picture = Some(image.as_ref().clone());
+                }
+            }
+        }
+        out.textures_delta.clear();
+        patches
+    }
+
+    #[test]
+    fn a_slow_worker_frame_patch_skips_one_visible_edit() {
+        let _proof = crate::testing::DefaultProofView::new();
+        vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), edit_over_worker_frame);
+    }
+
+    fn edit_over_worker_frame() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
+        app.ui.task_bar = false;
+        app.ui.view.rulers = false;
+        app.canvas.renderer.threads = 0;
+        let square = app.run("shape.rectangle", json!({"x": 150, "y": 110, "width": 12, "height": 12})).unwrap()["id"].clone();
+        let offscreen = app.run("shape.rectangle", json!({"x": 5000, "y": 5000, "width": 12, "height": 12})).unwrap()["id"].clone();
+        app.run("select.none", json!({})).unwrap();
+        // An integer view keeps byte equality independent of fractional-crop rounding.
+        let view = app.view_mut().unwrap();
+        (view.zoom, view.center) = (1.0, Point::new(200.0, 150.0));
+        view.fitted = true;
+        let ctx = crate::testing::ui_context();
+        let (worker, jobs, completed) = crate::render_worker::Worker::test_channel();
+        app.canvas.worker_started = true;
+        app.canvas.worker = Some(worker);
+
+        let finish = || {
+            let job = jobs.try_recv().expect("the whole frame was queued");
+            let mut renderer = vectorcraft_render::Renderer::new();
+            renderer.threads = 0;
+            let done = crate::render_worker::render(&mut renderer, &mut None, job);
+            assert!(!done.reused && !done.deferred);
+            let revision = done.key.revision;
+            completed.send(crate::render_worker::Done { ms: 40.0, ..done }).unwrap();
+            revision
+        };
+        let fill = |app: &mut VectorcraftApp, id: &serde_json::Value, color: &str| {
+            app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        };
+        let shows_latest = |app: &VectorcraftApp| app.canvas.key.as_ref().unwrap().revision == app.session.active().unwrap().revision;
+
+        let mut picture = None;
+        frame(&mut app, &ctx, 1.0, &mut picture);
+        finish();
+        frame(&mut app, &ctx, 1.0, &mut picture);
+        assert!(picture.is_some() && app.canvas.from_worker);
+        assert_eq!(app.canvas.key.as_ref().unwrap().zoom, 1.0, "the comparison renders at the chosen integer view");
+        assert!(jobs.try_recv().is_err());
+
+        fill(&mut app, &square, "#ff0000");
+        let slow = frame(&mut app, &ctx, 20.0, &mut picture);
+        assert_eq!(slow, 1, "the first visible edit draws inline");
+        assert!(shows_latest(&app) && jobs.try_recv().is_err());
+        fill(&mut app, &offscreen, "#00ff00");
+        let invisible = frame(&mut app, &ctx, 1.0, &mut picture);
+        assert_eq!(invisible, 0, "the offscreen edit uploads no pixels");
+        assert!(shows_latest(&app) && jobs.try_recv().is_err());
+
+        fill(&mut app, &square, "#0000ff");
+        let next = frame(&mut app, &ctx, 1.0, &mut picture);
+        assert_eq!(slow + next, 1, "only one inline patch across the first two visible edits");
+        assert!(!shows_latest(&app), "the skipped edit waits for the worker");
+        let skipped_revision = app.session.active().unwrap().revision;
+        // Consuming a cooldown must not revive an unrelated whole-frame estimate.
+        app.canvas.last_ms = 40_000.0;
+        let mut retried = 0;
+        for (retry, color) in ["#ffff00", "#ff00ff"].into_iter().enumerate() {
+            if retry == 1 {
+                // The first retry supplied a 1 ms sample; the whole render estimate would reject this patch.
+                app.canvas.last_ms = 40_000.0;
+            }
+            fill(&mut app, &square, color);
+            let patches = frame(&mut app, &ctx, 1.0, &mut picture);
+            assert_eq!(patches, 1, "each light retry patches inline after the cooldown");
+            retried += patches;
+            assert!(shows_latest(&app), "light edits stay inline while the skipped edit's worker frame is pending");
+        }
+        assert_eq!(retried, 2, "both light edits patch the texture");
+        assert_eq!(finish(), skipped_revision, "the skipped edit was submitted to the worker");
+        frame(&mut app, &ctx, 1.0, &mut picture);
+        assert!(shows_latest(&app) && app.canvas.from_worker, "the older worker frame leaves the latest edit shown");
+        assert!(jobs.try_recv().is_err());
+
+        // Ask for a whole frame of the same revision and view, and compare the actual uploads.
+        let settled = picture.take().unwrap();
+        app.canvas.key = None;
+        frame(&mut app, &ctx, 1.0, &mut picture);
+        finish();
+        frame(&mut app, &ctx, 1.0, &mut picture);
+        assert!(shows_latest(&app) && app.canvas.from_worker);
+        let whole = picture.unwrap();
+        assert_eq!(settled.size, whole.size);
+        assert!(settled.pixels == whole.pixels, "the settled texture must match a whole redraw");
     }
 }

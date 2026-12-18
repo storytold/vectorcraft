@@ -115,6 +115,7 @@ impl VectorcraftApp {
         if self.context == tag {
             return;
         }
+        ctx.add_plugin(crate::menus::model::MenuInputPass);
         if self.context != 0 {
             // These questions belong to the adopted context's dialog host. Its replacement
             // cannot deliver their answers: cancel them before file polling can wait on them.
@@ -155,7 +156,8 @@ pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::
     region_image_overprints(doc, region, px, false)
 }
 
-/// A region thumbnail with character overprints darkened when drawing a separated plate.
+/// A region thumbnail with character overprints darkened when drawing a separated plate or a
+/// simulated composite.
 pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
     let opts = vectorcraft_render::RenderOptions {
@@ -164,7 +166,20 @@ pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: c
         overprint_preview: overprints,
         ..Default::default()
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, &opts));
+    render_region(doc, region, scale, &opts)
+}
+
+pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
+    render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
+}
+
+fn render_region(
+    doc: &vectorcraft_doc::Document,
+    region: craft_geom::Rect,
+    scale: f64,
+    opts: &vectorcraft_render::RenderOptions,
+) -> egui::ColorImage {
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, opts));
     crate::canvas::color_image_owned(img)
 }
 

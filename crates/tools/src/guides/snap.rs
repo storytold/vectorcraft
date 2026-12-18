@@ -233,6 +233,12 @@ impl PointSnap {
         (q, guides)
     }
 
+    /// [`Self::snap`], with whether the point landed on a target, pixel or gridline, including one
+    /// it already lay on.
+    pub(crate) fn snap_hit(&self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>, bool) {
+        self.drawing_hit(cx, p, None)
+    }
+
     /// The point, guides and target status from the same operation. A construction line alone
     /// supplies a direction; a slide along it onto artwork also supplies a target.
     fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, bool) {
@@ -431,6 +437,8 @@ pub struct DrawSnap {
 #[derive(PartialEq)]
 struct SnapKey {
     revision: (u64, u64),
+    /// A clipping path's live geometry can change which artwork edges are visible.
+    trim: u64,
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
@@ -445,6 +453,7 @@ impl SnapKey {
     fn of(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         Self {
             revision: cx.revision,
+            trim: vectorcraft_effects::stroke::trim_key(),
             exclude: exclude.to_vec(),
             screen: cx.screen,
             isolation: cx.isolation,
