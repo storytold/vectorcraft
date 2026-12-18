@@ -7149,7 +7149,10 @@ Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", v
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
 `classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
 Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
-Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+Slice's. Every tool shows an icon no other tool shows: the Symbolism tools other than the Symbol Sprayer, the Graph
+tools other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
+Anchor and Shared Edge tools show their current icons instead of sharing another tool's. The tools added since 0.24
+and the 3D Box tool show their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
