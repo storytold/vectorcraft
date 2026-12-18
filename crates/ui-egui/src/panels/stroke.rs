@@ -658,8 +658,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
     let lang = app.ui_language();
     let translated = crate::i18n::tr(lang, "Miter Limit");
+    // With no document open `stroke.set` can't run, and the panel's controls are dimmed.
     let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
-        FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
+        let enabled = crate::menus::enabled(app, "stroke.set");
+        FieldGroup::new(tl!("Stroke Options")).enabled(enabled).show(ui, |ui, _| rows(app, ui));
     };
     if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
         with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| group(app, ui));
@@ -1813,5 +1815,17 @@ mod tests {
         // The panel shows the selected characters' stroke.
         assert_eq!(current_stroke(&app).map(|s| (s.join, s.width)), Some((LineJoin::Round, 4.0)));
         Panel::new(app, show).frame();
+    }
+
+    /// With no document open `stroke.set` can't run, so the panel's Weight field is dimmed; a new document turns it on.
+    #[test]
+    fn with_no_document_the_stroke_panel_is_dimmed() {
+        let role = craft::ui::contract::Role::SPIN_BUTTON;
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), show);
+        panel.frame();
+        assert!(!panel.enabled_role("Weight", role), "no document: the Weight field is dimmed");
+        panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        panel.frame();
+        assert!(panel.enabled_role("Weight", role), "a document: the Weight field takes input");
     }
 }

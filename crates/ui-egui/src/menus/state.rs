@@ -457,6 +457,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "ui.paraStyleOptions.resetPanel" => style_tab_resets(app, true),
         "ui.newArtboard" | "artboard.selectAll" | crate::dialogs::check_spelling::COMMAND => app.session.active().is_some(),
         "ui.sampleScreenColor" => crate::screen_color::available(app),
+        "ui.colorPicker" => app.session.active().is_some(),
         "ui.newBrush" => app.session.active().is_some(),
         "ui.brushOptions" => crate::dialogs::brush_options::available(app),
         "ui.brushObjectOptions" => crate::dialogs::brush_options::object_available(app),

@@ -144,23 +144,6 @@ fn canceling_a_fill_or_stroke_picker_preserves_the_other_documents_interaction()
 }
 
 #[test]
-fn a_picker_opened_without_a_document_leaves_a_document_opened_later_unchanged() {
-    let ctx = crate::testing::ui_context();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.ui_ctx = Some(ctx.clone());
-    app.run("ui.colorPicker", json!({"color": "#00ff00"})).unwrap();
-    frame(&mut app, &ctx);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    let art = app.session.doc().unwrap().doc.layers.clone();
-    let steps = undo_len(&app);
-    ok(&mut app, &ctx);
-    assert_eq!(app.ui.status, "The active document changed while the Color Picker was open");
-    assert_eq!(app.session.doc().unwrap().doc.layers, art);
-    assert_eq!(undo_len(&app), steps);
-}
-
-#[test]
 fn a_fill_or_stroke_picker_leaves_a_reverted_document_unchanged() {
     for stroke in [false, true] {
         let (mut app, ctx) = app();
@@ -182,6 +165,21 @@ fn a_fill_or_stroke_picker_leaves_a_reverted_document_unchanged() {
         assert_eq!(app.session.doc().unwrap().doc.layers, restored);
         assert_eq!(undo_len(&app), steps);
     }
+}
+
+/// With no document open the picker's OK would have nothing to paint: `ui.colorPicker` is off and gives an error
+/// without opening a picker. With a document it is on and opens one.
+#[test]
+fn with_no_document_the_picker_does_not_open() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui_ctx = Some(crate::testing::ui_context());
+    assert!(!crate::menus::enabled(&app, "ui.colorPicker"));
+    assert_eq!(app.run("ui.colorPicker", json!({})), Err("no document open".to_string()));
+    assert!(app.color_dialogs.pickers.is_empty(), "no picker opens");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    assert!(crate::menus::enabled(&app, "ui.colorPicker"));
+    app.run("ui.colorPicker", json!({})).unwrap();
+    assert_eq!(app.color_dialogs.pickers.len(), 1, "a picker opens");
 }
 
 /// The selected art takes each colour as it is picked; OK keeps the last as one undo step and

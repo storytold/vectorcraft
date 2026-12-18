@@ -509,12 +509,11 @@ pub(crate) fn recolor_stop(
 }
 
 /// [`apply`] a color chosen in the panel; once the pick ends, it also becomes the Color Guide's
-/// base color.
+/// base color. A pick that fails, as with no document open, does not become the base.
 fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) {
-    if phase == Live::Released {
+    if try_apply(app, tgt, c, phase, behind).is_ok() && phase == Live::Released {
         super::color_guide::choose_base(app, c);
     }
-    apply(app, tgt, c, phase, behind);
 }
 
 /// Set the target's tint of its swatch to `t` (0..1), keeping the link (the T slider).
@@ -776,7 +775,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = place.settings(&app.ui);
     let mut settings = before;
-    let out = ColorPanel::new(Bind::bound(&mut settings), [fill_color, stroke_color])
+    let panel = ColorPanel::new(Bind::bound(&mut settings), [fill_color, stroke_color])
         .layout(LAYOUT)
         .wells(wells, Bind::given(active))
         .edited(edited)
@@ -791,8 +790,13 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .working_rgb(&WorkingRgb)
         // A double click right of an R, G or B field switches percent and 0 to 255. The units buttons also
         // take Enter, Space and accessibility activation; `ui.colorRgbPercent` remains a shortcut path.
-        .rgb_units_cell(true)
-        .show(ui);
+        .rgb_units_cell(true);
+    // With no document open the panel has nothing to paint: its wells, sliders and chips are dimmed.
+    let out = if super::paint_controls_enabled(app) {
+        panel.show(ui)
+    } else {
+        craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), |ui| panel.show(ui))
+    };
     place.keep(&mut app.ui, settings);
     apply_with(app, &tgt, active_target, &out, shown_mode);
     let now = app.ui.color_panel.mode;

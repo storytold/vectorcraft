@@ -1120,3 +1120,29 @@ fn a_cmyk_percent_typed_with_decimals_keeps_two() {
         assert_eq!(number, text, "{typed} shows as {text}: {shown}");
     }
 }
+
+/// With no document open the panel has nothing to paint, so its Fill well is dimmed; a new document turns it on.
+#[test]
+fn with_no_document_the_color_panel_is_dimmed() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
+    panel.frame();
+    assert!(!panel.enabled("Fill"), "no document: the Fill well is dimmed");
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Fill"), "a document: the Fill well takes input");
+}
+
+/// A color the panel can't apply, as with no document open, does not become the Color Guide's base, and its error
+/// shows in the status line; with a document the same pick becomes the base.
+#[test]
+fn a_pick_that_fails_leaves_the_color_guide_base() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let red = Color::rgb8(255, 0, 0);
+    choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
+    assert_eq!(app.ui.color_guide_base, None, "the failed pick is not the base");
+    assert!(app.ui.status.ends_with("no document open"), "{}", app.ui.status);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
+    assert_eq!(app.ui.color_guide_base, Some(red), "the applied pick is the base");
+}

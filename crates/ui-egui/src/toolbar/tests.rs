@@ -2016,6 +2016,40 @@ fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
 }
 
+/// With no document open the paint controls under the tools are dimmed: the Fill and Stroke proxy with its Swap and
+/// Default buttons, the Color, Gradient and None chips and the drawing modes. Change Screen Mode stays on, and a new
+/// document turns the others on.
+#[test]
+fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let paint = ["Swap Fill and Stroke", "Default Fill and Stroke", "Color (, or Shift+,)", "None (/)", "Draw Behind (Shift+D)"];
+    let disabled =
+        |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
+    let nodes = settled(&mut app, &ctx, 0.0, TALL);
+    let on: Vec<&str> = paint.into_iter().filter(|label| !disabled(&nodes, label)).collect();
+    assert!(on.is_empty(), "no document: {on:?} are not dimmed");
+    assert!(!disabled(&nodes, "Change Screen Mode (F)"), "Change Screen Mode needs no document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let nodes = settled(&mut app, &ctx, 1.0, TALL);
+    for label in paint {
+        assert!(!disabled(&nodes, label), "a document: {label} takes clicks");
+    }
+}
+
+/// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
+/// document; a tool without options shows nothing.
+#[test]
+fn a_double_click_shows_why_a_tools_options_do_not_open() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(app.run("tool.options", json!({ "tool": "pen" })).is_err(), "the Pen tool has no options");
+    double_click_options(&mut app, "pen");
+    assert_eq!(app.ui.status, "", "a tool without options shows nothing");
+    double_click_options(&mut app, "artboard");
+    assert_eq!(app.ui.status, "no document");
+}
+
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
 #[test]
 fn a_new_drawing_mode_runs_only_the_mode_buttons() {
