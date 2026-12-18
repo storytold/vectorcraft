@@ -122,6 +122,38 @@ fn drag(s: &mut Session, v: ViewInfo, (x, y): (f64, f64), (dx, dy): (f64, f64)) 
     }
 }
 
+#[test]
+fn pressing_alt_during_a_width_point_drag_commits_one_copy_undo_step() {
+    let v = ViewInfo::default();
+    let (none, alt) = (vectorcraft_tools::Mods::default(), vectorcraft_tools::Mods { alt: true, ..Default::default() });
+    for realtime in [true, false] {
+        let mut s = Session::new();
+        s.prefs.real_time_drawing = realtime;
+        s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        let line = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+        s.execute("stroke.widthPoint.set", &json!({"id": line.0, "t": 0.5, "left": 10, "right": 10})).unwrap();
+        s.select_tool("width", v).unwrap();
+        let before = profile(&s, line).unwrap();
+        let undo_before = s.doc().unwrap().history.undo.len();
+
+        for (k, x, mods) in
+            [(PointerKind::Down, 200.0, none), (PointerKind::Drag, 220.0, none), (PointerKind::Drag, 240.0, alt), (PointerKind::Up, 240.0, alt)]
+        {
+            s.pointer(&PointerEvent::new(k, x, 400.0).with_mods(mods), v).unwrap();
+        }
+
+        let after = profile(&s, line).unwrap();
+        assert_eq!(after.len(), before.len() + 1, "realtime={realtime}: one point added");
+        assert!(after.iter().any(|q| (q.0 - 0.5).abs() < 1e-3), "realtime={realtime}: original point stays in place");
+        assert!(after.iter().any(|q| (q.0 - 0.7).abs() < 1e-3), "realtime={realtime}: the copy lands at the last sample: {after:?}");
+        let undo = &s.doc().unwrap().history.undo;
+        assert_eq!(undo.len(), undo_before + 1, "realtime={realtime}: one undo step");
+        assert_eq!(undo.last().unwrap().label, "Copy Width Point", "realtime={realtime}");
+    }
+}
+
 /// The first width point dragged out on a closed path shows alone: the points at the path's start
 /// and end, which the profile starts with at the stroke's weight, show no handle. Undo removes
 /// the point. An open path still shows its two ends.
