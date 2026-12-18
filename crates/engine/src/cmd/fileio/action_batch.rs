@@ -847,7 +847,8 @@ struct DatasetOutput {
 /// saves unless the step gives `separateArtboards: false`, EPS saves of two or more artboards unless
 /// it gives `useArtboards: false`, and SVG, SVGZ, EPS, raster, DXF, EMF, WMF and AI exports unless
 /// the step gives `useArtboards: false`. A JPEG export whose `imageMap` is `client` or `server` also
-/// reserves the `.html` or `.map` file beside each image. An Export for Screens or Export Assets step
+/// reserves the `.html` or `.map` file beside each image, when the document has an object with a
+/// URL and an Image Map shape ([`super::imagemap::has_areas`]). An Export for Screens or Export Assets step
 /// reserves the folder `{stem}` ([`rewrite_paths`]). A step without a format and the Folder
 /// destination write `default_ext` (`vectorcraft` when it is empty). The Folder destination saves
 /// without options, so the save takes the options the document remembers (`saved`): its artboard
@@ -876,14 +877,16 @@ fn dataset_output_extensions(
             _ => format_id == "eps" && ["artboard", "artboards", "range"].iter().any(|k| get(k).is_some_and(|v| !v.is_null())),
         };
         // Remembered options apply to a save in the format they were saved in. A save in that format
-        // that gives options replaces them; one that gives none keeps them.
+        // that gives options the format reads replaces them; one that gives none keeps them, as the
+        // save does ([`super::save::reads_option`]).
+        let reads = |k: &str| super::format(format_id).is_some_and(|f| super::save::reads_option(f, k));
         let gives_options = |step: &Value| {
             let params = step.get("params").and_then(Value::as_object);
             params.is_some_and(|params| {
                 params.iter().any(|(k, v)| match k.as_str() {
-                    "path" | "format" => false,
-                    "options" => v.as_object().is_some_and(|o| !o.is_empty()),
-                    _ => !v.is_null(),
+                    "path" => false,
+                    "options" => v.as_object().is_some_and(|o| o.iter().any(|(k, v)| !v.is_null() && reads(k))),
+                    _ => !v.is_null() && reads(k),
                 })
             })
         };
@@ -960,8 +963,9 @@ fn dataset_output_extensions(
                                 | "ai"
                         )
                 };
-                // A JPEG export with an image map also writes `{image stem}.html` or `.map`.
-                let map = (!is_save && format_id == "jpg")
+                // A JPEG export with an image map also writes `{image stem}.html` or `.map` when the
+                // document has an object the map makes an area of.
+                let map = (!is_save && format_id == "jpg" && super::imagemap::has_areas(doc))
                     .then(|| params.and_then(|p| p.get("imageMap").or_else(|| p.get("options").and_then(|o| o.get("imageMap")))))
                     .flatten()
                     .and_then(Value::as_str)
@@ -1002,12 +1006,13 @@ fn dataset_output_exists(folder: Option<&str>, stem: &str, outputs: &[DatasetOut
 }
 
 /// The files and folders of [`dataset_output_paths`] that already exist, in a destination folder
-/// the batch may read and write, each one a path the batch may read and write. A link counts
-/// whether or not it leads anywhere.
+/// the batch may write, each one a path the batch may write: a write would replace them, so the
+/// write access is what this checks, without reading them. A link counts whether or not it leads
+/// anywhere.
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> Vec<std::path::PathBuf> {
     let Some(folder) = folder else { return Vec::new() };
-    if super::may_read(folder).is_err() || super::may_write(folder).is_err() {
+    if super::may_write(folder).is_err() {
         return Vec::new();
     }
     dataset_output_paths(Some(folder), stem, outputs, doc)
@@ -1016,8 +1021,7 @@ fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[Dataset
             // A link is an entry of the folder checked above, whatever it leads to; the file access
             // checks a write to it as it is written.
             let link = path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink());
-            let path_text = path.to_string_lossy();
-            link || super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
+            link || super::may_write(&path.to_string_lossy()).is_ok() && path.exists()
         })
         .collect()
 }
