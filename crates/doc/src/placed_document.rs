@@ -829,6 +829,7 @@ fn retained_cost(read: &ReadDocument) -> usize {
         .saturating_add(std::mem::size_of::<Document>())
         .saturating_add(read.bytes.len())
         .saturating_add(decoded_json_len(&read.doc))
+        .saturating_add(decoded_json_len(&read.art))
         .saturating_add(resource_bytes)
         .saturating_add(table_bytes)
         .saturating_add(nodes.saturating_mul(node_cost))
@@ -836,7 +837,7 @@ fn retained_cost(read: &ReadDocument) -> usize {
 }
 
 /// Count serialized decoded document bytes without allocating a second document-sized buffer.
-fn decoded_json_len(doc: &Document) -> usize {
+fn decoded_json_len(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -848,7 +849,7 @@ fn decoded_json_len(doc: &Document) -> usize {
         }
     }
     let mut count = Count(0);
-    if serde_json::to_writer(&mut count, doc).is_err() { usize::MAX } else { count.0 }
+    if serde_json::to_writer(&mut count, value).is_err() { usize::MAX } else { count.0 }
 }
 
 /// `p`'s file (`bytes`) read, from the cache when it was read already: what the renderer draws a
@@ -1400,6 +1401,15 @@ mod tests {
         doc.title = "retained decoded document text".repeat(32);
         let expanded = ReadDocument { doc: Arc::new(doc), ..(*base).clone() };
         assert!(retained_cost(&expanded) > retained_cost(&base), "decoded document bytes contribute to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_variable_size_read_art() {
+        let base = cache_entry("read-art-cost", 1);
+        let text = crate::TextObject::point(craft_geom::Point::ZERO, &"retained art text".repeat(128), Default::default());
+        let art = Arc::new(Node::new(NodeId(10), NodeKind::Text(Box::new(text))));
+        let expanded = ReadDocument { art, ..(*base).clone() };
+        assert!(retained_cost(&expanded) > retained_cost(&base), "variable-size read art contributes to the estimate");
     }
 
     #[test]
