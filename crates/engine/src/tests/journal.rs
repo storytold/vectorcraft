@@ -369,10 +369,9 @@ fn replayed(s: &Session) -> Session {
 #[test]
 fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edits() {
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600, "created": null})).unwrap();
     let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
         .as_u64()
         .unwrap();
@@ -453,10 +452,8 @@ fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edit
     assert_eq!(after_rejected_stop, after_stop_replay, "a refused stop edit leaves the selected frame unchanged");
 
     s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
-    let grid = PerspectiveGrid::from_doc(&s.doc().unwrap().doc).unwrap();
-    let domain = grid.domain(Plane::Right);
-    let at = grid.to_page(Plane::Right, craft_geom::Point::new(domain.x0 + domain.width() * 0.3, domain.y0 + domain.height() * 0.4)).unwrap();
-    let projected = s.execute("text.create", &json!({"x": at.x, "y": at.y, "text": "Projected frame", "size": 48})).unwrap()["id"].as_u64().unwrap();
+    // This document-space point is an existing known-valid attachment fixture for the right plane.
+    let projected = s.execute("text.create", &json!({"x": 430, "y": 400, "text": "Projected frame", "size": 48})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [projected]})).unwrap();
     s.execute("perspective.attach", &json!({"ids": [projected], "plane": "right"})).unwrap();
     assert!(s.execute(&action[0].0, &action[0].1).is_err(), "perspective-attached text is not a selectable type-path target");
