@@ -813,19 +813,29 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // is already open, or still being read, instead of opening a second copy. While a dialog or
     // a drag acts on the active document, its tab comes to the front once that ends
     // ([`crate::opening::poll`]), as a file that finishes opening then does. A file asked for
-    // again meanwhile waits once, last in line, under the spelling and roots it was asked for
-    // last, so it comes forward after the files asked for before it.
-    let canonical = std::fs::canonicalize(path).ok();
-    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    if document_index_for_path(app, path, canonical.as_deref()).is_some() && !crate::opening::may_switch(app) {
-        app.opening.activate.retain(|(p, _)| !same(p));
-        let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-        app.opening.activate.push((path.to_string(), scope));
-        return Ok(Value::Null);
+    // again replaces its older requests, under the spelling and roots it was asked for last.
+    // When switching is allowed, the earlier requests come forward first, then this one. A
+    // replay, and a request while a script runs and nothing blocks switching, go straight to
+    // activation.
+    let mut canonical = std::fs::canonicalize(path).ok();
+    if !app.opening.replaying_activation
+        && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
+        && document_index_for_path(app, path, canonical.as_deref()).is_some()
+    {
+        app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
+        if !crate::opening::drain_activations(app) {
+            let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
+            app.opening.activate.push((path.to_string(), scope));
+            return Ok(Value::Null);
+        }
+        // A link can change targets while replay waits on file I/O.
+        vectorcraft_engine::file_access::check_read(path)?;
+        canonical = std::fs::canonicalize(path).ok();
     }
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
     // A file that waits for its profile question, asked or queued, is being read too.
     if app.opening.pending.iter().any(|p| same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
