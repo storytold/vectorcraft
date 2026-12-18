@@ -1,8 +1,8 @@
 //! `cargo xtask web-fonts`: the Trunk `post_build` hook (`apps/*-web/Trunk.toml`). Copies the
 //! craft-fonts faces listed in `crates/text/web-fonts.txt` from `$CRAFT_FONTS_DIR` into the site,
 //! each face at `fonts/<first 16 hex digits of its SHA-256>/<file>` with its licence beside it. The
-//! interface table uses those same content-addressed URLs for startup and demand faces, so document
-//! fallback and interface text share one browser cache key.
+//! interface table uses those same content-addressed URLs for `startup`, `demand` and
+//! `background+interface` faces, so document fallback and interface text share one browser cache key.
 //!
 //! A no-op without `CRAFT_FONTS_DIR`. A listed face the checkout lacks (an older craft-fonts) is
 //! skipped with a warning, as `build.rs` does; a file whose SHA-256 doesn't match the manifest is an
@@ -34,8 +34,8 @@ fn run_with(root: &Path, craft_fonts: Option<PathBuf>, staging: Option<PathBuf>)
     println!("web-fonts: copied {copied} font(s) into {}", staging.join("fonts").display());
     Ok(())
 }
-/// Copy every listed face at its content-addressed `fonts/…` URL, where both the document fallback
-/// loader and interface stack fetch startup and demand faces. Returns how many were copied and missing faces.
+/// Copy every listed face at its content-addressed `fonts/…` URL, shared by document fallback and
+/// interface text for interface faces. Returns the number copied and the missing faces.
 fn copy(list_path: &Path, dir: &Path, site: &Path) -> Result<(usize, Vec<String>), String> {
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
     let list = read(list_path)?;
