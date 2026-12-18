@@ -203,12 +203,8 @@ fn a_nearly_retraced_stroke_only_counts_anchors_when_no_split_helps() {
     // about 0.75 pt wide, so the shortened box still overlaps every sub-cell.
     pts.push((Point::new(0.01, 0.01), 1.0));
     let read = Cell::new(0);
-    let anchors = (0..100_000)
-        .map(|i| {
-            let x = f64::from(i) / 10_000.0;
-            Point::new(x, x)
-        })
-        .inspect(|_| read.set(read.get() + 1));
+    // The shortened box overlaps the first top cell, where these anchors are outside the first segment's brush radius.
+    let anchors = (0..100_000).map(|i| Point::new(f64::from(i) / 1_000_000.0, 1.75)).inspect(|_| read.set(read.get() + 1));
     let count = anchors.len();
     let brush = super::Brush::new(&pts, (count, anchors)).unwrap();
     assert_eq!(read.get(), count);
@@ -319,10 +315,8 @@ fn an_over_budget_layout_leaves_room_for_a_cheaper_cell() {
     assert!(expensive > first + last);
     for budget in [first + last, first + expensive - 1] {
         let layouts = super::BrushGrid::split_layouts(&boxes, budget, [(&grid, vec![3, 2, 1])]).unwrap().pop().unwrap();
-        assert_eq!(layouts.len(), 3);
-        assert!(layouts.first().unwrap().is_some());
-        assert!(layouts.get(1).unwrap().is_none());
-        assert!(layouts.get(2).unwrap().is_some());
+        let cells: Vec<_> = layouts.iter().map(|(at, _)| *at).collect();
+        assert_eq!(cells, [0, 2]);
     }
 }
 

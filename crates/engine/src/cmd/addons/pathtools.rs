@@ -310,7 +310,8 @@ fn segment_covers((a, ra): (Point, f64), (b, rb): (Point, f64), q: Point) -> boo
 /// layouts with one cell or with every segment in every cell. It skips layouts whose entries
 /// exceed the remaining budget and charges only kept layouts. Planning stops if the budget runs out.
 /// If any top layouts are kept, the second pass buffers eligible anchors in cells with a kept layout.
-/// At each level, the brush groups anchors in place by cell, using the same index as lookups.
+/// At each level, the brush stores kept layouts in cell index order and groups anchors in place
+/// using counts and ranges only for cells with a kept layout.
 /// It builds sub-grids whose entries fit in the remaining budget and passes their anchors down.
 /// The brush checks for cancellation during planning and at least every 65,536 anchors during
 /// counting, collection, and assignment.
@@ -337,6 +338,7 @@ struct BrushGrid {
 }
 
 type SubgridLayout = (BrushGrid, usize);
+type SplitLayouts = Vec<(usize, SubgridLayout)>;
 
 /// Returns the cell that `v` falls in, clamped to the first or last cell at either end.
 fn cell_index(v: f64, origin: f64, cell: f64, n: usize) -> usize {
@@ -395,7 +397,7 @@ impl BrushGrid {
         }
     }
 
-    fn subdivide(&mut self, boxes: &[[f64; 4]], anchors: &mut [Point], layouts: Vec<Option<SubgridLayout>>, mut remaining: usize) -> Result<()> {
+    fn subdivide(&mut self, boxes: &[[f64; 4]], anchors: &mut [Point], layouts: SplitLayouts, mut remaining: usize) -> Result<()> {
         if anchors.is_empty() {
             return Ok(());
         }
@@ -455,12 +457,8 @@ impl BrushGrid {
         }
     }
 
-    /// Returns layouts for each grid in cell order, omitting trailing cells without a layout.
-    fn split_layouts<'a>(
-        boxes: &[[f64; 4]],
-        budget: usize,
-        grids: impl IntoIterator<Item = (&'a Self, Vec<u32>)>,
-    ) -> Result<Vec<Vec<Option<SubgridLayout>>>> {
+    /// Returns only the kept layouts for each grid, sorted by cell index.
+    fn split_layouts<'a>(boxes: &[[f64; 4]], budget: usize, grids: impl IntoIterator<Item = (&'a Self, Vec<u32>)>) -> Result<Vec<SplitLayouts>> {
         let mut layouts = Vec::new();
         let mut candidates = Vec::new();
         for (grid_index, (grid, counts)) in grids.into_iter().enumerate() {
@@ -487,13 +485,11 @@ impl BrushGrid {
                 && let Some(layouts) = layouts.get_mut(grid_index)
             {
                 remaining -= layout.1;
-                if layouts.len() <= at {
-                    layouts.resize_with(at + 1, || None);
-                }
-                if let Some(slot) = layouts.get_mut(at) {
-                    *slot = Some(layout);
-                }
+                layouts.push((at, layout));
             }
+        }
+        for layouts in &mut layouts {
+            layouts.sort_unstable_by_key(|(at, _)| *at);
         }
         Ok(layouts)
     }
@@ -552,8 +548,9 @@ impl BrushGrid {
     fn cells_to_subdivide<'a, 'b>(
         &'a mut self,
         mut anchors: &'b mut [Point],
-        layouts: Vec<Option<SubgridLayout>>,
+        layouts: SplitLayouts,
     ) -> Result<impl Iterator<Item = (&'a mut BrushCell, SubgridLayout, &'b mut [Point])>> {
+        let layout_index = |q| layouts.binary_search_by_key(&self.index(q), |(at, _)| *at).ok();
         // Move eligible anchors to the front and count the anchors for each cell.
         let mut counts = vec![0; layouts.len()];
         let mut kept = 0;
@@ -561,15 +558,13 @@ impl BrushGrid {
             if i % CANCEL_EVERY == 0 {
                 vectorcraft_doc::cancel::check()?;
             }
-            if let Some(&q) = anchors.get(i) {
-                let at = self.index(q);
-                if layouts.get(at).is_some_and(Option::is_some)
-                    && let Some(count) = counts.get_mut(at)
-                {
-                    anchors.swap(i, kept);
-                    kept += 1;
-                    *count += 1;
-                }
+            if let Some(&q) = anchors.get(i)
+                && let Some(index) = layout_index(q)
+                && let Some(count) = counts.get_mut(index)
+            {
+                anchors.swap(i, kept);
+                kept += 1;
+                *count += 1;
             }
         }
 
@@ -584,22 +579,25 @@ impl BrushGrid {
             })
             .collect();
         let mut placed = 0;
-        for at in 0..slots.len() {
-            while let Some(i) = slots.get(at).and_then(|range| range.clone().next()) {
+        for index in 0..slots.len() {
+            while let Some(i) = slots.get(index).and_then(|range| range.clone().next()) {
                 if placed % CANCEL_EVERY == 0 {
                     vectorcraft_doc::cancel::check()?;
                 }
                 let Some(&q) = anchors.get(i) else { break };
-                let Some(slot) = slots.get_mut(self.index(q)).and_then(Iterator::next) else { break };
+                let Some(slot) = layout_index(q).and_then(|index| slots.get_mut(index)).and_then(Iterator::next) else { break };
                 anchors.swap(i, slot);
                 placed += 1;
             }
         }
-        Ok(self.cells.iter_mut().zip(layouts).zip(counts).filter_map(move |((cell, layout), count)| {
-            let layout = layout?;
+        let mut cells = self.cells.iter_mut();
+        let mut next_cell = 0;
+        Ok(layouts.into_iter().zip(counts).filter_map(move |((at, layout), count)| {
             if count == 0 {
                 return None;
             }
+            let cell = cells.nth(at - next_cell)?;
+            next_cell = at + 1;
             let cell_anchors = anchors.split_off_mut(..count)?;
             Some((cell, layout, cell_anchors))
         }))
@@ -673,7 +671,7 @@ impl Brush {
             }
             if grid.contains(q) {
                 let at = grid.index(q);
-                if layouts.get(at).is_some_and(Option::is_some) && grid.cells.get(at).is_some_and(|cell| !first_covers(cell, q)) {
+                if layouts.binary_search_by_key(&at, |(at, _)| *at).is_ok() && grid.cells.get(at).is_some_and(|cell| !first_covers(cell, q)) {
                     candidates.push(q);
                 }
             }
