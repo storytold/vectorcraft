@@ -766,7 +766,7 @@ fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
 /// Bounds for the Selection box and transform tools when key-object mode applies. Other consumers
 /// of [`selection_bounds`] keep the complete selected-object bounds.
 pub fn transform_selection_bounds(cx: &ToolContext) -> Option<Rect> {
-    remembered(cx, |m| &mut m.key_bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, key_object_box_ids(cx), cx.bounds_measure()))
+    remembered(cx, |m| &mut m.key_bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, &key_object_box_ids(cx), cx.bounds_measure()))
 }
 
 /// The key-aware box for the Selection handle and Rotate/Scale/Shear/Reflect tools only.
