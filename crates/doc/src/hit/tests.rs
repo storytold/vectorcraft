@@ -1660,11 +1660,17 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
 
     let between_steps = Point::new(25.0, 30.0);
+    let on_step_fill = Point::new(60.0, 30.0);
     let on_step_outline = Point::new(60.0, 20.5);
     assert_eq!(hit_test(&d, between_steps, HitOptions::default()).map(|h| h.leaf), Some(blend), "default retains bounding-box selection");
     for options in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
         assert_eq!(hit_test(&d, between_steps, options), None, "no evaluated step at this point");
     }
+    assert_eq!(
+        hit_test(&d, on_step_fill, HitOptions { path_only: true, ..Default::default() }),
+        None,
+        "Path Only does not select a step by its fill"
+    );
     assert_eq!(
         hit_test(&d, on_step_outline, HitOptions { path_only: true, ..Default::default() }).map(|h| h.leaf),
         Some(blend),
