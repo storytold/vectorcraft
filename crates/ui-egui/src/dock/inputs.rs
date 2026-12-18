@@ -231,6 +231,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 file_capabilities(app),
                 panels::properties::memo_quick_actions(app),
                 (session.global_edit_options.clone(), st.is_some_and(|st| st.global_edit.is_some()), session.trace_presets_revision()),
+                (vectorcraft_render::effects::stroke::trim_key(), borrowed(ctx, "new-doc-presets", &prefs.new_doc_presets)),
             ),
         ),
         "flattenerPreview" => generation(
@@ -282,7 +283,7 @@ fn character(app: &VectorcraftApp, ctx: &Context) -> impl PartialEq + Send + Syn
         (ui.character_hide_options, ui.character_font_height, ui.snap_to_glyph_options, ui.view.snap_to_glyph),
         (prefs.show_east_asian_options, prefs.show_indic_options, prefs.glyph_snap, app.session.east_asian_type_unit()),
         crate::font_menu::picker_settings(app),
-        ui.font_filters.clone(),
+        (ui.font_filters.clone(), crate::font_menu::recently_added_recheck(app)),
         text_context(app, ctx),
     )
 }
