@@ -574,7 +574,12 @@ fn show_body(
         }
         let view = app.view_info();
         let edited = app.session.tool_ime_target(view);
+        let focused = ui.ctx().memory(|m| m.focused());
         let editor = crate::type_editing::show(app, ui);
+        // The edit takes the keys of a pass whose focus stays on its editor (`menus::model::last_press`).
+        if editor.is_some_and(|id| craft::ui::runtime::focus::has(ui.ctx(), id)) && ui.ctx().memory(|m| m.focused()) == focused {
+            app.canvas.type_keys_at = Some(crate::menus::model::input_pass(ui.ctx()));
+        }
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
