@@ -8129,7 +8129,9 @@ already walks Image Trace. Short agent entry points:
   batch did not write fails instead, other than
   the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
-  `images: link` does not write an image again when the file by its name holds its bytes already.
+  `images: link` does not write an image again when the file by its name is a plain file that is not read-only,
+  that the file access in force lets Batch read, and that holds its bytes already; otherwise the write is checked as
+  any other, so it fails on a file the batch did not write. A link to a folder there is not replaced either.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
   top set; by default the current set) with its actions to an action set file at `path`, else a picked file named
   after the set (the web downloads it), and returns `{path}`. `id` holds the panel's own set id, which the panel menu

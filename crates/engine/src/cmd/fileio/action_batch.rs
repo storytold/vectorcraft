@@ -501,7 +501,8 @@ fn listed_name(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::ffi
 
 /// The files a batch writes into its destination folder. A write of a pass into that folder, or a
 /// folder inside it, may replace only the file the pass works on or a file the batch wrote itself
-/// ([`KeptFiles::guard`]): a write to any other file there, or to a link there, fails. So a write
+/// ([`KeptFiles::guard`]): a write to any other file there, or to a link there that does not lead
+/// to a folder, fails. So a write
 /// that the names Batch picks do not foresee fails instead of replacing a file that was in the
 /// folder before the batch, such as an artboard file named after an artboard a step renamed. A write
 /// through a link is checked at the file the link leads to as well. An image an SVG links to whose
@@ -530,17 +531,20 @@ impl KeptFiles {
     }
 
     /// The write guard of a pass that may replace `own`, the source file or the document's own file
-    /// ([`crate::file_access::with_write_guard`]).
+    /// ([`crate::file_access::with_write_guard`]). When `own` is a link, the file it leads to when
+    /// the pass starts may be replaced too.
     fn guard(kept: &std::rc::Rc<Self>, own: Option<&str>) -> crate::file_access::WriteGuard {
+        let own_target = own.and_then(|own| crate::file_access::resolve(own).ok());
         let own = own.map(std::path::PathBuf::from);
         let kept = std::rc::Rc::clone(kept);
-        std::rc::Rc::new(move |path: &std::path::Path| kept.check(path, own.as_deref()))
+        std::rc::Rc::new(move |path: &std::path::Path| kept.check(path, own.as_deref(), own_target.as_deref()))
     }
 
     /// An error when a write to `path`, or to the file a link at `path` leads to, would replace a file
     /// in the destination folder, or a folder inside it, other than `own` that the batch did not
-    /// write. A target that is not there yet counts as written by the batch from then on.
-    fn check(&self, path: &std::path::Path, own: Option<&std::path::Path>) -> std::result::Result<(), String> {
+    /// write. The file `own` led to when the pass started (`own_target`) may be replaced too, but not
+    /// a link to it there. A target that is not there yet counts as written by the batch from then on.
+    fn check(&self, path: &std::path::Path, own: Option<&std::path::Path>, own_target: Option<&std::path::Path>) -> std::result::Result<(), String> {
         let mut targets = vec![path.to_path_buf()];
         targets.extend(crate::file_access::resolve(&path.to_string_lossy()).ok());
         let mut new = Vec::new();
@@ -550,11 +554,13 @@ impl KeptFiles {
             let dir = std::fs::canonicalize(dir).ok().map(crate::cmd::findfiles::plain);
             let Some(dir) = dir.filter(|dir| dir.starts_with(&self.folder)) else { continue };
             let key = dir.join(name);
-            // A folder there is not replaced: a write into it is checked on its own.
+            // A folder there, or a link to one, is not replaced: a write into it is checked on its own.
             match target.symlink_metadata() {
                 Err(_) => new.push(key),
                 Ok(meta) if meta.is_dir() || self.wrote(&key) => {}
+                Ok(meta) if meta.is_symlink() && std::fs::metadata(target).is_ok_and(|m| m.is_dir()) => {}
                 Ok(_) if own.is_some_and(|own| own == target.as_path() || same_entry(&key, own)) => {}
+                Ok(_) if own_target == Some(target.as_path()) => {}
                 Ok(_) => {
                     return Err(format!("{} was in the destination folder before the batch, which does not replace it", name.to_string_lossy()));
                 }
@@ -969,7 +975,7 @@ struct DatasetOutput {
 /// without options, so the save takes the options the document remembers (`saved`): its artboard
 /// files count when the document remembers `separateArtboards` on (for EPS `useArtboards`, or
 /// artboards named without `useArtboards: false`), or when the last save step in that format that
-/// gives options turns it on.
+/// gives options (or `useRememberedOptions: false`) turns it on.
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_extensions(
     run: &Run<'_>,
@@ -1000,6 +1006,8 @@ fn dataset_output_extensions(
             params.is_some_and(|params| {
                 params.iter().any(|(k, v)| match k.as_str() {
                     "path" => false,
+                    // A save that does not use the remembered options saves with the ones it gives.
+                    "useRememberedOptions" => v.as_bool() == Some(false),
                     "options" => v.as_object().is_some_and(|o| o.iter().any(|(k, v)| !v.is_null() && reads(k))),
                     _ => !v.is_null() && reads(k),
                 })
@@ -2270,6 +2278,83 @@ mod tests {
         assert_eq!(r["failed"], 0, "{r}");
         assert!(dest.join("a.svg").symlink_metadata().unwrap().file_type().is_symlink(), "{r}");
         assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
+    }
+
+    /// An Export for Screens step whose folder is a link in the destination folder to a folder there
+    /// writes into that folder: a link to a folder is not a file the batch would replace.
+    #[cfg(unix)]
+    #[test]
+    fn batch_export_for_screens_into_a_link_to_a_folder_in_the_destination_folder() {
+        let src = tmp("screens-link-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("screens-link-out");
+        std::fs::create_dir(dest.join("real")).unwrap();
+        std::os::unix::fs::symlink(dest.join("real"), dest.join("shots")).unwrap();
+        let params = json!({"folder": dest.join("shots").to_string_lossy(), "formats": [{"format": "svg"}]});
+        let commands = json!([{"command": "document.exportForScreens", "params": params}]);
+        let r = batch_into(&src, &dest, json!({"overrideExport": false}), commands);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(!file_names(&dest.join("real")).is_empty(), "{r}");
+        assert!(dest.join("shots").symlink_metadata().unwrap().file_type().is_symlink(), "{r}");
+    }
+
+    /// A data set document opened through a link to a file in the destination folder saves through
+    /// that link: the file the link leads to is the document's own file.
+    #[cfg(unix)]
+    #[test]
+    fn batch_saves_a_document_opened_through_a_link_into_the_destination_folder() {
+        let dest = tmp("own-link-out");
+        let links = tmp("own-link-links");
+        with_data_sets(&["Alpha"]).execute("document.save", &json!({"path": dest.join("doc.vectorcraft").to_string_lossy()})).unwrap();
+        std::os::unix::fs::symlink(dest.join("doc.vectorcraft"), links.join("doc.vectorcraft")).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": links.join("doc.vectorcraft").to_string_lossy()})).unwrap();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "destination": "saveAndClose",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "shape.rectangle", "params": {"x": 2, "y": 2, "width": 10, "height": 10}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(links.join("doc.vectorcraft").symlink_metadata().unwrap().file_type().is_symlink(), "{r}");
+    }
+
+    /// Runs a data set batch of `commands` on a document saved with `separateArtboards`, with
+    /// `Alpha-Artboard-1.vectorcraft` already in the destination folder → the batch's reply and the
+    /// names in that folder.
+    fn remembered_artboards_batch(tag: &str, options: Value, commands: Value) -> (Value, Vec<String>) {
+        let own = tmp(&format!("{tag}-own"));
+        let dest = tmp(&format!("{tag}-out"));
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("document.save", &json!({"path": own.join("doc.vectorcraft").to_string_lossy(), "separateArtboards": true})).unwrap();
+        std::fs::write(dest.join("Alpha-Artboard-1.vectorcraft"), b"keep").unwrap();
+        let mut p = json!({
+            "source": "datasets",
+            "destination": "folder",
+            "destinationFolder": dest.to_string_lossy(),
+            "datasetFileNaming": "dataSetName",
+            "commands": commands
+        });
+        if let (Some(p), Some(options)) = (p.as_object_mut(), options.as_object()) {
+            p.extend(options.clone());
+        }
+        let r = s.execute("action.batch", &p).unwrap();
+        (r, file_names(&dest))
+    }
+
+    /// A save step with `useRememberedOptions: false` and no options leaves the Folder destination's
+    /// save no options, so an artboard file already in the destination folder does not number the name.
+    #[test]
+    fn batch_folder_save_without_remembered_options_ignores_artboard_files() {
+        let commands = json!([{"command": "document.save", "params": {"useRememberedOptions": false}}]);
+        let (r, names) = remembered_artboards_batch("forget", json!({"overrideSave": false}), commands);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(names, ["Alpha-Artboard-1.vectorcraft", "Alpha.vectorcraft"], "{r}");
     }
 
     /// Override Export writes an Export Assets step's files into a folder for each data set inside
