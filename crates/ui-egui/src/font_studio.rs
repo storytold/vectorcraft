@@ -2729,7 +2729,7 @@ mod tests {
         let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
         app.host.with_files(files.clone()).install(&ctx);
         app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
         let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
