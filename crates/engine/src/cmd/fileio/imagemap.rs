@@ -80,10 +80,12 @@ pub fn build(doc: &Document, region: Rect, scale: f64, kind: MapKind, file: usiz
 
 /// Whether `doc` has a visible object with a URL and an Image Map shape, of which [`build`] makes an
 /// area where an export shows it.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn has_areas(doc: &Document) -> bool {
     doc.layers.iter().any(|l| any_area(l))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn any_area(n: &Node) -> bool {
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return false;
