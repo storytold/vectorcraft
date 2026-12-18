@@ -731,6 +731,11 @@ impl Panel {
         self.fixture.tree().description_of(self.look(name).node).map(str::to_owned)
     }
 
+    /// The automation key (AccessKit author id) of the control named `name`.
+    pub(crate) fn automation_key(&self, name: &str) -> Option<String> {
+        self.fixture.tree().key_of(self.look(name).node).map(str::to_owned)
+    }
+
     /// The value texts of the latest frame's controls, in tree order.
     pub(crate) fn values(&self) -> Vec<String> {
         let tree = self.fixture.tree();

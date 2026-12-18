@@ -6,13 +6,17 @@
 //! step; characters that differ keep a value left blank. It does not turn Warichu on or off.
 //!
 //! Fields: `warichuLines` (1..6), `warichuGap` (pt, 0..100), `warichuScale` (%, 10..100) and
-//! `warichuAlign`, as `text.setFormat` takes them.
+//! `warichuAlign`, as `text.setFormat` takes them. Alignment is a row of icon buttons, one per
+//! alignment, that show how the Warichu lines sit relative to the parent text; the alignments the
+//! Paragraph panel also has use its icons.
 //!
 //! Behavior reference (public documentation):
 //! <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>.
 
-use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::behavior::{IconId, Mixed};
+use craft::ui::choice::Segmented;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 // PLAN: assumed path of `UnitKind`
 use craft::ui::runtime::env::UnitKind;
 use serde_json::{Map, Value, json};
@@ -29,7 +33,8 @@ pub const KIND: &str = "warichuSettings";
 /// The fields, as `text.setFormat` names them.
 const KEYS: [&str; 4] = ["warichuLines", "warichuGap", "warichuScale", "warichuAlign"];
 
-/// The Alignment choices, by the value `text.setFormat` takes and their label.
+/// The Alignment choices, by the value `text.setFormat` takes and their label, in the order the
+/// buttons show them.
 fn aligns() -> [(&'static str, &'static str); 8] {
     WarichuAlign::ALL.map(|a| {
         let label = match a {
@@ -55,14 +60,51 @@ pub(super) fn set_shared(fields: &mut DialogFields, key: &str, shared: Option<im
     }
 }
 
+/// The icon of the Alignment button `id`: the Paragraph panel's icon for the same alignment, and
+/// its own icon for Auto.
+fn align_icon(id: &str) -> &'static str {
+    crate::panels::paragraph::ALIGNMENTS.iter().find(|(_, _, _, value)| *value == id).map_or("dc-warichu-auto", |(_, icon, _, _)| icon)
+}
+
+/// The Alignment buttons: one icon button per alignment, named by its label, with none pressed
+/// while the characters differ. A click sets `warichuAlign` to the alignment's id. The row keeps
+/// the automation key `warichuSettings.warichuAlign`, and each button adds its id to it.
+fn align_row(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContext) -> egui::Response {
+    let entries: Vec<Entry<&'static str>> =
+        aligns().into_iter().map(|(id, label)| Entry::new(id, label).icon(IconId::new(align_icon(id))).key(id)).collect();
+    let shown = fields.text(KEYS[3]).and_then(|id| aligns().into_iter().find(|(held, _)| *held == id)).map(|(id, _)| id);
+    let bound = shown.map_or(Mixed::Mixed, Mixed::Same);
+    let mut row = Segmented::new(tl!("Alignment:"), Bind::given(bound), &entries);
+    if let Some(key) = cx.part_key(KEYS[3]) {
+        row = row.automation_key(key);
+    }
+    let shown_row = row.show(ui);
+    if let Some(&picked) = shown_row.value()
+        && Some(picked) != shown
+    {
+        fields.set(KEYS[3], picked);
+    }
+    shown_row.response
+}
+
+/// Sets `warichuAlign` from automation: the id of a [`WarichuAlign`], refused otherwise.
+fn set_align(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match value.as_str().filter(|id| WarichuAlign::from_id(id).is_some()) {
+        Some(id) => {
+            fields.set(key, id);
+            Ok(())
+        }
+        None => Err(format!("{key}: expected one of {}, got {value}", WarichuAlign::ALL.map(|a| a.id()).join(", "))),
+    }
+}
+
 /// The rows of the dialog; Line Gap is shown in `lengths`.
 fn rows(lengths: LengthUnits) -> Vec<Param> {
-    let options = aligns().into_iter().map(|(id, label)| (id.to_owned(), label.into())).collect();
     vec![
         Param::new(KEYS[0], tl!("Lines:"), ParamKind::int(Some(i64::from(*WARICHU_LINES.start())), Some(i64::from(*WARICHU_LINES.end())), 2)),
         Param::number(KEYS[1], tl!("Line Gap:"), 0.0, 1.0, 2).length(lengths).bounds(Some(0.0), Some(MAX_WARICHU_GAP)),
         Param::number(KEYS[2], tl!("Scale:"), 50.0, 1.0, 1).bounds(Some(*WARICHU_SCALE.start()), Some(*WARICHU_SCALE.end())).unit(UnitKind::Percent),
-        Param::new(KEYS[3], tl!("Alignment:"), ParamKind::choice(options, Some(WarichuAlign::Auto.id().to_owned()))),
+        Param::custom(KEYS[3], tl!("Alignment:"), align_row).on_set(set_align),
     ]
 }
 
@@ -245,6 +287,74 @@ mod tests {
         driver::step_number_and_ok(&mut panel, "Lines");
         assert_eq!(settings(&panel.app(), id), [(false, 4, 0.0, 70.0, WarichuAlign::Auto)]);
         assert!(!driver::is_open(&panel.app()));
+    }
+
+    /// Whether the Alignment button `name` shows pressed.
+    fn pressed(panel: &crate::tests::panel_harness::Panel, name: &str) -> bool {
+        panel.toggled(name) == Some(Mixed::Same(true))
+    }
+
+    /// Alignment is a row of buttons: the characters' alignment is the pressed one, and a click on
+    /// another sets it on OK in one undo step.
+    #[test]
+    fn warichu_alignment_buttons_show_and_set_the_alignment() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"warichuAlign": "justifyRight"})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.app().run("ui.warichuSettings", json!({})).unwrap();
+        panel.frame();
+        assert!(pressed(&panel, "Justify with last line aligned right"));
+        assert!(!pressed(&panel, "Auto"));
+        panel.click("Align center");
+        panel.frame();
+        assert!(pressed(&panel, "Align center"));
+        assert_eq!(panel.automation_key("Align center").as_deref(), Some("warichuSettings.warichuAlign.center"));
+        assert!(!pressed(&panel, "Justify with last line aligned right"));
+        panel.click("OK");
+        assert_eq!(settings(&panel.app(), id), [(false, 2, 0.0, 50.0, WarichuAlign::Center)]);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        assert!(!driver::is_open(&panel.app()));
+    }
+
+    /// Characters with different alignments open with no button pressed; a click sets every run,
+    /// and OK without a click leaves each run's own alignment.
+    #[test]
+    fn warichu_alignment_buttons_press_none_for_mixed_characters() {
+        let (mut app, id) = app();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        driver::set(&mut app, "warichuAlign", json!("left"));
+        driver::ok(&mut app);
+        app.session.select_tool("selection", Default::default()).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mixed = settings(&app, id);
+        assert_eq!(mixed.iter().map(|r| r.4).collect::<Vec<_>>(), [WarichuAlign::Left, WarichuAlign::Auto]);
+
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.app().run("ui.warichuSettings", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(aligns().map(|(_, label)| pressed(&panel, label)), [false; 8], "no alignment is pressed");
+        panel.click("OK");
+        assert_eq!(settings(&panel.app(), id), mixed, "OK without a click keeps each run's alignment");
+
+        panel.app().run("ui.warichuSettings", json!({})).unwrap();
+        panel.click("Align right");
+        panel.click("OK");
+        assert_eq!(settings(&panel.app(), id).iter().map(|r| r.4).collect::<Vec<_>>(), [WarichuAlign::Right, WarichuAlign::Right]);
+    }
+
+    /// Automation sets Alignment by its id and is refused any other value, which leaves the field.
+    #[test]
+    fn warichu_alignment_refuses_an_unknown_id() {
+        let (mut app, _) = app();
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        assert!(driver::try_set(&mut app, "warichuAlign", json!("diagonal")).unwrap_err().contains("warichuAlign"));
+        assert!(driver::try_set(&mut app, "warichuAlign", json!(3)).is_err());
+        assert_eq!(driver::fields(&app).text("warichuAlign"), Some("auto"));
+        driver::set(&mut app, "warichuAlign", json!("justifyCenter"));
+        assert_eq!(driver::fields(&app).text("warichuAlign"), Some("justifyCenter"));
     }
 
     /// `ui.warichuSettings` opens on the characters' values; OK sets the changed ones in one undo
