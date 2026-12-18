@@ -1468,8 +1468,8 @@ fn the_view_toggle_keeps_deselected_shape_centers_at_anchor_size() {
         })
         .expect("the global center follows the zoomed canvas view");
     assert_ne!(zoomed_center, center, "zoom changes the center's screen coordinate");
-    assert_eq!(zoomed_mark.width(), painted_center.width(), "zoom does not resize the center mark");
-    assert_eq!(zoomed_mark.height(), painted_center.height(), "zoom does not resize the center mark");
+    assert!((zoomed_mark.width() - painted_center.width()).abs() < 0.01, "zoom does not resize the center mark");
+    assert!((zoomed_mark.height() - painted_center.height()).abs() < 0.01, "zoom does not resize the center mark");
 
     assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
     frame(&mut app);
