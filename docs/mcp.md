@@ -10250,7 +10250,9 @@ a knockout group. Failures inside a group or layer at 0% opacity directly inside
 reported. The rule is the same when only an object inside a group is selected.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
-couldn't be decoded and is missing from the picture", the note raster exports give.
+couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
+Rasterize image is made at the resolution of the drawing around it, or when a stroke outline is too complex to trim.
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.flattenTransparency","params":{"ids":[12,15],"preset":"high"}}}
@@ -10382,12 +10384,47 @@ The optional `pathOptions` object updates individual fields and leaves the other
   When the count is nonzero it sets the spacing, and `gap` is not used. `fixedSegmentGap` is a flag
   (false by default). With it on and `fixedSegments` at 0, `gap` is the distance between ZigZag and
   Waves guide centers and must be at least 0.001 points. Otherwise the distance between guide
-  centers is the scaled height of the copies plus `gap`.
+  centers is the scaled height of the copies plus `gap`. Concentric, Spiral, Offset Spiral, and
+  Polygonal Spiral read `radialOptions.gap` for the flag instead, and keep `gap` as it is.
 - `amplitude` gives the ZigZag or Wave height from its center in points. `frequency` is
   the number of cycles across the region. The defaults are 10 points and 3 cycles.
 
 Clipped Content clips generated path copies against the boundary. The options and active geometry
 are saved in the document, with each edit undoable.
+
+Radial `geometry` values are `concentric`, `spiral`, `offsetSpiral`, `polygonalSpiral`, `swirlingLines`,
+and `sunflower`. They use `angle` for rotation and `pathOptions` for copy size, placement, tangent
+rotation, and spacing. The `radialOptions` object accepts partial updates.
+
+- `innerRadius` and `gap` are in points. With `pathOptions.fixedSegmentGap` off, the gap between
+  rings or turns also includes the copy height. `innerRadius` accepts 0 to 1,000,000 points. The
+  outer radius is half the diagonal of the boundary's bounds, measured in the Repeater's axes after
+  `angle` turns them; an `innerRadius` at or past it gives a layout with no copies.
+- Concentric rings accept `fixedRings` (zero means automatic), `ringShift` in degrees per ring,
+  and `insertCenter` for a copy at a zero inner radius. A nonzero `fixedRings` spreads that many
+  rings evenly from the inner radius to the outer radius, so the gap does not set the interval
+  between them; a single fixed ring sits at the inner radius. With an `innerRadius` of 0, the
+  innermost ring still sits at the gap (including the copy height when `fixedSegmentGap` is
+  off), at most half the outer radius.
+- Spirals accept `decay` from −4 to 4 and `clockwise`. Offset Spiral also accepts a circle,
+  square, or triangle `shape`, `innerTurns`, and `reversed`.
+- Polygonal Spiral accepts `sides` from 3 to 128, a straight or curved `sideShape`, `bending`
+  and `corner` as percentages of a side, and `spinning` in degrees.
+- Swirling Lines uses `arms`, `twirl` in degrees, and `stretch` from −4 to 4.
+- Sunflower uses `density` from 0.125 to 8 and `absoluteSpacing` to use the copy spacing
+  directly in points. A nonzero `pathOptions.fixedCount` sets the total number of points.
+
+The `random`, `dispersed`, `halton`, `hammersley`, and `scattered` geometries position copies
+using seeded point distributions. `scatterOptions` accepts `count` (1–100,000),
+`minimumSeparation` in points, and `seed` (an unsigned 32-bit integer). Halton also accepts distinct,
+coprime `baseX` and `baseY` values from 2 through 257, defaulting to 2 and 3. Scattered uses at
+least the copy's diagonal at its largest tone scale as the minimum separation; with
+`rotateByTone` and a nonzero `toneRotation`, that diagonal is multiplied by the grid's stretch ratio. A candidate counts toward `count` only after it
+passes the boundary test, and the layout tries at most 24 candidates per requested copy (400,000
+in all). When the layout's work limit runs out after the first `count` candidates, the copies
+already placed are kept. Shapes with limited space may keep fewer copies than requested. `randomize: true`
+advances the seed as one undoable change. Saving with the same seed retains the layout.
+
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
@@ -10814,6 +10851,7 @@ the raster limit message if only that limit applies. A legacy `.ai` save also wa
 of the raster limit.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
+Whenever the result includes `warning`, `warningDetails` lists the same warnings as separate strings.
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
@@ -11618,6 +11656,12 @@ also keeps the size when Size is set to Pressure. A drag that starts on Stylus W
 point, so when Size is set to Pressure the tip and the release follow that pressure from the start of the drag, if the
 pen pressed less than fully anywhere; otherwise they keep the size.
 `tool.setOption {tool: "blobBrush"}` takes `sizeMode` and `sizeVariation` too.
+In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
+Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every
+point (a mouse, or a pen whose driver sends no pressure), the status bar says that no pen pressure arrived, so the
+stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings. The next such stroke that reads
+pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
+of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
@@ -15188,8 +15232,9 @@ images, symbol instances, live objects, and those in opacity masks, symbols and 
 go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
-without it, and their results carry the `warning` that Flatten Transparency gives. `object.rasterize` takes each frame
-of threaded text that it rasterizes out of its thread with the text it shows, as `type.createOutlines` does (see
+without it, and their results carry the `warning` that Flatten Transparency gives. In both,
+`warningDetails` lists the same warnings as separate strings whenever `warning` is present. `object.rasterize` takes
+each frame of threaded text that it rasterizes out of its thread with the text it shows, as `type.createOutlines` does (see
 Threading text from the in and out ports), and the other frames keep the text they hold. `object.rasterize`
 refuses an image larger than 64 million pixels or longer than 32,768 pixels a side, and the art stays as it was.
 With `ids`, `object.rasterize` rasterizes those objects instead of the selection and leaves the selection as it was,
@@ -15218,7 +15263,22 @@ geometry effects, its brush art and its raster effects. The effects above Raster
 are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
 JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the
 view's zoom or the export's resolution: an image pixel wider than a screen or export pixel shows as one flat square,
-and smaller ones are averaged. A larger image is made from the art drawn at the resolution of the canvas or export.
+and smaller ones are averaged. Raster exports, printing, Expand Appearance, Flatten Transparency, and images made when
+exporting PDF, SVG, or legacy `.ai` also draw a larger image on its own grid, a band of rows at a time, when it holds up
+to 64 million pixels and is at most 32,768 pixels wide. Each row of the export raster can read at most 8.4 million of the image's
+pixels; a very low export resolution, such as 1 ppi for a wide 2400 ppi image, can exceed this limit. Each band is at
+most 32,768 pixels on a side. Up to 32 bands draw at most 128 million pixels in total. A transparent `bitmap` image then
+makes a 40% black pixel clear there, as Object › Rasterize does. Each drawing of the export has its own allowances for
+symbol art and image stacks, as does each pattern tile. On the canvas, past a limit, or when a band meets an incomplete
+opacity mask or is denied work, a larger image uses the drawing's resolution and the allowances it had before its bands.
+A completed banded image charges the drawing for one draw, using the highest charge of each kind across its bands.
+Repeated and discarded band work, including the extra ink pass for a transparent Bitmap within a band, can spend
+one extra allowance of each kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
+Exports, print jobs, Flatten Transparency, Expand Appearance, and Object › Rasterize report a warning when the band
+planner hits a limit, an opacity mask is incomplete, or a work allowance forces the image to use the surrounding drawing's resolution.
+An SVG export or a print job reports it only for art over the artboards or areas it writes or prints, leaving out
+symbols and patterns that nothing else in the document names.
+A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
 The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
 Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
 model. Where the Bitmap grid is finer than the drawing grid, dark pixels keep their alpha on a transparent

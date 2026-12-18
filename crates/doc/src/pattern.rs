@@ -2861,6 +2861,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn automatic_radial_spacing_measures_tangent_artwork_thickness() {
+        use crate::repeater::RepeaterGeometry;
+
+        let source = Rect::new(7.0, 13.0, 107.0, 23.0);
+        let art = Arc::new(Node::path(NodeId(1), shapes::rectangle(source), Appearance::default()));
+        let mut r = RepeatSpec::repeater(vec![art], sq(0.0, 0.0, 200.0));
+        let center = Point::new(100.0, 100.0);
+        let mut radii_at = |angle| {
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            grid.geometry = RepeaterGeometry::Concentric;
+            grid.angle = angle;
+            grid.clipped = false;
+            grid.path_options.fixed_count = 4;
+            grid.path_options.fixed_segment_gap = false;
+            grid.path_options.rotate_by_path = true;
+            grid.radial_options.gap = 10.0;
+            grid.radial_options.inner_radius = 1.0;
+            r.transforms(None).iter().map(|copy| (*copy * source.center()).distance(center)).collect::<Vec<_>>()
+        };
+        let straight = radii_at(0.0);
+        let turned = radii_at(90.0);
+        assert!(straight.len() > 10);
+        assert_eq!(straight.len(), turned.len());
+        assert!(straight.iter().zip(turned).all(|(a, b)| (a - b).abs() < 1e-7));
+    }
+
     /// Turning a whole Repeater turns each copy once: the copies are those of the Repeater before,
     /// turned.
     #[test]

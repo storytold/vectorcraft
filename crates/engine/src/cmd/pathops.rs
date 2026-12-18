@@ -776,11 +776,20 @@ pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl F
     debug_assert!(TRIM_PARAM_COMMANDS.contains(&cmd), "{cmd} journals trimInnerStrokeLobes");
     let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), cmd)?;
     s.note_journal("trimInnerStrokeLobes", json!(trim));
-    with_trim_warning(trim, || run(s))
+    with_lobe_warning(trim, WARNING_DETAIL_COMMANDS.contains(&cmd), || run(s))
 }
+
+/// Commands whose results list each warning in `warningDetails` as well as joining them in `warning`.
+const WARNING_DETAIL_COMMANDS: &[&str] = &["effect.expandAppearance", "object.flattenTransparency", "object.rasterize"];
 
 /// Run with the requested trimming setting and add any outline fallback to the reply.
 pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    with_lobe_warning(trim, false, run)
+}
+
+/// Run with the requested trimming setting and add any outline fallback to the reply's `warning`,
+/// and to its `warningDetails` when the reply has them or `details` asks for them.
+fn with_lobe_warning(trim: bool, details: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
     if !trim {
         return with_trim_inner_lobes(false, run);
     }
@@ -795,9 +804,48 @@ pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>)
         };
         if let Some(warning) = warning {
             fields.insert("warning".into(), json!(warning));
+            match fields.get_mut("warningDetails").and_then(Value::as_array_mut) {
+                Some(list) => list.push(json!(LOBE_FALLBACK_WARNING)),
+                None if details => {
+                    fields.insert("warningDetails".into(), json!([LOBE_FALLBACK_WARNING]));
+                }
+                None => {}
+            }
         }
     }
     Ok(result)
+}
+
+/// Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
+/// `warningDetails`, whether it is their only warning or joins others; commands without the field
+/// do not gain it.
+#[cfg(test)]
+#[test]
+fn trim_param_lists_lobe_fallback_in_warning_details() {
+    use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    let mut s = Session::new();
+    let trim = json!({"trimInnerStrokeLobes": true});
+    for cmd in ["object.rasterize", "object.flattenTransparency", "effect.expandAppearance"] {
+        let alone = with_trim_param(&mut s, &trim, cmd, |_| {
+            note_lobe_fallback();
+            Ok(json!({"id": 1}))
+        })
+        .unwrap();
+        assert_eq!(alone, json!({"id": 1, "warning": LOBE_FALLBACK_WARNING, "warningDetails": [LOBE_FALLBACK_WARNING]}), "{cmd}");
+        let joined = with_trim_param(&mut s, &trim, cmd, |_| {
+            note_lobe_fallback();
+            Ok(json!({"id": 1, "warning": "Existing warning", "warningDetails": ["Existing warning"]}))
+        })
+        .unwrap();
+        assert_eq!(joined["warningDetails"], json!(["Existing warning", LOBE_FALLBACK_WARNING]), "{cmd}");
+    }
+    let plain = with_trim_param(&mut s, &trim, "object.expand", |_| {
+        note_lobe_fallback();
+        Ok(json!({"ids": [1]}))
+    })
+    .unwrap();
+    assert_eq!(plain, json!({"ids": [1], "warning": LOBE_FALLBACK_WARNING}));
 }
 
 /// An enclosing command that passes on a nested command's warning reports the fallback once.
