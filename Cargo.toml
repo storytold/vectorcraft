@@ -14,6 +14,7 @@ craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "f99d3a7613
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "f99d3a761343cbd1d137d3d175d352b1fa28c1c8", default-features = false, features = ["interpret", "write"] }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f99d3a761343cbd1d137d3d175d352b1fa28c1c8" }
 craft-proof = { git = "https://github.com/storytold/craft-libs", rev = "f99d3a761343cbd1d137d3d175d352b1fa28c1c8" }
+craft-nest = { git = "https://github.com/storytold/craft-libs", rev = "f99d3a761343cbd1d137d3d175d352b1fa28c1c8", default-features = false }
 # Language packs: the Craft apps' shared font store installs them (#4936).
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "f99d3a761343cbd1d137d3d175d352b1fa28c1c8" }
 craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "f99d3a761343cbd1d137d3d175d352b1fa28c1c8" }
