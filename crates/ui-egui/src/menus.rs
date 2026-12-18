@@ -96,8 +96,8 @@ use slots::RECENT_FONT_IDS;
 pub(crate) use state::WHY_OFF_ASKED;
 pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
 pub(crate) use state::{
-    command_shortcuts, covered_document, hidden_by_home, home_covers_document, reveal_changed, reveal_covered_changes, shown_state_with, toggle_on,
-    why_off,
+    command_shortcuts, control_enabled, covered_document, hidden_by_home, home_covers_document, reveal_changed, reveal_covered_changes,
+    shown_state_with, toggle_on, why_off,
 };
 pub(crate) use submenus::PATH_EFFECTS;
 pub use tree::{Listed, menu_tree, menu_tree_named};

@@ -676,7 +676,7 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
 
 /// A DWG drawing converted off the UI thread ([`convert_in_background`]): its dialog opens, to
 /// place it with the `file.place` params `place` where `placement` says, or else to open it (it
-/// then goes on the recent files); a drawing that can't be read is reported.
+/// goes on the recent files once it opens); a drawing that can't be read is reported.
 pub(crate) fn converted(
     app: &mut VectorcraftApp,
     name: &str,
@@ -688,13 +688,7 @@ pub(crate) fn converted(
     let (bytes, info) = conversion;
     match info {
         Ok((info, held)) => {
-            let opens = place.is_none();
-            if show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }))
-                && opens
-                && let Some(path) = &path
-            {
-                io::note_recent(app, path);
-            }
+            show(app, name, &bytes, path, place, &info, Some(Converted { held, placement }));
         }
         Err(e) if place.is_some() => app.status(e),
         Err(e) => io::report_open_error(app, &fileio::file_name(name), &e),
@@ -1184,8 +1178,10 @@ mod tests {
             converted(&mut app);
             assert!(app.opening.converting.is_empty() && app.ui.status.is_empty(), "{}", app.ui.status);
             assert_eq!(host::fields(&app, KIND)["mode"], "open");
-            assert_eq!(app.ui.recent_files.first(), Some(&plan));
+            // It goes on the recent files once it opens, not while its options are asked.
+            assert!(app.ui.recent_files.is_empty());
             host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.ui.recent_files, std::slice::from_ref(&plan));
             let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
             assert!((w - 100.0 * Unit::Millimeters.points()).abs() < 1e-6, "the model space line at 1:1: {w}");
             // Placed by the user, it is converted first too.

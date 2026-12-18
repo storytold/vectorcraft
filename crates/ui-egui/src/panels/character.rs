@@ -282,7 +282,7 @@ fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObje
 /// pieces within bytes `a..b`, or with no range every run's, empty ones included. With no range, a
 /// final empty paragraph (the text ends in a line break) counts too, with the style of the run
 /// before it, as the caret there types.
-fn each_paragraph_run<'a>(
+pub(crate) fn each_paragraph_run<'a>(
     t: &'a vectorcraft_doc::TextObject,
     range: Option<(usize, usize)>,
     mut f: impl FnMut(&'a vectorcraft_doc::ParaStyle, &'a CharStyle, bool),

@@ -55,11 +55,13 @@ pub struct RecursionTile {
 /// Sample the smallest tiles first, then merge their siblings when the entire tone range
 /// is within tolerance. Tones are normalized luminance values from dark (0) to light (1).
 /// A request that exceeds the Repeater's work budget returns an empty layout.
-pub fn recursion_tiles(bounds: Rect, spec: RecursionSpec, sample: impl FnMut(Point) -> f64) -> Vec<RecursionTile> {
-    checked_recursion_tiles(bounds, spec, sample).unwrap_or_default()
+pub fn recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sample: impl FnMut(Point) -> f64) -> Vec<RecursionTile> {
+    checked_recursion_tiles(bounds, spec, |point| Some(sample(point))).unwrap_or_default()
 }
 
-pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sample: impl FnMut(Point) -> f64) -> Option<Vec<RecursionTile>> {
+/// [`recursion_tiles`] with a sampler that returns `None` when its work allowance runs out;
+/// the partition then stops sampling and returns `None`.
+pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sample: impl FnMut(Point) -> Option<f64>) -> Option<Vec<RecursionTile>> {
     let size = bounds.size();
     if !(bounds.is_finite()
         && size.width.is_finite()
@@ -94,7 +96,7 @@ pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sam
     let mut tiles = Vec::new();
     for &(y0, y1) in &row_boxes {
         for &(x0, x1) in &column_boxes {
-            merge_tiles(Rect::new(x0, y0, x1, y1), spec.min_size, tolerance, &mut sample, &mut tiles);
+            merge_tiles(Rect::new(x0, y0, x1, y1), spec.min_size, tolerance, &mut sample, &mut tiles)?;
         }
     }
     Some(tiles)
@@ -153,7 +155,13 @@ impl Tones {
     }
 }
 
-fn merge_tiles(bounds: Rect, min_size: f64, tolerance: f64, sample: &mut impl FnMut(Point) -> f64, tiles: &mut Vec<RecursionTile>) -> Tones {
+fn merge_tiles(
+    bounds: Rect,
+    min_size: f64,
+    tolerance: f64,
+    sample: &mut impl FnMut(Point) -> Option<f64>,
+    tiles: &mut Vec<RecursionTile>,
+) -> Option<Tones> {
     let size = bounds.size();
     let center = Point::new(bounds.x0 + size.width * 0.5, bounds.y0 + size.height * 0.5);
     let split_x = size.width * 0.5 >= min_size && bounds.x0 < center.x && center.x < bounds.x1;
@@ -166,7 +174,7 @@ fn merge_tiles(bounds: Rect, min_size: f64, tolerance: f64, sample: &mut impl Fn
         let children = ((horizontal.len() - 1) * (vertical.len() - 1)) as f64;
         for y in vertical.windows(2) {
             for x in horizontal.windows(2) {
-                let tile = merge_tiles(Rect::new(x[0], y[0], x[1], y[1]), min_size, tolerance, sample, tiles);
+                let tile = merge_tiles(Rect::new(x[0], y[0], x[1], y[1]), min_size, tolerance, sample, tiles)?;
                 range.darkest = range.darkest.min(tile.darkest);
                 range.lightest = range.lightest.max(tile.lightest);
                 range.average += tile.average / children;
@@ -174,13 +182,13 @@ fn merge_tiles(bounds: Rect, min_size: f64, tolerance: f64, sample: &mut impl Fn
         }
         range
     } else {
-        Tones::single(sample(center))
+        Tones::single(sample(center)?)
     };
     if tones.lightest - tones.darkest <= tolerance {
         tiles.truncate(first_tile);
         tiles.push(RecursionTile { bounds, tone: tones.average });
     }
-    tones
+    Some(tones)
 }
 
 #[cfg(test)]

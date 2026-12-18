@@ -1142,7 +1142,7 @@ impl WidthTool {
                         d.apply_width(p, side);
                     }
                     self.selected = Some((d.spot.owner, vec![d.t]));
-                    return vec![Self::preview(&d), Action::Commit];
+                    return vec![Self::preview(&d, cx.select_width_edited_paths), Action::Commit];
                 }
                 let dt = d.move_dt;
                 self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
@@ -1206,26 +1206,35 @@ impl WidthTool {
                     }
                     (false, _, _) => Some((d.spot.owner, vec![d.t])),
                 };
-                if d.add_on_click && !d.moved { vec![Self::preview(&d), Action::Commit] } else { vec![Action::Commit] }
+                if d.add_on_click && !d.moved { vec![Self::preview(&d, cx.select_width_edited_paths), Action::Commit] } else { vec![Action::Commit] }
             }
             (None, _) => vec![],
         }
     }
 
+    fn with_select(mut params: serde_json::Value, select: bool) -> serde_json::Value {
+        if select {
+            params["select"] = json!(true);
+        }
+        params
+    }
+
     /// The command previewing drag `d`.
-    fn preview(d: &Drag) -> Action {
+    fn preview(d: &Drag, select: bool) -> Action {
         let id = d.spot.owner.0;
         if let Some(pts) = d.group_points() {
-            return Action::Preview("stroke.widthProfile.set".into(), json!({"ids": [id], "points": pts}));
+            return Action::Preview("stroke.widthProfile.set".into(), Self::with_select(json!({"ids": [id], "points": pts}), select));
         }
         match (d.mode, d.index) {
-            (Mode::Copy, Some(i)) => Action::Preview("stroke.widthPoint.copy".into(), json!({"id": id, "index": i, "t": d.t})),
+            (Mode::Copy, Some(i)) => {
+                Action::Preview("stroke.widthPoint.copy".into(), Self::with_select(json!({"id": id, "index": i, "t": d.t}), select))
+            }
             (_, index) => {
                 let mut v = json!({"id": id, "t": d.t, "left": d.left, "right": d.right});
                 if let Some(i) = index {
                     v["index"] = json!(i);
                 }
-                Action::Preview("stroke.widthPoint.set".into(), v)
+                Action::Preview("stroke.widthPoint.set".into(), Self::with_select(v, select))
             }
         }
     }
@@ -1442,7 +1451,10 @@ impl Tool for WidthTool {
                         })
                         .unwrap_or(h.left);
                     (h.start, h.p, h.tan, h.n, h.left) = (start, q, u, n, left);
-                    return vec![Action::Preview("stroke.widthProfile.setStart".into(), json!({"id": h.owner.0, "start": start}))];
+                    return vec![Action::Preview(
+                        "stroke.widthProfile.setStart".into(),
+                        Self::with_select(json!({"id": h.owner.0, "start": start}), cx.select_width_edited_paths),
+                    )];
                 }
                 let Some(d) = &mut self.drag else { return vec![] };
                 if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
@@ -1494,7 +1506,7 @@ impl Tool for WidthTool {
                         (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
                     }
                 }
-                vec![Self::preview(d)]
+                vec![Self::preview(d, cx.select_width_edited_paths)]
             }
             PointerKind::Up => {
                 if let Some((h, _)) = self.start_drag.take() {
@@ -1553,7 +1565,10 @@ impl Tool for WidthTool {
         if self.keeps_size(cx, id) {
             return vec![];
         }
-        vec![Action::Exec("stroke.widthPoint.remove".into(), json!({"id": id.0, "indices": indices}))]
+        vec![Action::Exec(
+            "stroke.widthPoint.remove".into(),
+            Self::with_select(json!({"id": id.0, "indices": indices}), cx.select_width_edited_paths),
+        )]
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
@@ -3428,5 +3443,64 @@ mod tests {
             let _ = t_many.cursor(&c_many, pt, Mods::default());
         }
         assert_eq!(t_many.start_builds.get(), 120, "120 selected paths build start handles once per revision without thrashing");
+    }
+
+    #[test]
+    fn width_tool_passes_select_flag_only_when_preference_is_on() {
+        let (d, id) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        for enabled in [false, true] {
+            let mut c = cx(&d, &s, &p);
+            c.select_width_edited_paths = enabled;
+            let expected = enabled.then_some(json!(true));
+
+            // Dragging a width handle emits `stroke.widthPoint.set` with `select` only when enabled.
+            let mut t = WidthTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, Mods::default()));
+            let acts = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 200.0, Mods::default()));
+            let (cmd, v) = preview(&acts);
+            assert_eq!(cmd, "stroke.widthPoint.set");
+            assert_eq!(v.get("select").cloned(), expected);
+            t.pointer(&c, &ev(PointerKind::Up, 170.0, 200.0, Mods::default()));
+
+            // Alt-drag emits `stroke.widthPoint.copy` with `select` only when enabled.
+            let alt = Mods { alt: true, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, alt));
+            let acts = t.pointer(&c, &ev(PointerKind::Drag, 180.0, 200.0, alt));
+            let (cmd, v) = preview(&acts);
+            assert_eq!(cmd, "stroke.widthPoint.copy");
+            assert_eq!(v.get("select").cloned(), expected);
+            t.pointer(&c, &ev(PointerKind::Up, 180.0, 200.0, alt));
+
+            // Multi-point group drag emits `stroke.widthProfile.set` with `select` only when enabled.
+            let mut tg = WidthTool { selected: Some((id, vec![0.25, 0.75])), ..Default::default() };
+            tg.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, Mods::default()));
+            let acts = tg.pointer(&c, &ev(PointerKind::Drag, 170.0, 200.0, Mods::default()));
+            let (cmd, v) = preview(&acts);
+            assert_eq!(cmd, "stroke.widthProfile.set");
+            assert_eq!(v.get("select").cloned(), expected);
+            tg.pointer(&c, &ev(PointerKind::Up, 170.0, 200.0, Mods::default()));
+
+            // Delete emits `stroke.widthPoint.remove` with `select` only when enabled.
+            let mut td = WidthTool { selected: Some((id, vec![0.25])), ..Default::default() };
+            let del = td.key(&c, ToolKey::Delete, Mods::default());
+            let [Action::Exec(cmd, v)] = del.as_slice() else { panic!("expected remove exec: {del:?}") };
+            assert_eq!(cmd, "stroke.widthPoint.remove");
+            assert_eq!(v.get("select").cloned(), expected);
+
+            // Start-handle drag on a closed profiled path emits `stroke.widthProfile.setStart` with `select` only when enabled.
+            let (ds, sid) = doc_square(vec![(0.0, 2.0, 2.0), (0.5, 1.5, 1.5), (1.0, 2.0, 2.0)]);
+            let mut cs = cx(&ds, &s, &p);
+            cs.select_width_edited_paths = enabled;
+            let mut ts = WidthTool::default();
+            ts.pointer(&cs, &ev(PointerKind::Move, 100.0, 100.0, Mods::default()));
+            let hc = ts.visible_start_handles(&cs)[0].center(&cs);
+            ts.pointer(&cs, &ev(PointerKind::Down, hc.x, hc.y, Mods::default()));
+            let acts = ts.pointer(&cs, &ev(PointerKind::Drag, hc.x + 100.0, hc.y, Mods::default()));
+            let (cmd, v) = preview(&acts);
+            assert_eq!(cmd, "stroke.widthProfile.setStart");
+            assert_eq!(v["id"], json!(sid.0));
+            assert_eq!(v.get("select").cloned(), expected);
+        }
     }
 }
