@@ -566,11 +566,17 @@ pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas:
 
 /// Text warnings for an output area, including text rasterized before its writer lays it out.
 pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> Vec<String> {
+    export_text_warnings_in(d, layers, Some(areas))
+}
+
+/// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
+/// meaning a selected output with no regions.
+pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
     let mut walk = Printed::new(d);
     walk.check_ruby = true;
-    let areas = PrintAreas::Sheet(areas);
+    let areas = areas.map(PrintAreas::Sheet);
     for layer in layers {
-        walk.node(layer, Some(&areas));
+        walk.node(layer, areas.as_ref());
     }
     let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
     let mut warnings: Vec<String> = super::typecmd::export_overflow_warning(&overflow).into_iter().collect();

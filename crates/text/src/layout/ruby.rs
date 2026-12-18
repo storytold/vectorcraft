@@ -82,14 +82,16 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject, work_limit: usize) -> Option<Vec<Ru
     by_byte.sort_by_key(|&i| byte_of(i));
     let longest = cx.out.glyphs.iter().map(|g| g.len.max(1)).max().unwrap_or(1);
     let mut style_work = std::collections::HashMap::new();
-    let owned_style_bytes = |i: usize, reading_chars: usize| {
+    let owned_style_bytes = |i: usize, reading: &str| {
         cx.out.glyphs.get(i).map_or(0, |glyph| {
             let style = cx.set_style_at(glyph.byte);
             let key = style as *const _ as usize;
-            let (bytes, composite) = *style_work.entry(key).or_insert_with(|| {
-                (char_style_heap_bytes(style), style.file_font_id.is_none() && cx.db.composite_font(&style.font_family).is_some())
+            let (bytes, composite) = style_work.entry(key).or_insert_with(|| {
+                (char_style_heap_bytes(style), style.file_font_id.is_none().then(|| cx.db.composite_font(&style.font_family)).flatten())
             });
-            ruby_style_work(bytes, composite, reading_chars)
+            let runs = composite.as_ref().and_then(|font| cx.db.composite_run_count_for_font(font, reading));
+            let runs = runs.or_else(|| composite.as_ref().map(|_| reading.chars().count()));
+            ruby_style_work(*bytes, runs)
         })
     };
     let glyph_info = |i: usize| {
@@ -103,7 +105,7 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject, work_limit: usize) -> Option<Vec<Ru
     let mut pieces = Vec::new();
     for span in &t.ruby {
         let (start, end) = (span.start.min(text_len), span.end.min(text_len));
-        if start >= end || span.text.trim().is_empty() {
+        if start >= end {
             continue;
         }
         // The base glyphs of the span, by line; a glyph's cluster is its byte range (`len`, or
@@ -125,7 +127,11 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject, work_limit: usize) -> Option<Vec<Ru
         if total == 0 {
             continue;
         }
-        collect_ruby_pieces_for_span(cx, span, start, total, &by_line, &mut pieces);
+        let reading = span.text.trim();
+        if reading.is_empty() {
+            continue;
+        }
+        collect_ruby_pieces_for_span(cx, span, start, reading, total, &by_line, &mut pieces);
     }
     Some(pieces)
 }
@@ -152,7 +158,7 @@ fn ruby_layout_within_budget(
     by_byte: &[usize],
     byte_of: impl Fn(usize) -> usize,
     glyph_info: impl Fn(usize) -> Option<(usize, usize, usize, bool)>,
-    mut style_name_bytes: impl FnMut(usize, usize) -> usize,
+    mut style_name_bytes: impl FnMut(usize, &str) -> usize,
     range: RubyLayoutRange,
     limit: usize,
 ) -> bool {
@@ -164,15 +170,6 @@ fn ruby_layout_within_budget(
         }
         let (start, end) = (span.start.min(range.text_len), span.end.min(range.text_len));
         if start >= end {
-            continue;
-        }
-
-        // Reading processing is linear in its input bytes. Charge it before trimming or shaping.
-        work = work.saturating_add(span.text.len());
-        if work > limit {
-            return false;
-        }
-        if span.text.trim().is_empty() {
             continue;
         }
 
@@ -196,15 +193,37 @@ fn ruby_layout_within_budget(
             entry.0 += 1;
             entry.1 = entry.1.min(i);
         }
-        let reading_len = span.text.trim().chars().count();
         let total: usize = by_line.values().map(|(count, _)| count).sum();
+        // An annotation with no laid-out base glyph has no reading to process or style to clone.
+        // In particular, an ordinary overset-only span cannot cause a misleading omission.
+        if total == 0 {
+            continue;
+        }
+
+        // Reading processing is linear in its input bytes. Charge it before trimming, splitting,
+        // classifying, or shaping. The byte offsets let per-piece composite counting scan each
+        // part once without allocating or cloning any styles.
+        work = work.saturating_add(span.text.len());
+        if work > limit {
+            return false;
+        }
+        let reading = span.text.trim();
+        if reading.is_empty() {
+            continue;
+        }
+        let reading_len = reading.chars().count();
+        let mut remaining = reading.chars();
         let mut taken = 0;
         let mut done = 0;
         for (_, (count, first_glyph)) in by_line {
             done += count;
             let upto = ruby_reading_split(reading_len, done, total);
             if upto > taken {
-                work = work.saturating_add(style_name_bytes(first_glyph, upto - taken));
+                let before = remaining.as_str();
+                let Some(_) = remaining.nth(upto - taken - 1) else { return false };
+                let consumed_bytes = before.len().saturating_sub(remaining.as_str().len());
+                let Some(part) = before.get(..consumed_bytes) else { return false };
+                work = work.saturating_add(style_name_bytes(first_glyph, part));
                 if work > limit {
                     return false;
                 }
@@ -219,8 +238,9 @@ fn ruby_reading_split(reading_len: usize, done: usize, total: usize) -> usize {
     if reading_len == 0 || total == 0 { 0 } else { ((reading_len as u128 * done as u128) / total as u128).min(reading_len as u128) as usize }
 }
 
-fn ruby_style_work(style_bytes: usize, composite: bool, reading_chars: usize) -> usize {
-    let copies = if composite { 1usize.saturating_add(reading_chars) } else { 1 };
+fn ruby_style_work(style_bytes: usize, composite_runs: Option<usize>) -> usize {
+    // Each piece retains its base style, and composite splitting clones one style per run.
+    let copies = 1usize.saturating_add(composite_runs.unwrap_or(0));
     style_bytes.saturating_mul(copies)
 }
 
@@ -228,11 +248,12 @@ fn collect_ruby_pieces_for_span(
     cx: &Ctx<'_>,
     span: &vectorcraft_doc::text::RubySpan,
     start: usize,
+    reading_text: &str,
     total: usize,
     by_line: &std::collections::BTreeMap<usize, Vec<usize>>,
     pieces: &mut Vec<RubyPiece>,
 ) {
-    let reading: Vec<char> = span.text.trim().chars().collect();
+    let reading: Vec<char> = reading_text.chars().collect();
     let ratio = span.safe_size_percent() / 100.0;
     // Split the reading by each line's share of the base glyphs: cumulative fractions keep
     // every character once and in order.
@@ -562,7 +583,7 @@ mod resource_budget_tests {
         let glyph_bytes = [0, 1, 2];
         let by_byte = [0, 1, 2];
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
-        let span = [RubySpan::new(0, 3, "reading")];
+        let span = [RubySpan::new(0, 3, "r")];
 
         assert!(ruby_layout_within_budget(
             &span,
@@ -571,7 +592,7 @@ mod resource_budget_tests {
             |i| Some((i, i + 1, 0, false)),
             |_, _| 2,
             RubyLayoutRange { text_len: 3, longest: 1 },
-            13,
+            7,
         ));
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
         assert!(!ruby_layout_within_budget(
@@ -581,7 +602,7 @@ mod resource_budget_tests {
             |i| Some((i, i + 1, 0, false)),
             |_, _| 3,
             RubyLayoutRange { text_len: 3, longest: 1 },
-            13,
+            7,
         ));
     }
 
@@ -608,15 +629,38 @@ mod resource_budget_tests {
             |i| Some((i, i + 1, i, false)),
             |_, _| 4,
             RubyLayoutRange { text_len: 2, longest: 1 },
-            9,
+            12,
         ));
     }
 
     #[test]
     fn ruby_style_budget_allows_for_bounded_composite_run_copies() {
-        assert_eq!(ruby_style_work(5, false, 3), 5, "ordinary style is one owned copy per piece");
-        assert_eq!(ruby_style_work(5, true, 3), 20, "the piece keeps one style while a composite may split into one run per reading character");
-        assert_eq!(ruby_style_work(5, true, 0), 5, "the piece retains one bounded style copy");
-        assert_eq!(ruby_style_work(usize::MAX, true, 2), usize::MAX, "style accounting saturates");
+        assert_eq!(ruby_style_work(5, None), 5, "ordinary style is one owned copy per piece");
+        assert_eq!(ruby_style_work(5, Some(2)), 15, "the piece retains its base style plus two composite run styles");
+        assert_eq!(ruby_style_work(usize::MAX, Some(2)), usize::MAX, "style accounting saturates");
+    }
+
+    #[test]
+    fn overset_only_ruby_does_not_charge_or_omit_its_reading() {
+        let glyph_bytes = [0, 1];
+        let by_byte = [0, 1];
+        let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
+        let span = [RubySpan::new(8, 10, "ordinary overset reading")];
+        let mut style_called = false;
+        let allowed = ruby_layout_within_budget(
+            &span,
+            &by_byte,
+            byte_of,
+            |i| Some((i, i + 1, 0, false)),
+            |_, _| {
+                style_called = true;
+                usize::MAX
+            },
+            RubyLayoutRange { text_len: 10, longest: 1 },
+            3,
+        );
+        assert!(allowed, "no laid-out base glyph means there is no Ruby layout work");
+        assert!(!style_called);
+        assert_eq!(span[0].text, "ordinary overset reading", "the stored annotation remains unchanged");
     }
 }
