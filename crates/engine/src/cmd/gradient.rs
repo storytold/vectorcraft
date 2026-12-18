@@ -1325,7 +1325,11 @@ pub(super) fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<
 pub(super) fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<bool> {
     let targets = super::typepath::gradient_targets(s, p)?;
     let named = p.get("typePath").and_then(Value::as_u64).map(NodeId).filter(|id| targets.contains(id));
-    if let Some(id) = named.as_ref().or(targets.first()) {
+    // During action replay `typePath: true` resolves against the currently selected frame, whose
+    // rows can differ from the ordinary object-level appearance rows at the same index. Infer the
+    // item kind from that frame before falling back to the outer selection's appearance proxy.
+    let replay_frame = (p.get("typePath") == Some(&Value::Bool(true))).then(|| s.active()?.selection.objects.first().copied()).flatten();
+    if let Some(id) = named.as_ref().or(targets.first()).or(replay_frame.as_ref()) {
         check_switches(p, &["stroke"], cmd)?;
         if let Some(stroke) = p.get("stroke").and_then(Value::as_bool) {
             return Ok(stroke);

@@ -491,6 +491,80 @@ fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edit
 }
 
 #[test]
+fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame source", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    for id in [frame, other] {
+        s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    }
+    // Item 1 in the ordinary object appearance is a fill, but item 1 on each frame is a stroke.
+    s.edit("Give frame objects a different second row", |doc, _| {
+        for id in [frame, other] {
+            let node = doc.node_mut(NodeId(id)).unwrap();
+            node.appearance.items = vec![
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 50, 60)))),
+            ];
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"item": 1, "kind": "linear"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 1);
+    assert_eq!(action[0].1["typePath"], json!(true));
+
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let outer_before = s.doc().unwrap().doc.node(NodeId(other)).unwrap().appearance.clone();
+    let path_before = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let node = s.doc().unwrap().doc.node(NodeId(other)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.stroke_at(Some(1)).unwrap().paint, Paint::Gradient(_)), "the frame's row kind selects its stroke");
+    assert_eq!(path.fill_at(Some(0)).unwrap().paint, path_before.fill_at(Some(0)).unwrap().paint, "the other frame fill stays unchanged");
+    assert_eq!(node.appearance, outer_before, "replay leaves the ordinary object appearance alone");
+
+    // An explicit kind remains authoritative, and unmarked edits keep targeting the ordinary row.
+    let stroke_after = path.stroke_at(Some(1)).unwrap().paint.clone();
+    s.execute("paint.editGradient", &json!({"typePath": true, "item": 0, "stroke": false, "kind": "radial"})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.fill_at(Some(0)).unwrap().paint, Paint::Gradient(_)), "explicit fill edits the frame fill");
+    assert_eq!(path.stroke_at(Some(1)).unwrap().paint, stroke_after, "explicit fill leaves the frame stroke alone");
+
+    let ordinary_start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"item": 1, "kind": "conic"})).unwrap();
+    let ordinary = s.journal_for_action(ordinary_start);
+    assert!(ordinary[0].1.get("typePath").is_none(), "ordinary edits do not acquire the replay marker");
+    let node = s.doc().unwrap().doc.node(NodeId(other)).unwrap();
+    assert!(
+        matches!(node.appearance.fill_at(Some(1)).unwrap().paint, Paint::Gradient(_)),
+        "an unmarked edit keeps the ordinary appearance row target"
+    );
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    assert_eq!(text.type_path_paint.as_deref().unwrap().stroke_at(Some(1)).unwrap().paint, stroke_after);
+}
+
+#[test]
 fn a_save_in_a_batch_records_its_date_and_replays_it() {
     let dir = vectorcraft_testkit::TempDir::new("journal-batch");
     let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
