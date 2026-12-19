@@ -18,6 +18,8 @@ vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
 vectorcraft-format = { workspace = true }
+# `thumbnail` scales a native file's embedded preview without opening the document.
+vectorcraft-quicklook = { workspace = true }
 craft-geom = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-mcp = { workspace = true }

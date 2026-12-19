@@ -59,7 +59,7 @@
 //!   `width` or `height` is assigned above 0. An assigned name that is empty or only spaces,
 //!   or that holds `/`, `\` or a control character (also at either end), throws too. Each checked
 //!   name goes to `file.print` without the spaces around it. `PPDName` takes only the empty string.
-//!   Paper `width` and `height` take 0 (not assigned) or 72 to 14,400 pt.
+//!   Paper `width` and `height` take 0 (not assigned) or 3 to 14,400 pt.
 //! - A run makes at most [`MAX_OPTION_OBJECTS`] option objects.
 //! - `app.printerList` lists the printers the frontend listed for the run as `Printer` objects,
 //!   whose `name` is read-only and whose `printerInfo` is not available yet. It throws with no
@@ -181,7 +181,7 @@ enum Kind {
     Number(f64, f64),
     /// A whole number from the first to the second.
     Whole(u64, u64),
-    /// A paper side in points: 0 (not assigned) or a custom size from 72 to 14,400.
+    /// A paper side in points: 0 (not assigned) or a custom size from 3 to 14,400.
     PaperSize,
     Text,
     /// A value of the enumeration (its name and members); only the members in the last list are
@@ -371,8 +371,8 @@ const PAPER: Class = Class {
 };
 
 /// The custom paper sizes `file.print` takes, in points.
-const MIN_PAPER: f64 = 72.0;
-const MAX_PAPER: f64 = 14_400.0;
+const MIN_PAPER: f64 = vectorcraft_pdf::MIN_PAPER_SIDE;
+const MAX_PAPER: f64 = vectorcraft_pdf::MAX_PAPER_SIDE;
 
 const POSTSCRIPT: Class = Class {
     name: "PrintPostScriptOptions",
@@ -978,7 +978,7 @@ fn print_params(job: &mut Job) -> Map<String, Value> {
 /// Everything is checked before the job is composed, and its size after.
 fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     let state = &h.dom.printing;
-    let (printer, for_printer) = {
+    let (printer, for_printer, spooler_copies) = {
         let printers = state.printers.borrow();
         let Some(printers) = printers.as_ref() else { return Err(HostError::Error(NO_PRINTER.into())) };
         let printer = match job.printer.take().filter(|n| !n.is_empty()) {
@@ -986,7 +986,7 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
             Some(name) => return Err(HostError::Error(format!("PrintOptions.printerName names no installed printer: {name}"))),
             None => printers.default_name().map(str::to_string).ok_or_else(|| HostError::Error(NO_DEFAULT_PRINTER.into()))?,
         };
-        (printer, printers.for_printer)
+        (printer, printers.for_printer, printers.spooler_copies)
     };
     if state.waiting.get() {
         return Err(HostError::Error(PRINT_WAITING.into()));
@@ -1006,6 +1006,9 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     if for_printer {
         p.insert("forPrinter".into(), json!(true));
     }
+    if spooler_copies {
+        p.insert("spoolerCopies".into(), json!(true));
+    }
     // `file.print` counts the pages of the art as it prints and composes the job only when they fit.
     p.insert("maxPages".into(), json!(MAX_SHEETS.saturating_sub(sheets)));
     let printed = on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, || command_kept(h, PRINT, &Value::Object(p))))?;
@@ -1024,8 +1027,10 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
             console_warning(h, w);
         }
     }
+    let copies = printed.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+    let collate = printed.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = with_doc(h, doc, |_, st| st.title());
-    state.jobs.borrow_mut().push(PreparedPrint { printer, title, pdf, sheets: pages });
+    state.jobs.borrow_mut().push(PreparedPrint { printer, title, pdf, copies, collate, sheets: pages });
     Ok(Data::Undefined)
 }
 

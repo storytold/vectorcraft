@@ -100,15 +100,28 @@ pub(super) const MAX_FACES: u32 = 256;
 /// Parse every face in `data` (a font file or collection) and the named instances of its variable
 /// ones. Returns each style with the index of its face.
 pub(super) fn enumerate_faces(data: &[u8]) -> Vec<(u32, FaceStyle)> {
+    enumerate_faces_with_status(data).0
+}
+
+/// The styles of the readable faces and whether any faces could not be read.
+pub(super) fn enumerate_faces_with_status(data: &[u8]) -> (Vec<(u32, FaceStyle)>, bool) {
     let count = match FileRef::new(data) {
         Ok(FileRef::Font(_)) => 1,
         Ok(FileRef::Collection(c)) => c.len().min(MAX_FACES),
         Err(_) => 0,
     };
-    (0..count)
-        .filter_map(|i| Some((i, skrifa::FontRef::from_index(data, i).ok()?)))
-        .flat_map(|(i, f)| face_styles(&f).into_iter().map(move |s| (i, s)))
-        .collect()
+    let mut unreadable = count == 0;
+    let mut styles = Vec::new();
+    for i in 0..count {
+        let Ok(face) = skrifa::FontRef::from_index(data, i) else {
+            unreadable = true;
+            continue;
+        };
+        let face_styles = face_styles(&face);
+        unreadable |= face_styles.is_empty();
+        styles.extend(face_styles.into_iter().map(|style| (i, style)));
+    }
+    (styles, unreadable)
 }
 
 /// The font files held by the file at `path`: its contents, or for a suitcase font the fonts in

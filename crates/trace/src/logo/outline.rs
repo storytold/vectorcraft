@@ -3,7 +3,7 @@
 use super::bezier::{fit_cubics, tangent};
 use super::geom::{
     Cubic, all_within, arc_cubics, circle_fit, find_corners, finite, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_open,
-    smooth_pinned,
+    smooth_pinned, wide_pinned_kernel,
 };
 use super::restore::{RestoreParams, restore_corners};
 use craft_geom::Point;
@@ -33,6 +33,10 @@ pub(crate) struct Style {
     /// whatever its length (not by at most an eighth of it), and the fit is checked against the
     /// outline smoothed by `sigma` (not against the outline itself).
     pub contour: bool,
+    /// How loosely Black and White mode follows an outline, 0 (Paths 100: as tightly as `tol`
+    /// says) to 1 (Paths 0): bumps along an edge shorter than a length this sets, which grows with
+    /// the image's size, are smoothed away (see `fit::loosen`). The other modes leave it 0.
+    pub loose: f64,
 }
 
 impl Default for Style {
@@ -52,6 +56,7 @@ impl Default for Style {
             check_step: 0.03,
             upright: false,
             contour: false,
+            loose: 0.0,
         }
     }
 }
@@ -69,6 +74,21 @@ pub(crate) struct Stats {
 fn line_cubic(a: Point, b: Point) -> Cubic {
     let d = b - a;
     [a, a + d / 3.0, a + d * (2.0 / 3.0), b]
+}
+
+fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>) -> bool {
+    let [a, .., b] = run else { return false };
+    let d = *b - *a;
+    let len = d.hypot();
+    if st.snap && len > 1.5 {
+        let nrm = kurbo::Vec2::new(-d.y, d.x) / len;
+        if run.iter().all(|q| (*q - *a).dot(nrm).abs() < st.line_tol) {
+            stats.lines += 1;
+            segs.push(line_cubic(*a, *b));
+            return true;
+        }
+    }
+    false
 }
 
 /// The sweep of angles from the first to the last point of `pts` about `c` (continuous, may exceed π).
@@ -118,17 +138,11 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         return;
     }
     let sm = if st.contour { smooth_pinned(run, sg) } else { smooth_open(run, sg) };
+    if snap_line(&sm, st, stats, segs) {
+        return;
+    }
     let (Some(&a), Some(&b)) = (sm.first(), sm.last()) else { return };
     let len = a.distance(b);
-    if st.snap && len > 1.5 {
-        let d = b - a;
-        let nrm = kurbo::Vec2::new(-d.y, d.x) / len;
-        if sm.iter().all(|q| (*q - a).dot(nrm).abs() < st.line_tol) {
-            stats.lines += 1;
-            segs.push(line_cubic(a, b));
-            return;
-        }
-    }
     if st.snap
         && st.arcs
         && sm.len() > 12
@@ -189,6 +203,9 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
     let sg = st.sigma / step;
     for pair in cuts.windows(2) {
         let Some(run) = r.get(pair[0]..=pair[1]) else { continue };
+        if st.contour && wide_pinned_kernel(run.len(), sg) && snap_line(run, st, stats, &mut segs) {
+            continue;
+        }
         let before = segs.len();
         fit_run(run, sg, st, stats, &mut segs);
         // Every stretch must lead on to the next.
@@ -387,6 +404,31 @@ mod tests {
         for q in smooth_open(&run, sg) {
             let d = samples.iter().map(|s| s.distance(q)).fold(f64::MAX, f64::min);
             assert!(d <= st.tol + 1e-3, "{q:?} is {d} from the fit");
+        }
+    }
+
+    #[test]
+    fn wide_runs_keep_post_smoothing_line_snapping_optional() {
+        let run: Vec<Point> = (0..513)
+            .map(|i| {
+                let y = if i == 0 || i == 512 {
+                    0.0
+                } else if i % 2 == 0 {
+                    0.6
+                } else {
+                    -0.6
+                };
+                Point::new(i as f64 / 2.0, y)
+            })
+            .collect();
+        for snap in [false, true] {
+            let style = Style { contour: true, step: 0.5, sigma: 32.0, corner_deg: f64::INFINITY, snap, ..Style::default() };
+            let mut stats = Stats::default();
+            let segs = fit_open(&run, &style, &mut stats);
+            assert_eq!(stats.lines, usize::from(snap));
+            if snap {
+                assert_eq!(segs, [line_cubic(run[0], run[512])]);
+            }
         }
     }
 

@@ -61,8 +61,13 @@ impl Rig {
 
     /// Clicks the node named `name`.
     pub(crate) fn click(&mut self, name: &str) {
+        self.click_with(name, Modifiers::NONE);
+    }
+
+    /// Clicks the node named `name` with `mods` held.
+    pub(crate) fn click_with(&mut self, name: &str, mods: Modifiers) {
         let target = self.target(name).unwrap_or_else(|| panic!("no node named {name:?}"));
-        self.fx.click(&target);
+        self.fx.hold(mods).click(&target).hold(Modifiers::NONE);
         self.settle();
     }
 
@@ -327,15 +332,42 @@ fn thread(app: &mut VectorcraftApp, t: u64) {
 
 /// Places a 2 by 2 pixel image from `dir` and returns its id.
 fn place_image(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    place_tile(app, dir, false)
+}
+
+/// Places a 2 by 2 pixel image from `dir`, `link`ed or embedded, and returns its id.
+fn place_tile(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder, link: bool) -> u64 {
     let raw = [0u8, 128, 255, 255].repeat(4);
     let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let path = dir.file("tile.png", &png);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    app.run("file.place", json!({"path": path, "link": link})).unwrap();
     let img = app.session.active().unwrap().selection.objects[0].0;
-    assert!(matches!(kind(app, img), NodeKind::Image(_)));
+    assert!(matches!(kind(app, img), NodeKind::Image(im) if im.link.is_some() == link));
     img
+}
+
+/// Gives `app` a file service that can ask for a file, as the desktop's does, and returns it.
+fn can_pick(app: &mut VectorcraftApp) -> std::sync::Arc<craft::host::ScriptedFiles> {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
+    crate::tests::picks::install_files(app, files.clone());
+    files
+}
+
+/// Saves a document holding a rectangle in `dir`, places it linked in the document that was active and
+/// returns the placed document's id.
+fn place_document(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    let path = dir.join("badge.vectorcraft").to_string_lossy().into_owned();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    app.run("document.save", json!({ "path": path })).unwrap();
+    app.run("file.close", json!({})).unwrap();
+    app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let placed = app.session.active().unwrap().selection.objects[0].0;
+    assert!(matches!(kind(app, placed), NodeKind::PlacedDocument(_)));
+    placed
 }
 
 /// An image selected with a new ellipse.
@@ -382,14 +414,13 @@ fn locked(app: &VectorcraftApp, id: u64) -> bool {
     app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked
 }
 
-/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows
-/// (none for the star, a plain path).
-const SHAPE_TOOLS: [(&str, Option<&str>); 5] = [
-    ("rectangle", Some("Rectangle Properties:")),
-    ("roundedRectangle", Some("Rectangle Properties:")),
-    ("ellipse", Some("Ellipse Properties:")),
-    ("polygon", Some("Polygon Properties:")),
-    ("star", None),
+/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows.
+const SHAPE_TOOLS: [(&str, &str); 5] = [
+    ("rectangle", "Rectangle Properties:"),
+    ("roundedRectangle", "Rectangle Properties:"),
+    ("ellipse", "Ellipse Properties:"),
+    ("polygon", "Polygon Properties:"),
+    ("star", "Star Properties:"),
 ];
 
 /// The Type tools whose bar shows the font and Fill controls.
@@ -427,6 +458,43 @@ fn sizes(app: &VectorcraftApp, t: u64) -> Vec<(String, f64)> {
     }
 }
 
+/// Type selected with the Selection tool, so the bar shows its Font Size beside the font controls; its id.
+fn type_with_a_size_list(app: &mut VectorcraftApp) -> u64 {
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap());
+    select(app, &[t]);
+    t
+}
+
+/// Opens the bar's Font Size presets with Alt+Down in the size field.
+fn open_the_size_list(rig: &mut Rig) {
+    let field = rig.painted("20 pt").into_iter().next().expect("the bar shows the size field").center();
+    rig.fx.click_at(field);
+    rig.fx.key(Key::ArrowDown, Modifiers::ALT);
+    rig.settle();
+    assert!(rig.has_text("24"), "the size presets are open");
+}
+
+/// A hovered Font Size preset resizes the type, and the bar and the list it opened stay where they were, so the row
+/// stays under the pointer: before, the bar followed the type and a different row came under the pointer, which previewed
+/// again (#12650).
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_size_previews_under_the_pointer() {
+    let mut app = app();
+    let t = type_with_a_size_list(&mut app);
+    on_canvas(&mut app, |rig| {
+        open_the_size_list(rig);
+        let before = offered(&mut rig.app()).expect("the bar hangs under the selected type").anchor;
+        let row = rig.painted("24").last().expect("a 24 row").center();
+        rig.fx.frame(vec![egui::Event::PointerMoved(row)]);
+        rig.settle();
+        assert_eq!(sizes(&rig.app(), t), [("Hello".to_string(), 24.0)], "the row under the pointer previews");
+        assert_eq!(offered(&mut rig.app()).unwrap().anchor, before, "the bar stays under where the type was");
+        let under = rig.painted("24").iter().any(|r| r.contains(row));
+        assert!(under, "the same row is still under the pointer");
+    });
+}
+
 #[test]
 fn selection_kinds_offer_their_actions() {
     let basic = |command: &'static str, params: serde_json::Value| {
@@ -446,7 +514,54 @@ fn selection_kinds_offer_their_actions() {
         app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
         select(app, &[l]);
     };
+    let files = std::rc::Rc::new(crate::tests_folder::Folder::new("ui-taskbar-links"));
+    let (linked, embedded, placed, unpicked, web) = (files.clone(), files.clone(), files.clone(), files.clone(), files);
     check(vec![
+        row(
+            "a linked image",
+            move |app| {
+                can_pick(app);
+                place_tile(app, &linked, true);
+            },
+            &["Image Trace", "Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
+            &[],
+        ),
+        row(
+            "an embedded image",
+            move |app| {
+                can_pick(app);
+                place_tile(app, &embedded, false);
+            },
+            &["Image Trace", "Relink…", "relink"],
+            &["Embed", "Edit Original"],
+        ),
+        row(
+            "a placed document",
+            move |app| {
+                can_pick(app);
+                place_document(app, &placed);
+            },
+            &["Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
+            &["Edit Path", "Offset Path", "Simplify", "Image Trace"],
+        ),
+        row(
+            "an embedded image where no file can be picked",
+            move |app| {
+                place_tile(app, &unpicked, false);
+            },
+            &["Image Trace"],
+            &["Relink…", "relink"],
+        ),
+        row(
+            "a linked image in the web build",
+            move |app| {
+                can_pick(app);
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                place_tile(app, &web, true);
+            },
+            &["Embed", "Edit Original"],
+            &["Relink…", "relink"],
+        ),
         row(
             "an open path",
             |app| {
@@ -539,17 +654,17 @@ fn selection_kinds_offer_their_actions() {
             &["lock"],
             &["shapeProperties"],
         ),
-        row("a star keeps Lock", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["lock"], &["shapeProperties"]),
+        row("a star", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["shapeProperties"], &["lock"]),
         row(
-            "a star with live corners keeps Lock",
+            "a star with live corners",
             |app| {
                 let s = id(app.run("shape.star", json!({"cx": 300, "cy": 150, "radius1": 40})).unwrap());
                 select(app, &[s]);
                 app.run("object.setLiveShape", json!({"radius": 4})).unwrap();
                 assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Star { radii, .. } if !radii.is_empty()));
             },
-            &["lock"],
             &["shapeProperties"],
+            &["lock"],
         ),
         row(
             "a group keeps Lock",
@@ -1143,7 +1258,7 @@ fn clicking_an_action_runs_it() {
     let mut app = self::app();
     let g = clipping_group(&mut app);
     click(&mut app, "Release Clipping Mask");
-    assert!(!matches!(kind(&app, g), NodeKind::Group { clip: true, .. }), "no longer clipped");
+    assert!(app.session.active().unwrap().doc.node(NodeId(g)).is_none(), "the generated wrapper is removed");
     app.run("edit.undo", json!({})).unwrap();
     assert!(matches!(kind(&app, g), NodeKind::Group { clip: true, .. }));
 
@@ -1152,6 +1267,53 @@ fn clicking_an_action_runs_it() {
     click(&mut app, "Make Clipping Mask");
     let st = app.session.active().unwrap();
     assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::Group { clip: true, .. }));
+}
+
+/// A selected placed document's Edit Original opens its file as a document of its own, and Embed embeds it with the
+/// Links panel's report; a linked image's Embed embeds its pixels.
+#[test]
+fn the_link_actions_run_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-link-actions");
+    let mut app = app();
+    let placed = place_document(&mut app, &dir);
+    let tabs = app.session.documents().len();
+    click(&mut app, "Edit Original");
+    assert_eq!(app.session.documents().len(), tabs + 1, "the placed file opens in a tab of its own");
+    app.run("file.close", json!({})).unwrap();
+    select(&mut app, &[placed]);
+    click(&mut app, "Embed");
+    assert!(app.session.active().unwrap().doc.node(NodeId(placed)).is_none_or(|n| !matches!(n.kind, NodeKind::PlacedDocument(_))));
+    assert!(app.ui.status.starts_with("Embedded 1 linked file"), "the Links panel's report: {}", app.ui.status);
+
+    let mut app = self::app();
+    let img = place_tile(&mut app, &dir, true);
+    click(&mut app, "Embed");
+    assert!(matches!(kind(&app, img), NodeKind::Image(im) if im.link.is_none()));
+    assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Relink… opens the Links panel's Relink dialog on the selected image, linked or embedded, or placed document.
+#[test]
+fn relink_opens_the_relink_dialog_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-relink");
+    let relink_ids = |app: &VectorcraftApp| {
+        crate::tests::picks::open_dialogs(app)
+            .into_iter()
+            .find(|d| d.key.as_deref() == Some("relink"))
+            .and_then(|d| d.fields)
+            .map(|f| f["ids"].clone())
+    };
+    for (case, linked) in [("a linked image", Some(true)), ("an embedded image", Some(false)), ("a placed document", None)] {
+        let mut app = app();
+        can_pick(&mut app);
+        let id = match linked {
+            Some(link) => place_tile(&mut app, &dir, link),
+            None => place_document(&mut app, &dir),
+        };
+        assert_eq!(relink_ids(&app), None, "{case}: no Relink dialog before the click");
+        click(&mut app, "Relink…");
+        assert_eq!(relink_ids(&app), Some(json!([id])), "{case}: Relink opens on the selected object");
+    }
 }
 
 /// The early-exit walk gives the count's answer for every selection: empty, one object, paths only,
@@ -1284,6 +1446,7 @@ fn a_basic_shape_shows_its_properties_in_place_of_lock() {
         (id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Rectangle Properties:"),
         (id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Ellipse Properties:"),
         (id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap()), "Polygon Properties:"),
+        (id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40})).unwrap()), "Star Properties:"),
     ];
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     for (shape, heading) in shapes {
@@ -1340,6 +1503,26 @@ fn the_shape_properties_popup_edits_the_shape() {
     assert_eq!(sides(&app), 5);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(sides(&app), 6);
+
+    let star = id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 7})).unwrap());
+    select(&mut app, &[star]);
+    let star_shape = |app: &VectorcraftApp| match live(app, star) {
+        vectorcraft_doc::LiveShape::Star { r1, r2, points, .. } => (points, r1, r2),
+        l => panic!("{l:?}"),
+    };
+    let undo = app.session.active().unwrap().history.undo.len();
+    edit(&mut app, "7", "9");
+    assert_eq!(star_shape(&app), (9, 40.0, 20.0), "Points");
+    on_canvas(&mut app, |rig| {
+        rig.click("Shape Properties");
+        let ratio = rig.field_after("Ratio");
+        rig.enter_value(ratio, "0.25");
+    });
+    assert_eq!(star_shape(&app), (9, 40.0, 10.0), "Ratio");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2, "one undo step each");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(star_shape(&app), (7, 40.0, 20.0));
 }
 
 /// The popup stays open while a polygon's Corner dropdown is open, so a corner type can be picked from it.
@@ -1477,10 +1660,9 @@ fn the_unlinked_corner_menus_fit_a_narrow_panel() {
     assert!(menus.iter().all(|(_, r)| r.right() <= width), "{menus:?}");
 }
 
-/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill and Stroke for it, and
-/// Shape Properties for a live rectangle, rounded rectangle, ellipse or polygon. The bar leaves out the
-/// selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and Lock, and shows nothing
-/// during the drag that draws the shape.
+/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill, Stroke and Shape Properties
+/// for it. The bar leaves out the selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and
+/// Lock, and shows nothing during the drag that draws the shape.
 #[test]
 fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
     let mut app = app();
@@ -1493,19 +1675,16 @@ fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
         assert_eq!(st.selection.objects.len(), 1, "{tool} drew and selected a shape");
         let shape = st.selection.objects[0].0;
         let o = offer(&mut app).unwrap_or_else(|| panic!("{tool}: the bar shows"));
-        for what in ["editPath", "fill", "stroke"] {
+        for what in ["editPath", "fill", "stroke", "shapeProperties"] {
             assert!(offers(&o, what), "{tool}: {what} in {:?}", names_of(&o));
         }
-        assert_eq!(offers(&o, "shapeProperties"), heading.is_some(), "{tool}: {:?}", names_of(&o));
         for what in ["duplicate", "offsetPath", "simplify", "recolor", "lock"] {
             assert!(!offers(&o, what), "{tool}: {what} is left out of {:?}", names_of(&o));
         }
         on_canvas(&mut app, |rig| {
             assert!(rig.target("More Options").is_some(), "{tool}: More Options");
-            if let Some(heading) = heading {
-                rig.click("Shape Properties");
-                assert!(rig.has_text(heading), "{tool}: {heading}");
-            }
+            rig.click("Shape Properties");
+            assert!(rig.has_text(heading), "{tool}: {heading}");
         });
         assert!(!locked(&app, shape), "{tool}: the button doesn't lock the shape");
     }
@@ -2206,8 +2385,8 @@ fn every_action_the_bar_offers_can_be_turned_off() {
     }
 }
 
-/// The bar is outlined in the accent border color on the floating surface's corners, on the same rect where the surface
-/// paints its own border.
+/// The bar's edge is the framework's accent edge: one outline in the accent border color on the floating surface's
+/// corners, in place of the surface's own border.
 #[test]
 fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     use craft::theme::Tokens;
@@ -2242,8 +2421,10 @@ fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
     let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
     assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
-    let surface = outlines.iter().find(|o| o.1 != accent).unwrap_or_else(|| panic!("the surface paints its own border: {outlines:?}"));
-    assert_eq!(edged.0, surface.0, "the accent outline lies on the surface's own border");
+    // The outline lies on the bar's surface rect, which the surface rounds to whole pixels.
+    let off = (edged.0.min - bar.min).abs().max_elem().max((edged.0.max - bar.max).abs().max_elem());
+    assert!(off <= 0.5, "the accent outline {:?} lies on the bar's surface {bar:?}, off by {off}", edged.0);
+    assert_eq!(outlines.len(), 1, "the accent outline replaces the surface's own border, so the bar has one edge: {outlines:?}");
 }
 
 /// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
@@ -2272,4 +2453,53 @@ fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
             button.rect
         );
     });
+}
+
+/// On a canvas too narrow for its row, the bar for selected point type wraps inside the canvas: it stays clear of
+/// both scroll bars and keeps a gap from the canvas's left edge. The bar for a selection larger than the view, at
+/// the bottom of the canvas, stays above the horizontal scroll bar.
+#[test]
+fn the_task_bar_stays_clear_of_the_scroll_bars_and_the_canvas_edge() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 120, "text": "Hello", "size": 20})).unwrap());
+    let large = id(app.run("shape.rectangle", json!({"x": -3000, "y": -3000, "width": 6000, "height": 6000})).unwrap());
+    for (case, selected) in [("point type", t), ("a rectangle larger than the view", large)] {
+        select(&mut app, &[selected]);
+        let (bar, vertical, horizontal) = driven(
+            &mut app,
+            vec2(520.0, 600.0),
+            |app, ui| {
+                canvas::show(app, ui);
+            },
+            |rig| {
+                let bar = rig.target(BAR).expect("the bar shows").rect;
+                let vertical = rig.target("Vertical scroll bar").expect("the vertical scroll bar shows").rect;
+                let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
+                (bar, vertical, horizontal)
+            },
+        );
+        assert!(bar.right() <= vertical.left(), "{case}: the bar {bar:?} reaches over the vertical scroll bar {vertical:?}");
+        assert!(bar.bottom() <= horizontal.top(), "{case}: the bar {bar:?} reaches over the horizontal scroll bar {horizontal:?}");
+        assert!(bar.left() > horizontal.left(), "{case}: the bar {bar:?} touches the canvas's left edge at {}", horizontal.left());
+    }
+}
+
+/// Floating controls disappear when the scroll bars leave no canvas area and return after the canvas grows.
+#[test]
+fn floating_controls_return_after_the_canvas_has_no_usable_area() {
+    for (tool, control) in
+        [("selection", BAR), ("quickPen", "Quick Pen"), ("contour", "Bake"), ("freeTransform", "Perspective Distort"), ("dimension", "Tool Options…")]
+    {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+        app.select_tool(tool);
+        on_canvas(&mut app, |rig| {
+            assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
+            rig.fx.room(vec2(8.0, 8.0));
+            assert!(rig.target(control).is_none(), "{tool}: no control reaches into the scroll bar strips");
+            rig.fx.room(CANVAS_ROOM);
+            assert!(rig.target(control).is_some(), "{tool}: the control returns when there is room again");
+        });
+    }
 }

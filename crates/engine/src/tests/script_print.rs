@@ -56,7 +56,7 @@ fn folder(name: &str) -> Workspace {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    Workspace(std::fs::canonicalize(&base).unwrap())
+    Workspace(crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap()))
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn print_to_a_printer_holds_the_job_until_the_run_ends() {
     assert_eq!(jobs.len(), 2);
     assert_eq!((jobs[0].printer.as_str(), jobs[0].sheets, job_pages(&jobs[0])), (ODD_NAME, 4, 4), "two artboards, two copies");
     assert_eq!((jobs[1].printer.as_str(), jobs[1].sheets, job_pages(&jobs[1])), ("Office", 2, 2), "the default printer");
-    assert!(jobs.iter().all(|j| j.title == title && j.pdf.starts_with(b"%PDF")));
+    assert!(jobs.iter().all(|j| j.title == title && j.copies == 1 && j.pdf.starts_with(b"%PDF")));
     // Each job holds the document as it was when print was called: one copy of the second job has
     // the rectangle the script added after the first job, and the first job's two copies do not.
     let paths = |job: &PreparedPrint| {
@@ -386,6 +386,22 @@ fn print_to_a_printer_holds_the_job_until_the_run_ends() {
     assert_eq!(paths(&jobs[0]) % 2, 0, "two equal copies");
     assert_eq!(paths(&jobs[0]) / 2 + 1, paths(&jobs[1]), "the second job has the added rectangle");
     assert!(s.take_script_prints().is_empty(), "a job is taken once");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A job for a queue that makes the copies holds one, and its sheets still count every copy.
+#[test]
+fn a_queue_that_makes_the_copies_gets_one() {
+    let base = folder("spooler-copies");
+    let mut s = session(&base);
+    s.script_printers = Some(printers().with_spooler_copies(true));
+    let source = "var o = new PrintOptions(); o.jobOptions.copies = 3; o.jobOptions.collate = false; app.activeDocument.print(o);";
+    run(&mut s, &base, source).unwrap();
+    let jobs = s.take_script_prints();
+    assert_eq!((jobs[0].copies, jobs[0].collate, jobs[0].sheets, job_pages(&jobs[0])), (3, false, 6, 2));
+    s.script_printers = Some(printers().with_spooler_copies(true));
+    let e = failure(&mut s, &base, "var o = new PrintOptions(); o.jobOptions.copies = 51; app.activeDocument.print(o);");
+    assert!(e.contains("this job has 102"), "{e}");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -649,9 +665,9 @@ fn print_options_refuse_bad_values() {
         ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 10000"),
         ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 10000"),
         ("m.trimMarksWeight = -1;", "RangeError", "trimMarksWeight must be from 0"),
-        ("o.paperOptions.width = 36;", "RangeError", "width must be 0 or from 72 to 14400"),
-        ("o.paperOptions.height = 71.9;", "RangeError", "height must be 0 or from 72 to 14400"),
-        ("o.paperOptions.width = 72; o.paperOptions.width = 0; o.paperOptions.width = 1;", "RangeError", "width must be 0 or from 72"),
+        ("o.paperOptions.width = 2;", "RangeError", "width must be 0 or from 3 to 14400"),
+        ("o.paperOptions.height = 2.9;", "RangeError", "height must be 0 or from 3 to 14400"),
+        ("o.paperOptions.width = 72; o.paperOptions.width = 0; o.paperOptions.width = 1;", "RangeError", "width must be 0 or from 3"),
         ("c.orientation = 'PrintOrientation.SIDEWAYS';", "TypeError", "orientation must be a PrintOrientation value"),
         ("c.orientation = 'PrintTiling.TILEFULLPAGES';", "TypeError", "orientation must be a PrintOrientation value"),
         ("j.file = 'C:/out.pdf';", "TypeError", "file must be a File"),
@@ -968,6 +984,8 @@ fn option_groups_print_what_their_settings_print() {
             json!({"marks": {"trim": true, "registration": true, "weight": 1.0}}),
         ),
         ("o.paperOptions.width = 400; o.paperOptions.height = 300;", json!({"media": "custom", "width": 400.0, "height": 300.0})),
+        // Label stock under an inch.
+        ("o.paperOptions.width = 70; o.paperOptions.height = 50;", json!({"media": "custom", "width": 70.0, "height": 50.0})),
         ("o.paperOptions.transverse = true;", json!({"transverse": true})),
         ("o.coordinateOptions.emulsion = true;", json!({"output": {"emulsion": "down"}})),
         ("o.postScriptOptions.negativePrinting = true;", json!({"output": {"image": "negative"}})),
@@ -1119,16 +1137,18 @@ fn print_refuses_profile_paper_and_blank_preset_names() {
     );
     let sizes = pages(&dir.join("x.pdf"));
     assert!(!sizes.is_empty() && sizes.iter().all(|&(w, h)| [(595.0, 842.0), (842.0, 595.0)].contains(&(w, h))), "A4: {sizes:?}");
-    // A custom paper takes the assigned size.
-    let custom = format!(
-        "Folder.userData; var o = new PrintOptions(), p = o.paperOptions; o.jobOptions.file = new File({});\n\
-         p.name = 'Custom'; p.width = 360; p.height = 504; o.coordinateOptions.orientation = PrintOrientation.PORTRAIT;\n\
-         app.activeDocument.print(o);",
-        quoted(&dir.join("custom.pdf"))
-    );
-    logged(&mut s, &base, &custom);
-    let sizes = pages(&dir.join("custom.pdf"));
-    assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (360.0, 504.0)), "custom: {sizes:?}");
+    // Custom paper takes the assigned size, including label stock under an inch.
+    for (width, height) in [(360, 504), (70, 50)] {
+        let custom = format!(
+            "Folder.userData; var o = new PrintOptions(), p = o.paperOptions; o.jobOptions.file = new File({});\n\
+             p.name = 'Custom'; p.width = {width}; p.height = {height}; o.coordinateOptions.orientation = PrintOrientation.PORTRAIT;\n\
+             app.activeDocument.print(o);",
+            quoted(&dir.join("custom.pdf"))
+        );
+        logged(&mut s, &base, &custom);
+        let sizes = pages(&dir.join("custom.pdf"));
+        assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (f64::from(width), f64::from(height))), "custom: {sizes:?}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

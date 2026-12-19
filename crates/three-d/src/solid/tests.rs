@@ -1426,7 +1426,7 @@ fn crossing_contours_make_one_outline() {
     ]);
     let b = k.bounds().unwrap();
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-        let filled = vectorcraft_pathops::area(&k, rule);
+        let filled = craft_pathops::area(&k, rule);
         assert!(close(area(&plane(&k, rule, b, front()).unwrap()), filled, 1e-6), "{rule:?}: Rotate");
         let f = extrude(&k, rule, b, Extrude::default(), front()).unwrap();
         assert_eq!(f.len(), 1, "{rule:?}: straight on, only the front cap shows");
@@ -1436,7 +1436,7 @@ fn crossing_contours_make_one_outline() {
         assert!(close(area(&puffed), filled, filled * 1e-3), "{rule:?}: Inflate's front, {} against {filled}", area(&puffed));
     }
     // The filled area is the union's: the stem, the arm past it and the leg past the arm.
-    assert!(close(vectorcraft_pathops::area(&k, FillRule::NonZero), 20.0 * 100.0 + 40.0 * 20.0 + 20.0 * 50.0 - 10.0 * 10.0, 1e-6));
+    assert!(close(craft_pathops::area(&k, FillRule::NonZero), 20.0 * 100.0 + 40.0 * 20.0 + 20.0 * 50.0 - 10.0 * 10.0, 1e-6));
 }
 
 /// Resolving overlaps keeps every contour that fills area, however narrow: a hairline beside a
@@ -1553,10 +1553,7 @@ fn flat_invalid_and_refused_profiles() {
         })
         .collect();
     let star = PathData::new(vec![craft_geom::SubPath::polyline(&star, true)]);
-    assert_eq!(
-        vectorcraft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS),
-        Err(vectorcraft_pathops::PathOpsError::TooComplex)
-    );
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS), Err(craft_pathops::PathOpsError::TooComplex));
     let b = star.bounds().unwrap();
     let drawn: f64 =
         rings::rings(&star, FillRule::NonZero, b.width().max(b.height()), usize::MAX).unwrap().iter().map(|r| rings::signed_area(r)).sum();
@@ -1695,7 +1692,7 @@ fn flat_far_and_too_large_merges() {
             Err("The shape is too complex for a 3D effect".into()),
             "{rule:?}"
         );
-        let expected = vectorcraft_pathops::area(&grid, rule);
+        let expected = craft_pathops::area(&grid, rule);
         assert!(close(area(&extrude(&grid, rule, b, Extrude::default(), front()).unwrap()), expected, 1e-6), "{rule:?}: Extrude & Bevel");
         assert!(!inflate(&grid, rule, b, Inflate::default(), front()).unwrap().is_empty(), "{rule:?}: Inflate");
         assert!(close(area(&plane(&grid, rule, b, front()).unwrap()), expected, 1e-6), "{rule:?}: Rotate");
@@ -1733,7 +1730,7 @@ fn meets_within_twice_the_boolean_tolerance() {
     };
     let apart = tri(1.4e-6 * std::f64::consts::SQRT_2);
     assert!(meets(&apart));
-    assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&apart, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&apart, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
     let cap = plane(&apart, FillRule::NonZero, apart.bounds().unwrap(), front()).unwrap();
     assert_eq!(cap.iter().map(|f| f.contours.len()).sum::<usize>(), 2);
     assert!(close(area(&cap), 100.0, 1e-3), "both kept");
@@ -1749,7 +1746,7 @@ fn meets_within_twice_the_boolean_tolerance() {
         craft_geom::SubPath::polyline(&[Point::new(10.0 + g, lift), Point::new(10.0 + g, 10.0 + lift), Point::new(g, 10.0 + lift)], true),
     ]);
     assert!(!meets(&past));
-    assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
     // Near the origin, contours a few millionths apart stay apart and skip the boolean.
     assert!(!meets(&PathData::new(vec![rect(0.0, 0.0, 10.0, 10.0), rect(10.0 + 2.2e-6, 0.0, 20.0, 10.0)])));
     // What the boolean is given decides the tolerance: an open subpath's end handles (closed

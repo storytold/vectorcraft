@@ -276,14 +276,14 @@ fn word_at(w: &Value) -> Option<Word> {
 fn check_params(app: &VectorcraftApp, w: &SpellingWalk, from: Option<(u64, usize)>, max: usize) -> Value {
     let exists = |id: &u64| app.session.doc().is_ok_and(|st| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some());
     let scope = w.layer.map(|layer| vec![layer]).or_else(|| w.ids.clone());
-    let ids = match scope {
-        Some(ids) => Value::Array(ids.iter().filter(|id| exists(id)).map(|&id| json!(id)).collect()),
-        None => Value::Null,
-    };
-    match from {
-        Some((id, byte)) => json!({ "ids": ids, "from": { "id": id, "byte": byte }, "max": max }),
-        None => json!({ "ids": ids, "max": max }),
+    let mut params = json!({ "max": max });
+    if let Some(ids) = scope {
+        params["ids"] = Value::Array(ids.iter().filter(|id| exists(id)).map(|&id| json!(id)).collect());
     }
+    if let Some((id, byte)) = from {
+        params["from"] = json!({ "id": id, "byte": byte });
+    }
+    params
 }
 
 /// Checks from `from` ((id, byte); the start of the scope when None), listing at most `max`

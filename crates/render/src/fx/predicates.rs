@@ -5,6 +5,87 @@ fn visible(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible)
 }
 
+/// Does `n` have effects of its own, on the object, on one of its own fills and strokes, or on the
+/// paint of its type path (an area-type frame or a type-on-a-path line)?
+pub(crate) fn has_own_effects(n: &Node) -> bool {
+    let in_appearance = |ap: &vectorcraft_doc::Appearance| !ap.effects.is_empty() || ap.items.iter().any(|i| !i.effects().is_empty());
+    in_appearance(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(in_appearance))
+}
+
+/// A copy of `n` without its own effects, those on the object, on its own fills and strokes and on
+/// the paint of its type path, as Outline view draws and measures it. Its members keep theirs.
+/// `None` when `n` has none.
+pub(crate) fn without_own_effects(n: &Node) -> Option<Node> {
+    if !has_own_effects(n) {
+        return None;
+    }
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    for item in &mut plain.appearance.items {
+        item.effects_mut().clear();
+    }
+    if let NodeKind::Text(t) = &mut plain.kind
+        && let Some(ap) = t.type_path_paint.as_deref_mut()
+    {
+        ap.effects.clear();
+        for item in &mut ap.items {
+            item.effects_mut().clear();
+        }
+    }
+    Some(plain)
+}
+
+/// A copy of `n` whose members, at every depth, are without their own effects
+/// ([`without_own_effects`]), as Outline view evaluates the sources of a live object such as an
+/// envelope or a blend. `n` keeps its own, and a template layer, which stays in Preview, keeps its
+/// members'. `None` when no member has any.
+pub(crate) fn without_member_effects(n: &Node) -> Option<Node> {
+    let children = n.children()?;
+    let mut changed = false;
+    let plain: Vec<_> = children
+        .iter()
+        .map(|c| {
+            if c.is_template() {
+                return c.clone();
+            }
+            let inner = without_member_effects(c);
+            let own = without_own_effects(inner.as_ref().unwrap_or(c));
+            match own.or(inner) {
+                Some(p) => {
+                    changed = true;
+                    std::sync::Arc::new(p)
+                }
+                None => c.clone(),
+            }
+        })
+        .collect();
+    if !changed {
+        return None;
+    }
+    let mut copy = n.clone();
+    if let Some(members) = copy.children_mut() {
+        *members = plain;
+    }
+    Some(copy)
+}
+
+/// `n` as the frame being drawn or measured on this thread shows it: in Outline view
+/// ([`crate::placed_document::LayerMode::now`]) without its own effects ([`without_own_effects`]),
+/// and a live object also without its sources' ([`without_member_effects`]), else `None`.
+pub(crate) fn plain_in_outline(n: &Node) -> Option<Node> {
+    if !crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) {
+        return None;
+    }
+    let own = without_own_effects(n);
+    // A live object is evaluated there from its sources without their effects
+    // ([`crate::Renderer::sources_plain_in`]).
+    if !vectorcraft_doc::live::is_live(n) {
+        return own;
+    }
+    let sources = without_member_effects(own.as_ref().unwrap_or(n));
+    sources.or(own)
+}
+
 /// Does this node need the effects path (a path or compound path with visible effects)?
 pub(crate) fn has_fx(n: &Node) -> bool {
     if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
@@ -44,6 +125,18 @@ fn object_fx(n: &Node, containers: bool) -> bool {
         || effects::has_adjustment(n)
         || effects::has_revolve(n)
         || effects::has_solid(n)
+}
+
+/// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
+/// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
+/// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
+/// raster effects paints through art made from `n` rather than on its path.
+pub fn casts_alone(n: &Node, rows: usize) -> bool {
+    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::outer_effects(n).len() != n.appearance.effects.len() {
+        return false;
+    }
+    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
+    on_path || n.appearance.items.iter().take(rows).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Is `n` a group or layer (whose evaluated art keeps its knockout setting)?
