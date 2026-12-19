@@ -60,6 +60,7 @@ pub(super) fn make_slots(
     template: Option<(f64, f64)>,
     to_doc: Affine,
     warn: &mut Vec<String>,
+    mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
     let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out, mut mojikumi_left_out) = (0, 0, false, false, false);
     let made = infos
@@ -68,20 +69,21 @@ pub(super) fn make_slots(
         .map(|(k, info)| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
-            let node = story.node(NodeId(0), info.frame, t, to_doc)?;
+            let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
+            let bound = match &mut node.kind {
+                NodeKind::Text(text) => bind_fonts(text),
+                _ => false,
+            };
             tabs_left_out |= story.tabs_left_out();
             kinsoku_left_out |= story.kinsoku_sets_left_out();
             mojikumi_left_out |= story.mojikumi_sets_left_out();
             let (mut node, region) = placed(info, story, node, t, to_doc);
-            if let NodeKind::Text(text) = &mut node.kind
-                && story.fit_first_line(text)
-            {
-                taller += 1;
-            }
-            if let NodeKind::Text(text) = &mut node.kind
-                && story.fit_last_lines(text)
-            {
-                deeper += 1;
+            if let NodeKind::Text(text) = &mut node.kind {
+                taller += usize::from(story.fit_first_line(text));
+                deeper += usize::from(story.fit_last_lines(text));
+                if bound {
+                    crate::import::file_fonts::remeasure(text);
+                }
             }
             Some((Box::new(node), region))
         })

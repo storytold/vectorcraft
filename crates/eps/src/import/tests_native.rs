@@ -7,7 +7,7 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, Unit};
 use crate::import::import;
 
 /// `data` as ASCII85, up to the `~>`.
-fn ascii85(data: &[u8]) -> String {
+pub(super) fn ascii85(data: &[u8]) -> String {
     let mut out = String::new();
     for chunk in data.chunks(4) {
         let v = chunk.iter().enumerate().fold(0u32, |v, (i, b)| v | u32::from(*b) << (24 - 8 * i));
@@ -315,7 +315,7 @@ fn a_damaged_editing_copy_leaves_the_page() {
 }
 
 /// The `.ai`'s editing data: its marker, then the Zstandard stream.
-fn private(native: &str) -> Vec<u8> {
+pub(super) fn private(native: &str) -> Vec<u8> {
     [b"%AI24_ZStandard_Data".as_slice(), &zstd(native)].concat()
 }
 
@@ -6160,7 +6160,7 @@ fn lone_texts(l: &Node) -> Vec<Option<String>> {
 }
 
 /// `text` as a string of the text document: UTF-16 after its byte order mark, each byte in octal.
-fn utf16(text: &str) -> String {
+pub(super) fn utf16(text: &str) -> String {
     let mut out = String::from("\\376\\377");
     for unit in text.encode_utf16() {
         for b in unit.to_be_bytes() {

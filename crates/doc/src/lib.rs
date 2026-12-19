@@ -8,6 +8,11 @@
 
 pub mod appearance;
 pub mod arrow;
+mod art_bounds;
+pub use art_bounds::KeptArtBounds;
+#[cfg(any(test, feature = "visual-box-count"))]
+#[doc(hidden)]
+pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;

@@ -197,7 +197,7 @@ impl Tool for TypeTool {
             return vec![];
         }
         let Some(t) = self.current(cx) else {
-            self.editing = None;
+            self.edit_none();
             return vec![];
         };
         let text = t.plain_text();
@@ -602,7 +602,7 @@ impl Tool for TypeTool {
             "stopEditing" => {
                 self.typing = None;
                 self.preedit = None;
-                self.editing = None;
+                self.edit_none();
                 self.fresh = None;
                 // An option cannot restore the selection. Drop the pending restoration, including
                 // the copy a dropped press could bring back.
@@ -675,7 +675,11 @@ impl Tool for TypeTool {
                 }
             }
         }
-        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return o };
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else {
+            // The edited type is no longer in the document.
+            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return o;
+        };
         let lay = self.layout(&t);
         let len = t.plain_text().len();
         let projection = Self::point_type_projection(cx, id, &t);

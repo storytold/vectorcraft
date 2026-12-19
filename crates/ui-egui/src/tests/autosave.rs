@@ -561,6 +561,166 @@ fn a_refused_write_is_reported_once_and_the_document_is_skipped_until_file_save(
     assert!(std::fs::read(&path).map(|b| b == before).unwrap_or(true), "the file is as it was");
 }
 
+/// Writes refused, then allowed again (`writes`).
+fn refusing(app: &mut VectorcraftApp) {
+    app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("the disk refused the write".to_string())));
+}
+
+fn writes(app: &mut VectorcraftApp) {
+    app.services.write = Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+}
+
+/// A saved document whose automatic save was refused: the timer skips it → the folder, the file's
+/// path and the app, with writes still refused.
+fn refused(tag: &str) -> (std::path::PathBuf, String, VectorcraftApp) {
+    let d = dir(tag);
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    refusing(&mut app);
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    tick(&mut app, 60.0);
+    while let Some(top) = super::picks::open_dialogs(&app).pop() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    (d, path, app)
+}
+
+/// After `save` writes the refused document's file, the next change is saved automatically.
+fn saves_again_after(tag: &str, save: impl FnOnce(&mut VectorcraftApp) -> Result<serde_json::Value, String>) {
+    let (d, path, mut app) = refused(tag);
+    writes(&mut app);
+    let r = save(&mut app);
+    background::wait_all(&mut app);
+    let saved = !dirty(&app);
+    rect(&mut app);
+    let between = std::fs::read(&path).unwrap();
+    tick(&mut app, 120.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(r.is_ok(), "{tag}: the save succeeds: {r:?}");
+    assert!(saved, "{tag}: the save wrote the document's changes");
+    assert_ne!(after, between, "{tag}: the next round saves the document automatically again");
+    assert!(!dirty(&app), "{tag}: the document has no unsaved changes once saved");
+}
+
+#[test]
+fn an_agents_save_lets_a_refused_document_save_automatically_again() {
+    saves_again_after("agent-save", |app| {
+        app.ui.answering_control = true;
+        let r = app.run("file.save", json!({}));
+        background::wait_all(app);
+        app.ui.answering_control = false;
+        r
+    });
+}
+
+#[test]
+fn the_engines_document_save_lets_a_refused_document_save_automatically_again() {
+    saves_again_after("engine-save", |app| app.run("document.save", json!({})));
+}
+
+#[test]
+fn a_batchs_document_save_lets_a_refused_document_save_automatically_again() {
+    saves_again_after("batch-save", |app| app.run("command.batch", json!({"commands": [{"command": "document.save", "params": {}}]})));
+}
+
+/// Another app replaces the file after the engine wrote it and before the app takes the save in: the
+/// next round asks about that version and does not write over it.
+#[test]
+fn a_file_replaced_right_after_an_engine_save_is_asked_about() {
+    let d = dir("engine-save-replaced");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    // The session's own call: the app takes the save in at its next command or frame.
+    app.session.execute("document.save", &json!({})).unwrap();
+    std::fs::write(&path, b"another app's version").unwrap();
+    rect(&mut app);
+    tick(&mut app, 60.0);
+    let after = std::fs::read(&path).unwrap();
+    let asked = super::picks::open_dialogs(&app).len();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(after, b"another app's version", "the other app's version is not written over");
+    assert_eq!(asked, 1, "the round asks about the changed file");
+    assert!(dirty(&app), "the document keeps its changes for the answer");
+}
+
+#[test]
+fn an_engine_save_whose_reply_leaves_out_the_path_lets_a_refused_document_save_automatically_again() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    saves_again_after("engine-save-unnamed", |app| {
+        // The agent may write the document's folder and read none.
+        let path = std::path::PathBuf::from(app.session.active().and_then(|st| st.path.clone()).unwrap());
+        let roots = AutomationRoots::new(&[], &[path.parent().unwrap()]).unwrap();
+        let r = confine(roots.as_ref(), || app.run("document.save", json!({})));
+        assert!(r.as_ref().is_ok_and(|r| r["path"].is_null() && r["bytes"].is_u64()), "the reply leaves out the path: {r:?}");
+        r
+    });
+}
+
+#[test]
+fn the_save_close_and_quit_make_lets_a_refused_document_save_automatically_again() {
+    // Save Changes on Close or Quit, and Package, save the document in place without asking.
+    saves_again_after("close-save", |app| io::save(app, vectorcraft_engine::cmd::fileio::SaveMode::Save, &json!({}), false));
+}
+
+#[test]
+fn a_copy_saved_over_the_documents_own_file_lets_it_save_automatically_again() {
+    let (d, path, mut app) = refused("copy-own");
+    // The same file reached through another folder and `..`.
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let alias = d.join("sub").join("..").join("a.vectorcraft").to_string_lossy().to_string();
+    writes(&mut app);
+    let r = app.run("file.saveCopy", json!({"path": alias, "options": {}}));
+    background::wait_all(&mut app);
+    rect(&mut app);
+    let between = std::fs::read(&path).unwrap();
+    tick(&mut app, 120.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(r.is_ok(), "Save a Copy succeeds: {r:?}");
+    assert_ne!(after, between, "the next round saves the document automatically again");
+    assert!(!dirty(&app), "the document has no unsaved changes once saved");
+}
+
+#[test]
+fn a_failed_save_leaves_a_refused_document_skipped() {
+    let (d, path, mut app) = refused("failed-save");
+    let before = std::fs::read(&path).unwrap();
+    app.ui.answering_control = true;
+    let _ = app.run("file.save", json!({}));
+    background::wait_all(&mut app);
+    app.ui.answering_control = false;
+    let failed = dirty(&app);
+    writes(&mut app);
+    tick(&mut app, 120.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(failed, "the agent's save wrote nothing");
+    assert_eq!(after, before, "the document is still skipped: the file is not written");
+    assert!(dirty(&app), "the document keeps its changes");
+}
+
+#[test]
+fn a_copy_saved_to_another_file_leaves_a_refused_document_skipped() {
+    let (d, path, mut app) = refused("copy-save");
+    let before = std::fs::read(&path).unwrap();
+    let copy = d.join("copy.vectorcraft").to_string_lossy().to_string();
+    writes(&mut app);
+    let r = app.run("file.saveCopy", json!({"path": copy, "options": {}}));
+    background::wait_all(&mut app);
+    let copied = std::fs::metadata(&copy).is_ok();
+    tick(&mut app, 120.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(r.is_ok(), "Save a Copy succeeds: {r:?}");
+    assert!(copied, "the copy is written");
+    assert_eq!(after, before, "the document is still skipped: its own file is not written");
+    assert!(dirty(&app), "the document keeps its changes");
+}
+
 /// A new document with one open path, saved as `name` in `d`, with nothing left unsaved.
 fn saved_clean(d: &std::path::Path, name: &str) -> (String, VectorcraftApp) {
     let path = d.join(name).to_string_lossy().to_string();
