@@ -128,7 +128,9 @@ fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>, opaque_b
     add(Role::Roughness, "roughness", "float", s.roughness.to_string())?;
     add(Role::Metallic, "metallic", "float", s.metallic.to_string())?;
     add(Role::Opacity, "alpha", "float", a.to_string())?;
-    add(Role::AmbientOcclusion, "occlusion", "float", s.occlusion_strength.to_string())?;
+    if s.maps.contains_key(&Role::AmbientOcclusion) {
+        add(Role::AmbientOcclusion, "occlusion", "float", s.occlusion_strength.to_string())?;
+    }
     add(Role::Emissive, "emissive", "color3", color(s.emissive))?;
     if let Some(map) = s.maps.get(&Role::Normal) {
         let file = files.get(&map.key).ok_or("The normal map is missing")?;
@@ -151,7 +153,9 @@ fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>, opaque_b
         MaterialAlpha::Auto => 2,
     };
     shader.push(constant("alpha_mode", "integer", alpha_mode));
-    shader.push(constant("alpha_cutoff", "float", s.alpha_cutoff));
+    if s.alpha == MaterialAlpha::Mask {
+        shader.push(constant("alpha_cutoff", "float", s.alpha_cutoff));
+    }
     root.push(shader);
     let mut material = El::new("surfacematerial").with_attr("name", "Material").with_attr("type", "material");
     material.push(El::new("input").with_attr("name", "surfaceshader").with_attr("type", "surfaceshader").with_attr("nodename", "Surface"));
