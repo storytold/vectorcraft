@@ -955,6 +955,7 @@ impl VectorcraftApp {
 pub struct CanvasDrop {
     files: Vec<OsFile>,
     at: Point,
+    doc: Option<u64>,
 }
 
 /// The canvas accepts a file drop when [`VectorcraftApp::drop_target`] would place any member and
@@ -964,12 +965,14 @@ pub struct CanvasFiles<'a> {
     app: &'a VectorcraftApp,
     rect: egui::Rect,
     view: &'a CanvasView,
+    doc: Option<u64>,
 }
 
 impl<'a> CanvasFiles<'a> {
-    /// The target over `rect`, showing the document through `view`.
-    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView) -> Self {
-        CanvasFiles { app, rect, view }
+    /// The target over `rect`, showing the document through `view` (`doc` names a non-active pane
+    /// or floating document window's document; `None` targets the active canvas).
+    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView, doc: Option<u64>) -> Self {
+        CanvasFiles { app, rect, view, doc }
     }
 }
 
@@ -979,11 +982,13 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
     fn accept(&self, payload: &OsFiles, at: egui::Pos2, _op: DropOperation) -> Option<CanvasDrop> {
         let doc = self.view.to_doc(at);
         let at = Point::new(doc.x, doc.y);
-        let accepts = payload
-            .files
-            .iter()
-            .any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, DropSpot::Canvas(at), false), DropTarget::Place(_)));
-        accepts.then(|| CanvasDrop { files: payload.files.clone(), at })
+        let spot = match self.doc {
+            Some(uid) => DropSpot::TiledCanvas { doc: uid, at },
+            None => DropSpot::Canvas(at),
+        };
+        let accepts =
+            payload.files.iter().any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, spot, false), DropTarget::Place(_)));
+        accepts.then(|| CanvasDrop { files: payload.files.clone(), at, doc: self.doc })
     }
 
     fn mark(&self, _: &CanvasDrop) -> DropMark {
@@ -1000,7 +1005,11 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
 // PLAN: `DropOperation` has no Shift, so the held modifiers of the drop's frame are read here.
 pub fn canvas_drop(app: &mut VectorcraftApp, ctx: &egui::Context, dropped: CanvasDrop) {
     let shift = ctx.input(|i| i.modifiers.shift);
-    os_drop(app, dropped.files, DropSpot::Canvas(dropped.at), shift);
+    let spot = match dropped.doc {
+        Some(doc) => DropSpot::TiledCanvas { doc, at: dropped.at },
+        None => DropSpot::Canvas(dropped.at),
+    };
+    os_drop(app, dropped.files, spot, shift);
 }
 
 /// Files the OS dropped at `spot`, each placed or opened as [`VectorcraftApp::drop_target`] says for it, Shift held
@@ -1081,6 +1090,80 @@ impl Component for WindowFiles<'_> {
     }
 }
 
+/// The viewport that currently owns an in-progress OS file hover or drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsDropOwner {
+    viewport: egui::ViewportId,
+    /// `true` once `viewport` saw `raw.dropped_files` (rather than hover only).
+    dropping: bool,
+    /// Passes seen without raw OS files since `viewport` last reported them.
+    idle_passes: u8,
+}
+
+/// Updates OS drop viewport ownership and reports whether `vp` may register its catch-all
+/// [`WindowFiles`] target in this pass.
+///
+/// A non-root floating window takes priority over `ViewportId::ROOT` while hovering or dropping
+/// so `ROOT` cannot steal or duplicate a drop targeting an overlapping native floating window.
+pub(crate) fn allow_window_drop(owner: &mut Option<OsDropOwner>, vp: egui::ViewportId, has_hovered: bool, has_dropped: bool) -> bool {
+    let is_root = vp == egui::ViewportId::ROOT;
+    if !is_root {
+        if has_dropped {
+            *owner = Some(OsDropOwner { viewport: vp, dropping: true, idle_passes: 0 });
+            return true;
+        }
+        if has_hovered {
+            if let Some(current) = *owner
+                && current.viewport != vp
+                && current.dropping
+            {
+                return false;
+            }
+            *owner = Some(OsDropOwner { viewport: vp, dropping: false, idle_passes: 0 });
+            return true;
+        }
+        return match owner {
+            Some(current) if current.viewport == vp => {
+                current.idle_passes = current.idle_passes.saturating_add(1);
+                if current.idle_passes > 2 {
+                    *owner = None;
+                }
+                true
+            }
+            None => true,
+            Some(_) => false,
+        };
+    }
+
+    // `ViewportId::ROOT` must yield while a native child viewport owns an active hover or drop.
+    if let Some(current) = owner
+        && current.viewport != egui::ViewportId::ROOT
+    {
+        if has_dropped && !current.dropping {
+            *owner = Some(OsDropOwner { viewport: vp, dropping: true, idle_passes: 0 });
+            return true;
+        }
+        current.idle_passes = current.idle_passes.saturating_add(1);
+        if current.idle_passes > 2 {
+            *owner = None;
+        } else {
+            return false;
+        }
+    }
+
+    if has_dropped {
+        *owner = Some(OsDropOwner { viewport: vp, dropping: true, idle_passes: 0 });
+    } else if has_hovered {
+        *owner = Some(OsDropOwner { viewport: vp, dropping: false, idle_passes: 0 });
+    } else if let Some(current) = owner {
+        current.idle_passes = current.idle_passes.saturating_add(1);
+        if current.idle_passes > 2 {
+            *owner = None;
+        }
+    }
+    true
+}
+
 /// The whole window as the target of files dropped off every canvas, under an alert too, as production opened them.
 struct UnderAlerts(WholeWindow);
 
@@ -1103,9 +1186,15 @@ impl WindowDropTarget<OsFiles> for UnderAlerts {
 /// Opens the files dropped on the window off every canvas, as a drop on a panel or the tab bar does
 /// ([`DropSpot::Elsewhere`]); a canvas's own target takes the files it places.
 pub(crate) fn window_files(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let vp = ui.ctx().viewport_id();
+    let (has_hovered, has_dropped) = ui.ctx().input(|i| (!i.raw.hovered_files.is_empty(), !i.raw.dropped_files.is_empty()));
+    if !allow_window_drop(&mut app.canvas.windows.os_drop_viewport, vp, has_hovered, has_dropped) {
+        return;
+    }
     let out = RefCell::new(None);
     WindowFiles { common: Common::new(), out: &out }.id_salt("window-files").show_at(ui, ui.max_rect());
     if let Some(dropped) = out.take() {
+        app.canvas.windows.os_drop_viewport = None;
         let shift = ui.ctx().input(|i| i.modifiers.shift);
         os_drop(app, dropped.files, DropSpot::Elsewhere, shift);
     }
