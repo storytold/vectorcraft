@@ -27,10 +27,19 @@ fn missing_font_story(family: &str) -> (Session, [u64; 3], String) {
 }
 
 fn refresh(session: &mut Session, family: &str) -> Value {
+    let history = session.active().is_some().then(|| {
+        session.doc_mut().unwrap().mark_saved();
+        session.execute("document.inspect", &json!({})).unwrap()["history"].clone()
+    });
     let postscript = format!("{}-Regular", family.replace(' ', ""));
     let font = named_copy(true, (family, "Regular", "Version 1.000", &postscript)).unwrap();
     assert_eq!(FontDb::global().add_font(font), 1);
-    session.execute("text.rescanFonts", &json!({})).unwrap()
+    let result = session.execute("text.rescanFonts", &json!({})).unwrap();
+    if let Some(history) = history {
+        assert!(!session.doc().unwrap().is_dirty(), "font refresh is not an edit");
+        assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["history"], history);
+    }
+    result
 }
 
 /// A missing font is supplied after the Type tool selected one word of a threaded story.
