@@ -15,9 +15,15 @@ use vectorcraft_doc::{
 };
 
 use super::super::Clipboard;
-use super::{from_objects, to_objects};
+use super::{Requirement, from_objects, requirement, to_objects};
 
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
+
+#[test]
+fn requirement_recognizes_the_clipboard_writers_names() {
+    assert_eq!(requirement("vectorcraft_effects"), Some(Requirement::Effects));
+    assert_eq!(requirement("outer_glow"), None);
+}
 
 fn round_trip(clip: &Clipboard) -> (Clipboard, Report) {
     let bytes = bundle::encode(&to_objects(clip), &Limits::DEFAULT).unwrap();
@@ -567,4 +573,85 @@ fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
     assert!((fits.x0 - 100.0).abs() < 1e-6 && fits.y0 > 305.0 && fits.y1 <= 340.0, "{fits:?}");
     let moved = inline_table_in_columns(30.0);
     assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
+}
+
+/// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and
+/// `localhost`, the one-slash form, the fragment left out.
+#[cfg(not(windows))]
+#[test]
+fn a_file_link_names_its_local_path() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:///home/a/b%20c.png").as_deref(), Some("/home/a/b c.png"));
+    assert_eq!(file_path("FILE://LocalHost/x.png").as_deref(), Some("/x.png"));
+    assert_eq!(file_path("file:/x.png").as_deref(), Some("/x.png"));
+    assert_eq!(file_path("file:///a.png#page=2").as_deref(), Some("/a.png"));
+    // The link Copy writes reads back as the path it came from.
+    let path = "/home/a/my #1 50%?.png";
+    assert_eq!(file_path(&super::write::file_uri(path)).as_deref(), Some(path));
+}
+
+/// Windows drive and share paths survive pasting on any platform, in either URI spelling, with
+/// either separator, and as Copy writes them, a verbatim path in its plain form.
+#[test]
+fn a_file_link_keeps_a_windows_path_on_every_platform() {
+    use super::read::file_path;
+    use super::write::file_uri;
+    assert_eq!(file_path("file:///C:/a/b%20c.png").as_deref(), Some(r"C:\a\b c.png"));
+    assert_eq!(file_path("file://C:/a.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:///C:%5Ca.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file://server/share/f.png").as_deref(), Some(r"\\server\share\f.png"));
+    assert_eq!(file_path("file:////server/share/f.png").as_deref(), Some(r"\\server\share\f.png"));
+    assert_eq!(file_path(r"file:////server\share/photo.png").as_deref(), Some(r"\\server\share\photo.png"));
+    assert_eq!(file_path("file:////server/share%5Cphotos%5Ca.png").as_deref(), Some(r"\\server\share\photos\a.png"));
+    for path in [r"C:\a\my #1.png", r"\\server\my share\my #1.png"] {
+        assert_eq!(file_path(&file_uri(path)).as_deref(), Some(path));
+    }
+    assert_eq!(file_path(&file_uri(r"\\?\C:\a\b.png")).as_deref(), Some(r"C:\a\b.png"));
+    assert_eq!(file_path(&file_uri(r"\\?\UNC\server\share\b.png")).as_deref(), Some(r"\\server\share\b.png"));
+}
+
+/// Pasting requires a file URI with a rooted path and no control characters.
+#[test]
+fn a_file_link_without_a_rooted_file_path_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:rel.png"), None);
+    assert_eq!(file_path("file:///a%00b.png"), None);
+    assert_eq!(file_path("https://h/a.png"), None);
+    assert_eq!(file_path("/a.png"), None);
+}
+
+/// A link whose escapes are not UTF-8 names a file whose name can't be stored, so it pastes
+/// without it.
+#[test]
+fn a_file_link_with_escapes_that_are_not_utf8_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:///tmp/caf%E9.png"), None);
+    assert_eq!(file_path("file:///C:/caf%E9.png"), None);
+}
+
+/// A network link whose server or share is empty, `localhost`, escaped into another shape, or
+/// climbs out of the share pastes without its link.
+#[test]
+fn a_file_link_with_an_invalid_share_path_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file://C:/NUL/photo.png"), None);
+    assert_eq!(file_path("file:////C:/share/photo.png"), None);
+    assert_eq!(file_path("file:////%3F/UNC/localhost/share/b.png"), None);
+    assert_eq!(file_path("file:////server%5Cshare%5Cphoto.png"), None);
+    assert_eq!(file_path("file:///%5Cserver/share/photo.png"), None);
+    assert_eq!(file_path("file://server/share/a%00b.png"), None);
+    assert_eq!(file_path("file://server/share/../f.png"), None);
+    assert_eq!(file_path("file://localhost//server/share/x.png"), None);
+    assert_eq!(file_path("file://%6Cocalhost//server/share/photo.png"), None);
+}
+
+/// A name ending in a dot or space, or an empty name, would change in the plain form.
+#[test]
+fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:////%3F/C:/a/photo.png."), None);
+    assert_eq!(file_path("file:////%3F/UNC/server/share/photo.png%20"), None);
+    assert_eq!(file_path("file:////%3F/C:/a/./photo.png"), None);
+    assert_eq!(file_path("file:////%3F/UNC/server/share/a/../photo.png"), None);
+    assert_eq!(file_path("file:////%3F/C:/art//photo.png"), None);
 }
