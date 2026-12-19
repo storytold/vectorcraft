@@ -769,6 +769,58 @@ fn a_keyboard_paste_takes_a_copy_written_in_its_frame_s_tick() {
     assert_eq!(shown(&mut app).unwrap()[0].text, "125");
 }
 
+/// A system clipboard another app holds open: every read is `Busy`.
+struct Occupied;
+
+impl ClipboardBackend for Occupied {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn has(&mut self, _: &[&str]) -> bool {
+        true
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// A menu's Paste while another app holds the clipboard open says so, not that the clipboard holds no text, and leaves
+/// the value alone; from the Edit menu and from an automation client alike.
+#[test]
+fn a_menu_paste_from_a_busy_clipboard_says_so() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    for automation in [false, true] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        app.clipboard = craft::platform::clipboard::Clipboard::new(Occupied);
+        if automation {
+            let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+            assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(BUSY)), "{r}");
+        } else {
+            let menu = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+            crate::shortcuts::run_fired(&mut app, &ctx, &menu);
+        }
+        assert_eq!(app.ui.status, BUSY, "automation {automation}");
+        assert_eq!(shown(&mut app).unwrap()[0].text, "3", "automation {automation}");
+    }
+}
+
 /// A clipboard read that fails leaves its message in English, and the status bar shows it in the interface's language.
 #[test]
 fn a_failed_clipboard_read_is_kept_in_english_and_shown_translated() {

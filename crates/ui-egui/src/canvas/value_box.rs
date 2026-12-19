@@ -320,8 +320,8 @@ pub(crate) const NO_TEXT: &str = "The clipboard holds no text to paste";
 
 /// Paste or Paste Without Formatting (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
 /// [`paste_command`] runs the menu's: `None` when the box does not have the keys ([`has_keys`]), else an error when the
-/// clipboard held no text or the box took none of it.
-pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), &'static str>> {
+/// clipboard could not be read or held no text or the box took none of it.
+pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
     if !takes_paste(id) || !has_keys(app, ctx) {
         return None;
     }
@@ -331,13 +331,16 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
     take_reads(app, true, decimal, view);
     let before = cells(&app.session.overlays(view)).map(<[ValueCell]>::to_vec);
     let text = app.field_paste_text();
-    let empty = text.as_deref().is_none_or(str::is_empty);
-    finish_paste(app, Ok(text), decimal, view);
+    let error = match &text {
+        Err(error) => Some(format!("Couldn't paste from the clipboard: {error}")),
+        Ok(text) => text.as_deref().is_none_or(str::is_empty).then(|| NO_TEXT.to_owned()),
+    };
+    finish_paste(app, text, decimal, view);
     let changed = cells(&app.session.overlays(app.view_info())).map(<[ValueCell]>::to_vec) != before;
-    Some(match (empty, changed) {
-        (true, _) => Err(NO_TEXT),
-        (false, false) => Err("The value box took none of the pasted text"),
-        (false, true) => Ok(()),
+    Some(match (error, changed) {
+        (Some(error), _) => Err(error),
+        (None, false) => Err("The value box took none of the pasted text".to_owned()),
+        (None, true) => Ok(()),
     })
 }
 
@@ -361,11 +364,11 @@ fn paste(app: &mut VectorcraftApp, ctx: &egui::Context, input: PasteInput, decim
         PasteInput::Clipboard => app.field_paste_text(),
         PasteInput::Delivered(text) => app.event_paste_text(ctx, text),
         #[cfg(any(windows, test))]
-        PasteInput::Copied(text) => text,
+        PasteInput::Copied(text) => Ok(text),
         #[cfg(any(windows, test))]
         PasteInput::Read(_) => return,
     };
-    finish_paste(app, Ok(text), decimal, view);
+    finish_paste(app, text, decimal, view);
 }
 
 /// Types the reads of earlier keyboard pastes that have finished, in paste order, so a read that drops a failed Copy or

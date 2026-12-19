@@ -1188,6 +1188,86 @@ fn a_refused_copy_stays_replaced_when_the_older_text_comes_back() {
     assert_eq!(t.plain_text(), "Old");
 }
 
+/// After a Copy whose formats could not be written, another app's copy of the same text the clipboard
+/// held is noticed by the clipboard's change counter: Paste, a paste into text and a paste event's text
+/// take it, not the art copied here. Without a counter the text alone can't tell it.
+#[test]
+fn a_refused_copy_is_replaced_by_the_same_text_copied_again() {
+    for (counter, paste) in [(true, "canvas"), (true, "text"), (true, "event"), (false, "text")] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        if !counter {
+            app.services.clipboard_changes = None;
+        }
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        refuse_writes(&board, false);
+        let kept = app.field_paste_text().unwrap();
+        assert_ne!(kept.as_deref(), Some("Old"), "nothing was copied since");
+
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        let taken = match paste {
+            "canvas" => {
+                run(&mut app, "edit.paste", json!({}));
+                let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
+                Some(t.plain_text())
+            }
+            "text" => app.field_paste_text().unwrap(),
+            _ => app.event_paste_text(&crate::testing::ui_context(), Some("Old".into())).unwrap(),
+        };
+        assert_eq!(taken, if counter { Some("Old".to_owned()) } else { kept }, "counter {counter}, {paste}");
+    }
+}
+
+/// While another app holds the clipboard open, the Edit menu's Paste into a text field and into type pastes nothing, not
+/// the art copied here either, and the status bar says why and what to do. A paste once the clipboard is free goes in.
+#[test]
+fn a_paste_into_text_from_a_busy_clipboard_says_so() {
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    let (mut app, board) = app();
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    copy_elsewhere(&board, vec![(TEXT, b"Words".to_vec())]);
+    let objects = count(&app);
+    let (ctx, id, mut field) = (crate::testing::ui_context(), egui::Id::unique("field"), String::new());
+    for (busy, paste) in [(true, false), (true, true), (false, true)] {
+        board.lock().unwrap().busy_text_probe = busy;
+        app.status("");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if paste {
+                craft::ui::runtime::commands::fire(ui.ctx(), "edit.paste", craft::ui::runtime::commands::FireSource::Menu);
+                for fired in &craft::ui::runtime::frame::take_output(ui.ctx()).fired {
+                    crate::shortcuts::run_fired(&mut app, ui.ctx(), fired);
+                }
+            }
+            ui.add(egui::TextEdit::singleline(&mut field).id(id)).request_focus();
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.ui.status, if busy && paste { BUSY } else { "" }, "busy {busy}, paste {paste}");
+        assert_eq!(field, if busy { "" } else { "Words" });
+        assert_eq!(count(&app), objects, "nothing is pasted onto the canvas");
+    }
+
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+    let v = app.view_info();
+    app.session.select_tool("type", v).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": text, "start": 5, "end": 5}));
+    app.ui_ctx = Some(ctx);
+    for (busy, status, expected) in [(true, BUSY, "Own: "), (false, "", "Own: Words")] {
+        board.lock().unwrap().busy_text_probe = busy;
+        app.status("");
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+        assert_eq!(r["ok"], !busy, "{r}");
+        if busy {
+            assert_eq!(r["error"], status, "{r}");
+        }
+        assert_eq!(app.ui.status, status);
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind else { panic!() };
+        assert_eq!(t.plain_text(), expected);
+    }
+}
+
 /// A paste chord into type being edited, before the formats are written: the formats are written
 /// first, and the paste pastes their text whether the host read another app's text for it or found
 /// no text (a picture), also when that paste comes a frame after they were written; with no text in

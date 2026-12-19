@@ -15687,15 +15687,17 @@ copy to finish, Copy and Cut make and publish them at once. When another Copy or
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
 also before its formats are published. When the formats could not be written (another app held the clipboard open
 or refused the write), Paste uses the internal clipboard while the saved clipboard text still matches. A paste
-into a text field or type takes the copy's text, or nothing when the formats have no text. The app notices a later
-copy only when it changes the clipboard's text, so Paste reads the system clipboard when it held only a picture, or
+into a text field or type takes the copy's text, or nothing when the formats have no text. On macOS a later copy of the
+same text is noticed too, by the pasteboard's change count. Elsewhere the app notices a later
+copy only when it changes the clipboard's text. Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
 text field or the Type tool has the keyboard, the app waits for them. On Windows, editor paste shortcuts read
 Unicode text on a worker and insert it only while the requesting editor retains focus and no later input has changed
 its insertion point. A failed editor Cut keeps the selection and reports the clipboard error. On Windows, a Paste on the canvas that reads
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
-clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
+clipboard: another app is using the clipboard. Try pasting again." So does a Paste into a text field, type or a drawing
+tool's value box, and `ui.menu.invoke` returns the message as its error for type and the value box. Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
 throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one, checked on a bitmap's first 20 bytes (the whole bitmap if shorter) before any remaining data is copied); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
