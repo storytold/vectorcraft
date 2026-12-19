@@ -920,18 +920,21 @@ fn a_panic_in_a_discarding_batch_ends_its_preview() {
     }
 }
 
-/// A command that runs a batch can catch its panic and go on: the session is back at that command's depth, and a step's
-/// restored selection and its selection commands for a document switch are over.
+/// A command that runs a batch can catch its panic and go on: the session is back at the depth the batch ran at, the
+/// notes for the command's journal entry are back, and a step's restored selection and its selection commands for a
+/// document switch are over.
 #[test]
 fn a_panic_in_a_nested_batch_leaves_the_session_as_the_caller_had_it() {
     let left = [("file.new", json!({})), ("select.set", json!({"ids": []}))].map(|(id, params)| {
         let mut s = Session::new();
         s.execute("file.new", &json!({"created": null})).unwrap();
-        s.depth = 1;
+        (s.depth, s.note_depth) = (1, 1);
+        s.note_journal("noted", json!(true));
         crate::cmd::PANIC_IN.set(Some(id));
         let step = json!({"command": id, "params": params, "restoredSelection": id == "select.set"});
         let panicked = crate::guard::catch_panic(|| s.execute("command.batch", &json!({"commands": [step]})));
         assert!(panicked.is_err(), "{id}");
+        assert_eq!((s.journal_note.contains_key("noted"), s.note_depth), (true, 1), "{id}");
         (s.depth, s.batch_stash.is_some(), s.batch_step_prefix.is_some(), s.restoring_selection)
     });
     // The batch command itself ran one level below its caller.
@@ -974,6 +977,11 @@ fn a_failed_batch_advances_rollbacks_only_when_its_steps_changed_the_document() 
             assert_eq!(s.doc().unwrap().rollbacks > rollbacks, draws, "panics: {panics}");
         }
     }
+    // A document a step drew in and the next one closed is back with the count advanced too.
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let steps = json!([rect_step(10), {"command": "file.close", "params": {}}, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "the closed document");
 }
 
 /// Canceling undo groups open in two documents undoes the edits of both and drops the entries of

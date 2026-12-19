@@ -806,6 +806,8 @@ impl Session {
                     st.doc = doc;
                     st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
+                    // A batch can lock or hide guides and slices before a later step panics.
+                    crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;

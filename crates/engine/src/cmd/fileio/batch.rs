@@ -141,14 +141,17 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Runs a batch's steps `f` → their result, with the payload of a panic that ended them. A panic's result is an error,
 /// so the batch is rolled back as after a failed step; the caller then lets the panic carry on to the guard of the
-/// command, script or plug-in call that ran the batch. The command depth, the preview flag and the flags of the step
-/// that panicked go back to how they were before the steps.
+/// command, script or plug-in call that ran the batch. The command depth, the preview and selection restoring flags and
+/// the notes for the batch's journal entry go back to how they were before the steps, and the selection commands held
+/// for a document switch are dropped.
 fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> (Result<T>, Option<Box<dyn Any + Send>>) {
     let (depth, previewing, restoring_selection) = (s.depth, s.previewing, s.restoring_selection);
+    let notes = (s.journal_note.clone(), s.note_depth);
     match catch_unwind(AssertUnwindSafe(|| f(s))) {
         Ok(r) => (r, None),
         Err(panic) => {
             (s.depth, s.previewing, s.restoring_selection) = (depth, previewing, restoring_selection);
+            (s.journal_note, s.note_depth) = notes;
             s.batch_step_prefix = None;
             let msg = crate::guard::panic_message(panic.as_ref());
             (Err(EngineError::Internal { cmd: "command.batch".into(), msg }), Some(panic))
