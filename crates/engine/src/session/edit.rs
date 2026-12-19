@@ -265,12 +265,13 @@ fn refresh_edit_text_layout(
     let synced = doc.symbol_edit.is_some().then(|| doc.clone());
     // Text Wrap: area type follows its wrap objects; then threads re-flow.
     wrap.refresh_layers(before, Arc::make_mut(doc))?;
-    // Type in no thread numbers its list paragraphs from 1.
-    cmd::threads::restart_unthreaded_counts(doc);
     // Threaded text re-flows when any of its frames changed.
     if !doc.text_threads.is_empty() {
         cmd::threads::reflow(before, Arc::make_mut(doc));
     }
+    // Type in no thread, frames the re-flow took out of their threads included, numbers its list
+    // paragraphs from 1.
+    cmd::threads::restart_unthreaded_counts(before, doc);
     // Opacity-mask editing: the mask follows the final layout on its editing layer.
     if doc.mask_edit.is_some() {
         cmd::maskedit::sync(Arc::make_mut(doc));
