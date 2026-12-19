@@ -2390,6 +2390,38 @@ mod tests {
         n.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "text must be outlined"));
     }
 
+    #[test]
+    fn flatten_nested_repeat_places_both_levels_before_outlining() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let nested = || {
+            let (mut s, _) = repeated_text_session("object.repeat.grid", false);
+            s.execute("object.group", &json!({})).unwrap();
+            let id = NodeId(s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 35})).unwrap()["id"].as_u64().unwrap());
+            (s, id)
+        };
+        let (mut actual, id) = nested();
+        let (mut expected, expected_id) = nested();
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_id.0]})).unwrap();
+        let mut inner = vec![];
+        expected.doc().unwrap().doc.node(expected_id).unwrap().walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Repeat(_)) {
+                inner.push(n.id.0);
+            }
+        });
+        assert_eq!(inner.len(), 3);
+        expected.execute("object.repeat.expand", &json!({"ids": inner})).unwrap();
+        expected.execute("object.flattenTransparency", &json!({"ids": [expected_id.0], "textToOutlines": true})).unwrap();
+        actual.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        doc.node(id).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_))));
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "nested Repeat copy placement changed");
+    }
+
     /// A document without transparency: `n` groups, then the other objects of [`KeptArt`].
     fn kept_session(n: usize) -> (Session, KeptArt) {
         let mut s = Session::new();
