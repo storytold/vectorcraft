@@ -50,6 +50,63 @@ fn new_app() -> VectorcraftApp {
     app
 }
 
+/// A wheel over an unfocused X, Y, W or H field of the selected object changes it without a click. A wheel
+/// outside the fields leaves its bounds alone, so the surrounding panel may scroll instead.
+#[test]
+fn unfocused_position_fields_take_the_wheel_without_owning_the_rest_of_the_panel() {
+    for (field, name) in ["X position", "Y position", "Width", "Height"].into_iter().enumerate() {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 80, "y": 90, "width": 100, "height": 50})).unwrap();
+        let mut p = panel(app);
+        let before = p.app().selection_box().unwrap().rect;
+        let at = p.rect(name).center();
+        p.scroll_at(at, 40.0);
+        let after = p.app().selection_box().unwrap().rect;
+        let values = |r: Rect| [r.center().x, r.center().y, r.width(), r.height()];
+        let mut expected = values(before);
+        let actual = values(after);
+        assert_ne!(actual[field], expected[field], "wheel over {name} changes its value");
+        expected[field] = actual[field];
+        assert_eq!(actual, expected, "wheel over {name} leaves the other values alone");
+        p.scroll_at(egui::pos2(290.0, 1000.0), -40.0);
+        assert_eq!(p.app().selection_box().unwrap().rect, after, "wheel outside the fields leaves the object");
+    }
+}
+
+/// The same rule for the active artboard's fields and a selected ruler guide's position: an unfocused field takes the
+/// wheel, and a wheel outside the fields leaves them alone.
+#[test]
+fn unfocused_artboard_and_guide_fields_take_the_wheel() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let mut p = panel(app);
+    p.frame();
+    for name in ["X position", "Width"] {
+        let before = p.value(name);
+        let at = p.rect(name).center();
+        p.scroll_at(at, 40.0);
+        assert_ne!(p.value(name), before, "wheel over artboard {name} changes it");
+        // Each wheel is its own gesture: let the one over X end before the next field takes the wheel.
+        p.end_wheel();
+    }
+    let settled = [p.value("X position"), p.value("Width")];
+    p.scroll_at(egui::pos2(290.0, 1000.0), -40.0);
+    assert_eq!([p.value("X position"), p.value("Width")], settled, "wheel outside the artboard fields leaves them alone");
+
+    let mut app = new_app();
+    app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    let mut p = panel(app);
+    assert_eq!(selected_guides(&p.app()), Some((Some(120.0), None)), "the guide's X before the wheel");
+    let at = p.rect("X").center();
+    p.scroll_at(at, 40.0);
+    let moved = selected_guides(&p.app()).and_then(|(x, _)| x);
+    assert!(moved.is_some_and(|x| x != 120.0), "wheel over the guide's X moves the guide: {moved:?}");
+    p.scroll_at(egui::pos2(290.0, 1000.0), -40.0);
+    assert_eq!(selected_guides(&p.app()).and_then(|(x, _)| x), moved, "wheel outside the guide's X leaves the guide alone");
+}
+
 #[test]
 fn use_preview_bounds_shows_the_visual_size_and_checks_the_align_flyout() {
     let mut app = new_app();
