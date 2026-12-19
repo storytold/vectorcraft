@@ -1288,16 +1288,24 @@ impl SaveJob {
         // references to existing paths.
         let generated = if is_svg(plan.format) { enc.linked.len() } else { 0 };
         let content_named = enc.files.len()..enc.files.len() + generated;
-        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named) {
+        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named.clone()) {
             return Ok(stopped);
         }
+        // A generated image is named after its bytes: a file by its name that holds them already is
+        // left as it is.
+        let writes: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes)))
+            .map(|(_, f)| f)
+            .collect();
         // Every path is checked against the file access in force, and as a write target, before
         // the first file is written. A refused file, or a folder at a file's path, is not handed to
         // `write`, so a writer that does not check the file access writes none of the files; the
         // error is the file access's own refusal, as the writers that check it give.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            if let Some(refused) = files.iter().find_map(|(p, _)| {
+            if let Some(refused) = writes.iter().find_map(|(p, _)| {
                 super::access::may_write_file(p).err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
             }) {
                 return Err(refused);
@@ -1309,14 +1317,14 @@ impl SaveJob {
         // An existing destination that is a read-only file is refused before any file is written too.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for (p, _) in &files {
+            for (p, _) in &writes {
                 if std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
                     let refused = super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                     return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
                 }
             }
         }
-        for (i, (p, bytes)) in files.iter().enumerate() {
+        for (i, (p, bytes)) in writes.into_iter().enumerate() {
             if i == 0 {
                 write(p, bytes)?;
             } else {

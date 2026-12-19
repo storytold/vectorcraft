@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             doc_set_saved
         ),
-        cmd!(query "document.inspect", "Inspect Document", [], None, "{depth?, childLimit?, ids?: [id…] (list just these nodes, of any level, in this order, under `nodes` in place of `layers`; an unknown id is an error; at most 10000), kind?: panel label such as Layer; Group; Path; Type or Image (exact, ignoring case; list every such node under `nodes`, each with `path`, its ancestor ids with the layer first, searching the subtrees of `ids` when given), limit?: at most this many entries of the list, offset?: entries skipped first (default 0; with `ids`, `kind`, `limit` or `offset` the reply adds `total`, the entries before paging)} → path (the document's file; null when automation read roots are in force and the file is outside them), layer tree (each node: id, name, kind, visible, locked, bounds, opacity (0–1) and opacityPct (0–100 %, the scale object.setProps takes) when below 1, blend when not Normal, fill, stroke and strokeWidth of objects and compound paths; a compound path's members have compoundMember: true instead of paint, which is the compound's), artboards, selection, history (a sliced tree reports childCount); without the scope options the reply is the whole layer tree", has_doc, doc_inspect),
+        cmd!(query "document.inspect", "Inspect Document", [], None, "{depth?, childLimit?, ids?: [id…] (list just these nodes, of any level, in this order, under `nodes` in place of `layers`; an unknown id is an error; at most 10000), kind?: panel label such as Layer; Group; Path; Type or Image (exact, ignoring case; list every such node under `nodes`, each with `path`, its ancestor ids with the layer first, searching the subtrees of `ids` when given), limit?: at most this many entries of the list, offset?: entries skipped first (default 0; with `ids`, `kind`, `limit` or `offset` the reply adds `total`, the entries before paging)} → path (the document's file; null when automation read roots are in force and the file is outside them), layer tree (each node: id, name, kind, visible, locked, bounds, opacity (0–1) and opacityPct (0–100 %, the scale object.setProps takes) when below 1, blend when not Normal, fill, stroke and strokeWidth of objects and compound paths; a compound path's members have compoundMember: true instead of paint, which is the compound's; text with Ruby readings omitted by layout reports `rubyOmitted: true`), artboards, selection, history (a sliced tree reports childCount); without the scope options the reply is the whole layer tree", has_doc, doc_inspect),
         cmd!(query "document.node", "Inspect Object", [], None, "{id, summary?: compact summary, depth?: child levels in the summary (default all), childLimit?: children shown per node (default all; a level that shows fewer reports childCount)} → one object", has_doc, doc_node),
         cmd!(query "document.find", "Find Objects", [], None, "{name?: substring of the Layers panel name, kind?: panel label such as Group; Path; Type or Image (exact), text?: substring of type content, within?: [x, y, width, height] (an object's geometric bounds inside this rectangle, edges included; document points as document.inspect's bounds; layers never match this or the size filters), intersects?: [x, y, width, height] (bounds touching or overlapping it), minWidth?, maxWidth?, minHeight?, maxHeight?: pt (the bounds' size), minThickness?, maxThickness?: pt (the smaller of the bounds' width and height), minArea?, maxArea?: pt² (the bounds' width × height), minAnchors?, maxAnchors?: anchor points of a path (a compound path's members together; other objects never match), select?: bool (also select the matches, leaving out hidden and locked ones, those inside another match, and a compound path's members unless the compound path is isolated; Select > Reselect repeats it), limit?: max matches listed (default 100, 0 counts only)} → {matches: [{id, name, kind, path}], total, selected (with select: the count selected)}; at least one filter, all of them matching", has_doc, doc_find),
         cmd!(
@@ -934,6 +934,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         recorded
     });
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -948,6 +949,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -987,7 +989,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
-    Ok(json!({ "undone": label }))
+    Ok(json!({ "undone": label, "name": name }))
 }
 
 fn redo(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1005,6 +1007,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -1023,6 +1026,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1060,7 +1064,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
-    Ok(json!({ "redone": label }))
+    Ok(json!({ "redone": label, "name": name }))
 }
 
 /// History panel › Clear History: removes the steps after the current state and the steps before
