@@ -803,7 +803,6 @@ pub(super) const DENIED: &[&str] = &[
     "connector.get",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
-    "material.setMap",
     "object.blend.createSpine",
     "object.blend.options",
     "object.liquify",

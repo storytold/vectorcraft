@@ -436,7 +436,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // The selection changed during a gesture: it ends with what it previewed.
         finish(app);
         Text::new(tl!("Select objects, then pick an object type to give them a 3D effect.")).shade(Shade::Faint).show(ui);
-        material_library::show(app, ui);
         // The Graphics stay at hand, so art can be added before the 3D object is picked.
         let data = Arc::new(RwLock::new(host::data(app, None, &Map::new())));
         let params = [materials::row(data)];
@@ -444,6 +443,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(action) = out.values.as_ref().and_then(action_of) {
             run_action(app, action);
         }
+        material_library::show(app, ui);
         export_button(app, ui);
         return;
     };
