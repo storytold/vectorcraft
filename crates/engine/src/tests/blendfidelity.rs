@@ -76,10 +76,11 @@ fn groups_with_different_member_counts_interpolate_member_by_member() {
     let g = make(&mut s, &[ga, gb], 1);
     let mid = &steps(&s, g)[1];
     let NodeKind::Group { children, .. } = &mid.kind else { panic!("a group step") };
-    assert_eq!(children.len(), 2, "the member only one group has grows out of the other's centre");
-    let c = children[0].geometric_bounds().unwrap();
-    assert!((c.x0 - 100.0).abs() < 1e-6 && (c.width() - 20.0).abs() < 1e-6, "{c:?}");
-    assert!(children[1].geometric_bounds().unwrap().width() < 15.0);
+    assert_eq!(children.len(), 2, "both members blend into the other group's only one");
+    for c in children {
+        let c = c.geometric_bounds().unwrap();
+        assert!((c.x0 - 100.0).abs() < 1e-6 && (c.width() - 20.0).abs() < 1e-6, "{c:?}");
+    }
 }
 
 #[test]
