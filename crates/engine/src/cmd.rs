@@ -67,6 +67,7 @@ pub(crate) mod newart;
 pub mod newdoc;
 mod object;
 pub(crate) mod objects_on_path;
+pub(crate) mod oncanvas;
 mod opacitymask;
 mod overprint;
 pub mod package;

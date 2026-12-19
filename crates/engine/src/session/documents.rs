@@ -194,6 +194,7 @@ impl Session {
             held_interaction: None,
             previewing: false,
             checking_before_edit: false,
+            held_keys: None,
             decoded_images: Default::default(),
             envelope_defaults: None,
             liquify_stroke: None,

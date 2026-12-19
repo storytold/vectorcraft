@@ -10,6 +10,8 @@ use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, S
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::oncanvas::{holding, stored_offset};
+use super::super::switch_or;
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -1130,7 +1132,7 @@ fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
     Ok(merged.into_iter().collect())
 }
 
-/// Run `f` on each mesh point `items` names, as one undo step `label` (an index out of range
+/// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an index out of range
 /// fails it, changing nothing); with `envelopes`, on warp and mesh envelopes' points too. When `f`
 /// changes no point, nothing changes and no undo step is recorded.
 fn with_points(
@@ -1139,7 +1141,7 @@ fn with_points(
     cmd: &str,
     label: &str,
     envelopes: bool,
-    mut f: impl FnMut(&mut live::MeshPoint) -> Result<()>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut changes = false;
@@ -1148,7 +1150,7 @@ fn with_points(
         for i in points {
             let q = m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?;
             let before = q.clone();
-            f(q)?;
+            f(*id, q)?;
             changes |= *q != before;
         }
     }
@@ -1159,7 +1161,7 @@ fn with_points(
         for (id, points) in items {
             edit_grid(d, *id, cmd, envelopes, |m| {
                 for i in points {
-                    f(m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
                 }
                 Ok(())
             })?;
@@ -1218,7 +1220,7 @@ pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
-    with_points(s, &items, C, "Mesh Point Color", false, |pt| {
+    with_points(s, &items, C, "Mesh Point Color", false, |_, pt| {
         if let Some(c) = &paint {
             pt.set_paint(c);
         }
@@ -1274,12 +1276,23 @@ pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
-    let (dx, dy) = (f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let drawn = switch_or(p, "drawn", false, C)?;
+    let doc = &s.doc()?.doc;
+    // The move as each mesh is stored.
+    let offsets: BTreeMap<NodeId, Vec2> = items.iter().map(|(id, _)| (*id, if drawn { stored_offset(doc, *id, d) } else { d })).collect();
     // `Session::edit` refuses a move past the canvas's coordinate range.
-    with_points(s, &items, C, "Move Mesh Points", true, |pt| {
-        pt.p = Point::new(pt.p.x + dx, pt.p.y + dy);
-        Ok(())
-    })?;
+    let edit = |s: &mut Session| {
+        with_points(s, &items, C, "Move Mesh Points", true, |id, pt| {
+            pt.p += offsets.get(&id).copied().unwrap_or(d);
+            Ok(())
+        })
+    };
+    if drawn {
+        holding(s, offsets.keys().copied(), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 

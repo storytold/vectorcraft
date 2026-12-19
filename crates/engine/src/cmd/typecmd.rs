@@ -10,6 +10,7 @@ use vectorcraft_doc::{
 };
 
 use super::edit::selected_roots;
+use super::oncanvas::{holding, on_canvas, stored_offset};
 use super::pathops::{length_given, number_given, shape_node, with_trim_param};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
@@ -104,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Type Area",
             [],
             None,
-            "{id, anchors: [[subpath, anchor]…], dx, dy} or {items: [{id, anchors}…], dx, dy} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame changes (dx and dy both 0)",
+            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} or {items: [{id, anchors}…], dx, dy, drawn?} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame changes (dx and dy both 0)",
             has_doc,
             reshape_area
         ),
@@ -113,18 +114,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Type Path",
             [],
             None,
-            "{id, anchors: [[subpath, anchor]…], dx, dy} move anchors of type on a path's path by dx, dy points, with their handles; the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging an anchor of the path); no undo step when the path does not change (dx and dy both 0)",
+            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} move anchors of type on a path's path by dx, dy points, with their handles; the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging an anchor of the path); no undo step when the path does not change (dx and dy both 0)",
             has_doc,
-            reshape_path
+            |s, p| on_canvas(s, p, "text.reshapePath", reshape_path)
         ),
         cmd!(
             "text.setPathHandle",
             "Move Type Path Handle",
             [],
             None,
-            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; independent and symmetric cannot both be true; both default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
+            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; independent and symmetric cannot both be true; both default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
             has_doc,
-            set_path_handle
+            |s, p| on_canvas(s, p, "text.setPathHandle", set_path_handle)
         ),
         cmd!(
             "text.fitHeadline",
@@ -1538,17 +1539,28 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
         items.push((id, refs));
     }
     let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let drawn = switch_or(p, "drawn", false, C)?;
     // Anchors moved by no distance are no undo step.
     let ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-    edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
-        for (id, refs) in &items {
-            let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
-            if !reshape_area_with(t, |t| t.move_area_anchors(refs, d)) {
-                return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
+    let doc = &s.doc()?.doc;
+    // The move as each frame is stored.
+    let offsets: Vec<Vec2> = ids.iter().map(|id| if drawn { stored_offset(doc, *id, d) } else { d }).collect();
+    let edit = |s: &mut Session| {
+        edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
+            for ((id, refs), by) in items.iter().zip(&offsets) {
+                let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
+                if !reshape_area_with(t, |t| t.move_area_anchors(refs, *by)) {
+                    return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
+                }
             }
-        }
-        Ok(((), false))
-    })?;
+            Ok(((), false))
+        })
+    };
+    if drawn {
+        holding(s, ids.iter().copied(), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 

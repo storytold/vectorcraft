@@ -552,6 +552,9 @@ pub struct Session {
     previewing: bool,
     /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
     checking_before_edit: bool,
+    /// While [`cmd::oncanvas::holding`] runs a command: the turned blend keys its edit keeps in the
+    /// placement they are drawn in.
+    held_keys: Option<vectorcraft_doc::hit::HeldKeys>,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when
     /// it ends ([`cmd::DecodedImages`]).
     pub(crate) decoded_images: cmd::DecodedImages,

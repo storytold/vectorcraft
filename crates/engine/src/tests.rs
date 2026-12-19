@@ -270,6 +270,7 @@ mod transformfx;
 mod transparencygrid;
 mod trap;
 mod turn_direction;
+mod turnedkeys;
 mod typearea;
 mod typeglyphbounds;
 mod typepath;

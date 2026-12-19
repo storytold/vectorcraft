@@ -457,7 +457,7 @@ impl Targets {
     /// when `segments`: at most [`BUDGET`] of each.
     fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
-        for path in ids.iter().filter_map(|id| doc.node(*id)?.path_data()) {
+        for path in ids.iter().filter_map(|id| crate::drawn::path(doc, *id)) {
             for sp in &path.subpaths {
                 for a in sp.anchors.iter().take(anchors) {
                     self.push_anchor(a.p);
@@ -660,7 +660,7 @@ impl Targets {
         let selected: HashSet<NodeId> = sel.objects.iter().copied().collect();
         let inside_selected = |id: NodeId| doc.ancestry(id).is_some_and(|a| a.iter().rev().skip(1).any(|p| selected.contains(p)));
         for (id, set) in sel.anchors.iter().filter(|(id, _)| !inside_selected(**id)) {
-            let Some(path) = doc.node(*id).and_then(|n| n.path_data()) else { continue };
+            let Some(path) = crate::drawn::path(doc, *id) else { continue };
             for (si, sp) in path.subpaths.iter().enumerate() {
                 let moving = |ai: usize| set.contains(&(si, ai));
                 for a in sp.anchors.iter().enumerate().filter(|(ai, _)| !moving(*ai)).map(|(_, a)| a.p).take(anchors) {

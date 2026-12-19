@@ -13,6 +13,10 @@ use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
+mod drawn;
+pub use drawn::{HeldKeys, drawn_object};
+use drawn::{lineage, places_keys};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitKind {
     Fill,
@@ -1510,8 +1514,7 @@ fn placed_keys(n: &Node) -> Option<Rc<Node>> {
 /// as long as they and their placed copies add up to [`LIVE_KEPT_SIZE`] at most ([`art_size`]).
 fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     let NodeKind::Blend { children, spec } = &n.kind else { return None };
-    // A stored spine or Align to Path can move the keys.
-    if (spec.spine.is_none() || spec.no_spine) && spec.orientation != crate::live::BlendOrientation::AlignToPath {
+    if !places_keys(n) {
         return None;
     }
     let kept = PLACED.with_borrow_mut(|kept| {
@@ -1593,7 +1596,7 @@ fn placed_key_transform(blend: &Node, placement: &PlacedBlend, key: NodeId) -> O
 /// after blend key placement. Returns the identity for a missing object or one unaffected by
 /// blend placement. A nested blend places its keys from where the outer blend draws them.
 pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
-    let Some(nodes) = doc.ancestry(id).and_then(|chain| chain.iter().map(|a| doc.node(*a)).collect::<Option<Vec<&Node>>>()) else {
+    let Some(nodes) = lineage(doc, id).filter(|nodes| nodes.iter().any(|n| places_keys(n))) else {
         return craft_geom::Affine::IDENTITY;
     };
     let placed = placed_chain(&nodes);
