@@ -74,6 +74,9 @@ impl VectorcraftApp {
             self.ui.image_trace_panel.retain_open_drawings(&uids);
             self.ui.svg_source_editor.retain_documents(docs);
         }
+        // Each source holds a box for every object of its drawing.
+        self.canvas.content_bounds.retain(|((uid, _), _)| uids.contains(uid));
+        self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
         if let Some(ctx) = &self.ui_ctx {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
                 panels::layers::forget(ctx, *closed);

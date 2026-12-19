@@ -9974,6 +9974,36 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
 }
 
+/// Closing a document lets go of the boxes kept for its objects, also when the one left open is not measured again,
+/// and when none is left.
+#[test]
+fn closing_a_document_lets_go_of_its_kept_boxes() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut uids = vec![];
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 15, "height": 10})).unwrap();
+        assert!(app.content_bounds().is_some());
+        uids.push(app.session.active().unwrap().uid);
+    }
+    let kept = |app: &VectorcraftApp| {
+        let mut sources: Vec<u64> = app.canvas.content_bounds_sources.keys().copied().collect();
+        let mut spans: Vec<u64> = app.canvas.content_bounds.iter().map(|((uid, _), _)| *uid).collect();
+        sources.sort_unstable();
+        spans.sort_unstable();
+        assert_eq!(sources, spans);
+        sources
+    };
+    assert_eq!(kept(&app), uids);
+    app.session.execute("file.close", &json!({"index": 1})).unwrap();
+    app.sync_views();
+    assert_eq!(kept(&app), uids[..1], "the open document keeps its boxes");
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.sync_views();
+    assert!(app.session.documents().is_empty());
+    assert!(kept(&app).is_empty(), "no document is open");
+}
+
 /// The span of the active drawing's art and artboards, every object measured.
 fn whole_span(app: &VectorcraftApp) -> Option<craft_geom::Rect> {
     let doc = &app.session.active().unwrap().doc;
@@ -9985,7 +10015,7 @@ fn whole_span(app: &VectorcraftApp) -> Option<craft_geom::Rect> {
 /// character.
 #[test]
 fn an_edit_measures_the_changed_objects_of_the_drawing() {
-    let _steady_fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
     let mut doc = vectorcraft_doc::Document::new(800.0, 600.0);
     let layer = doc.layers[0].id;
     for i in 0..5_000 {
