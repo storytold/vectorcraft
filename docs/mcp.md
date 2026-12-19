@@ -10511,7 +10511,8 @@ The layout options, template areas and samples save with the document.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
 Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
-Pass the Repeater's `id` to target it explicitly. Each edit has one undo step.
+Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
+a source with the symbol it already shows, or moving it to the position it already has, records none.
 
 `sourceSelection` accepts `together`, `cycle`, `random`, or `backdrop`. The default places all sources at each
 position. Random uses `sourceSeed`. Backdrop maps dark samples to the first source and light samples to the last.

@@ -61,6 +61,10 @@ fn style_edits_sources_as_one_step_without_touching_the_boundary() {
     let replaced = s.execute("object.repeater.editSources", &json!({ "action": "replace", "source": block, "symbol": "Dash" })).unwrap();
     assert_eq!(replaced["sources"][0]["id"], block);
     assert_eq!(replaced["sources"][0]["symbol"], "Dash");
+    for unchanged in [json!({ "action": "replace", "source": block, "symbol": "Dash" }), json!({ "action": "move", "source": block, "to": 0 })] {
+        assert_eq!(s.execute("object.repeater.editSources", &unchanged).unwrap(), replaced);
+        assert_eq!(undo_steps(&s), before + 3, "{unchanged} changes nothing");
+    }
     assert!(s.execute("object.repeater.editSources", &json!({ "action": "remove", "source": boundary.0 })).is_err());
     assert_eq!(undo_steps(&s), before + 3);
     s.execute("edit.undo", &json!({})).unwrap();

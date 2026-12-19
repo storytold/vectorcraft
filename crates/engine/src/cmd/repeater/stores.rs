@@ -33,7 +33,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Paste Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, data?: {format, geometry} (otherwise the session clipboard)} apply copied geometry in one undo step → {changed}",
+            "{id?: Repeater, data?: {format, geometry} (otherwise the session clipboard)} apply copied geometry in one undo step; no undo step when nothing changes → {changed}",
             has_doc,
             paste
         ),
@@ -60,7 +60,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Apply Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup)} apply a saved geometry in one undo step → {changed}",
+            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup)} apply a saved geometry in one undo step; no undo step when nothing changes → {changed}",
             has_doc,
             apply
         ),

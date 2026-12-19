@@ -29,7 +29,7 @@ pub(super) fn specs() -> [CommandSpec; 2] {
             "Edit Repeater Sources",
             [],
             None,
-            "{id?: Repeater, action: add|replace|remove|move, symbol?: name (add or replace), source?: source id (replace, remove or move), to?: zero-based index (move)} edit the source list as one undo step → {id, sources: [{id, name, symbol}]}",
+            "{id?: Repeater, action: add|replace|remove|move, symbol?: name (add or replace), source?: source id (replace, remove or move), to?: zero-based index (move)} edit the source list as one undo step; no undo step when nothing changes → {id, sources: [{id, name, symbol}]}",
             has_doc,
             edit
         ),
