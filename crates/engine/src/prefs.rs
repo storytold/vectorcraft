@@ -32,6 +32,12 @@ fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
 }
 
+/// Only a saved boolean enables per-object export; malformed values leave other preferences intact.
+fn export_selection_per_object<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let saved = <Value as serde::Deserialize>::deserialize(d)?;
+    Ok(saved.as_bool().unwrap_or(false))
+}
+
 /// A saved Default Language as its tag: older preferences hold the language's name, and one the list
 /// no longer has reads as the default.
 fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -415,6 +421,11 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
+    /// File Handling › Export Selection: one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when File › Export
+    /// Selection is invoked without that parameter. Off by default.
+    #[serde(deserialize_with = "export_selection_per_object")]
+    pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
@@ -910,6 +921,7 @@ impl Default for Prefs {
             background_save: true,
             background_export: true,
             export_for_screens_extended: false,
+            export_selection_per_object: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),
