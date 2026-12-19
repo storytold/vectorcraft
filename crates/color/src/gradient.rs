@@ -950,11 +950,15 @@ pub fn duplicate_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<Gra
     (v, ni)
 }
 
-/// Set the midpoint between stop `i` and `i + 1` (clamped to the diamond's 13–87 %).
+/// The range a midpoint edit keeps a stop's [`GradientStop::midpoint`] in, as a fraction of the span to the next stop:
+/// [`set_midpoint`], [`midpoint_from_pos`] and the Gradient panel hold edits to it.
+pub const MIDPOINT_RANGE: std::ops::RangeInclusive<f32> = 0.13..=0.87;
+
+/// Set the midpoint between stop `i` and `i + 1` (clamped to [`MIDPOINT_RANGE`]).
 pub fn set_midpoint(stops: &[GradientStop], i: usize, m: f32) -> Vec<GradientStop> {
     let mut v = stops.to_vec();
     if let Some(s) = v.get_mut(i) {
-        s.midpoint = m.clamp(0.13, 0.87);
+        s.midpoint = m.clamp(*MIDPOINT_RANGE.start(), *MIDPOINT_RANGE.end());
     }
     v
 }
@@ -970,7 +974,7 @@ pub fn midpoint_from_pos(stops: &[GradientStop], i: usize, pos: f32) -> Option<f
     let (a, b) = (stops.get(i)?, stops.get(i + 1)?);
     let span = b.offset - a.offset;
     let span = if span > 0.0 { span } else { 1e-6 };
-    Some(((pos - a.offset) / span).clamp(0.13, 0.87))
+    Some(((pos - a.offset) / span).clamp(*MIDPOINT_RANGE.start(), *MIDPOINT_RANGE.end()))
 }
 
 /// Where the gradient sits on an object, in document coordinates.

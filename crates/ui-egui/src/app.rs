@@ -200,6 +200,9 @@ impl VectorcraftApp {
                 scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
+                value_pastes: vec![],
+                #[cfg(any(windows, test))]
+                value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
                 panes: Default::default(),
@@ -326,6 +329,7 @@ impl VectorcraftApp {
             char_style_preview: Default::default(),
             para_style_preview: Default::default(),
             justification: None,
+            warichu: None,
             bullets_preview: Default::default(),
             pending_paste: None,
             link_asks: None,
@@ -535,9 +539,11 @@ impl VectorcraftApp {
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.raw_input_with_removed_keys(ctx, raw, |_| {});
+        let modifiers = ctx.input_for(raw.viewport_id, |i| i.modifiers);
+        crate::canvas::value_box::note_keys(self, ctx, raw, modifiers);
     }
 
-    /// Reports the original indices of key events removed from this input.
+    /// Prepares input before Windows clipboard routing and reports the indices of removed keys.
     pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
@@ -545,7 +551,15 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
-        crate::canvas::value_box::note_keys(self, ctx, raw);
+    }
+
+    /// Saves the input that reached the Windows router's output, before the runtime filters it.
+    #[cfg(any(windows, test))]
+    pub fn remember_routed_value_input(ctx: &egui::Context, raw: &egui::RawInput) {
+        let mut raw = raw.clone();
+        let (time, modifiers) = ctx.input_for(raw.viewport_id, |input| (input.time, input.modifiers));
+        raw.time.get_or_insert_with(|| time + f64::from(raw.predicted_dt));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.routed"), (raw, modifiers)));
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
@@ -744,6 +758,7 @@ impl VectorcraftApp {
         }
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
+            || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
@@ -812,10 +827,18 @@ impl VectorcraftApp {
         crate::workspaces::sync_units(self);
     }
 
+    /// A document that opened, closed or became active since Home was chosen replaces it.
+    pub(crate) fn clear_stale_home(&mut self) {
+        if self.ui.home.is_some_and(|key| key != menus::home_key(self)) {
+            self.ui.home = None;
+        }
+    }
+
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
     /// Window › Arrange › Tile is on) and the isolation bar over it. While the current document is
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
+        self.clear_stale_home();
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;
@@ -887,6 +910,7 @@ impl VectorcraftApp {
                 }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                self.note_paste_origin(&ctx);
                 io::save::after_ui(self, &ctx);
                 // A font folder problem that a font lookup found, in this pass or before, shows in
                 // the status bar once, in the next frame.
@@ -987,6 +1011,9 @@ impl VectorcraftApp {
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
+        // had there.
+        chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {

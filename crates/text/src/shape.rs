@@ -372,22 +372,25 @@ pub(crate) fn is_unspaced_script(c: char) -> bool {
     matches!(c.script(), Script::Thai | Script::Lao | Script::Khmer | Script::Myanmar)
 }
 
-/// The byte offsets of `text` where a word of Thai, Lao, Khmer or Myanmar starts or ends: where a
-/// line may break, and where the caret stops word by word, in text without spaces between words.
-/// They come from ICU4X's line segmenter (its dictionaries on the desktop, its far smaller LSTM
-/// models on the web); empty when `text` has none of those scripts. Offsets elsewhere (around
-/// other text) are UAX #14's breaks.
-pub(crate) fn unspaced_word_breaks(text: &str) -> Vec<usize> {
+/// The byte offsets of `text` where a line may break, the start and end of `text` included: UAX
+/// #14's breaks, with the words of Thai, Lao, Khmer and Myanmar text found by ICU4X's line
+/// segmenter (its dictionaries on the desktop, its far smaller LSTM models on the web).
+pub fn line_breaks(text: &str) -> impl Iterator<Item = usize> + '_ {
     #[cfg(not(target_arch = "wasm32"))]
     static SEGMENTER: std::sync::LazyLock<icu_segmenter::LineSegmenterBorrowed<'static>> =
         std::sync::LazyLock::new(|| icu_segmenter::LineSegmenter::new_dictionary(Default::default()));
     #[cfg(target_arch = "wasm32")]
     static SEGMENTER: std::sync::LazyLock<icu_segmenter::LineSegmenterBorrowed<'static>> =
         std::sync::LazyLock::new(|| icu_segmenter::LineSegmenter::new_auto(Default::default()));
-    if !text.chars().any(is_unspaced_script) {
-        return vec![];
-    }
-    SEGMENTER.segment_str(text).collect()
+    SEGMENTER.segment_str(text)
+}
+
+/// The byte offsets of `text` where a word of Thai, Lao, Khmer or Myanmar starts or ends: where a
+/// line may break, and where the caret stops word by word, in text without spaces between words
+/// ([`line_breaks`]); empty when `text` has none of those scripts. Offsets elsewhere (around
+/// other text) are UAX #14's breaks.
+pub(crate) fn unspaced_word_breaks(text: &str) -> Vec<usize> {
+    if text.chars().any(is_unspaced_script) { line_breaks(text).collect() } else { Vec::new() }
 }
 
 /// Mark the glyphs of `sg` (shaped from `text`, which starts at byte `start` of the text the
@@ -1395,6 +1398,17 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
 /// variation selectors.
 pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
     craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
+}
+
+/// The characters one face needs to draw all of `text` in style `st`: those of [`drawn_chars`],
+/// which the layout picks a face by, and the capitals it then draws in that face for All Caps, and
+/// for the lowercase letters of synthesized Small Caps.
+pub fn cased_chars<'a>(text: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+    let (all_caps, small_caps) = (st.all_caps, st.small_caps.is_some());
+    drawn_chars(text, st.digits).flat_map(move |c| {
+        let capitals = (all_caps || (small_caps && c.is_lowercase())).then(|| c.to_uppercase());
+        std::iter::once(c).chain(capitals.into_iter().flatten())
+    })
 }
 
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?

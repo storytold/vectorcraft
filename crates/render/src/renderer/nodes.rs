@@ -667,14 +667,7 @@ impl Renderer {
             && shape_masked_image(a, im, &region.0)
         {
             effects::stroke::note_baked_lobe_fallback(a);
-            self.draw_image_in(
-                ctx,
-                f,
-                &f.doc.shown_image(a, im),
-                Some(&region),
-                images::image_tint(f.doc, a, f.ink, f.opts.proof.as_ref()),
-                a.extras(),
-            );
+            self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::frame_image_tint(f, a), a.extras());
             self.stats.drawn += 1;
             return;
         }
@@ -1069,14 +1062,7 @@ impl Renderer {
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(
-                            ctx,
-                            f,
-                            &im,
-                            Some(&region),
-                            images::image_tint(f.doc, image, f.ink, f.opts.proof.as_ref()),
-                            image.extras(),
-                        );
+                        self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
                         self.stats.drawn += 1;
                         return;
                     }
@@ -1130,7 +1116,7 @@ impl Renderer {
             NodeKind::Text(t) => self.draw_text(ctx, f, n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 self.stacked = self.stack_of(f, n);
-                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink, f.opts.proof.as_ref()), n.extras());
+                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::frame_image_tint(f, n), n.extras());
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);
             }

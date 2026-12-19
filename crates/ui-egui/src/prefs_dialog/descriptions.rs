@@ -25,6 +25,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
     ("showContourGradient", "Offers a gradient type that follows the outline of the painted shape."),
     (
+        "radialRepeatCenterHandle",
+        "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
+    ),
+    (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
@@ -39,6 +43,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
+    ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
         "transformPatternTiles",
         "Pattern fills and strokes transform with the art, unless a transform or the Transform panel's menu chooses otherwise.",
@@ -48,6 +53,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "trimInnerStrokeLobes",
         "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
+    ),
+    (
+        "transformAgainFollowsHistory",
+        "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
@@ -129,6 +138,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "showEastAsianOptions",
         "Shows the options for Japanese and other East Asian type in the Character, Paragraph, OpenType and Glyphs panels, and Type › Composite Fonts.",
+    ),
+    (
+        "warichuPreview",
+        "Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.",
     ),
     (
         "showIndicOptions",
@@ -293,6 +306,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
+    (
+        "drawingSpacingGuides",
+        "Matches nearby gaps when dragging page-aligned rectangles and ellipses from a corner. Requires Smart Guides and Spacing Guides. \
+         Pauses with Shift, Alt, Space or perspective.",
+    ),
     (
         "distanceGuides",
         "With something selected, holding Alt/Option over another object or an artboard shows the distances between it and the selection.",

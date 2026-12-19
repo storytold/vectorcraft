@@ -85,6 +85,8 @@ pub(crate) struct Runtime {
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
     rails: Tracked<BTreeSet<PanelKey>>,
+    /// The panels kept when Home hides the floating Tools palette.
+    home_panels: Option<Tracked<BTreeSet<PanelKey>>>,
     /// What each tool rail of the layout reads across passes, by its panel.
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// Automatic tool strip closures requested during the dock pass.
@@ -413,10 +415,31 @@ pub(crate) fn showing(ui: &UiState, panel: &str) -> bool {
     if layout.opens_in_flyout(&id) { ui.open_panel.as_deref() == Some(panel) } else { layout.panel_state(&id) == PanelState::Front }
 }
 
-/// Can `panel` be seen: [`showing`] while the panels show ([`panels_shown`])? The Window menu's
-/// check marks follow this.
+/// Can `panel` be seen? The Window menu's check marks follow this.
 pub(crate) fn visible(app: &VectorcraftApp, panel: &str) -> bool {
-    panels_shown(app) && showing(&app.ui, panel)
+    panels_shown(app) && showing(&app.ui, panel) && !(panel == "tools" && home_hides_floating_tools(app))
+}
+
+/// Home omits the floating Tools palette from the dock frame without closing its layout entry.
+pub(crate) fn home_hides_floating_tools(app: &VectorcraftApp) -> bool {
+    crate::menus::home_showing(app) && floating_window(layout_of(&app.ui), "tools").is_some()
+}
+
+/// Why a command cannot reveal Tools. A closed palette returns to its remembered floating place.
+pub(crate) fn tools_reveal_unavailable(app: &VectorcraftApp) -> Option<&'static str> {
+    let was_floating = || app.ui.dock_workspace.hidden().iter().any(|(id, place)| id == "tools" && place.floating.is_some());
+    (home_hides_floating_tools(app) || (crate::menus::home_showing(app) && was_floating()))
+        .then_some("Home hides the floating Tools panel: open a document to make it visible")
+}
+
+/// A reveal keeps the saved placement, which Home can prevent from being shown.
+fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if panel == "tools"
+        && let Some(reason) = tools_reveal_unavailable(app)
+    {
+        return Err(reason.into());
+    }
+    Ok(())
 }
 
 /// Whether the dock draws the body of a panel, including during a temporary edge reveal.
@@ -543,6 +566,7 @@ fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String>
 
 /// [`show_panel`] for a known panel, in any screen mode.
 fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
+    check_panel_reveal(app, panel)?;
     let was_visible = visible(app, panel);
     show_panels(app);
     let id = panel.to_owned();
@@ -962,12 +986,19 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     if id == "window.panel.layout" {
         let action = p.action.ok_or("action is required")?;
         let reveal = match &action {
-            Action::Activate { panel, .. } | Action::Open { panel, .. } | Action::OpenAt { panel, .. } => Some(panel.clone()),
+            Action::Activate { panel, .. } | Action::Open { panel, .. } => {
+                check_panel_reveal(app, panel)?;
+                Some(panel.clone())
+            }
+            Action::OpenAt { panel, .. } => Some(panel.clone()),
             _ => None,
         };
         return run(app, vec![action], reveal);
     }
     let panel = p.panel.clone().ok_or("panel is required")?;
+    if id == "window.panel.activate" {
+        check_panel_reveal(app, &panel)?;
+    }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
         show_alone(app, &panel);
     }
@@ -1377,9 +1408,106 @@ fn refresh_specs(app: &mut VectorcraftApp, ui: &egui::Ui) {
 pub(crate) struct Panels<'a> {
     /// The app whose panels these are.
     app: &'a mut VectorcraftApp,
+    /// The context of the window the dock shows in.
+    ctx: egui::Context,
+}
+
+impl Panels<'_> {
+    /// The version of what `panel` shows, as [`DockPanels::content`] gives it.
+    fn version(&self, panel: &str) -> Option<u64> {
+        let app = &*self.app;
+        // A docked panel has a version: not the canvas, and not a panel in a floating window, whose body takes the keys
+        // its own window's pass leaves, in every pass.
+        if floating_window(layout_of(&app.ui), panel).is_some() {
+            return None;
+        }
+        let (_, column) = column_of(layout_of(&app.ui), panel)?;
+        let flyout_open = app.ui.open_panel.is_some();
+        // A flyout's body records the overlay layer it draws in, in every pass: an icon column runs in every pass while
+        // it holds the open flyout. A closed one shows each panel's icon from its spec, which the dock keys itself, and
+        // no body; input at it reaches it and runs it.
+        if column.iconic {
+            let holds_flyout = app.ui.open_panel.as_ref().is_some_and(|open| column.panels().any(|held| held == open));
+            return Some(if holds_flyout { crate::dock::every_pass(&self.ctx) } else { 0 });
+        }
+        // A tool rail has a version of its own.
+        let rail = match rail_owner(&app.ui, panel) {
+            Some(owner) => Some(crate::toolbar::rail_version(app, &self.ctx, &owner)?),
+            None => None,
+        };
+        // While a flyout is open or the user is at the dock, the expanded columns run in every pass and stay keyed, so
+        // what they hold keeps its place and size.
+        if (rail.is_some() || crate::dock::is_memoized(panel)) && (flyout_open || dock_engaged(app, &self.ctx)) {
+            return Some(crate::dock::every_pass(&self.ctx));
+        }
+        if rail.is_some() {
+            return rail;
+        }
+        // An expanded column's panel has a version only where its body is memoized.
+        crate::dock::is_memoized(panel).then(|| crate::dock::body_version(app, &self.ctx, panel))
+    }
+}
+
+/// Whether the user is at the dock in this pass or was in the last one: a press that began outside the canvas is held
+/// or ends in this pass, a widget outside the canvas has the keyboard focus, or a popup or a modal layer is open. The
+/// columns then run in every pass, as a version holds through what their own replay does not follow (a scrub that ends
+/// a pass after its release, a list a column opened, the focus coming back to a control). A pointer over the dock with
+/// no press does not count: a move there reaches the column, which runs. Without a canvas laid out, the dock counts as
+/// engaged.
+fn dock_engaged(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    use craft::ui::runtime::overlay::{self, OpenFilter, Rank};
+    /// What one pass found, kept for the passes after it.
+    #[derive(Clone, Copy, Default)]
+    struct Engaged {
+        pass: u64,
+        /// The dock is engaged in this pass.
+        now: bool,
+        /// The dock was engaged in the pass before.
+        before: bool,
+        /// The last press began outside the canvas.
+        press_outside: bool,
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let id = egui::Id::unique(("vectorcraft-dock-engaged", ctx.viewport_id()));
+    let kept = ctx.data(|data| data.get_temp::<Engaged>(id));
+    if let Some(kept) = kept
+        && kept.pass == pass
+    {
+        return kept.now || kept.before;
+    }
+    let canvas = app.canvas_view().map(|view| view.rect);
+    let outside = |pos: egui::Pos2| canvas.is_none_or(|canvas| !canvas.contains(pos));
+    let (press_outside, pressing) = ctx.input(|input| {
+        let pointer = &input.pointer;
+        let press_outside = match pointer.press_origin().filter(|_| pointer.any_pressed()) {
+            Some(origin) => outside(origin),
+            None => kept.is_some_and(|kept| kept.press_outside),
+        };
+        (press_outside, pointer.any_down() || pointer.any_pressed() || pointer.any_released())
+    });
+    // A focused widget the last pass did not show has no rect to place it by, and counts.
+    let focused = ctx.memory(|memory| memory.focused()).is_some_and(|focused| ctx.read_response(focused).is_none_or(|r| outside(r.rect.center())));
+    let popup = overlay::top(ctx).and_then(|layer| overlay::entry(ctx, layer)).is_some_and(|entry| entry.rank == Rank::Popup)
+        || overlay::any_open(ctx, OpenFilter::AnyModal);
+    let now = canvas.is_none() || (pressing && press_outside) || focused || popup;
+    let before = kept.is_some_and(|kept| kept.pass + 1 == pass && kept.now);
+    ctx.data_mut(|data| data.insert_temp(id, Engaged { pass, now, before, press_outside }));
+    now || before
+}
+
+/// The display-size button in the header of `panel`'s group: whether it is enabled and its tooltip's text.
+pub(crate) fn size_button(app: &VectorcraftApp, panel: &str) -> Option<(bool, &'static str)> {
+    sizes::button_state(app, panel)
 }
 
 impl DockPanels<String> for Panels<'_> {
+    /// The version of what `panel` shows ([`Panels::version`]). A column whose shown panels all have one replays while
+    /// none of them changes and no input reaches it. It is read afresh each time the dock asks: a body that ran earlier
+    /// in the pass can change what a later column shows.
+    fn content(&self, panel: &String) -> Option<u64> {
+        self.version(panel)
+    }
+
     fn body(&mut self, panel: &String, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
         if let Some(layer) = craft::ui::runtime::overlay::drawing_parent(ui.ctx())
             && !self.app.dock_rt.drawing_layers.contains(&layer)
@@ -1421,6 +1549,8 @@ impl DockPanels<String> for Panels<'_> {
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
+        #[cfg(test)]
+        tests::count_group_header();
         let Some(panel) = panels.get(active) else { return };
         let Some((enabled, tooltip)) = sizes::button(self.app, panel) else { return };
         IconButton::command(IconId::new("dc-cycle-sizes"), CommandRef::with_params("window.panel.cycleOptions", json!({"panel": panel})))
@@ -1431,6 +1561,8 @@ impl DockPanels<String> for Panels<'_> {
     }
 
     fn panel_rows(&mut self, panel: &String) -> Vec<PanelRow> {
+        #[cfg(test)]
+        tests::count_panel_rows();
         // A toolbar docks and floats by dragging: its menu has only the dock's own rows.
         if matches!(rail_owner(&self.app.ui, panel), Some(Owner::Toolbar(_))) {
             return Vec::new();
@@ -1449,6 +1581,15 @@ pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui:
 /// A changed screen mode or queued chrome toggle needs a shell pass before its visibility can be read.
 pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option<bool> {
     let Some(window) = floating_window(layout_of(&app.ui), panel) else { return Some(false) };
+    // Home hides the floating Tools palette without closing its saved layout entry. A
+    // floating group can share that viewport with other panels, which remain visible.
+    if home_hides_floating_tools(app) && window.panels().any(|window_panel| window_panel == "tools") {
+        let shift_tab_hides_panels = app.dock_rt.shell.as_ref().is_some_and(|shell| shell.panels_hidden());
+        let visible_sibling = window.panels().any(|window_panel| window_panel != "tools" && (!shift_tab_hides_panels || is_rail(window_panel)));
+        if !visible_sibling {
+            return Some(false);
+        }
+    }
     if app.dock_rt.visibility_pending || app.dock_rt.floating_visible.is_some_and(|(mode, _)| mode != app.ui.screen_mode) {
         return None;
     }
@@ -1519,9 +1660,24 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     // The specs and rails leave the app for the pass, which lends the app to the panel bodies.
     let specs = std::mem::take(&mut app.dock_rt.specs);
     let rails = std::mem::take(&mut app.dock_rt.rails);
-    // The rails are what Shift+Tab keeps; while the panels show, the area hides none.
+    // Home leaves a floating Tools palette out of the frame without changing its saved placement.
+    // Shift+Tab can still restrict the other visible panels to rails.
+    let mut home_panels = app.dock_rt.home_panels.take();
     let hide = if presenting {
         HidePanels::All
+    } else if home_hides_floating_tools(app) {
+        let kept = workspace
+            .layout()
+            .panels()
+            .into_iter()
+            .filter(|panel| panel.as_str() != "tools" && (!keeps_tools || is_rail(panel)))
+            .map(PanelKey::of)
+            .collect();
+        let home_panels = home_panels.get_or_insert_with(Tracked::default);
+        if **home_panels != kept {
+            home_panels.edit(|panels| *panels = kept);
+        }
+        HidePanels::Except(home_panels)
     } else if keeps_tools {
         HidePanels::Except(&rails)
     } else {
@@ -1530,7 +1686,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     let hand_over = app.dock_rt.hand_over.take();
     app.dock_rt.drawing_layers.clear();
     let output = {
-        let mut panels = Panels { app: &mut *app };
+        let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
         let mut area = DockArea::new(
             "Dock",
             Bind::given(workspace),
@@ -1553,6 +1709,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     };
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
+    app.dock_rt.home_panels = home_panels;
     app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'
