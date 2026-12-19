@@ -335,8 +335,9 @@ pub(crate) fn refresh_bounds(t: &mut TextObject) {
     refresh_bounds_with_layout(t);
 }
 
-/// Refresh a text object's caches and let callers reuse the layout that produced them.
-pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> vectorcraft_text::TextLayout {
+/// Refresh a text object's caches and let callers reuse the layout that produced them. While the
+/// Type tool edits, the tool and the next frame reuse it too ([`vectorcraft_text::shared_layout`]).
+pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     // Edits that changed the paragraph count keep one paragraph style per paragraph.
     t.normalize_paras();
     block::block_fit(t);
@@ -344,12 +345,15 @@ pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> vectorcraft_text
 }
 
 /// The part of [`refresh_bounds_with_layout`] after Block has fitted the lines.
-fn refresh_fitted(t: &mut TextObject) -> vectorcraft_text::TextLayout {
+fn refresh_fitted(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     auto_height(t);
+    let stamp = vectorcraft_text::LayoutStamp::now();
     let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    let lay = Arc::new(lay);
+    vectorcraft_text::share_layout(t, stamp, &lay);
     lay
 }
 
