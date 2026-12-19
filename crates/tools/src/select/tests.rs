@@ -506,6 +506,32 @@ fn a_kept_hit_is_found_again_after_a_placed_file_is_read() {
     assert_eq!(tests(), 1, "the document is hit-tested again after the read");
 }
 
+/// The kept hover point and the kept bounds are measured again once a placed file is read, as the kept hit is: a press
+/// under a resting pointer grabs the point the read art gives.
+#[test]
+fn a_kept_hover_point_is_measured_again_after_a_placed_file_is_read() {
+    let (d, id) = doc_with_rect();
+    let (s, p, memo) = (Selection { objects: vec![id], ..Default::default() }, paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let corner = Point::new(100.0, 100.0);
+    // How many times the hover point and the bounds are measured to answer once more.
+    let measured = || {
+        let before = (HOVER_POINTS_MEASURED.with(std::cell::Cell::get), memo.measurements());
+        assert_eq!(SelectionTool::hover_point(&c, corner), Some((corner, "anchor")));
+        assert!(selection_bounds(&c).is_some());
+        (HOVER_POINTS_MEASURED.with(std::cell::Cell::get) - before.0, memo.measurements() - before.1)
+    };
+    let again = undisturbed(|| {
+        measured();
+        measured()
+    });
+    assert_eq!(again, (0, 0), "the kept answers hold while nothing changes");
+    read_a_placed_preview();
+    let (points, bounds) = measured();
+    assert_eq!(points, 1, "the hover point is measured again after the read");
+    assert!(bounds > 0, "the bounds are measured again after the read");
+}
+
 /// A press near a blend key's anchor grabs the blend by that anchor where the blend draws the key,
 /// a quarter turn from where it is stored.
 #[test]

@@ -798,13 +798,15 @@ pub fn hit_test_with_unfilled_interior_origin(doc: &Document, p: Point, opt: Hit
 
 /// [`hit_test`] without [`HitOptions::unfilled_interiors`], and whether it hit nothing but passed an
 /// unfilled closed path holding `p`. Only then can a hit test with that option hit something, and
-/// [`hit_test_in_unfilled_interiors`] finds it without testing the painted art again.
+/// [`hit_test_in_unfilled_interiors`] finds it with the second walk alone.
 pub fn hit_test_noting_unfilled_interiors(doc: &Document, p: Point, opt: HitOptions) -> (Option<Hit>, bool) {
     hit_test_walk_noting_interiors(doc, p, HitOptions { unfilled_interiors: true, ..opt }, &|_| false, true)
 }
 
-/// The rest of a hit test with [`HitOptions::unfilled_interiors`], after
-/// [`hit_test_noting_unfilled_interiors`] passed an unfilled closed path holding `p`.
+/// The second walk of a hit test with [`HitOptions::unfilled_interiors`], after
+/// [`hit_test_noting_unfilled_interiors`] passed an unfilled closed path holding `p`. It tests each
+/// object over that path again, its strokes as well as its interior: a compound shape's members are
+/// reached only once its unfilled area counts as hit.
 pub fn hit_test_in_unfilled_interiors(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_walk(doc, p, HitOptions { unfilled_interiors: true, ..opt }, &|_| false, true)
 }

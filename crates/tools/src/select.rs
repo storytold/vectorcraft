@@ -568,11 +568,8 @@ struct MemoState {
 #[derive(PartialEq)]
 struct HitKey {
     revision: (u64, u64),
-    /// The fonts, hyphenation exceptions, plug-ins and stroke trimming
-    /// ([`vectorcraft_doc::hit::live_inputs`]).
-    live: u64,
-    /// The placed files read ([`vectorcraft_doc::placed_document::reads_revision`]).
-    placed_reads: u64,
+    /// [`outside_inputs`].
+    outside: (u64, u64),
     at: Point,
     /// With `unfilled_interiors` off; [`KeptHit::hit`] answers with and without them.
     options: HitOptions,
@@ -609,12 +606,18 @@ impl KeptArt {
     }
 }
 
+/// What a measurement or a hit depends on besides the document as it is: the fonts, hyphenation
+/// exceptions, plug-ins and stroke trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed
+/// files read ([`vectorcraft_doc::placed_document::reads_revision`]).
+fn outside_inputs() -> (u64, u64) {
+    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
+}
+
 /// The measurements for one key; a slot holds `None` until it is measured.
 struct Measured {
     revision: (u64, u64),
-    /// The fonts, hyphenation exceptions and plug-ins live art is drawn and hit with
-    /// ([`vectorcraft_doc::hit::live_inputs`]).
-    live: u64,
+    /// What live art and placed files are drawn and hit with ([`outside_inputs`]).
+    outside: (u64, u64),
     objects: Vec<NodeId>,
     measure: vectorcraft_effects::preview::Measure,
     bounds: Option<Option<Rect>>,
@@ -644,12 +647,10 @@ type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
 type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
 /// Whether each anchor checked so far has no art above it covering it, by its path and its
-/// position. The answers hold for one document state, one set of hit-test options and the placed
-/// files read so far, whose art can cover an anchor.
+/// position. The answers hold for one set of hit-test options and for the [`Measured`] they are kept
+/// in: one document state and the placed files read so far, whose art can cover an anchor.
 struct AnchorCoverage {
     options: vectorcraft_doc::hit::HitOptions,
-    /// [`vectorcraft_doc::placed_document::reads_revision`].
-    placed_reads: u64,
     uncovered: HashMap<(NodeId, u64, u64), bool>,
 }
 
@@ -659,7 +660,7 @@ impl AnchorCoverage {
     const KEPT: usize = 4 * ANCHOR_BUDGET;
 
     fn new(options: vectorcraft_doc::hit::HitOptions) -> Self {
-        Self { options, placed_reads: vectorcraft_doc::placed_document::reads_revision(), uncovered: HashMap::new() }
+        Self { options, uncovered: HashMap::new() }
     }
 
     /// The kept answer for the anchor of `owner` at `at`, else `check`'s, which is then kept. Once
@@ -743,7 +744,7 @@ impl BehindKey {
 impl Measured {
     fn is_for(&self, cx: &ToolContext) -> bool {
         self.revision == cx.revision
-            && self.live == vectorcraft_doc::hit::live_inputs()
+            && self.outside == outside_inputs()
             && self.measure == cx.bounds_measure()
             && self.objects == cx.selection.objects
     }
@@ -773,7 +774,7 @@ impl PreviewMemo {
         st.checks += 1;
         let fresh = || Measured {
             revision: cx.revision,
-            live: vectorcraft_doc::hit::live_inputs(),
+            outside: outside_inputs(),
             objects: cx.selection.objects.clone(),
             measure: cx.bounds_measure(),
             bounds: None,
@@ -802,14 +803,14 @@ impl PreviewMemo {
         {
             return v;
         }
-        let live = vectorcraft_doc::hit::live_inputs();
+        let outside = outside_inputs();
         let v = measure();
-        // Live inputs that changed while it measured leave the value unkept: only the entry for the
+        // Inputs that changed while it measured leave the value unkept: only the entry for the
         // inputs it was measured with takes it.
         if let Ok(mut st) = self.0.try_borrow_mut() {
             st.measurements += 1;
             let m = Self::current(&mut st, cx);
-            if m.live == live {
+            if m.outside == outside {
                 *slot(m) = Some(v.clone());
             }
         }
@@ -833,7 +834,7 @@ fn remembered<T: Clone>(cx: &ToolContext, slot: impl Fn(&mut Measured) -> &mut O
 /// once anything in the key changes, the document is hit-tested. With `note_interiors`, for callers
 /// whose point Smart Guides may look inside unfilled closed paths at next, a hit asked for without the
 /// insides of those paths notes whether one holds `p`. One asked for with them then finishes that hit
-/// test: it looks only inside those paths, and only when one holds `p`.
+/// test: it makes only the second walk, which looks inside those paths, and only when one holds `p`.
 pub fn selection_hit(
     memo: Option<&PreviewMemo>,
     doc: &vectorcraft_doc::Document,
@@ -844,9 +845,8 @@ pub fn selection_hit(
 ) -> (Option<Hit>, bool) {
     let Some(memo) = memo else { return hit_test_with_unfilled_interior_origin(doc, p, options) };
     let interiors = options.unfilled_interiors;
-    let outside = || (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
-    let (live, placed_reads) = outside();
-    let key = HitKey { revision, live, placed_reads, at: p, options: HitOptions { unfilled_interiors: false, ..options } };
+    let outside = outside_inputs();
+    let key = HitKey { revision, outside, at: p, options: HitOptions { unfilled_interiors: false, ..options } };
     let mut begun = false;
     if let Ok(st) = memo.0.try_borrow()
         && let Some(kept) = st.hit.as_ref().filter(|kept| kept.key == key)
@@ -872,7 +872,7 @@ pub fn selection_hit(
     if let Ok(mut st) = memo.0.try_borrow_mut() {
         st.hit_tests += u64::from(!begun);
         // Inputs that changed during the test leave the hit unkept.
-        if outside() == (live, placed_reads) {
+        if outside_inputs() == outside {
             st.hit = Some(KeptHit { key, hit });
         }
     }
@@ -1691,11 +1691,11 @@ impl SelectionTool {
         {
             return kept.points;
         }
-        let live = vectorcraft_doc::hit::live_inputs();
+        let outside = outside_inputs();
         let points = Self::measure_hover_point(cx, p, reach);
         if let Ok(mut state) = memo.0.try_borrow_mut() {
             let entry = PreviewMemo::current(&mut state, cx);
-            if entry.live == live {
+            if entry.outside == outside {
                 entry.hover_point = Some(MeasuredHoverPoint { key, points });
             }
         }
@@ -1780,11 +1780,11 @@ impl SelectionTool {
         let mut budget = ANCHOR_BUDGET;
         let mut visibility = vectorcraft_doc::hit::SourceAnchorVisibility::new(cx.doc, opt, ANCHOR_BUDGET);
         let cover = vectorcraft_doc::hit::HitOptions { hide_templates: cx.hide_templates, ..opt };
-        let live = vectorcraft_doc::hit::live_inputs();
+        let outside = outside_inputs();
         let mut coverage = cx
             .preview_memo
             .and_then(|memo| PreviewMemo::current(&mut *memo.0.try_borrow_mut().ok()?, cx).anchor_coverage.take())
-            .filter(|kept| kept.options == cover && kept.placed_reads == vectorcraft_doc::placed_document::reads_revision())
+            .filter(|kept| kept.options == cover)
             .unwrap_or_else(|| AnchorCoverage::new(cover));
         let mut found = None;
         for &(id, _) in nearby {
@@ -1808,7 +1808,7 @@ impl SelectionTool {
         }
         if let Some(Ok(mut state)) = cx.preview_memo.map(|memo| memo.0.try_borrow_mut()) {
             let entry = PreviewMemo::current(&mut state, cx);
-            if entry.live == live {
+            if entry.outside == outside {
                 entry.anchor_coverage = Some(coverage);
             }
         }
@@ -2644,7 +2644,7 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
     // other object under the pointer there is nothing to select behind: the press is lent.
     // A shown bounding box's handles and rotate zones are not passed to Select Behind: the press
     // there is lent.
-    let live = vectorcraft_doc::hit::live_inputs();
+    let outside = outside_inputs();
     let behind = painted_bounds(cx).is_some_and(|b| b.inflate(tol, tol).contains(p))
         && !shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
         && {
@@ -2656,9 +2656,9 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
         && let Ok(mut st) = memo.0.try_borrow_mut()
     {
         st.measurements += 1;
-        // Only the entry for the live inputs it was found with keeps the answer.
+        // Only the entry for the inputs it was found with keeps the answer.
         let m = PreviewMemo::current(&mut st, cx);
-        if m.live == live {
+        if m.outside == outside {
             m.behind = Some((key, behind));
         }
     }
