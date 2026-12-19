@@ -31,6 +31,8 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, SolidMesh, SymbolArt};
 
+mod library_materials;
+
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
 /// The format a new 3D asset exports to.
@@ -145,9 +147,7 @@ pub(crate) fn image_maps(textures: &[Option<Texture>]) -> Vec<bool> {
 pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<Vec<(String, Vec<u8>)>, String> {
     check_parts(parts)?;
     if parts.iter().any(|part| part.surface.is_some()) {
-        return Err(
-            "Export the applied surface with the Materials panel. Export 3D Object currently writes the scalar material and mapped graphics.".into(),
-        );
+        return Err("A library surface needs the document texture resources for 3D export.".into());
     }
     let (images, image) = images(parts.len(), textures);
     let maps: Vec<bool> = images.iter().map(|(_, map)| map.is_some()).collect();
@@ -171,6 +171,26 @@ pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures
         }
     };
     Ok(names.into_iter().zip(bytes).collect())
+}
+
+/// Export an asset with the document resources needed by its library material. glTF preserves
+/// its PBR maps, original mesh coordinates and material UV transform. Other mesh formats
+/// report that their material representation cannot carry this surface.
+pub(crate) fn mesh_files_in(
+    doc: &Document,
+    stem: &str,
+    format: &str,
+    parts: &[SolidMesh],
+    textures: &[Option<Texture>],
+) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>), String> {
+    if parts.iter().any(|part| part.surface.is_some()) {
+        if format != "gltf" {
+            return Err("Export a 3D asset with a library material as glTF, or export its material separately from Materials.".into());
+        }
+        let (bytes, warnings) = library_materials::export(doc, stem, parts, textures)?;
+        return Ok((vec![(format!("{stem}.gltf"), bytes)], warnings));
+    }
+    Ok((mesh_files(stem, format, parts, textures)?, vec![]))
 }
 
 /// The parts of an object with their pictures: `image` is each part's index among `pictures`, and

@@ -143,3 +143,40 @@ fn user_material_library_files_are_separate_from_document_entries() {
     assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
     assert!(command(&mut s, "material.library.list", json!({}))["materials"].as_array().unwrap().is_empty());
 }
+
+/// Asset Export carries the actual material and its transformed UV coordinates with the mesh.
+#[test]
+fn material_asset_export_keeps_textures_and_mapping() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    for role in ["normal", "roughness", "metallic"] {
+        command(&mut s, "material.setMap", json!({"name":name,"role":role,"dataBase64":vectorcraft_format::base64_encode(&png())}));
+    }
+    let mut surface = s.doc().unwrap().doc.material(&name).unwrap().surface.clone();
+    surface.repeat = [2.0, 3.0];
+    surface.offset = [0.25, 0.5];
+    command(&mut s, "material.set", json!({"name":name,"surface":surface}));
+    let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap();
+    command(&mut s, "effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"rotationX":0,"rotationY":0,"rotationZ":0,"shade":false}}));
+    command(&mut s, "material.apply", json!({"name":name,"ids":[id]}));
+    let assets = command(&mut s, "assets.add3D", json!({"ids":[id]}))["assets"].clone();
+    let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
+    let file = &exported["files"][0];
+    assert!(file["name"].as_str().unwrap().ends_with(".gltf"));
+    let data = vectorcraft_format::base64_decode(file["dataBase64"].as_str().unwrap()).unwrap();
+    let scene = craft_mesh::gltf::read(&data, &craft_mesh::Limits::default(), &mut |_| None).unwrap();
+    assert!(!scene.meshes.is_empty());
+    let material = &scene.materials[scene.meshes[0].parts[0].material.unwrap()];
+    for texture in [&material.base_color_texture, &material.metallic_roughness_texture, &material.normal_texture] {
+        let texture = texture.as_ref().unwrap();
+        assert!(texture.transform.is_none());
+        assert!(scene.images[texture.image].data.is_some());
+    }
+    let mesh = &scene.meshes[0];
+    assert!(!mesh.tangents.is_empty());
+    let uvs = &mesh.uv_sets[0];
+    assert!(uvs.iter().any(|uv| (uv[0] - 2.25).abs() < 1e-5));
+    assert!(uvs.iter().any(|uv| (uv[1] - 3.5).abs() < 1e-5));
+    command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":"obj"}));
+    assert!(s.execute("assets.export3D", &json!({"assets":assets})).is_err());
+}

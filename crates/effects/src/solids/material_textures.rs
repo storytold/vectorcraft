@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use craft_raster3d::{Material, TexInfo, Vertex, srgb_to_linear};
@@ -138,10 +139,9 @@ impl Textures {
             MaterialWrap::Mirror => 2,
         };
         self.info.push(TexInfo { offset, width: image.width(), height: image.height(), wrap_u: wrap_id(wrap[0]), wrap_v: wrap_id(wrap[1]) });
-        for y in 0..image.height() {
-            for x in 0..image.width() {
-                self.pixels.push(image.get(i64::from(x), i64::from(y), false));
-            }
+        match image.kind() {
+            Kind::Color => self.pixels.extend_from_slice(image.data().as_chunks::<4>().0),
+            Kind::Gray => self.pixels.extend(image.data().iter().map(|&v| [v, v, v, 1.0])),
         }
         Ok(index)
     }
@@ -266,12 +266,12 @@ pub(super) fn mapped_vertices(mesh: &SolidMesh, vertices: &mut [Vertex], tangent
 /// cached, without keeping the potentially large image data alive.
 pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Vec<Weak<Vec<u8>>> {
     let mut found = Vec::new();
+    let mut seen = HashSet::new();
     if let Some(doc) = doc {
         for map in meshes.iter().filter_map(|m| m.surface.as_ref()).flat_map(|s| s.maps.values()) {
             if let Some(blob) = doc.images.get(&map.key) {
-                let handle = Arc::downgrade(&blob.bytes);
-                if !found.iter().any(|previous| Weak::ptr_eq(previous, &handle)) {
-                    found.push(handle);
+                if seen.insert(Arc::as_ptr(&blob.bytes)) {
+                    found.push(Arc::downgrade(&blob.bytes));
                 }
             }
         }

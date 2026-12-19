@@ -551,7 +551,6 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Mea
                 material: index as u32,
             });
         }
-        material_textures::mapped_vertices(m, vertices.get_mut(base as usize..)?, textures.has_normal(index));
         for t in &mesh.triangles {
             if t.iter().any(|&i| i as usize >= mesh.positions.len()) {
                 return None;
@@ -564,6 +563,7 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Mea
                 clear.push((tri, depth));
             }
         }
+        material_textures::mapped_vertices(m, vertices.get_mut(base as usize..)?, textures.has_normal(index));
     }
     clear.sort_by(|a, b| a.1.total_cmp(&b.1));
     // The shadow plane: drawn only where a shadow falls on it, black at the vector shadow's

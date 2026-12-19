@@ -652,7 +652,7 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
-- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+- Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
 
 ## Material library
@@ -676,8 +676,10 @@ The package preserves source credit, map conventions and the application-specifi
 glTF material contains the common metallic-roughness texture channels, with height converted to a normal
 map where necessary. Import and export report unsupported source constructs and representation changes.
 The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
-also apply. Export 3D Object supports the scalar material and mapped graphics; material-specific texture
-exchange uses Material Export. Wireframe retains the editable effect and shows its edges.
+also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
+textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
+Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
+Wireframe retains the editable effect and shows its edges.
 
 ## Graphics
 

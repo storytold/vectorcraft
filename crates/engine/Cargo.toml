@@ -33,6 +33,7 @@ craft-geom = { workspace = true }
 craft-texture = { workspace = true }
 craft-materialx = { workspace = true }
 craft-mesh = { workspace = true }
+craft-mesh-ops = { workspace = true }
 craft-pbr = { workspace = true, features = ["mesh", "materialx"] }
 craft-zip = { workspace = true }
 craft-objects = { workspace = true, optional = true }

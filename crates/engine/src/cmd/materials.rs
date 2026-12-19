@@ -7,7 +7,7 @@ use vectorcraft_render::effects;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, fileio, has_doc, switch_or, text_param};
 
 mod formats;
-mod gltf;
+pub(crate) mod gltf;
 mod package;
 
 const C: &str = "material";

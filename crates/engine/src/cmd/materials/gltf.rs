@@ -89,6 +89,11 @@ impl Export<'_> {
                 pixel.0[3] = ((u16::from(pixel.0[3]) * u16::from(alpha.0[0]) + 127) / 255) as u8;
             }
         }
+        if self.preset.surface.alpha == MaterialAlpha::Opaque {
+            for pixel in color.pixels_mut() {
+                pixel.0[3] = 255;
+            }
+        }
         let transparent = color.pixels().any(|p| p.0[3] < 255);
         Ok((Some(self.texture("Base color", color)?), transparent))
     }
@@ -149,7 +154,8 @@ fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4]) -> RgbaIma
     )
 }
 
-pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -> ReadResult<Exported> {
+/// A material with its glTF texture images, reused by material and 3D-object export.
+pub(crate) fn surface_material(doc: &Document, preset: &MaterialPreset) -> ReadResult<(craft_mesh::Material, Vec<craft_mesh::Image>, Vec<String>)> {
     let s = &preset.surface;
     let mut export = Export { doc, preset, scene: Scene::default(), bytes: 0, warnings: vec![] };
     let (base_color_texture, transparent) = export.base()?;
@@ -179,19 +185,31 @@ pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -
         emissive_texture: export.single("Emissive", Role::Emissive)?,
         ..Default::default()
     };
-    export.scene.materials.push(material);
+    Ok((material, export.scene.images, export.warnings))
+}
+
+pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -> ReadResult<Exported> {
+    let (material, images, warnings) = surface_material(doc, preset)?;
+    let scene = Scene { materials: vec![material], images, ..Default::default() };
+    Ok(Exported { bytes: encode_scene(&scene, json_file)?, warnings })
+}
+
+pub(crate) fn encode_scene(scene: &Scene, json_file: bool) -> ReadResult<Vec<u8>> {
     let mut limits = craft_mesh::Limits::default();
     limits.max_data_bytes = MAX_BYTES;
-    let glb = craft_mesh::gltf::write_glb(&export.scene, &limits).map_err(failure)?;
+    let glb = craft_mesh::gltf::write_glb(scene, &limits).map_err(failure)?;
     let bytes = if json_file {
         // Use the shared glTF writer's validated JSON and binary chunks, replacing its single
         // GLB buffer with a data URI to make a self-contained JSON glTF file.
         let (json, bin) = craft_mesh::gltf::split_glb(&glb).map_err(failure)?;
         let mut doc: serde_json::Value = serde_json::from_slice(json).map_err(failure)?;
         if let Some(bin) = bin {
-            if let Some(buffer) = doc.get_mut("buffers").and_then(serde_json::Value::as_array_mut).and_then(|buffers| buffers.first_mut()) {
-                buffer["uri"] = serde_json::Value::String(format!("data:application/octet-stream;base64,{}", vectorcraft_format::base64_encode(bin)));
-            }
+            let buffer = doc
+                .get_mut("buffers")
+                .and_then(serde_json::Value::as_array_mut)
+                .and_then(|buffers| buffers.first_mut())
+                .ok_or("The glTF binary chunk has no buffer declaration")?;
+            buffer["uri"] = serde_json::Value::String(format!("data:application/octet-stream;base64,{}", vectorcraft_format::base64_encode(bin)));
         }
         serde_json::to_vec_pretty(&doc).map_err(failure)?
     } else {
@@ -200,5 +218,5 @@ pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -
     if bytes.len() > MAX_BYTES {
         return Err("The exported material exceeds the file size limit".into());
     }
-    Ok(Exported { bytes, warnings: export.warnings })
+    Ok(bytes)
 }

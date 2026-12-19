@@ -12,8 +12,8 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_screen_settings, create_dir, export_crop,
-    export_screens, image_maps, mesh_file_names, mesh_files, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings,
-    textures, with_screen_export_preset,
+    export_screens, image_maps, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of,
+    store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -251,11 +251,15 @@ fn add_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let mut ids = d.paint_order(ids);
     ids.dedup();
+    let mut textured = HashSet::new();
     for id in &ids {
         let n = d.node(*id).ok_or_else(|| bad(C, format!("no such object {0}", id.0)))?;
-        if let Err(e) = vectorcraft_render::effects::three_d_meshes_in(Some(d), n) {
+        let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), n).map_err(|e| {
             let what = n.name.clone().unwrap_or_else(|| format!("#{}", id.0));
-            return Err(bad(C, format!("{what} can't be exported in 3D: {e}")));
+            bad(C, format!("{what} can't be exported in 3D: {e}"))
+        })?;
+        if parts.iter().any(|part| part.surface.is_some()) {
+            textured.insert(*id);
         }
     }
     let existing = |d: &vectorcraft_doc::Document, id: NodeId| d.assets.iter().find(|a| a.nodes == [id] && a.format_3d.is_some()).map(|a| a.id);
@@ -272,7 +276,8 @@ fn add_3d(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let name = d.node(node).and_then(|n| n.name.as_deref()).and_then(clean_name).unwrap_or_else(|| d.next_asset_name());
             let id = d.alloc_id().0;
-            d.assets.push(ExportAsset { id, name, nodes: vec![node], format_3d: Some(format.clone()) });
+            let format = if p.get("format").is_none() && textured.contains(&node) { "gltf".into() } else { format.clone() };
+            d.assets.push(ExportAsset { id, name, nodes: vec![node], format_3d: Some(format) });
             out.push(id);
             added += 1;
         }
@@ -317,6 +322,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     // Every file's name, compared without case: a later file that would take one gets -2, -3…
     let mut taken: HashSet<String> = HashSet::new();
     let mut files: Vec<(String, Vec<u8>)> = vec![];
+    let mut material_warnings = vec![];
     for id in ids {
         let Some(a) = d.asset(id) else { continue };
         let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
@@ -339,11 +345,20 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
             k += 1;
             stem = format!("{base}-{k}");
         }
-        let made = mesh_files(&stem, format, &parts, &pictures).map_err(|e| bad(C, e))?;
+        let (made, warnings) = mesh_files_in(d, &stem, format, &parts, &pictures).map_err(|e| bad(C, e))?;
+        material_warnings.extend(warnings);
         taken.extend(made.iter().map(|(n, _)| n.to_lowercase()));
         files.extend(made);
     }
     let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    material_warnings.sort();
+    material_warnings.dedup();
+    let warned = |mut result: Value| {
+        if !material_warnings.is_empty() {
+            result["warnings"] = json!(material_warnings);
+        }
+        result
+    };
     if zip {
         let archive = super::fileio::zip::store(&files).map_err(|e| bad(C, e))?;
         // "-3D" keeps it apart from the picture assets' ZIP, which is named after the document.
@@ -359,9 +374,11 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
                 if !super::fileio::write_export_file(&path, &archive, s.replace_check.as_ref())? {
                     return Ok(replaces_reply(&[path]));
                 }
-                Ok(json!({ "path": path, "bytes": archive.len(), "files": names }))
+                Ok(warned(json!({ "path": path, "bytes": archive.len(), "files": names })))
             }
-            None => Ok(json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(&archive), "bytes": archive.len(), "files": names })),
+            None => {
+                Ok(warned(json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(&archive), "bytes": archive.len(), "files": names })))
+            }
         };
     }
     match folder {
@@ -377,12 +394,12 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
                     return Ok(replaces_reply(std::slice::from_ref(path)));
                 }
             }
-            Ok(json!({ "files": paths }))
+            Ok(warned(json!({ "files": paths })))
         }
         None => {
             let files: Vec<Value> =
                 files.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
-            Ok(json!({ "files": files }))
+            Ok(warned(json!({ "files": files })))
         }
     }
 }
