@@ -1184,6 +1184,7 @@ mod tests {
         let mut warn = vec![];
         let content =
             plan(&infos, &[None], vec![frame(1, "ONE\nTWO", first), frame(2, "", second)], None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+        assert_eq!(content.len(), 2);
         assert!(content.iter().all(|c| matches!(c, Content::Made(_, _, true))));
         assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
         let shown = [page(10, "ONE", 14.0), page(11, "TWO", 214.0), page(12, "TWO", 217.0)];
