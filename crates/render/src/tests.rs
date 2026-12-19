@@ -21,6 +21,7 @@ pub(super) mod fontchange;
 mod framebuffer;
 mod freeform;
 mod fxzoom;
+mod guardband;
 mod isolation;
 mod keptpath;
 mod knockout;
@@ -44,6 +45,7 @@ mod thincoverage;
 mod tileedge;
 mod typeedges;
 mod viewraster;
+mod widelayer;
 mod widthzoom;
 mod words;
 
