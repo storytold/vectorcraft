@@ -13,6 +13,21 @@ use crate::images;
 /// paints them. An opaque colorized image ([`Node::colorize_opaque`]) also has paper white as `ink`
 /// paints it.
 pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>) -> Option<images::Tint> {
+    tint_of(doc, n, ink, proof, n.colorize_opaque())
+}
+
+/// [`image_tint`] for image node `n` as frame `f` draws it: an image that draws its white pixels
+/// clear on screen ([`Node::colorize_clear_on_screen`]) is not opaque in a screen view (one that
+/// keeps templates, unlike exports and thumbnails) while overprinting does not show
+/// ([`proof::overprints`]).
+pub(crate) fn frame_image_tint(f: &Frame, n: &Node) -> Option<images::Tint> {
+    let screen = !f.opts.skip_templates && !proof::overprints(f.opts);
+    let opaque = n.colorize_opaque() && !(screen && n.colorize_clear_on_screen());
+    tint_of(f.doc, n, f.ink, f.opts.proof.as_ref(), opaque)
+}
+
+/// [`image_tint`], opaque (paper white under the color) when `opaque` is.
+fn tint_of(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>, opaque: bool) -> Option<images::Tint> {
     let c = n.extras().colorize.as_deref()?.color()?;
     if let NodeKind::Image(im) = &n.kind
         && doc.image_blob(&doc.shown_image(n, im)).is_some_and(|b| !b.takes_colorize())
@@ -25,13 +40,9 @@ pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proo
         Some(images::Tint {
             rgb: rgb(&c),
             direct: false,
-            conversion: n.colorize_opaque().then(|| images::TintConversion(cms, ink::conversion_identity())),
-            plates: if n.colorize_opaque() {
-                proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink))
-            } else {
-                None
-            },
-            paper: n.colorize_opaque().then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
+            conversion: opaque.then(|| images::TintConversion(cms, ink::conversion_identity())),
+            plates: if opaque { proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink)) } else { None },
+            paper: opaque.then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
         })
     })
 }

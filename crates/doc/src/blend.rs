@@ -3539,6 +3539,12 @@ impl Rail {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times blend key transforms were computed on this thread.
+    pub(crate) static PLACED_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns where the objects between neighboring keys at arc lengths `stops` along `spine` get
 /// their directions. Each run of consecutive short spans borrows one direction from its bordering
 /// long spans. If both exist, the run uses the direction at the shared key earlier along the
@@ -3581,6 +3587,8 @@ fn span_angles(spine: &Spine, stops: &[f64]) -> Vec<SpanAngle> {
 
 /// Each transform maps a key's stored coordinates to its displayed position. The transforms follow key order.
 pub fn blend_key_transforms(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Affine> {
+    #[cfg(test)]
+    PLACED_EVALUATED.with(|c| c.set(c.get() + 1));
     let rail = (keys.len() >= 2).then(|| Rail::new(keys, spec)).flatten();
     keys.iter().enumerate().map(|(i, key)| rail.as_ref().map_or(Affine::IDENTITY, |rail| rail.transform(key, i, 0.0))).collect()
 }

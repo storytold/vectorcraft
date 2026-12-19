@@ -379,6 +379,7 @@ pub(crate) fn warp_image_pieces(
         e.colorize = None;
         e.colorize_overprint = false;
         e.colorize_opaque = false;
+        e.colorize_clear_on_screen = false;
         e.image_quad = None;
         e.embedded_profile = false;
     }
@@ -389,6 +390,7 @@ pub(crate) fn warp_image_pieces(
     // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
     // does; the group of pieces takes none.
     let (colorize, colorize_overprint, colorize_opaque) = (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
+    let colorize_clear_on_screen = n.extras().colorize_clear_on_screen;
     // Each piece shows what the image shows: its color mask's masked pixels, and its inks through
     // the profile it shows them through.
     let (color_mask, embedded_profile) = (n.extras().color_mask.clone(), n.extras().embedded_profile);
@@ -431,6 +433,7 @@ pub(crate) fn warp_image_pieces(
                 image.extras_mut().colorize = colorize.clone();
                 image.extras_mut().colorize_overprint = colorize_overprint;
                 image.extras_mut().colorize_opaque = colorize_opaque;
+                image.extras_mut().colorize_clear_on_screen = colorize_clear_on_screen;
                 image.extras_mut().color_mask = color_mask.clone();
                 image.extras_mut().embedded_profile = embedded_profile;
                 if masked {

@@ -549,6 +549,30 @@ fn wrong_sizes_and_empty_rasters_are_left_alone() {
     }
 }
 
+/// The bounds of art with no pixels rely on [`PixelFx::needs_paint`] being right for every filter.
+#[test]
+fn every_effect_leaves_a_transparent_raster_transparent() {
+    let (w, h) = (40, 30);
+    for id in PIXEL_EFFECTS {
+        for p in [
+            json!({}),
+            json!({"blurMode": "edgeOnly", "method": "zoom"}),
+            json!({"blurMode": "overlayEdge", "invert": true, "relief": 50, "intensity": 100, "contrast": 100}),
+        ] {
+            let f = fx(id, p);
+            assert!(f.needs_paint(), "{id}");
+            let mut d = vec![0u8; w * h * 4];
+            f.apply(&mut d, w, h, &space(w, h));
+            assert!(d == vec![0u8; w * h * 4], "{f:?}");
+        }
+    }
+    let flood = fx(crate::SVG_FILTER, json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##}));
+    assert!(!flood.needs_paint());
+    let mut d = vec![0u8; w * h * 4];
+    flood.apply(&mut d, w, h, &space(w, h));
+    assert!(d.iter().any(|v| *v > 0), "a flood paints on a transparent raster");
+}
+
 #[test]
 fn extreme_parameters_finish() {
     let (w, h) = (40, 30);

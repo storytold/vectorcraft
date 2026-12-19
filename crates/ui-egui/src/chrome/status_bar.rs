@@ -4,7 +4,8 @@ use craft::behavior::{CanvasView, IconId};
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, BodyCx, Entry, Gap, LabelKind, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger,
+    Bind, BodyCx, Entry, Gap, LabelKind, LiveRoom, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel,
+    Trigger,
 };
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
@@ -88,8 +89,9 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         (
             Navigation::of(app),
             artboards,
-            pointer_readout(app),
-            timing_readout(app, crate::i18n::tr_ctx(lang, "diagnostics", "render"), crate::i18n::tr_ctx(lang, "diagnostics", "ui")),
+            // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
+            // bar. The interface language they named stays in.
+            lang,
             super::control_bar::SnapChecks::of(app),
             app.ui.status_bar_show,
             info_text(app, &held).0,
@@ -101,9 +103,53 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
     ))
 }
 
+/// The room the status bar leaves for its pointer position readout.
+fn pointer_room() -> LiveRoom {
+    LiveRoom::new("status-bar-pointer")
+}
+
+/// The room the status bar leaves for its timings.
+fn timings_room() -> LiveRoom {
+    LiveRoom::new("status-bar-timings")
+}
+
+/// Shows the status bar's pointer position readout and timings in the rooms the bar left for them in this pass. Call
+/// it after the window's shell, outside the status slot, so the slot replays while only these readouts change.
+pub fn status_readouts(app: &VectorcraftApp, ui: &mut Ui) {
+    pointer_room().show(ui, |ui| pointer_content(app, ui));
+    timings_room().show(ui, |ui| timings_content(app, ui));
+}
+
+/// The pointer position readout in its room.
+fn pointer_content(app: &VectorcraftApp, ui: &mut Ui) {
+    // With no hover point the axes stay empty and keep their width.
+    let (pointer, suffix) = pointer_readout(app);
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        let pointer = PointerReadout { texts: &pointer, suffix };
+        let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
+    });
+}
+
+/// The timings in their room.
+fn timings_content(app: &VectorcraftApp, ui: &mut Ui) {
+    let lang = crate::i18n::current();
+    let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
+    let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
+    let times = timing_readout(app, render, ui_name);
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        let timings = Timings { times: &times, render_name: render, ui_name };
+        let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
+    });
+}
+
 /// Shows the status bar: zoom, rotation, artboard navigator, the info field with its Show menu, the readouts, Stop,
 /// the background-work progress and last the message, so a narrow bar elides the message before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // A replay audit's run of the body checks a replay: it is not a run of the pass.
+    #[cfg(test)]
+    if !craft::ui::testing::in_audit_run(ui.ctx()) {
+        tests::BAR_RUNS.with(|n| n.set(n.get() + 1));
+    }
     let held = crate::canvas::held_mods(ui.ctx());
     let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
@@ -115,27 +161,23 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picks = Vec::new();
     let shows: Vec<Entry<StatusBarShow>> =
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
-    let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
-    let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let busy = busy_labels(app);
 
     let (mut show_pick, mut stop) = (None, false);
     let mut snapping = Vec::new();
-    // With no hover point the axes stay empty and keep their width.
-    let (pointer, suffix) = pointer_readout(app);
-    let times = timing_readout(app, render, ui_name);
     let checks = super::control_bar::SnapChecks::of(app);
     // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
     // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
-    // Each group's row stays outside its memoized view, so the bar sees the row's rank.
+    // Each group's row stays outside its memoized view, so the bar sees the row's rank. The pointer position and the
+    // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
+    // bar, so the bar replays while only they change.
+    let shown: &VectorcraftApp = app;
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
-            let pointer = PointerReadout { texts: &pointer, suffix };
-            let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
+            let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
-            let timings = Timings { times: &times, render_name: render, ui_name };
-            let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
+            let _ = timings_room().reserve(ui, |ui| timings_content(shown, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
@@ -199,6 +241,11 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
     });
+    // Which groups the bar leaves out follows the sizes of these rooms, also in a run that keeps the groups' earlier
+    // measures and runs none of them: the bar reads the sizes in every run.
+    for room in [pointer_room(), timings_room()] {
+        room.size(ui.ctx());
+    }
 
     if stop {
         app.session.script_interrupt().set();
@@ -595,6 +642,69 @@ mod tests {
         /// How many times this thread ran the status bar's snapping toggles and Snapping menu ([`show_snap_toggles`]
         /// and [`show_snapping_menu`]).
         pub(super) static SNAPPING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How many times this thread ran the status bar's body ([`status_bar`]).
+        pub(super) static BAR_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The status bar as the window shows it: in the shell's status slot, versioned by [`status_version`], with its
+    /// pointer position and timings filled in after the shell.
+    fn shell_status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        use craft::ui::runtime::env::WindowKey;
+        use craft::ui::shell::AppShell;
+        let ctx = ui.ctx().clone();
+        let _ = AppShell::new(WindowKey::main())
+            .status(true, |app| status_version(app, &ctx), |ui, _, app: &mut VectorcraftApp| status_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+        status_readouts(app, ui);
+    }
+
+    /// How many times this thread ran the status bar's body.
+    fn bar_runs() -> u64 {
+        BAR_RUNS.with(std::cell::Cell::get)
+    }
+
+    /// What screen readers read of the status bar over a new document with the pointer at 7, 5 and the timings 1.5 ms,
+    /// 4.2 ms and 60 fps, as the bar read with the readouts drawn inside it.
+    const BAR_READ_OUT: [&str; 24] = [
+        "0 Some(Node(Status)) Status Bar",
+        "1 Some(Node(Group)) ",
+        "2 Some(Node(SpinButton)) Zoom",
+        "3 Some(Node(TextRun)) ",
+        "1 Some(Node(Button)) Zoom Presets",
+        "1 Some(Node(Group)) ",
+        "2 Some(Node(ComboBox)) Rotation",
+        "1 Some(Node(Button)) First Artboard",
+        "1 Some(Node(Button)) Previous Artboard",
+        "1 Some(Node(Group)) ",
+        "2 Some(Node(ComboBox)) Artboard",
+        "1 Some(Node(Button)) Next Artboard",
+        "1 Some(Node(Button)) Last Artboard",
+        "1 Some(Node(Label)) Selection",
+        "1 Some(Node(Button)) Show",
+        "1 Some(Node(Label)) X: 7.00 pt",
+        "1 Some(Node(Label)) Y: 5.00 pt",
+        "1 Some(Node(Label)) render 1.5 ms",
+        "1 Some(Node(Label)) ui 4.2 ms",
+        "1 Some(Node(Label)) 60 fps",
+        "1 Some(Node(Button)) Smart Guides",
+        "1 Some(Node(Button)) Snap to Point",
+        "1 Some(Node(Button)) Snap to Grid",
+        "1 Some(Node(Button)) Snapping",
+    ];
+
+    /// What screen readers read of the status bar in `panel`'s latest frame, from the bar's node on, each entry's
+    /// depth counted from the bar.
+    fn bar_read_out(panel: &Panel) -> Vec<String> {
+        let all = panel.read_out();
+        let depth = |entry: &str| entry.split(' ').next().and_then(|d| d.parse::<usize>().ok()).unwrap_or(0);
+        let Some(start) = all.iter().position(|entry| entry.ends_with(" Status Bar")) else { return Vec::new() };
+        let top = depth(&all[start]);
+        all[start..]
+            .iter()
+            .take_while(|entry| *entry == &all[start] || depth(entry) > top)
+            .map(|entry| format!("{}{}", depth(entry) - top, &entry[entry.find(' ').unwrap_or(0)..]))
+            .collect()
     }
 
     /// How many times this thread ran the status bar's pointer readout, timings and snapping controls.
@@ -607,7 +717,7 @@ mod tests {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
-        let mut panel = Panel::new(app, status_bar);
+        let mut panel = Panel::new(app, shell_status_bar);
         panel.room(egui::vec2(1600.0, 300.0));
         panel.frame();
         panel.frame();
@@ -627,29 +737,32 @@ mod tests {
         assert!(panel.shows("Smart Guides") && panel.shows("Snapping"), "the replayed controls still show");
     }
 
-    /// A pointer move over the canvas runs the pointer readout alone, and the readout shows the new position.
+    /// A pointer move over the canvas runs the pointer readout alone, and the readout shows the new position. The bar
+    /// replays.
     #[test]
     fn a_pointer_move_runs_only_the_pointer_readout() {
         let mut panel = settled_status_bar();
-        let before = readout_runs();
+        let (before, bar) = (readout_runs(), bar_runs());
         panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
         panel.frame();
         let after = readout_runs();
         assert!(after.0 > before.0, "the pointer readout runs");
         assert_eq!((after.1, after.2), (before.1, before.2), "the timings and the snapping controls replay");
+        assert_eq!(bar_runs(), bar, "the bar replays");
         assert!(panel.texts().iter().any(|(text, _)| text.starts_with("X: 7")), "the readout shows the new X: {:?}", panel.texts());
         panel.app().hover_doc = None;
         panel.frame();
         assert!(!panel.texts().iter().any(|(text, _)| text.starts_with("X:")), "leaving the canvas empties the readout");
     }
 
-    /// A new written time runs the timings alone and shows it; a time that writes as before replays them.
+    /// A new written time runs the timings alone and shows it, and the bar replays; a time that writes as before
+    /// replays the timings too.
     #[test]
     fn a_new_time_runs_only_the_timings() {
         let mut panel = settled_status_bar();
         panel.app().perf.frame_ms = 4.71;
         panel.frame();
-        let before = readout_runs();
+        let (before, bar) = (readout_runs(), bar_runs());
         panel.app().perf.frame_ms = 4.74;
         panel.frame();
         assert_eq!(readout_runs(), before, "4.74 ms writes as 4.7 ms, as 4.71 ms does");
@@ -658,7 +771,105 @@ mod tests {
         let after = readout_runs();
         assert!(after.1 > before.1, "a new time runs the timings");
         assert_eq!((after.0, after.2), (before.0, before.2), "the pointer readout and the snapping controls replay");
+        assert_eq!(bar_runs(), bar, "the bar replays while only the time changes");
         assert!(panel.texts().iter().any(|(text, _)| text.ends_with(" 12.5 ms")), "the timings show it: {:?}", panel.texts());
+    }
+
+    /// Thirty frames that each write a new frame time run the bar's body in none of them, and each shows its time.
+    #[test]
+    fn frames_that_change_only_the_frame_time_replay_the_bar() {
+        let mut panel = settled_status_bar();
+        let bar = bar_runs();
+        for frame in 0..30_u32 {
+            let ms = 4.0 + f64::from(frame) * 0.5;
+            panel.app().perf.frame_ms = ms;
+            panel.frame();
+            let shown = format!(" {ms:.1} ms");
+            assert!(panel.texts().iter().any(|(text, _)| text.ends_with(&shown)), "frame {frame} shows{shown}: {:?}", panel.texts());
+        }
+        assert_eq!(bar_runs(), bar, "the bar's body runs in none of the 30 frames");
+    }
+
+    /// The whole window runs one pass in each of thirty frames that write a new frame time.
+    #[test]
+    fn a_window_whose_frame_time_changes_runs_one_pass_a_frame() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut time = 0.0;
+        let mut frame = |ms: f64| {
+            time += 0.25;
+            app.now_override = Some(time);
+            app.perf.frame_ms = ms;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0)));
+            let input = egui::RawInput { time: Some(time), screen_rect, ..Default::default() };
+            crate::testing::app_frame(&mut app, &ctx, input).platform_output.num_completed_passes
+        };
+        for _ in 0..8 {
+            frame(4.0);
+        }
+        let passes: Vec<_> = (0..30_u32).map(|n| frame(4.5 + f64::from(n) * 0.5)).collect();
+        assert_eq!(passes, vec![1; 30], "a new frame time costs no extra pass");
+    }
+
+    /// At every width, with room for the readouts or none, the replayed bar is what a fresh run of it shows and reads,
+    /// also after a run that changed only its message: the replay audit panics at the first difference.
+    #[test]
+    fn a_bar_of_any_width_replays_as_a_fresh_run() {
+        use craft::ui::testing::audit_replays;
+        let mut panel = settled_status_bar();
+        let mut left_out = 0;
+        for width in [1600.0_f32, 1300.0, 1100.0, 900.0, 700.0, 500.0] {
+            panel.room(egui::vec2(width, 300.0));
+            for lang in ["de", "en"] {
+                panel.app().run("prefs.set", json!({"key": "interfaceLanguage", "value": lang})).unwrap();
+                panel.frame();
+                panel.frame();
+                panel.app().status(format!("{lang} at {width}"));
+                panel.frame();
+                panel.frame();
+                audit_replays(panel.ctx(), true);
+                panel.frame();
+                panel.frame();
+                audit_replays(panel.ctx(), false);
+            }
+            left_out += usize::from(!panel.texts().iter().any(|(text, _)| text.ends_with(" fps")));
+        }
+        assert!((1..6).contains(&left_out), "some of the widths leave the timings out: {left_out}");
+    }
+
+    /// The readouts stand where the bar drew them when they were drawn inside it: their tops on the top of the
+    /// trailing group's snapping toggles, in order between the Show button and those toggles.
+    #[test]
+    fn the_readouts_stand_where_the_bar_drew_them() {
+        let mut panel = settled_status_bar();
+        panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+        panel.frame();
+        panel.frame();
+        let texts = panel.texts();
+        let (show, guides) = (panel.rect("Show"), panel.rect("Smart Guides"));
+        let mut left = show.right();
+        for prefix in ["X: 7", "Y: 5", "render ", "ui ", "\u{2013} fps"] {
+            let at = texts.iter().find(|(shown, _)| shown.starts_with(prefix)).map(|(_, at)| *at).unwrap_or_else(|| panic!("no {prefix}: {texts:?}"));
+            assert!((at.top() - guides.top()).abs() < 0.5, "{prefix} stands at {at:?}, its top on the toggles' top {guides:?}");
+            assert!(at.left() >= left, "{prefix} at {at:?} follows what stands before it");
+            left = at.right();
+        }
+        assert!(left <= guides.left(), "the readouts stand before the snapping toggles");
+    }
+
+    /// Screen readers read the status bar with its readouts as before: the readouts' nodes stand inside the bar's live
+    /// region, in the bar's order, with the same roles and names.
+    #[test]
+    fn the_readouts_read_in_the_bar_as_before() {
+        let mut panel = settled_status_bar();
+        panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+        panel.app().perf.frame_ms = 4.2;
+        panel.app().perf.render_ms = 1.5;
+        panel.app().perf.fps = 60.0;
+        panel.frame();
+        panel.frame();
+        assert_eq!(bar_read_out(&panel), BAR_READ_OUT, "what screen readers read of the status bar");
     }
 
     /// A snapping toggle or preference changed elsewhere runs the snapping controls, and they show it: the toggle's

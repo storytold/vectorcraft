@@ -46,7 +46,9 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
+use vectorcraft_doc::hit::{
+    Hit, HitKind, compound_part_hit, drawn_transform, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at,
+};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
@@ -1493,7 +1495,9 @@ pub(crate) fn hold_point(cx: &ToolContext, h: &Hit, p: Point) -> Point {
 /// [`hold_point`]'s point of the path hit, None when the press holds no point of it.
 pub(crate) fn held_on_path(cx: &ToolContext, h: &Hit, p: Point) -> Option<Point> {
     let reach = if matches!(h.kind, HitKind::Stroke | HitKind::Outline) { f64::INFINITY } else { cx.tol(HOVER_REACH) };
-    cx.doc.node(h.leaf).and_then(|n| n.path_data()).and_then(|pd| hold_on_path(pd, p, reach))
+    let pd = cx.doc.node(h.leaf).and_then(|n| n.path_data())?;
+    // The path as stored, and the point back where the path is drawn, for a key its blend moves.
+    hold_on_path(pd, crate::direct::to_stored(cx, h.leaf) * p, reach).map(|q| drawn_transform(cx.doc, h.leaf) * q)
 }
 
 /// While an opacity mask or a pattern is edited, a Shaper double-click selects a Shaper Group's
@@ -1611,7 +1615,12 @@ impl SelectionTool {
         let anchor_of = |id: NodeId, n: &vectorcraft_doc::Node| {
             let mut budget = ANCHOR_BUDGET;
             let leaf = hit.as_ref().filter(|h| h.leaf != id && h.ancestry.contains(&id)).and_then(|h| cx.doc.node(h.leaf));
-            leaf.and_then(|l| anchor_near(l, p, reach, &mut budget, None)).or_else(|| anchor_near(n, p, reach, &mut budget, leaf.map(|l| l.id)))
+            // A key its blend moves is measured as stored, and its anchor is where it is drawn.
+            let mut drawn_near = |n: &vectorcraft_doc::Node, skip| {
+                let at = crate::direct::to_stored(cx, n.id) * p;
+                anchor_near(n, at, reach, &mut budget, skip).map(|q| drawn_transform(cx.doc, n.id) * q)
+            };
+            leaf.and_then(|l| drawn_near(l, None)).or_else(|| drawn_near(n, leaf.map(|l| l.id)))
         };
         // A press on an unselected object selects it alone: the selected ones stay behind. A press
         // on selected art inside it keeps the selection, and that art is the object grabbed.
@@ -2551,7 +2560,7 @@ fn under_pointer(cx: &ToolContext, p: Point) -> Vec<(NodeId, bool)> {
     leaves_at(cx.doc, p, cx.selection_hit_options())
         .into_iter()
         .map(|h| {
-            let part = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol));
+            let part = compound_part_hit(cx.doc, h.leaf, p, tol);
             let picked = h.ancestry.iter().copied().chain(std::iter::once(h.leaf)).chain(part).any(|id| cx.selection.contains(id));
             (part.unwrap_or(h.leaf), picked)
         })
