@@ -346,6 +346,9 @@ pub struct Prefs {
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
+    /// default, a strip opens as one column. A strip that is already open keeps its layout.
+    pub tool_strips_in_row: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -880,6 +883,7 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
+            tool_strips_in_row: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
