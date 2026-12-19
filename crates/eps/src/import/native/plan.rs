@@ -149,9 +149,6 @@ pub(super) type FlowedPathMatches = Vec<((u32, usize), Rect)>;
 /// that no made type takes, shown or not, is left out with a note in `warn`. Slots that don't show
 /// and whose type isn't made take the page's type that doesn't show (`pages`: the page's text
 /// objects that show and that don't), by painting order.
-/// Actual flowed glyph regions of visible threaded paths, by their story and frame.
-pub(super) type FlowedPathMatches = Vec<((u32, usize), Rect)>;
-
 pub(super) fn made_only(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
