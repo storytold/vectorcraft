@@ -1325,6 +1325,7 @@ impl VectorcraftApp {
     /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
     /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
     /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
+    /// When the command is refused, while a plug-in run holds the documents for example, `f` is dropped.
     pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, origin: PasteOrigin) {
         if self.pastes_into_text(ctx) {
             return;
@@ -1352,6 +1353,8 @@ impl VectorcraftApp {
         }
         self.clipboard_in = Some(f);
         crate::menus::invoke(self, &command, json!({}));
+        // A command refused before it read `f` leaves nothing for a later Paste.
+        self.clipboard_in = None;
     }
 
     /// Before a paste: what another app put on the system clipboard replaces the internal
