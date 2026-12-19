@@ -74,6 +74,9 @@ impl VectorcraftApp {
             self.ui.image_trace_panel.retain_open_drawings(&uids);
             self.ui.svg_source_editor.retain_documents(docs);
         }
+        // Each source holds a box for every object of its drawing.
+        self.canvas.content_bounds.retain(|((uid, _), _)| uids.contains(uid));
+        self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
         if let Some(ctx) = &self.ui_ctx {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
                 panels::layers::forget(ctx, *closed);
@@ -538,14 +541,15 @@ impl VectorcraftApp {
         #[cfg(test)]
         CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-        let b = craft_geom::union_opt(st.doc.art_bounds(), boards);
+        // The objects that this version of the drawing shares with the one measured last keep their boxes.
+        let mut kept = self.canvas.content_bounds_sources.remove(&st.uid).map(|source| source.kept).unwrap_or_default();
+        let b = craft_geom::union_opt(kept.measure(&st.doc, fonts), boards);
         // An older snapshot of this drawing and the drawings that have closed leave the cache.
         self.canvas.content_bounds.retain(|((uid, _), _)| *uid != st.uid && docs.iter().any(|d| d.uid == *uid));
         self.canvas.content_bounds.push((key, b));
         self.canvas.content_bounds_sources.retain(|uid, _| docs.iter().any(|d| d.uid == *uid));
-        self.canvas
-            .content_bounds_sources
-            .insert(st.uid, crate::caches::ContentBoundsSource { doc: std::sync::Arc::downgrade(&st.doc), fonts, revision: st.revision, rect: b });
+        let source = crate::caches::ContentBoundsSource { doc: std::sync::Arc::downgrade(&st.doc), fonts, revision: st.revision, rect: b, kept };
+        self.canvas.content_bounds_sources.insert(st.uid, source);
         b
     }
 }

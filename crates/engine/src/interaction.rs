@@ -289,6 +289,10 @@ pub struct UndoGroup {
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
+    /// The live and history values of Transform Again when the group began, updated by Undo or Redo
+    /// of a step outside the group. Only a step that follows history updates the live value.
+    /// Cancellation restores both when it drops the group's journal entries, matching journal playback.
+    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
 }
 
 /// A `command.batch` journal entry's number and the steps of it that belong to an undo group
@@ -330,4 +334,8 @@ pub struct UndoScope {
     /// The objects the group's step named at the scope's start ([`crate::HistoryEntry::subject`]),
     /// restored when a joined scope is canceled.
     pub(crate) subject: Option<(&'static str, crate::history::StepSubject, crate::history::Acted)>,
+    /// What Transform Again repeated when the scope began, and the history state's own value then
+    /// ([`crate::DocState::history_transform_again`]): a canceled scope whose journal entries go puts
+    /// both back as they were ([`crate::history::TransformAgain::restore`]).
+    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
 }

@@ -70,6 +70,11 @@ pub(crate) fn wanted(ui: &UiState, home: &Home) -> Option<String> {
     here.then(|| l.tool.to_string())
 }
 
+/// Whether a locate's tool is still to be revealed by its home ([`take_reveal`]).
+pub(crate) fn reveals(ui: &UiState) -> bool {
+    ui.learn_locate.as_ref().is_some_and(|l| l.reveal)
+}
+
 /// The located tool when `home` shows it, once per locate: the request to reveal it. `holds` is
 /// the home's own test that it contains the tool, so a strip and its toolbar, which share a
 /// target, leave the request to the one that holds it.
