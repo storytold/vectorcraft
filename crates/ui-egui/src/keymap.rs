@@ -64,6 +64,16 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
     if let Some(id) = key.strip_prefix("plugin:") {
         return CommandRef::with_params("plugin.dialog", json!({ "id": id }));
     }
+    // Opacity entries use the parameterized engine command as their stored key, so each has its own binding.
+    if key.starts_with("transparency.set ")
+        && let Some(command) = CommandRef::parse_key(key)
+        && let Some(percent) = command.params.get("opacity").and_then(Value::as_u64)
+        && (10..=100).contains(&percent)
+        && percent.is_multiple_of(10)
+        && command.params.as_object().is_some_and(|params| params.len() == 1)
+    {
+        return command;
+    }
     // Tab's and Shift+Tab's panels toggles are the framework's chrome commands: only their chords toggle the panels
     // instead of moving focus.
     if let Some((_, chrome)) = CHROME.iter().find(|(entry, _)| *entry == key) {
@@ -188,6 +198,19 @@ fn defaults_of(key: &str, p: Platform) -> Vec<Binding> {
     out
 }
 
+/// Returns canvas paste bindings from the active keymap, or the defaults before the keymap is built.
+pub fn paste_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform) -> Vec<Binding> {
+    if let Some(keymap) = keymap {
+        keymap.catalog().iter().filter(|def| def.command.id.starts_with("edit.paste")).flat_map(|def| keymap.bindings(&def.command)).collect()
+    } else {
+        vectorcraft_engine::command_specs()
+            .iter()
+            .filter(|spec| spec.id.starts_with("edit.paste"))
+            .flat_map(|spec| defaults_of(spec.id, platform))
+            .collect()
+    }
+}
+
 /// Every listed entry as the crate sees it, in dispatch priority: commands (engine, then UI),
 /// panels, tools. Each tool is its own group: tools never cycle.
 pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<CommandDef> {
@@ -206,8 +229,9 @@ pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<Comma
         .into_iter()
         .map(|e| {
             let mut path: Vec<String> = e.group.split(" › ").filter(|s| !s.is_empty()).map(str::to_string).collect();
-            path.push(e.label.clone());
-            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), e.label.clone(), Scope::app()).with_path(path);
+            let label = shortcut_editor::opacity_preset_label(&e.key).unwrap_or_else(|| e.label.clone());
+            path.push(label.clone());
+            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_path(path);
             if let Some(tool) = e.key.strip_prefix("tool:") {
                 def = def.with_kind(CommandKind::Tool { group: Some(tool.to_string()) });
             }
@@ -298,6 +322,8 @@ pub(crate) mod stored {
     /// [`legacy`] on platform `p`.
     pub(super) fn legacy_on(overrides: &Value, set: Option<&str>, holds: &Value, p: Platform) -> Profiles {
         let mut ov = from_value(overrides.clone());
+        // Mouse buttons go before the edit primaries are pinned, so an entry they leave empty gets its defaults there.
+        shortcut_editor::drop_clicks(&mut ov);
         // A hold on Zoom In expands its defaults without the shifted alias, which this old set never had.
         add_holds(&mut ov, holds);
         pin_edit_primaries(&mut ov, p);
@@ -596,7 +622,7 @@ mod tests {
                 let want = defaults_of(&e.key, p);
                 let got = km.default_bindings(&command_in(&e.key, &snapshot.effects));
                 assert_eq!(got, want, "{p:?} {}", e.key);
-                assert!(want.iter().all(|b| !km.is_reserved(&b.trigger.chord)), "{p:?} {}: a default on a reserved chord", e.key);
+                assert!(want.iter().all(|b| !km.reserves(&b.trigger)), "{p:?} {}: a default on a reserved chord", e.key);
             }
             let clear = km.default_bindings(&command_of("edit.clear"));
             assert!(clear.contains(&vc_binding("Backspace").unwrap()), "{p:?}: Clear has Backspace");
@@ -624,6 +650,19 @@ mod tests {
                 let moved = keymap(&stored::legacy_on(&json!({"tool:pen": alias}), None, &Value::Null, p));
                 assert_eq!(run(&moved, alias), Some(command_of("tool:pen")), "{p:?} saved {alias}");
                 assert_eq!(run(&moved, primary), Some(command_of(edit)), "{p:?} primary {edit} stays");
+            }
+        }
+    }
+
+    /// An old file's mouse-button binding goes before the alias rule runs, so Cut, Copy and Paste
+    /// load as if they had no saved binding and do not take back the function key another entry has.
+    #[test]
+    fn old_mouse_button_bindings_go_before_the_function_key_rule() {
+        for p in [Platform::Windows, Platform::Linux, Platform::Mac] {
+            for (alias, edit) in [("F2", "edit.cut"), ("F3", "edit.copy"), ("F4", "edit.paste")] {
+                let clicked = stored::legacy_on(&json!({edit: "Shift+MMB", "tool:pen": alias}), None, &Value::Null, p);
+                let plain = stored::legacy_on(&json!({"tool:pen": alias}), None, &Value::Null, p);
+                assert_eq!(clicked, plain, "{p:?} {edit}");
             }
         }
     }

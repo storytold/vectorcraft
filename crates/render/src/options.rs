@@ -48,6 +48,8 @@ pub struct RenderOptions {
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -94,6 +96,12 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
+    /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way. The
+    /// import's page checks turn it off: the page they compare with draws a PostScript image mask
+    /// as a plain image, which is smoothed.
+    pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
     pub isolated: Option<NodeId>,
@@ -143,6 +151,24 @@ pub struct RenderOptions {
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
+    /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
+    /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
+    /// in bands, except while interacting or dragging. Each row of the output raster must read at
+    /// most 8.4 million image pixels. Up to 32 bands draw at most 128 million pixels in total,
+    /// with each band at most 32,768 pixels on a side. Each drawing of the export has its own symbol
+    /// and image-stack allowances, as does each pattern tile. When this is off, past a limit, or
+    /// when a band meets an incomplete opacity mask or is denied work, the image uses the drawing's
+    /// resolution and the allowances it had before its bands. A completed banded image charges the
+    /// drawing for one draw. Repeated and discarded bands can spend one extra allowance of each
+    /// kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
+    /// Skipped or discarded eligible bands increment [`crate::rasterize_band_fallbacks`] so the
+    /// export can warn when the image uses the drawing's resolution.
+    /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
+    pub rasterize_bands: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -203,6 +229,7 @@ impl Default for RenderOptions {
             hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,
@@ -219,6 +246,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            hard_image_masks: true,
             isolated: None,
             precise: false,
             supersample: false,
@@ -230,6 +258,8 @@ impl Default for RenderOptions {
             three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
+            rasterize_bands: false,
         }
     }
 }

@@ -568,3 +568,20 @@ fn aligned_rows_never_cross() {
     assert_eq!(align(&[1, 2, 3], &[9, 1, 3], |a, b| a == b), vec![Some(1), None, Some(2)]);
     assert_eq!(align::<i32>(&[], &[1], |a, b| a == b), Vec::<Option<usize>>::new());
 }
+
+#[test]
+fn profile_start_normalizes_on_deserialize_and_omits_default_on_save() {
+    for (raw, want, omit) in [(None, 0.0, true), (Some(1.0), 0.0, true), (Some(1.25), 0.25, false), (Some(-0.25), 0.75, false)] {
+        let mut val = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        if let Some(v) = raw {
+            val["profile_start"] = serde_json::json!(v);
+        }
+        let st: StrokeLayer = serde_json::from_value(val).unwrap();
+        assert!((st.profile_start - want).abs() < 1e-12, "raw={raw:?}: got {}", st.profile_start);
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved.get("profile_start").is_none(), omit, "saved={saved}");
+        if !omit {
+            assert!((saved["profile_start"].as_f64().unwrap() - want).abs() < 1e-12);
+        }
+    }
+}

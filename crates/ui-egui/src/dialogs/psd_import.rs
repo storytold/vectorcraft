@@ -1,27 +1,33 @@
-//! PSD Import Options: opening a PSD or PSB file with two or more layers or with slices, or
-//! placing one without Link, asks whether its layers become objects or one flat image, whether
-//! hidden layers come in, and whether its slices come in (Import Slices, offered only for a file
-//! with slices)
+//! PSD Import Options appears when opening a PSD or PSB file with two or more layers, slices,
+//! or layer comps (including unreadable comps), or when placing such a file without Link. The
+//! dialog asks whether layers become objects or one flat image and whether hidden layers come
+//! in. It offers Layer Comp with comments when the file lists comps and Import Slices when the
+//! file has slices
 //! (<https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html>).
 //! A linked file shows its flat image, so placing with Link doesn't ask. The two-layer threshold,
-//! the starting choices, Import Slices applying to both conversions and remembering the choices
-//! are VectorCraft's own.
+//! the starting choices, Last Document State as the first Layer Comp entry and the starting one,
+//! Layer Comp applying to Convert Layers to Objects only, Import Slices applying to both
+//! conversions and remembering the choices are VectorCraft's own.
+//! When the comps can't be read, a note says that the layers come in as the file stores them.
 //!
-//! Fields: `convert` (`objects` | `flatten`), `hiddenLayers` and `importSlices`, and `hasSlices`,
-//! which no row shows and which enables Import Slices. The file, its name and path and the other
-//! `file.place` params stay with the dialog's OK, which opens or places the file with `layers`,
-//! `hiddenLayers` and (for a file with slices) `importSlices`, and remembers the choices for the
-//! next file; errors keep the dialog open.
+//! Fields: `layerComp` (`""` for Last Document State, else a comp's id), `convert` (`objects` |
+//! `flatten`), `hiddenLayers` and `importSlices`, and `hasSlices`, which no row shows and which
+//! enables Import Slices. The file, its name and path and the other `file.place` params stay with
+//! the dialog's OK, which opens or places the file with `layers`, `hiddenLayers`, (for a comp)
+//! `layerComp` and (for a file with slices) `importSlices`, and remembers the choices but the comp
+//! for the next file; errors keep the dialog open.
 //!
 //! PLAN: no `pump`: `open_held`'s `ok` closure runs the import, so fl.A9's `psd_import::pump`
 //! line has no work to call.
 
 use std::sync::Arc;
 
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, Politeness, Show as _, announce};
+use craft::ui::display::Text;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::fileio::{self, PsdLayerComp};
 
 use super::host::open_held;
 use super::import_pdf::{DialogFile, other_place_params, place_source, with_file};
@@ -42,11 +48,41 @@ struct Source {
     has_slices: bool,
 }
 
-/// The rows of the dialog, over the `summary` line of the file's size and layer count.
-fn params(summary: &str) -> Vec<Param> {
+/// The rows of the dialog, over the `summary` line of the file's size and layer count, with Layer
+/// Comp and the chosen comp's comments for a file that lists `comps`.
+fn params(summary: &str, comps: &Arc<[PsdLayerComp]>, comps_error: bool, token: u64) -> Vec<Param> {
     let option = |id: &str, label: &'static str| (id.to_string(), label.into());
+    let entries = std::iter::once(option("", tl!("Last Document State")))
+        .chain(comps.iter().map(|c| (c.id.to_string(), Label::from(c.name.clone()))))
+        .collect();
+    let has_comps = !comps.is_empty();
+    let comps = Arc::clone(comps);
     vec![
         Param::read_only_text("summary", "", summary.to_string()).full_width(),
+        Param::read_only_text("compsError", "", tl!("This file's layer comps can't be read: its layers come in as the file stores them."))
+            .full_width()
+            .shown(comps_error),
+        Param::new("layerComp", tl!("Layer Comp"), ParamKind::choice(entries, Some(String::new())))
+            .enabled_when("convert", "objects")
+            .shown(has_comps),
+        Param::custom("compComments", tl!("Comments"), move |ui, fields, _| {
+            let chosen = fields.text("layerComp").unwrap_or_default();
+            let comment = chosen.parse::<i64>().ok().and_then(|id| comps.iter().find(|c| c.id == id)).map_or("", |c| c.comment.as_str());
+            // The comments change while the focus stays on Layer Comp, so a change is announced.
+            let shown_for = egui::Id::unique(("psdImport.compComments", token));
+            let before = ui.ctx().data(|d| d.get_temp::<String>(shown_for));
+            // A measuring pass draws without announcing, so it leaves the change to the pass that shows it.
+            if before.as_deref() != Some(chosen) && !craft::ui::runtime::measure::active(ui.ctx()) {
+                if before.is_some() {
+                    let message = if comment.is_empty() { tl!("No comments") } else { comment };
+                    announce(ui.ctx(), message, Politeness::Polite);
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(shown_for, chosen.to_string()));
+            }
+            Text::new(comment.to_string()).show(ui)
+        })
+        .on_set(|_, _, _| Err("the comments are read from the file".into()))
+        .shown(has_comps),
         Param::new(
             "convert",
             tl!("Layers"),
@@ -62,19 +98,34 @@ fn params(summary: &str) -> Vec<Param> {
 }
 
 /// The dialog over its values.
-fn build<'b>(fields: &'b mut DialogFields, placing: bool, summary: &str) -> ParamDialog<'b> {
+fn build<'b>(
+    fields: &'b mut DialogFields,
+    placing: bool,
+    summary: &str,
+    comps: &Arc<[PsdLayerComp]>,
+    comps_error: bool,
+    token: u64,
+) -> ParamDialog<'b> {
     let title = if placing { tl!("Place PSD") } else { tl!("PSD Import Options") };
-    ParamDialog::new(KIND, title, params(summary)).values(Bind::bound(fields))
+    ParamDialog::new(KIND, title, params(summary, comps, comps_error, token)).values(Bind::bound(fields))
 }
 
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, or with slices; false when they aren't
+/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
+/// comps, or with unreadable layer comps. Returns false for other files
 /// (the loader then opens or places the file, or says why it can't).
 pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
     let Ok(info) = fileio::psd_info(bytes) else { return false };
-    if info.layers < MIN_LAYERS && info.slices == 0 {
+    let (comps, comps_error) = match fileio::psd_layer_comps(bytes) {
+        Ok(comps) if info.layers > 0 => (comps, false),
+        Err(_) if info.layers > 0 => (vec![], true),
+        // A file without layers opens as its merged image, which no comp changes.
+        Ok(_) | Err(_) => (vec![], false),
+    };
+    if info.layers < MIN_LAYERS && info.slices == 0 && comps.is_empty() && !comps_error {
         return false;
     }
+    let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
     let has_slices = info.slices > 0;
     let mut fields = DialogFields::new();
@@ -82,18 +133,20 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
     fields.set("hiddenLayers", FieldValue::Bool(hidden));
     fields.set("importSlices", FieldValue::Bool(slices));
     fields.set("hasSlices", FieldValue::Bool(has_slices));
+    fields.set("layerComp", FieldValue::Text(String::new()));
     let summary = format!("{} × {} px · {} {}", info.width, info.height, crate::i18n::colon(tl!("Layers")), info.layers);
     let placing = place.is_some();
     let drawing = place.and_then(|params| crate::place::import_options_drawing(app, params));
     let source = Source {
-        place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "importSlices"])),
+        place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "layerComp", "importSlices"])),
         name: name.to_string(),
         path,
         file: DialogFile::new(bytes.to_vec()),
         has_slices,
     };
+    let token = source.file.token;
     let ctx = app.ui_ctx.clone().unwrap_or_default();
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary)).held_ok();
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary, &comps, comps_error, token)).held_ok();
     open_held(app, dialog, move |app, result| {
         crate::place::check_import_options_drawing(app, drawing)?;
         confirm(app, &source, result)
@@ -158,6 +211,8 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
     let layers = fields.text("convert") != Some("flatten");
     let import_hidden = fields.bool("hiddenLayers").unwrap_or(false);
     let hidden = layers && import_hidden;
+    // The comp chosen, with Convert Layers to Objects; Last Document State gives none.
+    let comp = fields.text("layerComp").filter(|id| layers && !id.is_empty()).and_then(|id| id.parse::<i64>().ok());
     // Import Slices is a choice only for a file with slices; otherwise the one made last stays.
     let has_slices = source.has_slices;
     let slices = if has_slices { fields.bool("importSlices").unwrap_or(true) } else { last_choices(app).2 };
@@ -174,6 +229,9 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if hidden {
                 p["hiddenLayers"] = json!(true);
             }
+            if let Some(comp) = comp {
+                p["layerComp"] = json!(comp);
+            }
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
@@ -181,6 +239,9 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
         }
         None => {
             let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
+            if let Some(comp) = comp {
+                p["layerComp"] = json!(comp);
+            }
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
@@ -602,6 +663,224 @@ mod tests {
         }
         assert!(host::is_open(&app, KIND), "the clicked file asks");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A descriptor value of the synthetic file's layer comps.
+    enum D {
+        Long(i32),
+        Bool(bool),
+        Text(&'static str),
+        Obj(Vec<(&'static str, D)>),
+        List(Vec<D>),
+    }
+
+    /// A version (16), then a descriptor of `items`: an empty class name, the class ID, the count,
+    /// then each item's key, type and value.
+    fn descriptor(items: &[(&'static str, D)]) -> Vec<u8> {
+        fn text(s: &str) -> Vec<u8> {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let mut b = (units.len() as u32).to_be_bytes().to_vec();
+            b.extend(units.iter().flat_map(|u| u.to_be_bytes()));
+            b
+        }
+        fn key(k: &str) -> Vec<u8> {
+            let mut b = if k.len() == 4 { 0u32 } else { k.len() as u32 }.to_be_bytes().to_vec();
+            b.extend(k.as_bytes());
+            b
+        }
+        fn object(items: &[(&'static str, D)]) -> Vec<u8> {
+            let mut b = text("");
+            b.extend(key("null"));
+            b.extend((items.len() as u32).to_be_bytes());
+            for (k, v) in items {
+                b.extend(key(k));
+                b.extend(value(v));
+            }
+            b
+        }
+        fn value(v: &D) -> Vec<u8> {
+            match v {
+                D::Long(n) => [&b"long"[..], &n.to_be_bytes()].concat(),
+                D::Bool(on) => [&b"bool"[..], &[u8::from(*on)]].concat(),
+                D::Text(t) => [&b"TEXT"[..], &text(t)].concat(),
+                D::Obj(items) => [&b"Objc"[..], &object(items)].concat(),
+                D::List(items) => {
+                    let mut b = b"VlLs".to_vec();
+                    b.extend((items.len() as u32).to_be_bytes());
+                    for i in items {
+                        b.extend(value(i));
+                    }
+                    b
+                }
+            }
+        }
+        [&16u32.to_be_bytes()[..], &object(items)].concat()
+    }
+
+    /// An 8-bit RGB PSD file of 4 × 4 px with layers One (red) and Two (green), each over the whole
+    /// canvas, and the layer comps "Hide Two" (id 1, with a comment), which hides Two, and "Show
+    /// Both" (id 2), each recording the layers' visibility.
+    fn with_comps() -> Vec<u8> {
+        let list = vec![
+            D::Obj(vec![("Nm  ", D::Text("Hide Two")), ("compID", D::Long(1)), ("capturedInfo", D::Long(1)), ("comment", D::Text("front only"))]),
+            D::Obj(vec![("Nm  ", D::Text("Show Both")), ("compID", D::Long(2)), ("capturedInfo", D::Long(1))]),
+        ];
+        with_comp_descriptor(&descriptor(&[("list", D::List(list))]))
+    }
+
+    fn with_comp_descriptor(data: &[u8]) -> Vec<u8> {
+        let mut out = b"8BPS".to_vec();
+        out.extend(1u16.to_be_bytes());
+        out.extend([0; 6]);
+        out.extend(4u16.to_be_bytes());
+        out.extend([4u32, 4].iter().flat_map(|v| v.to_be_bytes()));
+        out.extend([8u16, 3].iter().flat_map(|v| v.to_be_bytes()));
+        out.extend(0u32.to_be_bytes());
+        // Image resource 1065.
+        let mut resource = b"8BIM".to_vec();
+        resource.extend(1065u16.to_be_bytes());
+        resource.extend([0, 0]);
+        resource.extend((data.len() as u32).to_be_bytes());
+        resource.extend(data);
+        resource.resize(resource.len().next_multiple_of(2), 0);
+        out.extend((resource.len() as u32).to_be_bytes());
+        out.extend(resource);
+        // The layer records, bottom first, then their channels.
+        let (mut records, mut channels) = (vec![], vec![]);
+        for (name, rgb, hidden_in_1) in [("One", [255u8, 0, 0], false), ("Two", [0, 255, 0], true)] {
+            records.extend([0i32, 0, 4, 4].iter().flat_map(|v| v.to_be_bytes()));
+            records.extend(4u16.to_be_bytes());
+            for (id, v) in [(-1i16, 255u8), (0, rgb[0]), (1, rgb[1]), (2, rgb[2])] {
+                records.extend(id.to_be_bytes());
+                records.extend(18u32.to_be_bytes());
+                channels.extend([0, 0]);
+                channels.extend([v; 16]);
+            }
+            records.extend(b"8BIMnorm");
+            records.extend([255, 0, 0x08, 0]);
+            let mut extra = vec![0; 8];
+            extra.push(name.len() as u8);
+            extra.extend(name.as_bytes());
+            extra.resize(extra.len().next_multiple_of(4), 0);
+            let setting = |comp: i32, shown: bool| D::Obj(vec![("enab", D::Bool(shown)), ("compList", D::List(vec![D::Long(comp)]))]);
+            let cmls = descriptor(&[("layerSettings", D::List(vec![setting(1, !hidden_in_1), setting(2, true)]))]);
+            let mut shmd = 1u32.to_be_bytes().to_vec();
+            shmd.extend(b"8BIMcmls");
+            shmd.extend([0; 4]);
+            shmd.extend((cmls.len() as u32).to_be_bytes());
+            shmd.extend(cmls);
+            shmd.resize(shmd.len().next_multiple_of(2), 0);
+            extra.extend(b"8BIMshmd");
+            extra.extend((shmd.len() as u32).to_be_bytes());
+            extra.extend(shmd);
+            records.extend((extra.len() as u32).to_be_bytes());
+            records.extend(extra);
+        }
+        let mut info = (-2i16).to_be_bytes().to_vec();
+        info.extend(records);
+        info.extend(channels);
+        info.resize(info.len().next_multiple_of(2), 0);
+        let mut section = (info.len() as u32).to_be_bytes().to_vec();
+        section.extend(info);
+        section.extend(0u32.to_be_bytes());
+        out.extend((section.len() as u32).to_be_bytes());
+        out.extend(section);
+        // The merged image: raw, mid gray, opaque.
+        out.extend([0, 0]);
+        out.extend([128u8; 48]);
+        out.extend([255u8; 16]);
+        out
+    }
+
+    #[test]
+    fn a_file_with_layer_comps_asks_which_comp_its_layers_come_in_as() {
+        let psd = with_comps();
+        let mut app = host::app();
+        io::open_bytes(&mut app, "comps.psd", &psd, None).unwrap();
+        assert_eq!(host::fields(&app, KIND)["layerComp"], json!(""), "Last Document State");
+        // Last Document State: the layers as the file stores them.
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(layer_names(&app), [("One".to_string(), true), ("Two".to_string(), true)]);
+        // A comp: its layers, with hidden layers left out or brought in hidden.
+        io::open_bytes(&mut app, "comps.psd", &psd, None).unwrap();
+        set(&app, "layerComp", json!("1"));
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(layer_names(&app), [("One".to_string(), true)]);
+        io::open_bytes(&mut app, "comps.psd", &psd, None).unwrap();
+        assert_eq!(host::fields(&app, KIND)["layerComp"], json!(""), "the comp isn't remembered for the next file");
+        set(&app, "layerComp", json!("1"));
+        set(&app, "hiddenLayers", json!(true));
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(layer_names(&app), [("One".to_string(), true), ("Two".to_string(), false)]);
+        // Placed without Link.
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let b64 = vectorcraft_format::base64_encode(&psd);
+        crate::place::run_for_user(&mut app, &json!({"name": "comps.psd", "dataBase64": b64})).unwrap();
+        set(&app, "layerComp", json!("1"));
+        set(&app, "hiddenLayers", json!(false));
+        host::confirm(&mut app, KIND).unwrap();
+        let st = app.session.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("one object is selected") };
+        let names: Vec<&str> = st.doc.node(id).unwrap().children().unwrap().iter().filter_map(|c| c.name.as_deref()).collect();
+        assert_eq!(names, ["One"]);
+        // Flatten opens the merged image, whatever the comp.
+        io::open_bytes(&mut app, "comps.psd", &psd, None).unwrap();
+        set(&app, "convert", json!("flatten"));
+        assert!(host::try_set(&app, KIND, "layerComp", json!("1")).is_err(), "Layer Comp takes no input with Flatten");
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc.layers.len(), 1);
+    }
+
+    #[test]
+    fn the_layer_comp_list_offers_the_files_comps_with_their_comments() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+        io::open_bytes(&mut panel.app(), "comps.psd", &with_comps(), None).unwrap();
+        panel.frame();
+        assert!(panel.shows_value("Last Document State"));
+        assert!(!panel.shows("front only"), "Last Document State has no comments");
+        panel.click_role("Layer Comp", Role::COMBO_BOX);
+        panel.frame();
+        for comp in ["Last Document State", "Hide Two", "Show Both"] {
+            assert!(panel.shows(comp), "{comp} is listed");
+        }
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        set(&panel.app(), "layerComp", json!("1"));
+        panel.frame();
+        assert!(panel.shows("front only"), "the chosen comp's comments show");
+        assert!(panel.announces("front only"), "and are announced");
+        assert!(host::try_set(&panel.app(), KIND, "compComments", json!("x")).is_err());
+        panel.take_said();
+        set(&panel.app(), "layerComp", json!(""));
+        panel.frame();
+        assert_eq!(panel.take_said(), ["No comments"]);
+        set(&panel.app(), "layerComp", json!("1"));
+        panel.frame();
+        panel.take_said();
+        host::cancel(&panel.app(), KIND);
+        io::open_bytes(&mut panel.app(), "second.psd", &with_comps(), None).unwrap();
+        panel.frame();
+        assert!(panel.shows_value("Last Document State"));
+        assert!(panel.take_said().is_empty());
+        // A file without comps has no Layer Comp row.
+        host::cancel(&panel.app(), KIND);
+        io::open_bytes(&mut panel.app(), "poster.psd", &layered(), None).unwrap();
+        panel.frame();
+        let note = "This file's layer comps can't be read: its layers come in as the file stores them.";
+        assert!(!panel.shows("Layer Comp"));
+        assert!(!panel.shows_value(note));
+        host::cancel(&panel.app(), KIND);
+        io::open_bytes(&mut panel.app(), "damaged.psd", &with_comp_descriptor(&16u32.to_be_bytes()), None).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Layer Comp"));
+        assert!(panel.shows_value(note), "{:?}", panel.values());
+        host::confirm(&mut panel.app(), KIND).unwrap();
+        assert_eq!(layer_names(&panel.app()), [("One".to_string(), true), ("Two".to_string(), true)]);
     }
 
     #[test]

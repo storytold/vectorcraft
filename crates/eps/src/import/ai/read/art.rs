@@ -9,9 +9,9 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
     NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use vectorcraft_doc::PlacedDocument;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
 /// Open-check results by content and nesting depth: the remaining depth changes their warnings.
@@ -76,12 +76,14 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
 impl<'a> Reader<'a> {
     /// Do the bytes `eps` of an included EPS file read ([`readable_eps`])? When they do, what reading
     /// them warns of is a warning of this file's too.
-    fn read_included(&mut self, eps: &[u8]) -> bool {
-        let Some(warnings) = readable_eps(eps) else { return false };
+    fn read_included(&mut self, eps: &[u8]) -> Result<bool, String> {
+        let read = readable_eps(eps);
+        cancel::check().map_err(|e| e.to_string())?;
+        let Some(warnings) = read else { return Ok(false) };
         for w in warnings {
             self.warn(&format!("a placed EPS file: {w}"));
         }
-        true
+        Ok(true)
     }
 
     /// A text object (`/AI11Text`): an empty group standing for it, named after its story.
@@ -169,8 +171,9 @@ impl<'a> Reader<'a> {
         }
         let target = self.space().transform_rect_bbox(art_box);
         let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
-        let read = match vectorcraft_pdf::import_with_report(&pdf, &opts) {
+        let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
+            Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
             Err(e) => {
                 self.warn(&format!("{NON_NATIVE_ART_UNREAD} ({e})"));
                 return Ok(());
@@ -368,9 +371,10 @@ impl<'a> Reader<'a> {
     }
 
     /// A gradient mesh's `X#` entry `vals`. In a symbol's art, corners are in the space an image's
-    /// matrix is in there; a mesh there in a file that doesn't say where the canvas is is unread.
+    /// matrix is in there; a mesh there in a file that doesn't say where the canvas is is unread. In
+    /// a pattern's definition they are read in plain art space: no file at hand has a mesh there.
     pub(super) fn mesh_entry(&mut self, vals: &[V]) {
-        let to_doc = self.image_space();
+        let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
                 Some(to_doc) => m.entry(vals, to_doc),
@@ -417,8 +421,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Stroke the path just painted (a gradient-filled one, `1 BB` or `2 BB`) with the stroke's state.
-    pub(super) fn stroke_last(&mut self) {
+    /// Stroke the path just painted (`1 BB` or `2 BB`) with the current stroke state, routing it
+    /// to the text path's own appearance while inside `Tp` and `TP`. Close its last subpath first
+    /// when `close_path` is true (`2 BB`), merging coincident endpoints through the path conversion;
+    /// preserve its closure for `1 BB`.
+    pub(super) fn stroke_last(&mut self, close_path: bool) {
+        if self.in_text_path() {
+            self.stroke_text_path(close_path);
+            return;
+        }
         let gs = self.gs.clone();
         if !self.after_object {
             return;
@@ -429,6 +440,20 @@ impl<'a> Reader<'a> {
         }
         let st = self.stroke_layer(gs.stroke.clone(), &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        if close_path
+            && let NodeKind::Path { path, .. } = &mut n.kind
+            && let Some(subpath) = path.subpaths.last_mut()
+            && !subpath.closed
+        {
+            let mut bp = BezPath::new();
+            subpath.to_bezpath_into(&mut bp);
+            let kinds: Vec<_> = subpath.anchors.iter().skip(1).map(|a| a.kind).collect();
+            close(&mut bp);
+            if let Some(closed) = path_data(&bp, &kinds).subpaths.pop() {
+                *subpath = closed;
+            }
+            subpath.closed = true;
+        }
         let mut a = (*n.appearance).clone();
         a.items.push(AppearanceItem::Stroke(st));
         n.appearance = a.into();
@@ -436,7 +461,7 @@ impl<'a> Reader<'a> {
 
     /// A stroke of `paint` with graphics state `gs`'s weight, caps, joins, miter limit, dashes and
     /// overprint, its weight and dashes at the scale the art is read at ([`Self::space_scale`]).
-    fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
+    pub(super) fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
         let k = self.space_scale();
         let mut st = StrokeLayer::new(paint, gs.line_width() * k);
         st.cap = gs.cap;
@@ -515,6 +540,9 @@ impl<'a> Reader<'a> {
             self.image_link = Self::image_link(&vals);
             return Ok(());
         }
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         self.linked_image(vals, hidden)
     }
 
@@ -543,6 +571,9 @@ impl<'a> Reader<'a> {
     /// An image of operands `vals` and samples `data` (`decoded`: bytes already, whatever the
     /// operands say).
     pub(super) fn image_from(&mut self, vals: Vec<V>, data: &[u8], decoded: bool) -> Result<(), String> {
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         // A file `XG` named before this image isn't the file of a later `XF`.
         self.image_link = None;
         let space = self.raster.as_ref().and_then(|r| r.space.clone()).unwrap_or_default();
@@ -586,14 +617,22 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image whose data is cut short was left out");
             return Ok(());
         };
+        if alpha_len > 0 && opacity.is_none() {
+            self.images_incomplete = true;
+        }
         let opacity = opacity.filter(|_| alpha_len > 0);
-        // An image in one ink's Separation space (`XC`): its samples are the ink's tints, the most
-        // at 100 % (255, or a set bit). It comes in as a grayscale image of them, black at 100 %,
-        // that the ink colorizes, as a Separation image opens from a PDF; its alpha channel
-        // becomes its opacity mask.
+        // An image in one ink's Separation space (`XC`) comes in as a grayscale image of the ink,
+        // black at 100 %, that the ink colorizes, as a Separation image opens from a PDF; its alpha
+        // channel becomes its opacity mask. The number in ImageMask's place says how its samples
+        // read. In the files seen so far it is 2 or 3 after `XC`. With 2 a sample is the gray the ink
+        // shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
+        // sample), so it's kept as it is. With 3 it is the ink's tint, 255 (or a set bit) at 100 %
+        // (the PDF part's image holds the same bytes), so it's inverted. Any other number, or none,
+        // is read as tints too, as before 2 was told apart: no file seen so far shows how it reads.
         let ink = if channels == 1 && !image_mask { self.raster.as_mut().and_then(|r| r.ink.take()) } else { None };
+        let gray_levels = rest.first() == Some(&2.0);
         let inverted;
-        let samples = if ink.is_some() {
+        let samples = if ink.is_some() && !gray_levels {
             inverted = samples.iter().map(|b| !b).collect::<Vec<u8>>();
             inverted.as_slice()
         } else {
@@ -677,7 +716,7 @@ impl<'a> Reader<'a> {
     /// A one-channel image (`samples` of `bits` bits, `row` bytes a row) as a grayscale image
     /// colorized with `paint`: a 1-bit gray image whose ImageMask is 1, with the fill color (its 0
     /// bits, which open black with ImageMask 0, take that color, and its 1 bits are transparent; a
-    /// fill that isn't a solid color colorizes it black), or an ink's tints, inverted, with the ink.
+    /// fill that isn't a solid color colorizes it black), or an ink's gray levels with the ink.
     fn colorized_raster(
         &mut self,
         samples: &[u8],
@@ -862,9 +901,11 @@ impl<'a> Reader<'a> {
         self.add_image_colorized(im, mask, colorize, self.image_hidden)
     }
 
-    /// An image that isn't read is left out, with `warning`; in a symbol's art, the symbol isn't
-    /// read whole, so its instances come in as the page draws them.
+    /// Leave the image out with `warning`. In a symbol's art, the symbol is not read whole,
+    /// so its instances come in as the page draws them. Mark the pattern tile or symbol
+    /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
+        self.images_incomplete = true;
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -960,7 +1001,7 @@ impl<'a> Reader<'a> {
                     && b.width() > 0.0
                     && b.height() > 0.0
                     && eps_box(&eps).is_some()
-                    && self.read_included(&eps) =>
+                    && self.read_included(&eps)? =>
             {
                 let Some((placed, blob)) = self.placed_eps(m, path.clone(), eps, folder.clone(), hidden) else { return Ok(()) };
                 if let Some((png, w, h)) = preview {

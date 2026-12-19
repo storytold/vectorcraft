@@ -346,7 +346,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some((editing, bar)) = bar_of(app) else { return };
     let mut run: Option<(&'static str, Value)> = None;
     let mut options = false;
-    member(ui, |ui| {
+    Row::new().gap(Gap::Item).fit_rank(crate::chrome::rank::EDIT_MODE).show(ui, |ui, _| {
         Divider::vertical().show(ui);
         for (contents, icon, tip) in [(false, "dc-mesh", tl!("Edit Envelope")), (true, "shapes", tl!("Edit Contents"))] {
             let name = row_label(tip);
