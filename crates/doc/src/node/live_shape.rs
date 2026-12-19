@@ -11,7 +11,7 @@ pub enum LiveShape {
         w: f64,
         h: f64,
         /// Corner radii: top-left, top-right, bottom-right, bottom-left. In the same units as
-        /// `w`/`h`: the corners are circular arcs in the document whenever `xf` doesn't scale.
+        /// `w`/`h`: for a shear, absolute radii scale by the mean scale of `xf`.
         radii: [f64; 4],
         /// Corner kinds, in the same order (Live Corners' corner types).
         #[serde(default, skip_serializing_if = "all_round")]
@@ -21,7 +21,8 @@ pub enum LiveShape {
         radii_relative: bool,
         /// Maps the untransformed shape (origin at its top-left) into the document. A rotation
         /// or reflection plus a move, unless a shear (or a file saved before transforms folded
-        /// their scale into `w`/`h`) put more in it.
+        /// their scale into `w`/`h`) put more in it. Sheared rectangles cut their corners on
+        /// their outline in the document.
         xf: Affine,
     },
     Ellipse {
@@ -117,6 +118,11 @@ impl LiveShape {
     pub fn to_path(&self) -> PathData {
         match self {
             LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } => {
+                if let Some((base, scale)) = self.sheared_rectangle_outline() {
+                    let stored = radii.map(|r| if *radii_relative { r } else { r * scale });
+                    let resolved = crate::corners::resolve_stored_radii(&base, &stored, *radii_relative);
+                    return cut_corners(&base, &resolved, kinds).0;
+                }
                 let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
                 let resolved = crate::corners::resolve_stored_radii(&base, radii, *radii_relative);
                 let radii = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
@@ -318,15 +324,24 @@ impl LiveShape {
     /// sides (any rotation or reflection, no shear), the scale goes into `w`/`h` and `xf` keeps
     /// only the rotation, reflection and position. The radii scale by the mean scale (the square
     /// root of the determinant), which [`LiveShape::keep_corners`] undoes for Scale Corners off.
-    /// A shear can't keep circular corners: `xf` takes it, as do moves (so files saved with a
-    /// scale in `xf` keep their exact geometry until they're next transformed). A polygon's or a
-    /// path's corner radii are document lengths: they scale by the mean scale and the corners are
-    /// cut again, circular whatever `a` does.
+    /// A shear goes into `xf`, as do moves (so files saved with a scale in `xf` keep their exact
+    /// geometry until they're next transformed). A sheared rectangle cuts its corners on its
+    /// document-space outline ([`LiveShape::sheared_rectangle_outline`]), so they stay circular.
+    /// A polygon's or a path's corner radii are document lengths:
+    /// they scale by the mean scale and the corners are cut again, circular whatever `a` does.
     pub fn transform(&mut self, a: Affine) -> bool {
         match self {
-            LiveShape::Rectangle { xf, .. } => {
+            LiveShape::Rectangle { xf, radii, .. } => {
+                let was_sheared = !keeps_right_angles(*xf);
                 *xf = a * *xf;
-                !moves_only(a) && self.fold_scale()
+                if moves_only(a) {
+                    return false;
+                }
+                let cut = radii.iter().any(|r| *r > 0.0);
+                if self.fold_scale() {
+                    return true;
+                }
+                cut && (was_sheared || self.sheared_rectangle_outline().is_some())
             }
             LiveShape::Ellipse { xf, .. } => {
                 *xf = a * *xf;
@@ -356,10 +371,9 @@ impl LiveShape {
         let LiveShape::Rectangle { w, h, radii, radii_relative, xf, .. } = self else { return false };
         let [m0, m1, m2, m3, m4, m5] = xf.as_coeffs();
         let (sx, sy) = (m0.hypot(m1), m2.hypot(m3));
-        let orthogonal = sx > 1e-12 && sy > 1e-12 && (m0 * m2 + m1 * m3).abs() <= 1e-9 * sx * sy;
         let finite = xf.as_coeffs().iter().all(|c| c.is_finite()) && w.is_finite() && h.is_finite();
         let unscaled = (sx - 1.0).abs() < 1e-12 && (sy - 1.0).abs() < 1e-12;
-        if !orthogonal || !finite || unscaled {
+        if !keeps_right_angles(*xf) || !finite || unscaled {
             return false;
         }
         let k = (sx * sy).sqrt();
@@ -371,12 +385,26 @@ impl LiveShape {
         *xf = Affine::new([m0 / sx, m1 / sx, m2 / sy, m3 / sy, m4, m5]);
         true
     }
-    /// This shape with [`LiveShape::fold_scale`] applied: a rectangle's size and radii in document
-    /// units (what Live Corners show and edit).
+    /// This shape with [`LiveShape::fold_scale`] applied: an unsheared rectangle's size and
+    /// absolute radii in document units.
     pub fn folded(&self) -> Self {
         let mut s = self.clone();
         s.fold_scale();
         s
+    }
+    /// The uncut document-space outline of a sheared rectangle and the mean scale of `xf`
+    /// (the square root of its absolute determinant). Absolute radii use this scale;
+    /// relative radii stay fractions. None for other shapes, unsheared rectangles or
+    /// nonfinite or flattened transforms.
+    pub fn sheared_rectangle_outline(&self) -> Option<(PathData, f64)> {
+        let LiveShape::Rectangle { w, h, xf, .. } = self else { return None };
+        let k = xf.determinant().abs().sqrt();
+        let finite = xf.as_coeffs().iter().all(|c| c.is_finite()) && w.is_finite() && h.is_finite();
+        if keeps_right_angles(*xf) || !finite || !k.is_finite() || k <= 1e-12 {
+            return None;
+        }
+        let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)).transformed(*xf);
+        Some((base, k))
     }
     /// Divide live corner radii by `k`, the mean scale of a transform just applied, so the corners
     /// keep their size (Scale Corners off). False when nothing changed.
@@ -438,18 +466,29 @@ fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, old: usize, n: usize) {
     }
 }
 
+/// Whether `xf` maps a rectangle's sides to perpendicular sides of nonzero length: a rotation,
+/// reflection or scale (even or uneven) plus a move, with no shear.
+fn keeps_right_angles(xf: Affine) -> bool {
+    let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
+    let (sx, sy) = (m0.hypot(m1), m2.hypot(m3));
+    sx > 1e-12 && sy > 1e-12 && (m0 * m2 + m1 * m3).abs() <= 1e-9 * sx * sy
+}
+
 /// Whether `a` only moves (no rotation, scale, shear or reflection).
 pub(super) fn moves_only(a: Affine) -> bool {
     let [a0, a1, a2, a3, _, _] = a.as_coeffs();
     (a0 - 1.0).abs() < 1e-12 && a1.abs() < 1e-12 && a2.abs() < 1e-12 && (a3 - 1.0).abs() < 1e-12
 }
 
-/// Scale corner radii in document units by the mean scale of `a`, applied to their path. True
-/// when the path must be cut again: some corner is cut and `a` does more than move it (an
-/// uneven scale would otherwise make the cuts elliptical).
+/// Scale corner radii in document units by the mean scale of `a`, applied to their path; relative
+/// radii stay fractions. True when the path must be cut again: some corner is cut and `a` does
+/// more than move it (an uneven scale or a shear would otherwise make the cuts elliptical).
 fn scale_radii(radii: &mut [f64], a: Affine, relative: bool) -> bool {
-    if relative || moves_only(a) || !radii.iter().any(|r| *r > 0.0) {
+    if moves_only(a) || !radii.iter().any(|r| *r > 0.0) {
         return false;
+    }
+    if relative {
+        return true;
     }
     let k = a.determinant().abs().sqrt();
     radii.iter_mut().for_each(|r| *r *= k);
