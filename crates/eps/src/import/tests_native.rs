@@ -5873,8 +5873,8 @@ fn visible_threaded_path_glyphs_keep_the_native_layer() {
         a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
     );
     let frames = [area_frame(5.0, 5.0, 95.0, 33.0), path];
-    let doc = document_of(&frames, &[story("ONE\\rTOP\\r", &[0, 1], "/0 0", "/0 0 /1 20.0")])
-        .replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let doc =
+        document_of(&frames, &[story("ONE\\rTOP\\r", &[0, 1], "/0 0", "/0 0 /1 20.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
     let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
     let page = "0 0 0 setrgbcolor /SourceSans3-Regular findfont 20 scalefont setfont 5 13 moveto (ONE) show 10 70 moveto (TOP) show";
     let r = import(&eps(page, &art)).unwrap();

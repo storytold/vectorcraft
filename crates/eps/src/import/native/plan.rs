@@ -140,19 +140,25 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
 }
 
+/// Actual flowed glyph regions of visible threaded paths, by their story and frame.
+pub(super) type FlowedPathMatches = Vec<((u32, usize), Rect)>;
+
 /// Each slot's made type, where its slot is (the page's type that shows isn't put anywhere, but for
 /// the type of the copies that looks draw, see [`fill_look_slots`]). Shown made type with none of
 /// the page's type where it draws is weighed against the page (see `prune_unseen`); the page's type
 /// that no made type takes, shown or not, is left out with a note in `warn`. Slots that don't show
 /// and whose type isn't made take the page's type that doesn't show (`pages`: the page's text
 /// objects that show and that don't), by painting order.
+/// Actual flowed glyph regions of visible threaded paths, by their story and frame.
+pub(super) type FlowedPathMatches = Vec<((u32, usize), Rect)>;
+
 pub(super) fn made_only(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
     made: Vec<Option<Made>>,
     pages: [&[Vec<Arc<Node>>]; 2],
     warn: &mut Vec<String>,
-) -> Vec<Content> {
+) -> (Vec<Content>, FlowedPathMatches) {
     let [shown, hidden] = pages;
     // Every text object that shows has made type: each is matched with the page's type where it draws.
     let (mut content, boxes, kept) = made_content(infos, made, true);
@@ -202,7 +208,15 @@ pub(super) fn made_only(
     }
     drop_look_slots(infos, &mut content);
     fill_hidden(infos, stories, &mut content, hidden);
-    content
+    let flowed = comparison
+        .flowed_paths
+        .into_iter()
+        .filter_map(|(slot, glyphs)| {
+            let info = &infos[slot];
+            Some(((info.story?, info.frame), glyphs))
+        })
+        .collect();
+    (content, flowed)
 }
 
 /// Give the page's type in `spare` that lies in a copy that a layer's or group's look draws (at least
@@ -615,6 +629,7 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 struct PageComparison {
     left_out: usize,
     unchecked: bool,
+    flowed_paths: Vec<(usize, Rect)>,
 }
 
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> PageComparison {
@@ -625,7 +640,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     // If word comparison runs out of work, preserve coverage marks and the omissions that can
     // be established from geometry alone. The unavailable text comparisons remain unchecked.
     let left_out = if count.is_some() { compare_page_type(content, &mut boxes, shown, None).map_or(0, |result| result.left_out) } else { 0 };
-    PageComparison { left_out, unchecked: true }
+    PageComparison { left_out, unchecked: true, flowed_paths: vec![] }
 }
 
 /// Allocate competing counted holders together, including threaded shares and glyph-only regions.
@@ -836,13 +851,14 @@ fn compare_page_type(
     } else {
         false
     };
+    let flowed_paths = seen_slots.iter().filter_map(|&slot| shares.glyph_boxes.get(&slot).map(|&glyphs| (slot, glyphs))).collect();
     for slot in seen_slots {
         if let Content::Made(_, _, seen) = &mut content[slot] {
             *seen = true;
         }
     }
     let left_out = objects.iter().zip(unknown_held).filter(|((_, words, held), unknown)| !held || (!words.is_empty() && !unknown)).count();
-    Some(PageComparison { left_out, unchecked: allocation_unchecked || !shares.unknown.is_empty() })
+    Some(PageComparison { left_out, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
 }
 
 /// Where one of the page's words is: its piece of type (its place in its text object), the bytes of
@@ -2294,6 +2310,16 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn made_only(
+        infos: &[SlotInfo],
+        stories: &[Option<Arc<Story>>],
+        made: Vec<Option<Made>>,
+        pages: [&[Vec<Arc<Node>>]; 2],
+        warn: &mut Vec<String>,
+    ) -> Vec<Content> {
+        super::made_only(infos, stories, made, pages, warn).0
+    }
 
     thread_local! {
         /// How many times [`threaded_shares`] ran on this test's thread.
