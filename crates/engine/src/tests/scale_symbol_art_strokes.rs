@@ -125,6 +125,35 @@ fn set_bounds_with_preview_bounds_fits_the_strokes_that_scale() {
     }
 }
 
+/// Two squares whose strokes reach 10 pt and 1 pt past them, made one symbol. Which of them sets the
+/// right edge changes with the scales, so one margin for the whole instance cannot fit the size. An
+/// instance inside a group, and a resize whose strokes keep their weight, are fitted too.
+#[test]
+fn set_bounds_with_preview_bounds_fits_each_object_of_art_with_scaled_strokes() {
+    for (grouped, strokes) in [(false, true), (true, true), (false, false)] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"values": {"usePreviewBounds": true, "scaleSymbolArtStrokes": true}}));
+        let wide = id_of(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10})));
+        run(&mut s, "stroke.set", json!({"weight": 20}));
+        let thin = id_of(&run(&mut s, "shape.rectangle", json!({"x": 120, "y": 100, "width": 10, "height": 10})));
+        run(&mut s, "stroke.set", json!({"weight": 2}));
+        run(&mut s, "select.set", json!({"ids": [wide.0, thin.0]}));
+        let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Pair"})));
+        run(&mut s, "object.scale", json!({"sx": 200, "strokes": true}));
+        assert_eq!(node(&s, id).art_stroke_scale(), 2.0);
+        if grouped {
+            let other = id_of(&run(&mut s, "shape.rectangle", json!({"x": 110, "y": 105, "width": 1, "height": 1})));
+            run(&mut s, "select.set", json!({"ids": [id.0, other.0]}));
+            run(&mut s, "object.group", json!({}));
+        }
+        run(&mut s, "object.setBounds", json!({"width": 45, "height": 120, "strokes": strokes}));
+        let st = s.doc().unwrap();
+        let root = st.doc.node(st.selection.objects[0]).unwrap();
+        let b = root.visual_bounds_with(&st.doc.symbol_boxes()).unwrap();
+        assert!((b.width() - 45.0).abs() < 1e-6 && (b.height() - 120.0).abs() < 1e-6, "{grouped} {strokes}: {b:?}");
+    }
+}
+
 #[test]
 fn transform_again_repeats_the_art_stroke_scale() {
     let mut s = session();
@@ -132,6 +161,31 @@ fn transform_again_repeats_the_art_stroke_scale() {
     run(&mut s, "object.scale", json!({"sx": 200, "strokes": true, "symbolArtStrokes": true}));
     run(&mut s, "object.transformAgain", json!({}));
     assert_eq!(node(&s, id).art_stroke_scale(), 4.0, "the preference is off, as the first scale was told");
+}
+
+/// A saved Transform Again step without the switch keeps the art strokes' weight, even after a
+/// transform that scaled them. One recorded now replays with the choice it ran with.
+#[test]
+fn an_older_transform_again_step_keeps_symbol_art_strokes() {
+    for (cmd, p) in [
+        ("object.scale", json!({"sx": 200, "strokes": true, "symbolArtStrokes": true})),
+        ("object.transformEach", json!({"scaleH": 200, "scaleV": 200, "strokes": true, "symbolArtStrokes": true})),
+    ] {
+        let mut s = session();
+        let id = instance(&mut s);
+        run(&mut s, cmd, p);
+        assert_eq!(node(&s, id).art_stroke_scale(), 2.0, "{cmd}");
+        run(&mut s, "object.transformAgain", json!({}));
+        assert_eq!(node(&s, id).art_stroke_scale(), 4.0, "{cmd}");
+        let (again, recorded) = s.journal.last().unwrap().clone();
+        assert_eq!(recorded["symbolArtStrokes"], json!(true), "{cmd}");
+        run(&mut s, "edit.undo", json!({}));
+        s.replay(&again, &recorded).unwrap();
+        assert_eq!(node(&s, id).art_stroke_scale(), 4.0, "{cmd}: a step recorded now");
+        run(&mut s, "edit.undo", json!({}));
+        s.replay(&again, &json!({"strokes": true})).unwrap();
+        assert_eq!(node(&s, id).art_stroke_scale(), 2.0, "{cmd}: a step recorded before the switch");
+    }
 }
 
 #[test]

@@ -12514,7 +12514,7 @@ change, and a later scale that brings the instance's scale back to 1 clears it. 
 `object.transformEach`, `object.setLiveShape`, `artboard.setProps`, `addon.pathtools.shape.set` and
 `object.transformAgain` take `symbolArtStrokes?: bool` to choose it for one command (any value other than true or false
 is an error). When repeating a matrix transform or Transform Each, `object.transformAgain` reuses the recorded
-choice unless the caller supplies a boolean. `addon.arrange.swap`, `addon.arrange.replace`, `addon.arrange.size`,
+choice unless the caller supplies a boolean; a replayed step without the switch leaves the symbol's art strokes alone. `addon.arrange.swap`, `addon.arrange.replace`, `addon.arrange.size`,
 `addon.arrange.match` and `addon.arrange.sort` take the switch when resizing with `scaleStrokes` on.
 `addon.arrange.grid` and `addon.arrange.offset` validate the switch and move objects without resizing them.
 A journal entry that records `strokes` as true also records the `symbolArtStrokes` the command used.

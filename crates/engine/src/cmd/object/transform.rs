@@ -785,6 +785,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
+    let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -796,6 +797,10 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // One without guideLines predates angled ruler guides: angled guides become guide paths as they did then.
         if legacy_guide_lines {
             options["guideLines"] = json!(false);
+        }
+        // One without symbolArtStrokes keeps the stroke weights in symbols' art.
+        if legacy_art_strokes {
+            options["symbolArtStrokes"] = json!(false);
         }
         options
     };

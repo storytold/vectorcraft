@@ -436,11 +436,20 @@ fn fitted_size(
             })
             .is_break()
         });
+    // Spans also keep an instance with scaled art strokes as one part, and a different object of
+    // its art can set an edge at each scale.
+    let scales_art_strokes = || {
+        use std::ops::ControlFlow::{Break, Continue};
+        roots().any(|n| {
+            n.try_walk(&mut |part| if vectorcraft_doc::symbol_overrides::scales_art_strokes(part) { Break(()) } else { Continue(()) }).is_break()
+        })
+    };
     // A scale can also tighten or open up a curve enough to change whether its stroke loses an
     // inner lobe, so such art is measured as drawn after each scale tried.
     let drawn = || {
         by_glyphs
             || preview_rebuilds_symbol
+            || scales_art_strokes()
             || roots().any(|n| {
                 effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
