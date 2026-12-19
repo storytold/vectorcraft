@@ -281,16 +281,45 @@ pub struct UndoGroup {
     /// group (by number), each with the index of the document it left active when it changed the
     /// active document: a canceled group drops those steps and keeps the batch's other ones.
     pub(crate) steps: Vec<BatchSteps>,
+    /// The journal entries and batch steps in which Undo or Redo moved through steps outside the group,
+    /// by entry number. A canceled group keeps them. A canceled scope that puts back the document of
+    /// the group's own step drops its own, as they ended where they began.
+    pub(crate) history_moves: Vec<HistoryMove>,
+    /// What each of them left, in order.
+    pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
     /// The isolated object when the group began: a canceled group isolates it again when the
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
-    /// The live and history values of Transform Again when the group began, updated by Undo or Redo
-    /// of a step outside the group. Only a step that follows history updates the live value.
-    /// Cancellation restores both when it drops the group's journal entries, matching journal playback.
-    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
+    /// What Transform Again repeated when the group began, updated by Undo or Redo of a step outside
+    /// the group. Cancellation restores it when it drops the group's journal entries, matching journal
+    /// playback.
+    pub(crate) transform_again: crate::history::RepeatBaseline,
+}
+
+/// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryMove {
+    /// The number of its journal entry.
+    pub(crate) entry: usize,
+    /// The index of the document the entry left active, when it changed the active document.
+    pub(crate) switched: Option<usize>,
+    /// Its step in a `command.batch` entry.
+    pub(crate) step: Option<usize>,
+}
+
+/// What an Undo or Redo of a step outside the open undo group left ([`UndoGroup::moved_states`]).
+#[derive(Clone, Debug)]
+pub(crate) struct MovedState {
+    /// Whether it was an Undo.
+    pub(crate) undone: bool,
+    pub(crate) selection: Selection,
+    /// The state that also changes without an undo step, as the step had it on the side it left and on
+    /// the side it went to.
+    pub(crate) step: Arc<crate::cmd::Unrecorded>,
+    pub(crate) back: crate::cmd::Unrecorded,
 }
 
 /// A `command.batch` journal entry's number and the steps of it that belong to an undo group
@@ -329,8 +358,12 @@ pub struct UndoScope {
     /// Only used when cancelling a joined scope that converted those colors.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
-    /// What Transform Again repeated when the scope began, and the history state's own value then
-    /// ([`crate::DocState::history_transform_again`]): a canceled scope whose journal entries go puts
-    /// both back as they were ([`crate::history::TransformAgain::restore`]).
-    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
+    /// What Transform Again repeated when the scope began: a canceled scope whose journal entries go
+    /// puts it back, moved on by the Undos and Redos the journal keeps.
+    pub(crate) transform_again: crate::history::RepeatBaseline,
+    /// The joined group's own baseline ([`UndoGroup::transform_again`]) when the scope began.
+    pub(crate) group_transform_again: Option<crate::history::RepeatBaseline>,
+    /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
+    /// else none: an Undo and Redo in the scope changes it.
+    pub(crate) step_selections: Vec<Arc<Selection>>,
 }
