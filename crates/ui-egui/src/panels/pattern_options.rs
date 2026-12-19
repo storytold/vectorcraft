@@ -304,14 +304,8 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
             json!({"instances": instances, "radius": radius, "startAngle": start_angle, "endAngle": end_angle, "reverseOverlap": reverse_overlap})
         }
         RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
-            let mut fields = json!({
-                "hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols,
-                "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols,
-            });
-            if let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = grid_type {
-                fields["__params"]["brickOffset"] = json!(offset);
-            }
-            fields
+            // The dialog has no brick offset, so the command keeps each selected repeat's own.
+            json!({"hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols, "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols})
         }
         RepeatKind::Mirror { angle, .. } => json!({"angle": angle}),
         // The Repeater panel holds a Repeater's options.
@@ -393,6 +387,58 @@ mod tests {
         assert_eq!(live_cols, edited_cols, "the column edit reached the document during Preview");
         assert_eq!(live_tile, before_tile, "the live column edit preserves the stored stagger");
         assert_eq!(app.session.active().unwrap().doc, before_doc, "Cancel restores the original document");
+    }
+
+    /// Two selected brick-by-row repeats whose offsets differ.
+    fn two_brick_repeats() -> (VectorcraftApp, [NodeId; 2], [TileType; 2]) {
+        let tiles = [0.25, 0.75].map(|offset| TileType::BrickByRow { offset });
+        let (mut app, first) = brick_repeat(tiles[0], 0.25);
+        let art = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("object.repeat.grid", json!({"ids": [art], "rows": 2, "cols": 2})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.repeat.options", json!({"gridType": "brickByRow", "brickOffset": 0.75})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        let repeats = [first, NodeId(second)];
+        assert_eq!(repeats.map(|r| stored_grid(&app, r).1), tiles, "the fixture has two offsets");
+        (app, repeats, tiles)
+    }
+
+    /// Preview, with Grid Type switched to Grid and back, and OK leave each selected repeat its own brick offset, in one
+    /// undo step; Cancel puts both repeats back.
+    #[test]
+    fn repeat_options_keeps_each_selected_repeats_brick_offset() {
+        for accept in [true, false] {
+            let (mut app, repeats, tiles) = two_brick_repeats();
+            let before_doc = app.session.active().unwrap().doc.clone();
+            let steps = app.session.active().unwrap().history.undo.len();
+
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            let dialog = crate::dialogs::host::top_dialog(&app).expect("Repeat Options opened");
+            let ctx = app.ui_ctx.clone().unwrap();
+            let host = app.dialogs().unwrap();
+            for (field, value) in [("preview", json!(true)), ("gridType", json!("grid")), ("gridType", json!("brickByRow")), ("cols", json!(3))] {
+                host.with(|h| h.set_json_field(&ctx, dialog, field, value)).unwrap();
+                pump_repeat_options(&mut app, &ctx);
+                if app.session.active().unwrap().doc != before_doc {
+                    let shown = repeats.map(|r| stored_grid(&app, r).1);
+                    assert!(shown == tiles || shown == [TileType::Grid; 2], "Preview after {field}: {shown:?}");
+                }
+            }
+            let expected = [(3, tiles[0]), (3, tiles[1])];
+            assert_eq!(repeats.map(|r| stored_grid(&app, r)), expected, "Preview keeps both offsets");
+
+            host.with(|h| if accept { h.confirm_by_id(&ctx, dialog) } else { h.cancel_by_id(&ctx, dialog) });
+            pump_repeat_options(&mut app, &ctx);
+            let undo_steps = app.session.active().unwrap().history.undo.len();
+            if accept {
+                assert_eq!(repeats.map(|r| stored_grid(&app, r)), expected, "OK keeps both offsets");
+                assert_eq!(undo_steps, steps + 1, "OK is one undo step");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(repeats.map(|r| stored_grid(&app, r)), [(2, tiles[0]), (2, tiles[1])], "Undo restores both repeats");
+            } else {
+                assert_eq!(app.session.active().unwrap().doc, before_doc, "Cancel restores the original document");
+                assert_eq!(undo_steps, steps, "Cancel records no undo step");
+            }
+        }
     }
 
     /// A panel over a document with one pattern, "Dots", in editing mode.
