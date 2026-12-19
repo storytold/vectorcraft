@@ -16,6 +16,10 @@ use super::BodyKind;
 use crate::VectorcraftApp;
 use crate::doc_windows::Win;
 
+/// A selected angled guide: pure blue in both modes, whatever colour the guides have, as the selected
+/// straight guide craft-libs draws.
+const SELECTED_GUIDE: Rgba = Rgba::rgb(0x00, 0x00, 0xff);
+
 /// The guides of one document as shown: the guides, the selected keys and the key guide (Align to
 /// Key Object). `None` while guides are hidden (Hide Guides, Trim View) or presenting.
 pub(super) type Shown = (Vec<Guide>, Vec<GuideKey>, Option<GuideKey>);
@@ -153,8 +157,7 @@ pub(super) fn angled(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, t:
         .map(|g| {
             let key = g.id.is_some() && g.id == st.selection.key_guide;
             let selected = key || g.id.is_some_and(|id| st.selection.guides.contains(&id));
-            let color =
-                if selected { rgb(t.color.overlay.guide_selected) } else { g.artboard.and_then(|a| labels.get(&a).copied()).unwrap_or(color) };
+            let color = if selected { rgb(SELECTED_GUIDE) } else { g.artboard.and_then(|a| labels.get(&a).copied()).unwrap_or(color) };
             let span = doc.guide_span(&g);
             Angled {
                 guide: g,

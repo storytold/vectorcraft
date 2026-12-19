@@ -1026,6 +1026,22 @@ pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u
     placement_work(node, measure_copies, true, true)
 }
 
+/// [`geometric_measurement_cost`] for a placed copy of `node`, which also transforms the art of
+/// its unlinked opacity masks ([`crate::pattern::place_art`]).
+pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
+    geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node))
+}
+
+/// The geometry of the unlinked masks of `node` and its descendants, masks inside mask art included.
+fn unlinked_mask_work(node: &Node) -> u64 {
+    let mask = node.extras().mask.as_ref().map_or(0, |m| {
+        // The mask's art moves as authored: its Repeats are not expanded.
+        let own = if m.linked { 0 } else { placement_work(&m.art, true, true, true) };
+        own.saturating_add(unlinked_mask_work(&m.art))
+    });
+    node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child)))
+}
+
 // Sliced placements reserve their expanded node count, including masks, before placing art.
 fn placement_work(node: &Node, measure_copies: bool, count_nodes: bool, count_geometry: bool) -> u64 {
     let repeats = match &node.kind {

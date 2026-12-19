@@ -821,10 +821,15 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
         d.plugin_effects.first_view_done();
     }
     // Drop scratch rasters on a new worker frame, but keep the cost across edits in the same view.
+    // A cost over budget is dropped once when the document's whole frames become fast.
+    // A frame with copied pixels or stacks left for later does not show what a whole one costs.
+    let fast_frame = !done.reused && !done.deferred && done.ms <= WORKER_PATCH_BUDGET_MS;
     app.canvas.patch_renderer = app.canvas.patch_renderer.take().and_then(|cache| {
         let last_ms = cache.last_ms?;
         let shown = app.canvas.key.as_ref()?;
-        (app.canvas.from_worker
+        let became_fast = last_ms > WORKER_PATCH_BUDGET_MS && cache.slow_frame && fast_frame;
+        (!became_fast
+            && app.canvas.from_worker
             && *shown
                 == CacheKey {
                     revision: shown.revision,
@@ -833,7 +838,7 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
                     dragging: shown.dragging,
                     ..done.key.clone()
                 })
-        .then_some(PatchCache { renderer: None, last_ms: Some(last_ms) })
+        .then_some(PatchCache { renderer: None, ..cache })
     });
     app.canvas.key = Some(done.key);
     app.canvas.shown = Some((done.doc, done.opts));
@@ -1187,8 +1192,13 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // takes is not known yet, and a heavy one froze the window for seconds (#4155). Its paper and
     // artboards show meanwhile.
     let first = app.canvas.texture.is_none() || !same_doc;
-    let heavy = first || app.canvas.last_ms > 8.0 || settling || staying;
-    let changed = back.or_else(|| changed_pixels(app, key, doc, &opts, view, w, h));
+    // After a patch over budget, the worker draws every edit, and this thread doesn't measure what
+    // changed, until a worker frame of another view shows or whole frames become fast
+    // ([`show_worker_frame`]).
+    let over_budget =
+        app.canvas.from_worker && app.canvas.patch_renderer.as_ref().and_then(|cache| cache.last_ms).is_some_and(|ms| ms > WORKER_PATCH_BUDGET_MS);
+    let heavy = first || app.canvas.last_ms > 8.0 || settling || staying || over_budget;
+    let changed = back.or_else(|| if over_budget { None } else { changed_pixels(app, key, doc, &opts, view, w, h) });
     // A new view can copy from the worker's last frame. The frame shown asked for again renders
     // whole. The worker keeps either one for the next pan to copy from.
     let may_copy = app.canvas.key.as_ref() != Some(key);
@@ -1197,17 +1207,14 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // Only the document changed since the frame shown, in a part of it: that part is rendered
     // again, here, into the texture. `last_ms` stays the whole frame's.
     let part = Frame { key, doc, effects, size: (w, h), view, opts, pixel };
-    // Consume the sample only for a nonempty patch that passed the existing guards. A skip
-    // clears its cost while retaining sampled state, so the next eligible edit can try again
-    // without reviving the whole-frame estimate.
     let worker_patch = app.canvas.from_worker && changed.flatten().is_some();
-    let skip_patch =
-        worker_patch && app.canvas.patch_renderer.as_mut().and_then(|cache| cache.last_ms.replace(0.0)).is_some_and(|ms| ms > WORKER_PATCH_BUDGET_MS);
-    let drawn = !skip_patch && changed.is_some_and(|region| draw_changed(app, &part, region));
-    if worker_patch && !skip_patch {
+    let drawn = changed.is_some_and(|region| draw_changed(app, &part, region));
+    if worker_patch {
         // Even a patch rejected after drawing spent time here. Include change measurement,
         // rasterization, display conversion and the texture update when it was accepted.
-        app.canvas.patch_renderer.get_or_insert_with(PatchCache::default).last_ms = Some(render_ms(patch_start));
+        let slow_frame = app.canvas.last_ms > WORKER_PATCH_BUDGET_MS;
+        let cache = app.canvas.patch_renderer.get_or_insert_with(PatchCache::default);
+        (cache.last_ms, cache.slow_frame) = (Some(render_ms(patch_start)), slow_frame);
     }
     if back.is_some() && !drawn {
         // The part could not be drawn: the frame that was shown stays until the whole frame is drawn.
@@ -1218,7 +1225,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         app.canvas.isolation_frame = now;
     }
     let Frame { opts, .. } = part;
-    match (&mut app.canvas.worker, heavy || skip_patch, drawn) {
+    match (&mut app.canvas.worker, heavy, drawn) {
         (_, _, true) => {}
         (Some(worker), true, false) => {
             // The worker draws the frame: what this thread's renderer made to measure the edit
@@ -1396,96 +1403,203 @@ mod tests {
         patches
     }
 
-    #[test]
-    fn a_slow_worker_frame_patch_skips_one_visible_edit() {
-        let _proof = crate::testing::DefaultProofView::new();
-        vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), edit_over_worker_frame);
+    /// A canvas that shows a frame its render worker drew, whose jobs the test finishes itself.
+    struct OverWorkerFrame {
+        app: VectorcraftApp,
+        ctx: egui::Context,
+        jobs: crate::render_worker::Jobs,
+        completed: crate::render_worker::TestDoneSender,
+        square: serde_json::Value,
+        offscreen: serde_json::Value,
+        picture: Option<egui::ColorImage>,
+        edits: u32,
     }
 
-    fn edit_over_worker_frame() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
-        app.ui.task_bar = false;
-        app.ui.view.rulers = false;
-        app.canvas.renderer.threads = 0;
-        let square = app.run("shape.rectangle", json!({"x": 150, "y": 110, "width": 12, "height": 12})).unwrap()["id"].clone();
-        let offscreen = app.run("shape.rectangle", json!({"x": 5000, "y": 5000, "width": 12, "height": 12})).unwrap()["id"].clone();
-        app.run("select.none", json!({})).unwrap();
-        // An integer view keeps byte equality independent of fractional-crop rounding.
-        let view = app.view_mut().unwrap();
-        (view.zoom, view.center) = (1.0, Point::new(200.0, 150.0));
-        view.fitted = true;
-        let ctx = crate::testing::ui_context();
-        let (worker, jobs, completed) = crate::render_worker::Worker::test_channel();
-        app.canvas.worker_started = true;
-        app.canvas.worker = Some(worker);
+    impl OverWorkerFrame {
+        /// The worker reports that its first frame took `whole_ms`.
+        fn new(whole_ms: f64) -> Self {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
+            app.ui.task_bar = false;
+            app.ui.view.rulers = false;
+            app.canvas.renderer.threads = 0;
+            let square = app.run("shape.rectangle", json!({"x": 150, "y": 110, "width": 12, "height": 12})).unwrap()["id"].clone();
+            let offscreen = app.run("shape.rectangle", json!({"x": 5000, "y": 5000, "width": 12, "height": 12})).unwrap()["id"].clone();
+            app.run("select.none", json!({})).unwrap();
+            let (worker, jobs, completed) = crate::render_worker::Worker::test_channel();
+            app.canvas.worker_started = true;
+            app.canvas.worker = Some(worker);
+            let mut canvas = Self { app, ctx: crate::testing::ui_context(), jobs, completed, square, offscreen, picture: None, edits: 0 };
+            // An integer view keeps byte equality independent of fractional-crop rounding.
+            canvas.look_at(1.0, Point::new(200.0, 150.0));
+            canvas.frame(1.0);
+            canvas.finish(whole_ms);
+            assert!(canvas.picture.is_some() && canvas.app.canvas.from_worker);
+            assert!(canvas.jobs.try_recv().is_err());
+            canvas
+        }
 
-        let finish = || {
-            let job = jobs.try_recv().expect("the whole frame was queued");
+        fn look_at(&mut self, zoom: f64, center: Point) {
+            let view = self.app.view_mut().unwrap();
+            (view.zoom, view.center) = (zoom, center);
+            view.fitted = true;
+        }
+
+        /// Draw a canvas pass in which a render on this thread takes `ms`: the patches it uploaded.
+        fn frame(&mut self, ms: f64) -> usize {
+            frame(&mut self.app, &self.ctx, ms, &mut self.picture)
+        }
+
+        /// The worker draws the frame queued, in `ms`, and the canvas shows it.
+        fn finish(&mut self, ms: f64) {
+            self.finish_frame(ms, false);
+        }
+
+        /// [`Self::finish`], with `deferred` saying that the frame leaves stacks for a later one.
+        fn finish_frame(&mut self, ms: f64, deferred: bool) {
+            let job = self.jobs.try_recv().expect("the whole frame was queued");
             let mut renderer = vectorcraft_render::Renderer::new();
             renderer.threads = 0;
             let done = crate::render_worker::render(&mut renderer, &mut None, job);
             assert!(!done.reused && !done.deferred);
-            let revision = done.key.revision;
-            completed.send(crate::render_worker::Done { ms: 40.0, ..done }).unwrap();
-            revision
-        };
-        let fill = |app: &mut VectorcraftApp, id: &serde_json::Value, color: &str| {
-            app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
-        };
-        let shows_latest = |app: &VectorcraftApp| app.canvas.key.as_ref().unwrap().revision == app.session.active().unwrap().revision;
-
-        let mut picture = None;
-        frame(&mut app, &ctx, 1.0, &mut picture);
-        finish();
-        frame(&mut app, &ctx, 1.0, &mut picture);
-        assert!(picture.is_some() && app.canvas.from_worker);
-        assert_eq!(app.canvas.key.as_ref().unwrap().zoom, 1.0, "the comparison renders at the chosen integer view");
-        assert!(jobs.try_recv().is_err());
-
-        fill(&mut app, &square, "#ff0000");
-        let slow = frame(&mut app, &ctx, 20.0, &mut picture);
-        assert_eq!(slow, 1, "the first visible edit draws inline");
-        assert!(shows_latest(&app) && jobs.try_recv().is_err());
-        fill(&mut app, &offscreen, "#00ff00");
-        let invisible = frame(&mut app, &ctx, 1.0, &mut picture);
-        assert_eq!(invisible, 0, "the offscreen edit uploads no pixels");
-        assert!(shows_latest(&app) && jobs.try_recv().is_err());
-
-        fill(&mut app, &square, "#0000ff");
-        let next = frame(&mut app, &ctx, 1.0, &mut picture);
-        assert_eq!(slow + next, 1, "only one inline patch across the first two visible edits");
-        assert!(!shows_latest(&app), "the skipped edit waits for the worker");
-        let skipped_revision = app.session.active().unwrap().revision;
-        // Consuming a cooldown must not revive an unrelated whole-frame estimate.
-        app.canvas.last_ms = 40_000.0;
-        let mut retried = 0;
-        for (retry, color) in ["#ffff00", "#ff00ff"].into_iter().enumerate() {
-            if retry == 1 {
-                // The first retry supplied a 1 ms sample; the whole render estimate would reject this patch.
-                app.canvas.last_ms = 40_000.0;
-            }
-            fill(&mut app, &square, color);
-            let patches = frame(&mut app, &ctx, 1.0, &mut picture);
-            assert_eq!(patches, 1, "each light retry patches inline after the cooldown");
-            retried += patches;
-            assert!(shows_latest(&app), "light edits stay inline while the skipped edit's worker frame is pending");
+            self.completed.send(crate::render_worker::Done { ms, deferred, ..done }).unwrap();
+            assert_eq!(self.frame(1.0), 0, "a worker frame replaces the whole texture");
+            assert!(self.shows_latest() && self.app.canvas.from_worker);
         }
-        assert_eq!(retried, 2, "both light edits patch the texture");
-        assert_eq!(finish(), skipped_revision, "the skipped edit was submitted to the worker");
-        frame(&mut app, &ctx, 1.0, &mut picture);
-        assert!(shows_latest(&app) && app.canvas.from_worker, "the older worker frame leaves the latest edit shown");
-        assert!(jobs.try_recv().is_err());
 
-        // Ask for a whole frame of the same revision and view, and compare the actual uploads.
-        let settled = picture.take().unwrap();
-        app.canvas.key = None;
-        frame(&mut app, &ctx, 1.0, &mut picture);
-        finish();
-        frame(&mut app, &ctx, 1.0, &mut picture);
-        assert!(shows_latest(&app) && app.canvas.from_worker);
-        let whole = picture.unwrap();
-        assert_eq!(settled.size, whole.size);
-        assert!(settled.pixels == whole.pixels, "the settled texture must match a whole redraw");
+        /// Give the square a new fill and draw a pass in which its patch takes `ms`: the patches
+        /// this thread drew. An edit without one is on its way from the worker.
+        fn edit(&mut self, ms: f64) -> usize {
+            self.edits += 1;
+            let color = format!("#{:02x}40c0", self.edits * 16 % 256);
+            self.app.run("paint.setFill", json!({"ids": [self.square], "color": color})).unwrap();
+            let patches = self.frame(ms);
+            assert_eq!(self.shows_latest(), patches == 1, "an edit shows in its own frame only when this thread patches it");
+            patches
+        }
+
+        /// [`Self::edit`], then the worker's frame when the edit went there, which took `whole_ms`.
+        fn edit_and_finish(&mut self, ms: f64, whole_ms: f64) -> usize {
+            let patches = self.edit(ms);
+            if patches == 0 {
+                self.finish(whole_ms);
+            }
+            patches
+        }
+
+        fn fill_offscreen(&mut self) {
+            self.app.run("paint.setFill", json!({"ids": [self.offscreen], "color": "#00ff00"})).unwrap();
+        }
+
+        fn shows_latest(&self) -> bool {
+            self.app.canvas.key.as_ref().unwrap().revision == self.app.session.active().unwrap().revision
+        }
+    }
+
+    fn with_default_colors(test: fn()) {
+        let _proof = crate::testing::DefaultProofView::new();
+        vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), test);
+    }
+
+    #[test]
+    fn edits_stay_on_the_worker_after_a_patch_over_budget() {
+        with_default_colors(|| {
+            let mut canvas = OverWorkerFrame::new(40.0);
+            assert_eq!(canvas.edit(20.0), 1, "the first visible edit is measured on this thread");
+            let patches: usize = (1..10).map(|_| canvas.edit_and_finish(20.0, 40.0)).sum();
+            assert_eq!(patches, 0, "the nine edits after the measured one are drawn by the worker");
+
+            // This thread doesn't measure where an edit changed the art either, which can be slow.
+            canvas.fill_offscreen();
+            assert_eq!(canvas.frame(20.0), 0);
+            canvas.finish(40.0);
+        });
+    }
+
+    #[test]
+    fn patches_within_the_budget_stay_on_this_thread() {
+        with_default_colors(|| {
+            let mut canvas = OverWorkerFrame::new(40.0);
+            let mut patches = canvas.edit(8.0);
+            // The whole frame's time would reject the patch. The measured time replaces that estimate.
+            canvas.app.canvas.last_ms = 40_000.0;
+            patches += (1..10).map(|_| canvas.edit(8.0)).sum::<usize>();
+            assert_eq!(patches, 10, "every edit shows in the frame it is made in");
+            canvas.fill_offscreen();
+            assert_eq!(canvas.frame(8.0), 0, "the offscreen edit uploads no pixels");
+            assert!(canvas.shows_latest());
+            assert!(canvas.jobs.try_recv().is_err(), "no edit waits for the worker");
+
+            // Ask for a whole frame of the same revision and view, and compare the actual uploads.
+            let settled = canvas.picture.take().unwrap();
+            canvas.app.canvas.key = None;
+            canvas.frame(1.0);
+            canvas.finish(40.0);
+            let whole = canvas.picture.unwrap();
+            assert_eq!(settled.size, whole.size);
+            assert!(settled.pixels == whole.pixels, "the settled texture must match a whole redraw");
+        });
+    }
+
+    #[test]
+    fn a_zoom_or_a_pan_measures_one_patch_again() {
+        with_default_colors(|| {
+            let mut canvas = OverWorkerFrame::new(40.0);
+            assert_eq!([canvas.edit_and_finish(20.0, 40.0), canvas.edit_and_finish(20.0, 40.0)], [1, 0]);
+            for (what, zoom, center) in [("zoom", 2.0, Point::new(200.0, 150.0)), ("pan", 2.0, Point::new(180.0, 140.0))] {
+                canvas.look_at(zoom, center);
+                assert_eq!(canvas.frame(20.0), 0, "the {what} goes to the worker");
+                canvas.finish(40.0);
+                let patches = [(); 3].map(|()| canvas.edit_and_finish(20.0, 40.0));
+                assert_eq!(patches, [1, 0, 0], "one patch is measured after the {what}");
+            }
+            canvas.look_at(1.0, Point::new(200.0, 150.0));
+            canvas.frame(1.0);
+            canvas.finish(40.0);
+            let patches = [(); 3].map(|()| canvas.edit_and_finish(1.0, 40.0));
+            assert_eq!(patches, [1, 1, 1], "a patch that became cheap stays on this thread");
+        });
+    }
+
+    #[test]
+    fn a_document_that_became_light_measures_one_patch_again() {
+        with_default_colors(|| {
+            let mut canvas = OverWorkerFrame::new(40.0);
+            assert_eq!(canvas.edit(20.0), 1);
+            assert_eq!(canvas.edit_and_finish(20.0, 4.0), 0, "the worker draws the edit, now quickly");
+            assert_eq!(canvas.edit(20.0), 1, "a patch is measured for the light document");
+            // Whole frames on either side of the budget don't measure a patch again each time.
+            let patches = [4.0, 40.0, 4.0, 40.0].map(|whole_ms| canvas.edit_and_finish(20.0, whole_ms));
+            assert_eq!(patches, [0; 4]);
+        });
+    }
+
+    #[test]
+    fn a_fast_frame_with_stacks_left_for_later_measures_no_patch() {
+        with_default_colors(|| {
+            let mut canvas = OverWorkerFrame::new(40.0);
+            assert_eq!([canvas.edit(20.0), canvas.edit(20.0)], [1, 0]);
+            canvas.finish_frame(4.0, true);
+            // As after the stacks were drawn: edits can be patched again.
+            canvas.app.canvas.reused = None;
+            assert_eq!(canvas.edit(20.0), 0, "the fast frame was not a whole one");
+        });
+    }
+
+    #[test]
+    fn a_light_frame_the_worker_is_drawing_is_not_drawn_here_too() {
+        with_default_colors(|| {
+            let mut canvas = OverWorkerFrame::new(4.0);
+            assert_eq!([canvas.edit(20.0), canvas.edit(20.0)], [1, 0]);
+            assert_eq!(canvas.frame(20.0), 0);
+            assert!(!canvas.shows_latest(), "the next pass waits for the frame that is on its way");
+            canvas.finish(4.0);
+
+            // An edit too large to patch, whose whole frame would take longer here than the patch.
+            canvas.app.run("shape.rectangle", json!({"x": -200, "y": -200, "width": 900, "height": 800})).unwrap();
+            assert_eq!(canvas.frame(20.0), 0);
+            assert!(!canvas.shows_latest(), "the worker draws an edit of the whole view");
+            canvas.finish(4.0);
+        });
     }
 }

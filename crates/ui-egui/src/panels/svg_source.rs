@@ -43,9 +43,18 @@ impl Editor {
         }
     }
 
+    fn draft_for(&self, uid: u64) -> Option<&Draft> {
+        if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) }
+    }
+
     pub(crate) fn dirty_for(&self, uid: u64) -> bool {
-        let draft = if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) };
-        draft.is_some_and(Draft::dirty)
+        self.draft_for(uid).is_some_and(Draft::dirty)
+    }
+
+    /// Whether document `uid` has a draft that has not been tried yet. A draft whose last apply
+    /// failed is not pending: it waits for the next edit in the panel or a save the user asks for.
+    pub(crate) fn pending_for(&self, uid: u64) -> bool {
+        self.draft_for(uid).is_some_and(|draft| draft.try_at.is_some() && draft.draft != draft.source)
     }
 
     fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {
@@ -55,8 +64,9 @@ impl Editor {
         }
         let restored = self.parked.remove(&uid).unwrap_or_default();
         let leaving = std::mem::replace(&mut self.current, restored);
-        // A clean projection can be regenerated. Keep unsaved text for open documents.
-        if leaving.dirty()
+        // A clean projection can be regenerated. Keep typed text for open documents, also when its
+        // apply changed nothing and it no longer counts as unsaved.
+        if leaving.draft != leaving.source
             && let Some((previous, _)) = leaving.key
         {
             self.parked.insert(previous, leaving);
@@ -266,6 +276,29 @@ mod tests {
         assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
         let source = panel.app().run("document.svgSource", json!({})).unwrap();
         assert_eq!(source["source"].as_str().unwrap(), other);
+    }
+
+    #[test]
+    fn switching_documents_keeps_a_draft_that_changed_nothing() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let first = app.session.active().unwrap().uid;
+        let made = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        app.run("object.setPixelAligned", json!({"id":made["id"],"on":true})).unwrap();
+        // Pixel alignment puts the edited path back where it was.
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10.5 L50 10.5", "M10 10.7 L50 10.7"));
+        let typed = app.ui.svg_source_editor.current.draft.clone();
+        flush_for_save(&mut app, |_| Ok(())).unwrap();
+        let editor = &app.ui.svg_source_editor;
+        assert!(editor.current.error.is_none() && !editor.dirty_for(first), "the apply changed nothing: {:?}", editor.current.error);
+        assert_eq!(editor.current.draft, typed, "the panel keeps the text while the document is in front");
+
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let second = app.session.active().unwrap().uid;
+        app.ui.svg_source_editor.show_document(second, app.session.documents());
+        assert!(!app.ui.svg_source_editor.dirty_for(first) && !app.ui.svg_source_editor.pending_for(first), "the kept text is not unsaved");
+        app.ui.svg_source_editor.show_document(first, app.session.documents());
+        assert_eq!(app.ui.svg_source_editor.current.draft, typed, "the text is back with its document");
     }
 
     #[test]
