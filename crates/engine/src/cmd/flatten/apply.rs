@@ -255,7 +255,11 @@ fn plan_noting(
                         let scale = raster_scale(a.rect, a.ppi);
                         for r in rs {
                             let part = a.rect.intersect(*r);
-                            if part.area() <= 0.0 || !draws_undecoded(&baked, &drawn, part, scale, o)? {
+                            // Check the mask within the raster if the page draw does not detect a decode failure.
+                            if part.area() <= 0.0
+                                || (!draws_undecoded(&baked, &drawn, part, scale, o)?
+                                    && !mask_drops_on(&baked, drawn.iter(), part, a.rect, (scale, scale), &undecoded_options(o))?)
+                            {
                                 continue;
                             }
                             let part_outline = shapes::rectangle(part);
@@ -1079,16 +1083,19 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
 fn draws_undecoded(doc: &Document, art: &[Node], part: Rect, scale: f64, o: &FlattenOptions) -> Result<bool> {
     let tmp = isolated_doc(doc, art.to_vec());
     let mut renderer = vectorcraft_render::Renderer::new();
-    let opts = vectorcraft_render::RenderOptions {
+    let failed = vectorcraft_render::decode_failures();
+    renderer.render_region_with(&tmp, part, scale, &undecoded_options(o));
+    vectorcraft_doc::cancel::check()?;
+    Ok(vectorcraft_render::decode_failures() > failed)
+}
+
+fn undecoded_options(o: &FlattenOptions) -> vectorcraft_render::RenderOptions {
+    vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
         ..Default::default()
-    };
-    let failed = vectorcraft_render::decode_failures();
-    renderer.render_region_with(&tmp, part, scale, &opts);
-    vectorcraft_doc::cancel::check()?;
-    Ok(vectorcraft_render::decode_failures() > failed)
+    }
 }
 
 /// Pixels per point of an image of `rect` at `ppi`: lower when the image would be larger than
@@ -1249,6 +1256,173 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
+}
+
+/// Whether visible art on `page` has an active opacity mask with a decode failure.
+/// Ancestor clipping and the mask's own clipping determine whether the masked object reaches
+/// the page. The probe covers the mask art's painted bounds within the masked object's render
+/// bounds and the original raster, using the raster's horizontal and vertical scales.
+/// Image-bearing paints, brushes and effects can also cause a mask to fail.
+pub(crate) fn mask_drops_on<'a>(
+    doc: &Document,
+    art: impl Iterator<Item = &'a Node>,
+    page: Rect,
+    raster: Rect,
+    scale: (f64, f64),
+    opts: &vectorcraft_render::RenderOptions,
+) -> Result<bool> {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    fn walk_visible<B>(
+        n: &Node,
+        mut clip: Rect,
+        symbols: &vectorcraft_doc::SymbolBoxes,
+        skip_templates: bool,
+        f: &mut impl FnMut(&Node, Rect) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        use craft_geom::kurbo::Shape;
+
+        if !n.visible || (skip_templates && n.is_template()) || clip.area() <= 0.0 {
+            return Continue(());
+        }
+        f(n, clip)?;
+        if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && m.clip && !m.invert)
+            && let Some(bounds) = vectorcraft_render::painted_bounds_with(symbols, &mask.art).filter(finite)
+        {
+            clip = clip.intersect(bounds);
+        }
+        if clip.area() <= 0.0 {
+            return Continue(());
+        }
+        let mut children = n.children().into_iter().flatten();
+        if n.clips() {
+            let Some(path) = children.next() else { return Continue(()) };
+            // The clipping path can paint outside its own outline.
+            walk_visible(path, clip, symbols, skip_templates, f)?;
+            let Some((outline, _)) = effects::clip_outline(path) else { return Continue(()) };
+            clip = clip.intersect(outline.bounding_box());
+        }
+        if clip.area() <= 0.0 {
+            return Continue(());
+        }
+        for child in children {
+            walk_visible(child, clip, symbols, skip_templates, f)?;
+        }
+        Continue(())
+    }
+
+    fn appearance_may_draw_image(appearance: &Appearance) -> bool {
+        appearance
+            .items
+            .iter()
+            .any(|i| matches!(i.paint(), Paint::Pattern { .. }) || matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()))
+            || !effects::appearance_graphic_symbols(appearance).is_empty()
+    }
+
+    fn may_draw_image(root: &Node) -> bool {
+        matches!(root.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+            || appearance_may_draw_image(&root.appearance)
+            || effects::has_painted_plugin_effect(root)
+            || matches!(&root.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+                r.inline.is_some() || matches!(r.style.fill, Paint::Pattern { .. }) || matches!(r.style.stroke, Paint::Pattern { .. })
+            }))
+            || root.type_path_shape().is_some_and(|path| may_draw_image(&path))
+            || root.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art))
+            || root.children().into_iter().flatten().any(|child| child.visible && may_draw_image(child))
+    }
+
+    fn has_image_mask<'a>(doc: &'a Document, root: &Node, visited: &mut HashSet<&'a str>) -> bool {
+        if let NodeKind::SymbolInstance { symbol, .. } = &root.kind
+            && let Some(def) = doc.symbols.iter().find(|s| s.name == *symbol)
+            && visited.insert(def.name.as_str())
+            && has_image_mask(doc, &def.art, visited)
+        {
+            return true;
+        }
+        root.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art))
+            || root.children().into_iter().flatten().any(|child| has_image_mask(doc, child, visited))
+    }
+
+    let probe = |art: Arc<Node>, bounds: Rect| -> std::ops::ControlFlow<Result<bool>> {
+        let mut tmp = doc.clone();
+        let mut layer = Node::layer(NodeId(u64::MAX), "mask", vectorcraft_doc::LayerColor::Preset(0));
+        if let Some(children) = layer.children_mut() {
+            children.push(art);
+        }
+        tmp.layers = vec![Arc::new(layer)];
+        let scale = (scale.0.min(raster_scale(bounds, scale.0 * 72.0)), scale.1.min(raster_scale(bounds, scale.1 * 72.0)));
+        let width = (bounds.width() * scale.0).ceil().max(1.0) as u32;
+        let height = (bounds.height() * scale.1).ceil().max(1.0) as u32;
+        let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-bounds.x0, -bounds.y0));
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let failed = vectorcraft_render::decode_failures();
+        renderer.render(&tmp, width, height, view, opts);
+        if let Err(e) = vectorcraft_doc::cancel::check() {
+            return Break(Err(e.into()));
+        }
+        if vectorcraft_render::decode_failures() > failed { Break(Ok(true)) } else { Continue(()) }
+    };
+
+    let symbols = doc.symbol_boxes();
+    for root in art {
+        let found = walk_visible(root, raster, &symbols, opts.skip_templates, &mut |n, clip| {
+            // Rendering the instance applies its transform and evaluates its masks across the whole instance.
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && let Some(node_bounds) =
+                    craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).filter(|b| b.intersect(clip).intersect(page).area() > 0.0)
+                && let Some(def) = doc.symbols.iter().find(|s| s.name == *symbol)
+                && has_image_mask(doc, &def.art, &mut HashSet::from([def.name.as_str()]))
+            {
+                if let Err(e) = vectorcraft_doc::cancel::check() {
+                    return Break(Err(e.into()));
+                }
+                let bounds = vectorcraft_render::painted_bounds_with(&symbols, n).filter(finite).unwrap_or(node_bounds).intersect(raster);
+                if bounds.area() > 0.0 {
+                    if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
+                        return Break(Ok(true));
+                    }
+                    probe(Arc::new(n.clone()), bounds)?;
+                }
+            }
+            let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && may_draw_image(&m.art)) else { return Continue(()) };
+            let mask_bounds = vectorcraft_render::painted_bounds_with(&symbols, &mask.art).filter(finite);
+            let clip = if mask.clip && !mask.invert { mask_bounds.map_or(clip, |bounds| clip.intersect(bounds)) } else { clip };
+            let Some(node_bounds) =
+                craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).filter(|b| b.intersect(clip).intersect(page).area() > 0.0)
+            else {
+                return Continue(());
+            };
+            if let Err(e) = vectorcraft_doc::cancel::check() {
+                return Break(Err(e.into()));
+            }
+            let Some(bounds) = mask_bounds else {
+                return Continue(());
+            };
+            if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
+                return Break(Ok(true));
+            }
+            // The renderer evaluates the mask in an offscreen context sized to the object,
+            // with a two-pixel margin for antialiasing and bounds rounded to raster pixels.
+            let node_bounds = vectorcraft_render::painted_bounds_with(&symbols, n).filter(finite).unwrap_or(node_bounds);
+            let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-raster.x0, -raster.y0));
+            let pixels = view.transform_rect_bbox(node_bounds).inflate(2.0, 2.0);
+            let pixels = Rect::new(pixels.x0.floor(), pixels.y0.floor(), pixels.x1.ceil(), pixels.y1.ceil());
+            let bounds = bounds.intersect(view.inverse().transform_rect_bbox(pixels)).intersect(raster);
+            if bounds.area() <= 0.0 {
+                return Continue(());
+            }
+            // Mask art uses document coordinates and its root draws regardless of visibility.
+            let mut mask_art = Arc::clone(&mask.art);
+            if !mask_art.visible {
+                Arc::make_mut(&mut mask_art).visible = true;
+            }
+            probe(mask_art, bounds)
+        });
+        if let Break(result) = found {
+            return result;
+        }
+    }
+    Ok(false)
 }
 
 /// Whole-document flattening with outline failures and the gradient and page-specific undecoded-image notes

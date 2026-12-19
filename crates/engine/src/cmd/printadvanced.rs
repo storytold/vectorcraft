@@ -23,7 +23,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document_noting_undecoded};
+use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document_noting_undecoded, mask_drops_on};
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
 
@@ -74,7 +74,7 @@ pub(crate) fn prepare_noting(
             // The areas come from the bitmap document that prints.
             let pages = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
             let undecoded = match pages.as_deref() {
-                Some(pages) => bitmap_draws_undecoded(&printed, set, rich_black, pages)?,
+                Some(pages) => bitmap_draws_undecoded(cmd, &printed, set, rich_black, pages)?,
                 None => true,
             };
             if undecoded {
@@ -784,25 +784,43 @@ fn bitmap_options(doc: &Document, set: &PrintSettings, rich_black: bool) -> Rend
     }
 }
 
-/// Whether drawing any region that reaches the printed sheets counts an image decode failure.
-fn bitmap_draws_undecoded(doc: &Document, set: &PrintSettings, rich_black: bool, pages: &[Rect]) -> Result<bool> {
+/// Whether a printed part of a region could lose masked art or counts an image decode failure
+/// when drawn at the region's horizontal and vertical bitmap scales.
+fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool, pages: &[Rect]) -> Result<bool> {
+    let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
+    let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
     let mut art = doc.clone();
     drop_guides(&mut art.layers);
     let opts = bitmap_options(doc, set, rich_black);
     let ppi = bitmap_ppi(doc, set);
     let mut renderer = vectorcraft_render::Renderer::new();
-    for &area in pages {
+    for (_, r) in regions {
         cancel::check()?;
-        let (x, y) = bitmap_scale(area, ppi, (1.0, 1.0));
-        let scale = x.min(y);
-        if !(scale.is_finite() && scale > 0.0) {
+        let area = outset(r, bleed);
+        let placed = placed_scale(doc, set, r);
+        let scale = bitmap_scale(area, ppi, placed);
+        if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
             continue;
         }
-        let failed = vectorcraft_render::decode_failures();
-        renderer.render_region_with(&art, area, scale, &opts);
-        cancel::check()?;
-        if vectorcraft_render::decode_failures() > failed {
-            return Ok(true);
+        for &page in pages {
+            cancel::check()?;
+            let intersection = area.intersect(page);
+            if intersection.area() <= 0.0 {
+                continue;
+            }
+            let width = whole_pixels(intersection.width() * scale.0) as u32;
+            let height = whole_pixels(intersection.height() * scale.1) as u32;
+            let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-intersection.x0, -intersection.y0));
+            let failed = vectorcraft_render::decode_failures();
+            renderer.render(&art, width, height, view, &opts);
+            cancel::check()?;
+            if vectorcraft_render::decode_failures() > failed {
+                return Ok(true);
+            }
+            // Check the mask within the raster if the sheet draw does not detect a decode failure.
+            if mask_drops_on(doc, art.layers.iter().map(Arc::as_ref), intersection, area, scale, &opts)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

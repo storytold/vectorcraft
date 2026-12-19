@@ -55,7 +55,7 @@ mod report;
 pub(crate) use analysis::{carry, outlined_text, see_through_images};
 pub(crate) use apply::{
     OutputNotes, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in,
-    has_transparent_tile_images, placed_art_shows_transparency,
+    has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency,
 };
 #[cfg(test)]
 pub(crate) use apply::{flatten_document, flatten_expanded};
