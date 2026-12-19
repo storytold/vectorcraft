@@ -50,6 +50,34 @@ fn poll(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn saving_the_covered_document_keeps_home_open() {
+    let folder = vectorcraft_testkit::TempDir::new("save-under-home");
+    let path = folder.join("covered.vectorcraft");
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("app.home", json!({})).unwrap();
+    assert!(menus::enabled(&app, "file.save"));
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let modified = 1_234_567_890;
+
+    app.run("file.save", json!({"path": path, "modified": modified})).unwrap();
+    crate::background::wait_all(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+
+    let st = app.session.active().unwrap();
+    assert!(path.is_file(), "Save wrote the file without a dialog");
+    assert_eq!(st.doc.metadata.modified, Some(modified));
+    assert_ne!(before.metadata.modified, st.doc.metadata.modified);
+    assert!(!std::sync::Arc::ptr_eq(&before, &st.doc));
+    assert_eq!(st.history.undo.len(), undo);
+    assert!(!st.is_dirty());
+    assert!(app.ui.home.is_some(), "the date stamp leaves Home up");
+}
+
+#[test]
 fn revert_shows_warnings_from_the_reloaded_file() {
     let folder = vectorcraft_testkit::TempDir::new("revert-warnings");
     let path = folder.join("damaged.pdf");

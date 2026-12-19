@@ -1116,7 +1116,7 @@ fn cmd_alt_shift_j_opens_average_and_join() {
     assert!(app.session.doc().unwrap().doc.node(NodeId(b)).is_none(), "joined into one path");
 }
 
-/// A key assigned to Color Picker… opens it for the proxy in front.
+/// A key assigned to Color Picker… opens it for the proxy in front; with no document open it opens nothing.
 #[test]
 fn a_key_assigned_to_the_color_picker_opens_it_for_the_proxy_in_front() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -1134,7 +1134,10 @@ fn a_key_assigned_to_the_color_picker_opens_it_for_the_proxy_in_front() {
         Some(stroke)
     };
     key_frame(&mut app, &ctx, key());
-    assert_eq!(opened(&mut app), Some(false), "no document: the fill; {}", app.ui.status);
+    assert_eq!(opened(&mut app), None, "no document: no picker opens");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    key_frame(&mut app, &ctx, key());
+    assert_eq!(opened(&mut app), Some(false), "the Fill proxy in front: the fill; {}", app.ui.status);
     app.run("paint.toggleActive", json!({"fill": false})).unwrap();
     key_frame(&mut app, &ctx, key());
     assert_eq!(opened(&mut app), Some(true), "the Stroke proxy in front: the stroke");

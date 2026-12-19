@@ -951,14 +951,28 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
     // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
-    // (`menus::model::last_press`).
-    let presses: Vec<egui::Pos2> =
-        ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None }).collect());
-    if !presses.is_empty() && presses.iter().all(|&at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())) {
-        app.canvas.pressed_at = Some(ui.input(|i| i.time));
+    // (`menus::model::last_press`). While the tool edits text, a press on the canvas can move the caret, so the menus check what it changed.
+    let input_pass = crate::menus::model::input_pass(ui.ctx());
+    let presses = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed, .. } => Some((*pos, *button, *pressed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let on_canvas = |at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+    if !presses.is_empty() && presses.iter().all(|&(at, _, _)| on_canvas(at)) {
+        app.canvas.pressed_at = Some(input_pass);
+    }
+    let canvas_presses =
+        presses.iter().filter(|&&(at, _, pressed)| pressed && on_canvas(at)).fold(0_u8, |mask, &(_, button, _)| mask | (1_u8 << (button as usize)));
+    if canvas_presses != 0 {
+        app.canvas.pointer_presses_at = Some((input_pass, canvas_presses));
     }
     if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
-        app.canvas.keys_at = Some(ui.input(|i| i.time));
+        app.canvas.keys_at = Some(input_pass);
     }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
@@ -1187,13 +1201,24 @@ fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
     })
 }
 
+/// The session's overlays the canvas shows: none while the revolve gizmo shows. View → Hide Gradient Annotator hides the
+/// Gradient tool's annotator and keeps the perspective grid with its widget, whose presses the session takes with any
+/// tool.
+pub(super) fn session_overlays(app: &mut VectorcraftApp, view_info: ViewInfo) -> Vec<vectorcraft_tools::Overlay> {
+    if crate::dialogs::three_d::gizmo_shown(app) {
+        vec![]
+    } else if app.session.tool_id() != "gradient" || app.ui.view.gradient_annotator {
+        app.session.overlays(view_info)
+    } else {
+        app.session.grid_overlays(view_info)
+    }
+}
+
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
 /// loaded place cursor's file over them.
 pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo) {
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
-    // View → Hide Gradient Annotator hides the Gradient tool's annotator.
-    let list =
-        if !revolve && (app.session.tool_id() != "gradient" || app.ui.view.gradient_annotator) { app.session.overlays(view_info) } else { vec![] };
+    let list = session_overlays(app, view_info);
     if app.session.tool_overlays_pending() {
         ui.ctx().request_repaint();
     }

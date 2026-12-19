@@ -110,6 +110,11 @@ fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>)
     (family, style, face)
 }
 
+/// The id of the face [`browsed_face`] finds, whose glyph categories the panel menu lists.
+pub(crate) fn browsed_face_id(app: &VectorcraftApp) -> Option<u32> {
+    browsed_face(app).2.map(|f| f.id())
+}
+
 /// Antialiased coverage mask (nonzero winding) of `path` in a `w`×`h` pixel grid.
 pub(crate) fn rasterize(path: &BezPath, w: usize, h: usize) -> Vec<u8> {
     let mut edges: Vec<(f64, f64, f64, f64)> = vec![];
@@ -1484,22 +1489,32 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (id, label) in &cats {
         states.set(show_ref(id), CommandState::new().title(label.clone()).checked(current == *id));
     }
+    for (form, enabled, checked) in form_states(app) {
+        states.set(form_ref(form), CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled).checked(checked));
+    }
+}
+
+/// Whether each East Asian glyph form row is enabled and checked, in [`GlyphForm::ALL`]'s order; empty while Show East
+/// Asian Options is off and the rows are hidden.
+pub(crate) fn form_states(app: &VectorcraftApp) -> Vec<(GlyphForm, bool, bool)> {
     if !app.session.prefs.show_east_asian_options {
-        return;
+        return vec![];
     }
     let has = super::character::text_style(app).is_some();
     let faces = form_faces(app);
     let shared = selection_glyph_form(app);
-    for form in GlyphForm::ALL {
-        // A width form may be drawn with other widths for the same glyphs (`GPOS`) instead of
-        // other glyphs.
-        let enabled = match form.feature() {
-            Some(tag) => faces.iter().any(|f| f.has_substitution_feature(*tag) || (form.is_width() && f.has_positioning_feature(*tag))),
-            None => has,
-        };
-        let checked = form != GlyphForm::Default && shared == Some(form);
-        states.set(form_ref(form), CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled).checked(checked));
-    }
+    GlyphForm::ALL
+        .into_iter()
+        .map(|form| {
+            // A width form may be drawn with other widths for the same glyphs (`GPOS`) instead of
+            // other glyphs.
+            let enabled = match form.feature() {
+                Some(tag) => faces.iter().any(|f| f.has_substitution_feature(*tag) || (form.is_width() && f.has_positioning_feature(*tag))),
+                None => has,
+            };
+            (form, enabled, form != GlyphForm::Default && shared == Some(form))
+        })
+        .collect()
 }
 
 /// Run a Glyphs panel menu command: `ui.glyphs.useTextFont`, `ui.glyphs.show {category}` and

@@ -2176,6 +2176,41 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// A turned raster pixel takes about one point an image pixel of the image it is given, whatever
+/// resolution the effect has: a 2 × 2 image over one point, drawn into one 72 ppi raster pixel
+/// turned a quarter, reads all four image pixels.
+#[test]
+fn rasterize_compose_samples_the_grid_it_is_given() {
+    let r = match raster_effects(&[fx(RASTERIZE, json!({"useDocumentResolution": false, "resolution": 72}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    let turn = Affine::translate((0.5, 0.5)) * Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::translate((-0.5, -0.5));
+    let space = PixelSpace {
+        to_doc: turn,
+        px: 1.0,
+        center: Point::new(0.5, 0.5),
+        size: craft_geom::Vec2::new(1.0, 1.0),
+        channels: pixel::Channels::Rgb,
+        line: 1.0,
+        extent: std::f64::consts::FRAC_1_SQRT_2,
+    };
+    // Opaque white with the bottom-right pixel clear.
+    let image = [[255; 4], [255; 4], [255; 4], [0; 4]].concat();
+    let mut data = vec![0; 4];
+    r.compose(&mut data, 1, 1, &space, &image, 2, 2, Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(data, [191; 4], "three of the four image pixels are opaque white");
+    // A part outside the image, or rows past the last one a usize counts, leave the raster alone.
+    let rect = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for (name, first_row, at, whole) in
+        [("columns", 0, (1, 0), (rect, 2, 2)), ("rows", 0, (0, 1), (rect, 2, 2)), ("last row", usize::MAX, (0, 0), (rect, 2, 2))]
+    {
+        let mut data = vec![7; 8];
+        r.compose_part(&mut data, 1, 2, first_row, &space, &image, (2, 2), at, whole);
+        assert_eq!(data, [7; 8], "{name}");
+    }
+}
+
 /// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
 /// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
 /// black that covers it.

@@ -113,6 +113,7 @@ impl RasterExportOptions {
             precise: true,
             // Shapes meeting edge to edge leave no seam (#983).
             supersample: true,
+            rasterize_bands: true,
             rich_black: self.rich_black,
             ..Default::default()
         }

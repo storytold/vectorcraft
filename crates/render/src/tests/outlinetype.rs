@@ -483,3 +483,103 @@ fn outline_view_keeps_the_random_move_of_live_type_with_outlined_types_id() {
     assert!(filled.len() > 500, "{} filled pixels", filled.len());
     assert_eq!(below_square(&beside), filled, "the live type moves as it does without the converted type");
 }
+
+/// Type of kind `kind` holding `text` in 100 pt characters, placed by its frame or path alone.
+fn typed(d: &mut Document, text: &str, kind: vectorcraft_doc::TextKind) -> Node {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 100.0, ..Default::default() });
+    t.kind = kind;
+    t.xf = Affine::IDENTITY;
+    Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+}
+
+/// Outline view draws area type's frame as a hairline, and still fills the characters inside it.
+#[test]
+fn outline_view_draws_area_type_frames() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let frame = craft_geom::shapes::rectangle(Rect::new(10.5, 10.5, 150.5, 150.5));
+    let img = outline_view(|d| typed(d, "H", vectorcraft_doc::TextKind::Area { frame }));
+    for (x, y) in [(10, 80), (150, 80), (80, 10), (80, 150)] {
+        assert!(dark(img.pixel(x, y)), "the frame at ({x}, {y}): {:?}", img.pixel(x, y));
+    }
+    assert!(white(img.pixel(145, 145)), "inside the frame, away from the character");
+    let filled = (12..149).flat_map(|y| (12..149).map(move |x| (x, y))).filter(|&(x, y)| dark(img.pixel(x, y))).count();
+    assert!(filled > 500, "the character stays filled: {filled} dark pixels");
+}
+
+/// Area type whose object has effects of its own (a geometry effect, a raster effect) still shows
+/// its unpainted frame in Outline view, where the frame is.
+#[test]
+fn outline_view_draws_the_frame_of_area_type_with_effects() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let frame = craft_geom::shapes::rectangle(Rect::new(10.5, 10.5, 150.5, 150.5));
+    for (effect, params) in [("distort.transform", serde_json::json!({"moveH": 30})), ("blur.gaussian", serde_json::json!({"radius": 2}))] {
+        let img = outline_view(|d| {
+            let mut n = typed(d, "H", vectorcraft_doc::TextKind::Area { frame: frame.clone() });
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+            n
+        });
+        for (x, y) in [(10, 80), (150, 80), (80, 10), (80, 150)] {
+            assert!(dark(img.pixel(x, y)), "{effect}: the frame at ({x}, {y}): {:?}", img.pixel(x, y));
+        }
+        assert!(white(img.pixel(145, 145)), "{effect}: inside the frame, away from the character");
+    }
+}
+
+/// A frame with a stroke of its own draws in Outline view once, as a stroked rectangle does: its
+/// edge on a pixel boundary covers the two pixels beside it as lightly as the rectangle's edge.
+#[test]
+fn outline_view_draws_a_painted_type_frame_once() {
+    let rect = Rect::new(30.0, 30.0, 130.0, 130.0);
+    let frame = craft_geom::shapes::rectangle(rect);
+    let painted = outline_view(|d| {
+        let mut n = typed(d, "", vectorcraft_doc::TextKind::Area { frame: frame.clone() });
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)));
+        }
+        n
+    });
+    let path = outline_view(|d| {
+        let id = d.alloc_id();
+        Node::path(id, frame.clone(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+    });
+    for x in [29, 30] {
+        let (p, r) = (painted.pixel(x, 80)[0], path.pixel(x, 80)[0]);
+        assert!(r > 64 && r < 224, "the rectangle's edge covers x = {x} in part: {r}");
+        assert!(p.abs_diff(r) <= 8, "the frame at x = {x} draws as the rectangle does: {p} against {r}");
+    }
+}
+
+/// Outline view draws type on a path's path as a hairline.
+#[test]
+fn outline_view_draws_type_on_a_paths_path() {
+    let line = kurbo::Line::new((10.0, 80.5), (150.0, 80.5)).to_path(0.1);
+    let path = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    let img = outline_view(|d| typed(d, "", path));
+    for x in [20, 80, 140] {
+        assert!(dark(img.pixel(x, 80)), "the path at x = {x}: {:?}", img.pixel(x, 80));
+    }
+    assert!(white(img.pixel(80, 40)), "off the path");
+}
+
+/// A frame reaching past what the rasterizer takes is left undrawn in Outline view, as a path of
+/// the same shape is.
+#[test]
+fn outline_view_leaves_a_frame_out_of_the_rasterizers_range_undrawn() {
+    let frame = craft_geom::shapes::rectangle(Rect::new(10.5, 10.5, 1e11, 1e11));
+    let img = outline_view(|d| typed(d, "", vectorcraft_doc::TextKind::Area { frame: frame.clone() }));
+    let path = outline_view(|d| {
+        let id = d.alloc_id();
+        Node::path(id, frame.clone(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+    });
+    let marked = |img: &Rendered| (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (x, y))).filter(|&(x, y)| !white(img.pixel(x, y))).count();
+    assert_eq!(marked(&path), 0, "the path of the same shape is undrawn");
+    assert_eq!(marked(&img), 0, "the frame is undrawn");
+}
+
+/// Point type has neither a frame nor a path, so Outline view draws no box for it.
+#[test]
+fn outline_view_draws_no_box_for_point_type() {
+    let img = outline_view(|d| typed(d, "", vectorcraft_doc::TextKind::Point));
+    let marked = (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (x, y))).filter(|&(x, y)| !white(img.pixel(x, y))).count();
+    assert_eq!(marked, 0, "a blank page");
+}
