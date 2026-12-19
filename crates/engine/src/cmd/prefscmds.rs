@@ -175,6 +175,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
+    p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
@@ -194,6 +195,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
+    p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -383,6 +385,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("dark", "Dark"), ("mediumDark", "Medium Dark"), ("mediumLight", "Medium Light"), ("light", "Light")])
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
+    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -443,6 +446,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
     p!("recoveryOffForComplex", "File Handling", "Data Recovery", "Turn Off Data Recovery for Complex Documents", bool),
+    p!("saveToFileAutomatically", "File Handling", "Files", "Save Changes to File Automatically", bool),
+    p!("saveToFileInterval", "File Handling", "Files", "Save to File Every", int(1, 60)),
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use Fonts Embedded in Imported PDFs", bool),

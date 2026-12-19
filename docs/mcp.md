@@ -110,7 +110,8 @@ Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 `autoSpace`, `margin`, `features` and `gap`. The target gap accepts integers
 from 0 to 500 and defaults to 50. The result includes the existing and suggested
-pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
+pairs in `pairs` and lists skipped characters in `unmapped`, leaving out
+regular and nonbreaking spaces. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. An explicit `features` object
 replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
@@ -173,7 +174,33 @@ filled area after rounding to font units.
    with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
    **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
-   The editor adds a space with a 300-unit advance.
+   The editor adds a space with a 300-unit advance by default.
+
+### Font metrics
+
+Open **Font metrics** to set the ascender, descender, line gap, cap height,
+x-height, and space advance. Ascender and descender start at the artboard
+baseline and the remaining artboard height. These settings change the font
+metrics while the baseline places the outlines. The line height equals the
+ascender minus the descender plus the line gap.
+
+Automation accepts `features.fontMetrics` in `document.setFontSettings`,
+`document.suggestKerning` and `document.exportFont`, and each command rejects
+values outside these ranges. The object accepts `ascent` from 0 to 16,000,
+`descent` from -16,000 to 0, `lineGap` and `spaceAdvance` from 0 to 16,000,
+and optional `capHeight` and `xHeight` from 1 to 16,000. Set `ascent`,
+`descent`, `capHeight`, or `xHeight` to null to clear the override.
+The resolved ascender minus descender must be greater than zero.
+When binary fonts store cap height and x-height and those values are not
+set, they use the tops of the `H` and `x` glyphs.
+Binary fonts give regular and nonbreaking spaces the same advance.
+Line gap defaults to zero. TTF, OTF, WOFF, WOFF2, and UFOZ store line gap.
+UFOZ omits a Windows ascent or descent value above 65,535 font units.
+Create Font shows the omission, and `document.exportFont` returns it in
+`warnings`.
+The PNG proof scales each line so that the ascender, the descender and the outlines fit its height.
+SVG stores ascender, descender, cap height, x-height, and space advance.
+Set line gap to zero before exporting SVG.
 
 Open **Glyph coverage** to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
@@ -248,6 +275,47 @@ to 4,096 characters, and every character can have a glyph artboard, so a set
 holds no spaces, line breaks or control characters. Omitting `characterSets`
 clears the saved sets. Click **Replace character set** to save new characters
 under a custom set's name.
+
+Use **Assign glyph artboards** to map selected artboards to characters in
+document order. Enter one character per artboard. If the drawing has a
+saved character sequence, choose to convert it to artboard names.
+If its length differs from the number of artboards, assign all artboards at once.
+The assignment checks for duplicate characters and verifies that saved
+kerning and feature rules still refer to mapped characters. The change
+uses one undo step. Use **Validate TTF** to check weight master outlines.
+With fixed spacing, the assignment checks the advances of artboards whose
+names or mapped characters change. Glyphs with custom metrics keep their
+saved advances and skip these advance checks. An assignment that would map
+more than 65,000 glyphs is rejected.
+`document.assignFontGlyphs` accepts `indices`, `characters`, and the
+optional `useArtboardNames` switch for conversion. Fixed advances must
+be between 1 and 16,000 font units. Set `autoSpace` to true for fitted
+spacing or false for fixed spacing. When the assignment changes a drawing
+with saved font settings and `autoSpace` differs from the saved mode, it
+saves the new mode, with the saved margin, in the same undo step and
+checks the advance of every mapped glyph under that mode.
+With fitted spacing, a changed assignment checks the fitted advances of
+glyphs with measurable outlines whose mapping changes, using the saved
+margin and baseline. Create Font shows a message when the margin or
+baseline in the panel differs from the saved values, or from the default
+margin of 50 and baseline of 800 when no settings are saved.
+Saved component rules are checked against the new names without building
+outlines, and weight master anchors are compared under the spacing mode
+the drawing keeps after the assignment. A glyph with a component recipe
+takes its first component's advance, so its fitted advance is not checked
+or listed in `uncheckedGlyphs`. With fitted spacing, artwork whose center
+lies on overlapping artboards is an error for every glyph whose fitted
+advance the assignment checks. With fixed spacing, the assignment does not
+read artwork, and Create Font reports overlapping artboards at export.
+Saved ligature carets must lie inside the advance of each ligature glyph
+under the spacing mode the drawing keeps: the artboard advance with fixed
+spacing, or the custom advance where one is saved. With fitted spacing and
+no custom advance, the assignment checks carets against the largest fitted
+advance, and **Validate TTF** checks them against the measured advance. A change to
+the mapping first applies text that is still being typed, so the checks
+read the typed artwork.
+Use **Validate TTF** to check the resulting outlines and fitted advances.
+The command returns the indices it renamed, whether the drawing changed, and the characters whose fitted advances it skipped in `uncheckedGlyphs`.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
@@ -1191,7 +1259,7 @@ The older names below remain listed because existing workflows use them.
 | `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step; failures set `isError`. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
 | `doc_inspect` | Optional `depth`, `childLimit`, `ids`, `kind`, `limit`, `offset`; same summary as `inspect_document` |
 | `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Artboards too large to render within the allocation bound return a tool error |
-| `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
+| `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_inspect`'s `perf` gives timings in milliseconds. `frameMs` is the last presented UI pass, with plug-in event handlers, and `renderMs` and `fps` are the canvas render time and the frame rate. The other fields describe the main window's last finished frame: `inputMs` is the work before its passes (shortcuts the frame before fired and the menu refresh), which `frameMs` leaves out; `dockMs` is the panel area in its last pass (`panel_docking::show`: the docked and floating panels and the canvas group); `canvasMs` is every document canvas drawn in its last pass, with each floating document window counted by its own last pass; `passes` counts its UI passes, `passesMs` adds up the time the UI took in each of them (input handling, layout and the plug-in event handlers after the pass), discarded passes included, and `discardReasons` lists each request the UI made in those passes to discard a pass as `file:line reason`, a request that egui's pass limit denied included. A rerun that the interface framework asks for after the UI is counted in `passes` but is not listed. `inputRuns` counts the times the work before a frame ran since the app started, and `accesskit` says whether the frame's last pass built an accessibility tree. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
 
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level
@@ -1300,7 +1368,8 @@ Artboard Options also refuses to save a draft after its opening color context ch
 `ui.colorPanel` selects the panel mode. A rejected conversion leaves
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
-Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
+Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
+document open, `ui.colorPicker` returns `no document open` and opens nothing.
 Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
 color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
 they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
@@ -1380,7 +1449,9 @@ as a pick on the wheel is, and an alpha in the text sets the opacity that Show O
 shows. Where that row is gray (nothing selected, an object selected in a symbol instance, or a fill or stroke row on
 type characters or missing), only the color is applied. Text without an alpha keeps the opacity. Text that gives the
 color and opacity already there records no undo step, unless the color is a tint of a global swatch. When
-`color.parse` refuses the text, the field does not change the color and the status bar shows the error.
+`color.parse` refuses the text, the field does not change the color and the status bar shows the error. A color, an
+opacity or a document color that the Color Wheel panel cannot apply, as while a plug-in run holds the documents, leaves
+the paint unchanged, and the status bar shows the error.
 
 `color.parse {"text": "#33669980"}` answers `{"color": {"model": "rgb", …}, "hex": "#336699", "opacity": 50.2}`.
 The text is a [hex color](https://www.w3.org/TR/css-color-4/#hex-notation) of 3, 4, 6 or 8 digits, with or without
@@ -3779,6 +3850,8 @@ A byte offset must be a whole number of at least 0. `at` in `text.startList`, an
 `text.setGlyphAlternate`, and `start` and `end` in `type.step` and `addon.type.textTweaker` given an `id`,
 refuse a negative or fractional number with
 `` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
+`start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
+`` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 
 A step can use an earlier step's result, in `run` as in the `command_batch` tool. A parameter string that is exactly
 `$N` or `$N.path` takes that value from the result of step `N` (counting from 0, in the order they ran; `run --in`'s
@@ -7078,7 +7151,10 @@ Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", v
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
 `classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
 Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
-Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+Slice's. Every tool shows an icon no other tool shows: the Symbolism tools other than the Symbol Sprayer, the Graph
+tools other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
+Anchor and Shared Edge tools show their current icons instead of sharing another tool's. The tools added since 0.24
+and the 3D Box tool show their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
@@ -8185,6 +8261,9 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
+  Such a Save or Save As step fails before it writes when one of its files, named with the artboard names it has
+  when it runs, is a file that an export step pointed there wrote earlier in the batch, or that such a save step
+  wrote for another file or data set.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -10318,7 +10397,7 @@ A Repeater draws at most 100,000 copies; the cells past that, in drawing order, 
 Release is required to remove the whole boundary. Edits to compound boundaries must leave a path in place.
 Both commands reject a param of the wrong type, an
 `extentW` or `extentH` that is not above 0, a `spaceX` or `spaceY` that leaves no step between cells, and a `content`
-outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change nothing. Options that produce non-finite copy transforms or exceed 1,000,000 units of layout work, including rows, candidates, index node visits, segment box tests and sorting, are also refused; stored layouts over that work limit draw no copies. Boundary validation uses the same accounting for its witness probes and index queries and refuses geometry that exhausts its 1,000,000-work budget. Layouts whose cell indices cannot be represented exactly in floating-point coordinates are refused. `object.repeater.info` reports the
+outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change nothing. Options that produce non-finite copy transforms or exceed 1,000,000 units of layout work, including rows, candidates, index node visits, segment box tests and sorting, are also refused; stored layouts over that work limit draw no copies. A scatter layout that runs out of work only after its first `count` candidates keeps the copies it placed, as described under the scatter layouts below. Boundary validation uses the same accounting for its witness probes and index queries and refuses geometry that exhausts its 1,000,000-work budget. Layouts whose cell indices cannot be represented exactly in floating-point coordinates are refused. `object.repeater.info` reports the
 selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
 with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
@@ -10395,9 +10474,34 @@ coprime `baseX` and `baseY` values from 2 through 257, defaulting to 2 and 3. Sc
 least the copy's diagonal at its largest tone scale as the minimum separation; with
 `rotateByTone` and a nonzero `toneRotation`, that diagonal is multiplied by the grid's stretch ratio. A candidate counts toward `count` only after it
 passes the boundary test, and the layout tries at most 24 candidates per requested copy (400,000
-in all). When the layout's work limit runs out after the first `count` candidates, the copies
-already placed are kept. Shapes with limited space may keep fewer copies than requested. `randomize: true`
+in all). When the layout's work limit runs out after the first `count` candidates, counting the
+ones the boundary test or the minimum separation rejects, the copies already placed are kept; a copy without a finite
+transform still refuses the layout. Shapes with limited space may keep fewer copies than requested. `randomize: true`
 advances the seed as one undoable change. Saving with the same seed retains the layout.
+
+Shapes (`geometry: "shapes"`) places copies along concentric outlines. `shapeOptions` selects a circle, a rectangle,
+or the closed `boundary` guide. A boundary with several closed contours, such as a compound path, gives one outline
+that follows all of them. Set `rings: 1` for it: when the layout would make more than one outline, including through
+the automatic count, it is refused. `radius` sets the first outline's radius or half-size in points, with zero
+selecting it automatically. `ringSpacing` sets the signed distance between outlines.
+Use a positive distance to grow the outlines, or a negative distance to shrink them. `rings` limits the number of outlines, with zero fitting them automatically.
+`pathOptions` controls copy spacing, placement and scale along the outlines. Inward outlines omit collapsed parts.
+A Boundary guide whose lobes cancel in signed area can use its original outline, but additional offsets require a winding direction.
+
+Template (`geometry: "template"`) repeats named areas from a group. Pass the group's `templateId` to
+`object.repeater.make` with the source artwork and a boundary. Each area fits the first source object with the same
+name into its bounds. A symbol instance without a name uses its symbol definition's name. The template group stays
+editable in the document. Use `object.repeater.options {templateId}` to replace a Repeater's saved template areas.
+The Repeater panel can make a Template Repeater from a selected group, matching artwork and boundary, or use a selected
+group to update an existing Repeater.
+
+Recursion Tiles (`geometry: "recursion"`) compares samples of the boundary artwork. Neighboring tiles with similar
+luminance merge into larger tiles. `recursionOptions` takes `minSize` and `maxSize` in points, and `tolerance` from 0 to
+1. `sampleColors` paints copies with the colors sampled at the tile centers. Edits to the boundary update the sample.
+Recursion Tiles samples every smallest tile before merging. When splitting the region down to `minSize` gives more than
+100,000 tiles, `object.repeater.make` and `object.repeater.options` refuse the layout, and a saved layout over that
+limit draws no copies; the layout is not cut short at the first 100,000 tiles.
+The layout options, template areas and samples save with the document.
 
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
 
@@ -10993,6 +11097,8 @@ Rename… and Delete Profile for it; Rename… opens a field over the row, and E
 but Uniform's moves it.
 The Control bar's Profile drop-down shows only the selected profile's picture and names it in the tooltip, while the
 Stroke and Properties panels show the name on the drop-down itself.
+When a document opens while the Profile list is open and was browsed with no document open, or stayed open as the
+last document closed during a preview, the list closes and the new document's stroke defaults stay as they were.
 
 ```json
 {"name":"run_command","arguments":{"command":"stroke.widthProfile.add","params":{"name":"Ribbon"}}}
@@ -12434,7 +12540,9 @@ Nonuniform resizes fit rebuilt Repeat layout and live corners in the requested f
 in document space, then measured along the requested axes. This includes flipped grid copies that rebuild nested
 Repeat layouts inside symbols.
 For either basis, a size edit is refused when measuring exact bounds exceeds the work limit. The allowance includes
-path geometry, Repeat layout and copies, and symbol effects and nine-slice placements in Preview Bounds. Position edits can
+path geometry, Repeat layout and copies, and symbol effects and nine-slice placements in Preview Bounds. A Recursion
+Tiles Repeater adds one unit for each tile it samples at its smallest tile size, before neighboring tiles merge, so a
+small `minSize` can refuse a resize even when the Repeater draws only a few copies. Position edits can
 use the approximate readout, which can miss edges of rebuilt art.
 With directly selected anchors and no copy, either basis uses the page-aligned bounds of the selected anchors
 and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying
@@ -13470,6 +13578,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
+- `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
+  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's starting-point triangle, or pressing
+  Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from
+  the Width tool selects that path in the same undo step when it is not already covered by the selection (including via
+  an ancestor group). Unchanged or canceled actions leave the selection alone. The underlying width commands
+  (`stroke.widthPoint.set`, `stroke.widthPoint.copy`, `stroke.widthPoint.remove`, `stroke.widthProfile.set`, and
+  `stroke.widthProfile.setStart`) accept an optional `select?: bool` parameter (default `false`) to request this inside
+  the edit step.
   If a recorded segment has different endpoint indices or its subpath has a different anchor count, playback
   deselects that path, including its other anchor picks. A recorded point pick on an object that is no longer
   a path leaves that object unselected.
@@ -13592,7 +13708,9 @@ default: in View › Pixel Preview at 600% zoom and above, a line at every docum
 painted when the art covers at least half of it — while raster effects and pattern tiles stay smooth; exports keep
 their own Anti-aliasing option),
 `scrubNumericFields` (on: a horizontal drag on a numeric field's label steps the field, one undo step per drag; the
-control channel's `ui.drag` scrubs), `showHomeScreen` (on by default: the Home screen while no document is open;
+control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK and Gray percent fields show and take
+up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
+such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
@@ -13886,8 +14004,8 @@ Every point a drawing tool places snaps the same way, through one snapper (#506)
 anchors, the shape tools' start and dragged corner or radius (`rectangle`,
 `roundedRectangle`, `ellipse`, `polygon`, `star`, `lineSegment`, `arc`, `spiral`, `rectangularGrid`, `polarGrid`), the
 Three-Point Arc tool's ends and third point, the Type tool's click and frame, and a new artboard's corners. The Pencil ignores Smart Guides and Snap to Point and
-shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Grid and Snap to Pixel still move
-their ends). The point lands on another object's anchor, centre or
+shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Pixel still moves
+their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor, centre or
 path ("anchor", "center", "path"), else lines up with the anchors, edges and centres of the art and the artboards (a
 line from the target and "align"); the Pen's lands on the path being drawn too, so a click on its first anchor closes
 it exactly. With `mods.shift` the point keeps to its 45° step from the anchor before it (from `constrainAngle`; a box
@@ -14034,9 +14152,10 @@ and a format. `prefs.set` requires a boolean.
 
 ## Width points
 
-`stroke.widthPoint.set {id, t, left, right, index?, adjustAdjoining?}` adds a width point (side widths in points) or,
-with `index`, edits or moves one; `adjustAdjoining` changes the nearest points either side in proportion. Moving a
-point onto another one's `t` (or `stroke.widthPoint.copy {id, index, t}` landing there) makes a discontinuous point:
+`stroke.widthPoint.set {id, t, left, right, index?, adjustAdjoining?, select?}` adds a width point (side widths in points) or,
+with `index`, edits or moves one; `adjustAdjoining` changes the nearest points either side in proportion, and `select`
+(default `false`) selects an unselected edited path or compound path inside the same undo step when the stroke changes. Moving a
+point onto another one's `t` (or `stroke.widthPoint.copy {id, index, t, select?}` landing there) makes a discontinuous point:
 two points at the same `t` (the width before it, then after it), and the stroke's width steps there.
 `stroke.widthPoint.set {id, t, index, left, right, outIndex, outLeft, outRight, single?, adjustAdjoining?}` sets both
 halves of one in one undo step: `index` is the incoming half, `outIndex` the outgoing half after it, and `t` must be
@@ -15202,7 +15321,7 @@ rasterized art that use symbols, patterns, brush strokes or placed documents als
 glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 
 PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
-images, symbol instances, live objects, and those in opacity masks, symbols and pattern tiles): shadows and outer glows
+images, symbol instances, live objects, and those in enabled opacity masks, symbols and pattern tiles; a disabled opacity mask is not drawn, so its art keeps its effects and makes no image): shadows and outer glows
 go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
@@ -16293,6 +16412,22 @@ none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser s
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
 folder can't be created in. It does not check an empty value or the folder the preference already holds, and the web
 build does not check folders. The folder in the example below must exist before the call.
+
+Separately from recovery copies, the desktop app can save to the document's own file: while the
+`saveToFileAutomatically` preference is on (off by default), every `saveToFileInterval` minutes it saves the document
+in front as File › Save does, when it has unsaved changes, a file, and the native `.vectorcraft` format, and is neither
+converted from an older version, restored by Data Recovery nor a mail attachment's temporary copy. A round waits while a drag, an undo group, a dialog or file
+picker, a Close or Quit, an action recording, a script, a plug-in run or another save of the document is under way; text being typed is
+saved, as by File › Save. As with File › Save, a file another app changed since VectorCraft read or wrote it is asked
+about before it is replaced. A location that refuses the write is reported once, without File › Save's Save As offer, and that document
+is not saved automatically to that file again until a save the user or an agent asks for; a
+save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
+of those begins, or the preference is turned off; the next round compares the file again. The web version
+makes no automatic saves, and agents save with `file.save`. A `file.save` the user or an agent asks for takes over an
+automatic save still comparing the file. A round waits while an agent's request runs, and the status bar says so once;
+automatic saves run with the window's own file access, not inside the agent folders. `run_command` with
+`file.saveToFileAutomatically` turns the preference on or off and returns whether it is now on (File › Save Changes to
+File Automatically, checked while on); on the web it fails, and Preferences hides both rows there.
 
 Each running app (each browser tab) keeps its copies in an area of its own (`<area>/<name>`): a sub-folder whose
 `.lock` file it keeps locked while it runs, or on the web an area with a heartbeat it refreshes every minute and a Web
@@ -18855,7 +18990,11 @@ outside its range is refused with `` `warichuLines` must be a whole number from 
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
 undo step; a `text.setFormat` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
-blank field's value alone. OK with a field that is not a number returns `Lines must be a number`,
+blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
+icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
+key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
+Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
+was. OK with a field that is not a number returns `Lines must be a number`,
 `Line Gap must be a number` or `Scale must be a number` and keeps the dialog open.
 
 ```json
@@ -21926,7 +22065,12 @@ Commands:
 - `addon.pathtools.erase {points, diameter?, tolerance?, ignoreTolerance?, plain?, ids?}` removes the anchors of the
   selected paths that a round brush of `diameter` pt (20 by default), swept through `points` (`[x, y]`, or `[x, y,
   pressure]` to scale it), passes over, wherever the outline stays within tolerance × 0.02 pt of where it was (the
-  scale `addon.cleanup.simplify` uses), refitting the handles beside each. Open ends stay. → `{ids, removed}`.
+  scale `addon.cleanup.simplify` uses), refitting the handles beside each. Open ends stay. A stroke is refused with
+  an error, and nothing is changed, once it has made more than 100,000,000 tests (one per anchor, and one per brush
+  segment near an anchor tried against it). The stroke checks for a cancel before it starts, at each subpath, at the
+  next anchor after every 65,536 tests, and once more just before the edit is applied. A cancel seen at one of these
+  checks stops the stroke with nothing changed. A cancel that arrives after the last check does not stop the edit,
+  which is applied as one Undo step. → `{ids, removed}`.
 - `addon.pathtools.extend {id, subpath?, end, length | to, mode?}` lengthens an open path at `end` (`"start"` or
   `"end"`) by `length` pt, or shortens it by a negative length (never all of it). With `to: [x, y]` instead, the length
   is the one that brings the end nearest that point. `mode`: `straight` (along the end's direction), `bezier` (the last
@@ -23592,6 +23736,7 @@ the error text. The interactive fallback applies only to ordinary File > Save, n
 
 | Date | Change |
 |---|---|
+| 2026-12-17 | With Snap to Grid on, a freehand Pencil stroke keeps its start and end where the pointer was; its straight lines still snap (#2958). |
 | 2026-11-28 | `pattern.options {proportional}`: a new width or height keeps the tile's proportions, as the Pattern Options panel's Constrain Width and Height Proportions link does (#8566). |
 | 2026-11-27 | Existing 3D effect options: unchanged validated parameters preserve the stored effect, document revision and Undo, including defaults and equivalent numeric JSON. |
 | 2026-11-27 | Brush Options: untouched approval preserves the brush, document revision and Undo; changed settings save in one step. Native UI and automation covered. Scores and estimates unchanged. |

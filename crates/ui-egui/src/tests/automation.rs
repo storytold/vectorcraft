@@ -264,6 +264,24 @@ fn control_saves_with_wait_reply_with_the_write_roots_refusal() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A confined background save lists its write-only destination in recent files without caching its resolved path.
+#[test]
+fn a_confined_background_save_records_a_recent_file_without_a_resolved_key() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p: &str, b: &[u8]| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, tx, base) = confined_with("background-recent", Some(shared));
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    let path = s(base.join("out/a.vectorcraft"));
+    let r = request(&mut app, &tx, "app.save", json!({"path": path}));
+    assert_eq!(r["result"]["background"], true, "{r}");
+
+    // Apply the save's result after the control request has left its file-access scope.
+    crate::background::wait_all(&mut app);
+    assert!(Path::new(&path).is_file());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+    assert!(!app.ui.recent_keys.contains_key(&path));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A shortcut set another app saved (`.kys`) is read only from inside the read root, whichever way a
 /// control request names it: `shortcutSet.read`, Import Shortcut Set, Keyboard Shortcuts' Import…
 /// and File › Open.
@@ -742,6 +760,23 @@ fn recent_files_outside_the_read_root_are_not_listed_or_opened() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn note_recent_records_the_spelling_without_a_key_when_read_is_refused() {
+    let (mut app, _, base) = confined("recent-key");
+    let outside = s(base.join("outside/b.svg"));
+    crate::io::note_recent(&mut app, &outside);
+    assert!(app.ui.recent_keys.contains_key(&outside));
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        assert!(vectorcraft_engine::file_access::check_read(&outside).is_err());
+        crate::io::note_recent(&mut app, &outside);
+    });
+    assert!(!app.ui.recent_keys.contains_key(&outside));
+    assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `ui.inspect` leaves out the paths outside the read root that the person's work put in it: files
 /// still opening, recent files, a library panel's file and folder preferences, saved and in the
 /// Preferences dialog.
@@ -755,6 +790,8 @@ fn ui_inspect_leaves_out_paths_outside_the_read_root() {
         assert_eq!(crate::opening::start(&mut app, path, svg.clone())["background"], true, "{path} opens off the UI thread");
     }
     app.ui.recent_files = vec![a.clone(), b.clone(), c.clone()];
+    // Include a pair with both paths inside the root and a pair for each way one path can be outside.
+    app.ui.recent_keys = [(a.clone(), a.clone()), (c.clone(), b.clone()), (b.clone(), a.clone())].into();
     let panel = |id: &str, path: &str| -> crate::panels::library_panel::LibraryPanel {
         serde_json::from_value(json!({"kind": "swatches", "id": id, "path": path})).unwrap()
     };
@@ -788,6 +825,8 @@ fn ui_inspect_leaves_out_paths_outside_the_read_root() {
     let ui = &r["result"]["ui"];
     assert_eq!(r["result"]["opening"], json!([a, c]), "{r}");
     assert_eq!(ui["recent_files"], json!([a, c]));
+    assert_eq!(ui["recent_keys"], serde_json::Value::Object([(a.clone(), json!(a))].into_iter().collect()), "{r}");
+    assert_eq!(crate::control::inspect(&app, &ctx)["ui"]["recent_keys"].as_object().map(|k| k.len()), Some(3), "the person sees all pairs");
     assert_eq!(ui["library_panels"][0]["path"], a);
     assert_eq!((ui["library_panels"][1]["id"].as_str(), ui["library_panels"][1].get("path")), (Some("loaded/b.svg"), None), "the panel stays");
     assert_eq!(ui["open_panel"], "library:swatches:loaded/b.svg");

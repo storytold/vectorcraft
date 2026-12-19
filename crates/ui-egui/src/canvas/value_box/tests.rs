@@ -497,7 +497,7 @@ fn keyboard_paste_reads_the_captured_windows_offer_on_a_worker() {
         events: chord(Key::V),
         ..Default::default()
     };
-    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| {
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| {
         Some(Box::new(|mimes| {
             assert_eq!(mimes, &[TEXT]);
             Ok(Some(Flavor::text("25")))
@@ -582,7 +582,7 @@ fn a_keyboard_paste_after_a_failed_copy_types_that_copy_s_text() {
                 events: chord(Key::V),
                 ..Default::default()
             };
-            crate::sysclip::remember_shortcut_offer(&ctx, time, move |_, _| Some(Box::new(move |_| Ok(Some(Flavor::text(clipboard))))));
+            crate::sysclip::remember_shortcut_offer(&ctx, time, move |_| Some(Box::new(move |_| Ok(Some(Flavor::text(clipboard))))));
             crate::testing::app_frame(&mut app, &ctx, raw);
             crate::sysclip::clear_shortcut_offers(&ctx);
             if !together {
@@ -679,7 +679,7 @@ fn a_keyboard_paste_while_a_copy_is_writing_waits_for_the_write() {
         events: chord(Key::V),
         ..Default::default()
     };
-    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
     crate::testing::app_frame(&mut app, &ctx, raw);
     crate::sysclip::clear_shortcut_offers(&ctx);
     crate::background::ON_WAIT.set(None);
@@ -762,7 +762,7 @@ fn a_keyboard_paste_takes_a_copy_written_in_its_frame_s_tick() {
         events: chord(Key::V),
         ..Default::default()
     };
-    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
     crate::testing::app_frame(&mut app, &ctx, raw);
     crate::sysclip::clear_shortcut_offers(&ctx);
     assert_eq!(*board.lock().unwrap(), "25", "the tick wrote the Copy's formats");
@@ -799,7 +799,7 @@ fn enter_before_a_windows_paste_is_read_says_it_was_canceled() {
         events: chord(Key::V),
         ..Default::default()
     };
-    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("25"))))));
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| Some(Box::new(|_| Ok(Some(Flavor::text("25"))))));
     crate::testing::app_frame(&mut app, &ctx, raw);
     crate::sysclip::clear_shortcut_offers(&ctx);
     step(&mut app, &ctx, key(Key::Enter, ""));
@@ -827,7 +827,7 @@ fn closing_the_box_drops_an_unfinished_windows_paste() {
         events: chord(Key::V),
         ..Default::default()
     };
-    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("25"))))));
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| Some(Box::new(|_| Ok(Some(Flavor::text("25"))))));
     crate::testing::app_frame(&mut app, &ctx, raw);
     crate::sysclip::clear_shortcut_offers(&ctx);
     step(&mut app, &ctx, key(Key::Escape, ""));
@@ -936,7 +936,7 @@ fn a_menu_paste_cancels_an_unfinished_keyboard_paste() {
             events: chord(Key::V),
             ..Default::default()
         };
-        crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("1"))))));
+        crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| Some(Box::new(|_| Ok(Some(Flavor::text("1"))))));
         crate::testing::app_frame(&mut app, &ctx, raw);
         crate::sysclip::clear_shortcut_offers(&ctx);
         assert!(shown(&mut app).unwrap().iter().all(|c| !c.typed), "the keyboard paste is still being read");

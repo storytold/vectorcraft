@@ -75,7 +75,7 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// Shows `section` in a `MemoView` with `id`, keyed on `props`. A section scrolled out of view still runs or replays, so
 /// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
 /// the memoized sections land with where direct ones do.
-fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+pub(super) fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
     #[cfg(test)]
     if tests::shown_directly() {
         let mut props = props;

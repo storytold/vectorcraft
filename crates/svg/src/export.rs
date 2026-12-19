@@ -266,7 +266,15 @@ fn write(
     }
     // A positive pixel size that the chosen decimals round to 0 is written with enough digits to stay positive.
     let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
-    let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
+    let size_unit = if opts.responsive || opts.units.is_some() { None } else { native_size_unit(doc) };
+    // A root sized in a physical unit keeps its significant digits ([`physical_num`]); the viewBox
+    // keeps as many, or a tiny side's ratio to the other differs between the two and readers
+    // scale the art out of shape.
+    let (ww, hh) = if size_unit.is_some() {
+        (physical_num(rect.width()), physical_num(rect.height()))
+    } else {
+        (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())))
+    };
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     if let Some(prefix) = &class_prefix {
         root = root.attr(GENERATED_CLASSES, format_args!("{prefix}:{}", w.classes.len()));
@@ -284,7 +292,7 @@ fn write(
             let (width, height) =
                 (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
             root = root.attr("width", &width).attr("height", &height);
-        } else if let Some((unit, suffix)) = native_size_unit(doc) {
+        } else if let Some((unit, suffix)) = size_unit {
             let w_val = physical_num(unit.from_pt(rect.width()));
             let h_val = physical_num(unit.from_pt(rect.height()));
             root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));
