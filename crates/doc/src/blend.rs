@@ -23,7 +23,7 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
+use craft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
@@ -854,9 +854,44 @@ pub fn lerp_affine(x: Affine, y: Affine, t: f64) -> Affine {
 // Path interpolation
 // =====================================================================================
 
+/// How much two lengths or costs may differ, relative to the larger, and still count as equal in
+/// [`grow`] and [`best_rotation`]. Measuring a curve's length, or the anchors of a scaled copy,
+/// gives values that differ in their last digits, and those must not decide which segment or
+/// start wins.
+const NEAR_TIE: f64 = 1e-6;
+
+/// Whether `x` is larger than `y` by more than [`NEAR_TIE`].
+fn clearly_above(x: f64, y: f64) -> bool {
+    x > y + NEAR_TIE * x.abs().max(y.abs())
+}
+
+/// The index of the first of `values` within [`NEAR_TIE`] of the least, or of the first equal to
+/// the least when that is infinite. NaN values are skipped; `None` when no other value remains.
+fn first_near_least(values: &[f64]) -> Option<usize> {
+    let least = values.iter().copied().filter(|v| !v.is_nan()).min_by(f64::total_cmp)?;
+    if !least.is_finite() {
+        return values.iter().position(|&v| v == least);
+    }
+    values.iter().position(|&v| v.is_finite() && !clearly_above(v, least))
+}
+
+/// The accuracy [`grow`] measures segment `c`'s length to: a fixed fraction of its control
+/// polygon's length, so a scaled copy measures in proportion. A segment too short or too long
+/// for that to be a normal number is measured to 1e-4 pt.
+fn arclen_accuracy(c: CubicBez) -> f64 {
+    let acc = (c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-8;
+    if acc.is_normal() { acc } else { 1e-4 }
+}
+
+/// Segment `c`'s length, measured to [`arclen_accuracy`].
+fn segment_length(c: CubicBez) -> f64 {
+    c.arclen(arclen_accuracy(c))
+}
+
 /// Grow a subpath to `n` anchors (at most 20,000 more) by splitting its segments into parts of
 /// equal length, each new anchor going to the segment whose parts are longest, so they spread
-/// evenly along it.
+/// evenly along it. Segments whose parts are equally long, within [`NEAR_TIE`], take new anchors
+/// in order, the first one first, so a scaled copy grows the same way.
 fn grow(sp: &mut SubPath, n: usize) {
     let n = n.min(sp.anchors.len() + 20_000);
     if sp.anchors.len() >= n {
@@ -869,10 +904,21 @@ fn grow(sp: &mut SubPath, n: usize) {
         }
         return;
     }
-    let lens: Vec<f64> = (0..sp.segment_count()).map(|i| sp.segment(i).arclen(1e-4)).collect();
+    // A segment whose length overflows counts as length 0: it takes new anchors only when every
+    // segment does, and then it is cut at equal parameter steps without measuring it again.
+    let lens: Vec<f64> = (0..sp.segment_count())
+        .map(|i| {
+            let length = segment_length(sp.segment(i));
+            if length.is_finite() { length } else { 0.0 }
+        })
+        .collect();
     let mut parts = vec![1usize; lens.len()];
+    // Each segment's part length, negated so the longest is the least.
+    let mut longest = Vec::with_capacity(lens.len());
     for _ in sp.anchors.len()..n {
-        let seg = (0..lens.len()).max_by(|&i, &j| (lens[i] / parts[i] as f64).total_cmp(&(lens[j] / parts[j] as f64))).unwrap_or(0);
+        longest.clear();
+        longest.extend(lens.iter().zip(&parts).map(|(l, &k)| -(l / k as f64)));
+        let seg = first_near_least(&longest).unwrap_or(0);
         if let Some(k) = parts.get_mut(seg) {
             *k += 1;
         }
@@ -882,9 +928,16 @@ fn grow(sp: &mut SubPath, n: usize) {
     for (seg, &k) in parts.iter().enumerate().rev() {
         for left in (2..=k).rev() {
             let at = seg + k - left;
-            let c = sp.segment(at);
-            let t = c.inv_arclen(c.arclen(1e-4) / left as f64, 1e-4);
-            sp.insert_anchor(at, if t.is_finite() && t > 0.0 && t < 1.0 { t } else { 1.0 / left as f64 });
+            let mut t = 1.0 / left as f64;
+            if lens[seg] > 0.0 {
+                let c = sp.segment(at);
+                let acc = arclen_accuracy(c);
+                let cut = c.inv_arclen(c.arclen(acc) / left as f64, acc);
+                if cut.is_finite() && cut > 0.0 && cut < 1.0 {
+                    t = cut;
+                }
+            }
+            sp.insert_anchor(at, t);
         }
     }
 }
@@ -1496,9 +1549,14 @@ fn normalised(sp: &SubPath) -> Vec<Vec2> {
     pts.map(|p| (p - c) / s).collect()
 }
 
-/// The rotation of `b`'s anchors that best matches `a`'s (least squared distance between
-/// corresponding anchors, each shape centred and scaled to unit size): the start point that keeps
-/// a closed blend from twisting. Long subpaths try every few rotations first, then refine.
+/// Match `b`'s start to `a`'s by the sum of squared distances between corresponding anchors,
+/// with each shape centered and scaled to unit size. For short subpaths, return the first
+/// rotation in order whose cost is within [`NEAR_TIE`] of the least. For long subpaths, score
+/// every few rotations, then try the windows around the first four coarse rotations within
+/// [`NEAR_TIE`] of the coarse least, in order. Each window tries its coarse rotation first,
+/// then its neighbors in order, wrapping around and skipping repeats. Return the first rotation
+/// tried in those windows whose cost is within [`NEAR_TIE`] of their least. If no rotation
+/// qualifies, return 0.
 fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
     let (qa, qb) = (normalised(a), normalised(b));
     let m = qa.len().min(qb.len());
@@ -1506,12 +1564,27 @@ fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
         return 0;
     }
     let cost = |s: usize| -> f64 { (0..m).map(|j| (qa[j] - qb[(j + s) % m]).hypot2()).sum() };
+    let least = |tries: &[usize], costs: &[f64]| first_near_least(costs).and_then(|i| tries.get(i).copied()).unwrap_or(0);
     let stride = m.div_ceil(512);
-    let mut best = (0..m).step_by(stride).min_by(|x, y| cost(*x).total_cmp(&cost(*y))).unwrap_or(0);
-    if stride > 1 {
-        best = (best + m - stride..=best + m + stride).map(|s| s % m).min_by(|x, y| cost(*x).total_cmp(&cost(*y))).unwrap_or(best);
+    let coarse: Vec<usize> = (0..m).step_by(stride).collect();
+    let coarse_costs: Vec<f64> = coarse.iter().map(|&s| cost(s)).collect();
+    if stride == 1 {
+        return least(&coarse, &coarse_costs);
     }
-    best
+    let Some(minimum) = coarse_costs.iter().copied().filter(|v| !v.is_nan()).min_by(f64::total_cmp) else {
+        return 0;
+    };
+    let mut seen = std::collections::HashSet::new();
+    let tries: Vec<usize> = coarse
+        .iter()
+        .zip(&coarse_costs)
+        .filter(|&(_, &v)| !v.is_nan() && !clearly_above(v, minimum))
+        .take(4)
+        .flat_map(|(&s, _)| std::iter::once(s).chain((s + m - stride..=s + m + stride).map(|t| t % m)))
+        .filter(|&s| seen.insert(s))
+        .collect();
+    let costs: Vec<f64> = tries.iter().map(|&s| if s.is_multiple_of(stride) { coarse_costs[s / stride] } else { cost(s) }).collect();
+    least(&tries, &costs)
 }
 
 /// Two paths prepared for interpolation: subpaths paired in order, with equal anchor counts,
@@ -4537,6 +4610,166 @@ mod tests {
             assert!((ol - l).abs() < 1e-9 && (or - r).abs() < 1e-9, "out at {u}: {:?} against {:?}", (ol, or), (l, r));
             assert!((bl - r).abs() < 1e-9 && (br - l).abs() < 1e-9, "back at {u}: {:?} against {:?}", (bl, br), (l, r));
         }
+    }
+
+    /// A 5-point star (10 anchors) blended to a circle (4 anchors) with the same center: the
+    /// circle grows to 10 anchors and its start is matched to the star's. Scaling the whole blend
+    /// uniformly keeps where the new anchors go and which anchor starts, so no step twists.
+    #[test]
+    fn a_uniform_resize_keeps_the_grown_anchors_and_the_start_match() {
+        let c = Point::new(1403.15, 866.14);
+        let star = PathData::single(SubPath::polyline(
+            &(0..10)
+                .map(|i| {
+                    let (r, a) = (if i % 2 == 0 { 313.2 } else { 119.6 }, -PI / 2.0 + i as f64 * PI / 5.0);
+                    Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect::<Vec<_>>(),
+            true,
+        ));
+        let circle = shapes::ellipse(Rect::new(c.x - 163.0, c.y - 163.0, c.x + 163.0, c.y + 163.0));
+        let layout = |k: f64| {
+            let xf = Affine::scale(k);
+            let pair = PathPair::new(&star.transformed(xf), &circle.transformed(xf), (None, None));
+            assert_eq!(pair.b[0].anchors.len(), 10, "scale {k}");
+            let step = pair.at(0.5);
+            (normalised(&pair.b[0]), normalised(&step.subpaths[0]))
+        };
+        let (grown, step) = layout(1.0);
+        for k in [0.37, 1.9, 3.3, 7.0, 0.004] {
+            let (g, s) = layout(k);
+            let same = |x: &[Vec2], y: &[Vec2]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| (*p - *q).hypot() < 1e-6);
+            assert!(same(&g, &grown), "scale {k}: the circle's grown anchors moved: {g:?} against {grown:?}");
+            assert!(same(&s, &step), "scale {k}: the middle step changed: {s:?} against {step:?}");
+        }
+    }
+
+    /// A square blended to the same square turned 45 degrees matches two starts equally well.
+    /// The match does not change when both are scaled or moved, though the rounding of their
+    /// anchors does.
+    #[test]
+    fn equally_good_starts_pick_the_same_one_at_any_scale() {
+        let square = SubPath::polyline(&[Point::new(-50.0, -50.0), Point::new(50.0, -50.0), Point::new(50.0, 50.0), Point::new(-50.0, 50.0)], true);
+        let diamond = SubPath::polyline(&[Point::new(0.0, -70.7), Point::new(70.7, 0.0), Point::new(0.0, 70.7), Point::new(-70.7, 0.0)], true);
+        let at = |k: f64, dx: f64| {
+            let xf = Affine::translate((dx, 3.0 * dx)) * Affine::scale(k);
+            let (mut a, mut b) = (square.clone(), diamond.clone());
+            for an in a.anchors.iter_mut().chain(b.anchors.iter_mut()) {
+                *an = an.transform(xf);
+            }
+            best_rotation(&a, &b)
+        };
+        let want = at(1.0, 0.0);
+        assert_eq!(want, 0, "rotation 0 wins the tie with rotation 3");
+        for i in 0..200 {
+            let (k, dx) = (0.013 + i as f64 * 0.173, i as f64 * 13.7 - 900.0);
+            assert_eq!(at(k, dx), want, "scale {k}, moved {dx}");
+        }
+    }
+
+    /// A contour of 1,201 anchors, where only every third rotation is tried before refining,
+    /// matched to itself started 7 anchors on: the refinement finds the rotation between the tried
+    /// ones.
+    #[test]
+    fn a_long_contour_finds_a_rotation_between_the_ones_tried_first() {
+        let n = 1201;
+        let pts: Vec<Point> = (0..n)
+            .map(|i| {
+                let a = i as f64 * 2.0 * PI / n as f64;
+                let r = 100.0 + 30.0 * (3.0 * a).sin() + 10.0 * (5.0 * a).cos();
+                Point::new(r * a.cos(), r * a.sin())
+            })
+            .collect();
+        let a = SubPath::polyline(&pts, true);
+        let mut b = a.clone();
+        b.anchors.rotate_left(n - 7);
+        assert_eq!(best_rotation(&a, &b), 7);
+    }
+
+    /// Segments 100, 100.000075 and 100.00015 long: the second is the first within the tie
+    /// tolerance of the longest, so it takes the new anchor, though it is not within it of the first.
+    #[test]
+    fn the_new_anchor_goes_to_the_first_segment_tied_with_the_longest() {
+        let xs = [0.0, 100.0, 200.000075, 300.000225];
+        let mut sp = SubPath::polyline(&xs.map(|x| Point::new(x, 0.0)), false);
+        grow(&mut sp, 5);
+        let got: Vec<f64> = sp.anchors.iter().map(|a| a.p.x).collect();
+        assert_eq!(got.len(), 5);
+        assert!((got[2] - 150.0000375).abs() < 1e-3, "the second segment is split in half: {got:?}");
+    }
+
+    /// An infinite least value (a segment measured as infinitely long, negated) goes to the first
+    /// value equal to it, not to every finite value.
+    #[test]
+    fn the_first_infinite_minimum_wins() {
+        assert_eq!(first_near_least(&[f64::NAN, -2.0, f64::NEG_INFINITY, 1.0, f64::NEG_INFINITY]), Some(2));
+        assert_eq!(first_near_least(&[f64::INFINITY, 1.0]), Some(1));
+    }
+
+    /// Values that are all NaN have no least.
+    #[test]
+    fn all_nan_values_have_no_minimum() {
+        assert_eq!(first_near_least(&[f64::NAN, f64::NAN]), None);
+    }
+
+    /// A curve whose two anchors sit on one point, with handles far apart, still splits into
+    /// pieces of equal length when it grows.
+    #[test]
+    fn a_curve_with_coincident_anchors_and_long_handles_grows() {
+        let p = Point::new(10.0, 10.0);
+        let far = |dx: f64| Anchor { p, h_in: p + Vec2::new(dx, -4.0e6), h_out: p + Vec2::new(-dx, 4.0e6), kind: Default::default() };
+        let mut sp = SubPath::new(vec![far(4.0e6), far(-4.0e6)], true);
+        grow(&mut sp, 10);
+        assert_eq!(sp.anchors.len(), 10);
+        assert!(sp.anchors.iter().any(|a| (a.p - p).hypot() > 1.0e5), "the new anchors lie along the curve, away from its ends");
+        let lengths: Vec<f64> = (0..sp.segment_count()).map(|i| sp.segment(i).arclen(1e-4)).collect();
+        let mean = lengths.iter().sum::<f64>() / lengths.len() as f64;
+        for length in lengths {
+            assert!((length - mean).abs() <= 0.01 * mean, "piece length {length}, mean {mean}");
+        }
+    }
+
+    /// Both new anchors go to the first segment when the second segment's measured length overflows.
+    #[test]
+    fn a_segment_with_overflowing_length_gets_no_new_anchors() {
+        let mut sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(20.0, 0.0)], false);
+        sp.anchors[1].h_out = Point::new(1.0e200, 0.0);
+        sp.anchors[2].h_in = Point::new(-1.0e200, 0.0);
+        assert_eq!(segment_length(sp.segment(1)), f64::INFINITY);
+
+        grow(&mut sp, 5);
+
+        assert_eq!(sp.anchors.len(), 5);
+        for anchor in sp.anchors.iter().skip(1).take(2) {
+            assert!(anchor.p.x > 0.0 && anchor.p.x < 10.0, "new anchor at x = {}", anchor.p.x);
+        }
+    }
+
+    /// An open line with a far handle its segments do not use still grows at thirds: that handle
+    /// does not set how accurately the line is measured.
+    #[test]
+    fn an_unused_far_handle_does_not_move_the_new_anchors() {
+        let mut sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false);
+        sp.anchors[0].h_in = Point::new(1.0e9, 0.0);
+        grow(&mut sp, 4);
+        let xs: Vec<f64> = sp.anchors.iter().map(|a| a.p.x).collect();
+        assert_eq!(xs.len(), 4);
+        for (x, want) in xs.iter().zip([0.0, 10.0 / 3.0, 20.0 / 3.0, 10.0]) {
+            assert!((x - want).abs() < 1e-6, "anchors at thirds: {xs:?}");
+        }
+    }
+
+    /// A segment too short, or too long, for a fraction of its length to be a normal number is
+    /// measured to a positive accuracy: kurbo never meets an accuracy of 0 and subdivides to its
+    /// depth limit. Others are measured in proportion to their size.
+    #[test]
+    fn segments_are_measured_to_a_positive_accuracy() {
+        let line = |s: f64| CubicBez::new((0.0, 0.0), (s, 0.0), (2.0 * s, 0.0), (3.0 * s, 0.0));
+        for s in [1.0e-310, 0.0, f64::INFINITY] {
+            let acc = arclen_accuracy(line(s));
+            assert!(acc.is_normal(), "{s}: {acc}");
+        }
+        assert!((arclen_accuracy(line(7.0)) / arclen_accuracy(line(1.0)) - 7.0).abs() < 1e-9);
     }
 
     /// An open line grown to more anchors gets them at equal spacing (halving the longest segment
