@@ -799,7 +799,9 @@ the suite) keep the agent to the folders you give it:
   link). An entry saved by an earlier version, which has no recorded resolved path, is checked only when its
   file name matches the file name of the opened path or of the path it resolves to; other such entries stay
   listed. That check runs in the background, so such an entry may still be listed in the reply to the open and
-  leaves the list when the check ends. Read `file.recentFiles` again before reusing a `file.openRecentN` id.
+  leaves the list when the check ends, and the rows below it move up by one. `file.recentFiles` gives paths without
+  their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
+  its path to `open_file`.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command.

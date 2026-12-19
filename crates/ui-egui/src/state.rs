@@ -962,10 +962,10 @@ pub struct UiState {
     /// with no path in [`Self::recent_keys`] is looked up at most once a session.
     #[serde(skip)]
     pub(crate) recent_looked_up: HashSet<String>,
-    /// Entries of [`Self::recent_files`] with a background lookup that has not ended: how many were
-    /// started under automation roots, and how many without.
+    /// Entries of [`Self::recent_files`] with a background lookup that has not ended: the automation
+    /// roots each lookup was started under. Noting an entry again drops its lookups from here.
     #[serde(skip)]
-    pub(crate) recent_pending: HashMap<String, [usize; 2]>,
+    pub(crate) recent_pending: HashMap<String, Vec<std::sync::Arc<vectorcraft_engine::file_access::ScopeHandle>>>,
     /// The folder each kind of file pick chose last, by the pick's purpose: the next pick of that
     /// kind starts there (the desktop host's file service).
     #[serde(default)]
