@@ -390,8 +390,8 @@ pub(crate) const NO_TEXT: &str = "The clipboard holds no text to paste";
 
 /// Paste or Paste Without Formatting (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
 /// [`paste_command`] runs the menu's: `None` when the box does not have the keys ([`has_keys`]), else an error when the
-/// clipboard held no text or the box took none of it.
-pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), &'static str>> {
+/// clipboard could not be read or held no text or the box took none of it.
+pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
     if !takes_paste(id) || !has_keys(app, ctx) {
         return None;
     }
@@ -401,13 +401,16 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
     cancel_pastes(app);
     let before = cells(&app.session.overlays(view)).map(<[ValueCell]>::to_vec);
     let text = app.field_paste_text();
-    let empty = text.as_deref().is_none_or(str::is_empty);
-    finish_paste(app, Ok(text), decimal, view);
+    let error = match &text {
+        Err(error) => Some(format!("Couldn't paste from the clipboard: {error}")),
+        Ok(text) => text.as_deref().is_none_or(str::is_empty).then(|| NO_TEXT.to_owned()),
+    };
+    finish_paste(app, text, decimal, view);
     let changed = cells(&app.session.overlays(app.view_info())).map(<[ValueCell]>::to_vec) != before;
-    Some(match (empty, changed) {
-        (true, _) => Err(NO_TEXT),
-        (false, false) => Err("The value box took none of the pasted text"),
-        (false, true) => Ok(()),
+    Some(match (error, changed) {
+        (Some(error), _) => Err(error),
+        (None, false) => Err("The value box took none of the pasted text".to_owned()),
+        (None, true) => Ok(()),
     })
 }
 
@@ -419,16 +422,17 @@ fn paste(app: &mut VectorcraftApp, ctx: &egui::Context, input: PasteInput, decim
     let stage = match input {
         PasteInput::Clipboard if !app.canvas.value_reads.waits() && !publishing(app, ctx) => {
             let text = app.field_paste_text();
-            return finish_paste(app, Ok(text), decimal, view);
+            return finish_paste(app, text, decimal, view);
         }
         PasteInput::Clipboard => Stage::Waiting(latest),
         PasteInput::Delivered(_) if publishing(app, ctx) => Stage::Waiting(latest),
-        PasteInput::Delivered(text) => Stage::Read(Ok(text.map(String::into_bytes))),
+        PasteInput::Delivered(text) => Stage::Read(app.event_paste_text(text).map(|text| text.map(String::into_bytes))),
         #[cfg(any(windows, test))]
         PasteInput::Written => Stage::Waiting(latest),
         #[cfg(any(windows, test))]
         PasteInput::Read(read) => app.canvas.value_reads.spawn(ctx, &*app.jobs(), read),
     };
+    app.drop_replaced_copy();
     let failed = FailedCopy::latest(app);
     app.canvas.value_reads.pending.push(PendingPaste { stage, failed, canceled: false });
     type_finished(app, ctx, decimal, view);
@@ -450,6 +454,8 @@ fn start_reads(app: &mut VectorcraftApp, ctx: &egui::Context) {
     for at in 0..app.canvas.value_reads.pending.len() {
         if matches!(app.canvas.value_reads.pending[at].stage, Stage::Waiting(_)) {
             let read = app.read_text_later();
+            // After the read is prepared: a host can read the clipboard then.
+            app.drop_replaced_copy();
             let stage = app.canvas.value_reads.spawn(ctx, &*app.jobs(), read);
             app.canvas.value_reads.pending[at] = PendingPaste { stage, failed: FailedCopy::latest(app), canceled: false };
         }
