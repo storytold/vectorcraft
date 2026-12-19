@@ -873,6 +873,14 @@ fn a_blank_batch_label_defaults_to_bookmark() {
 }
 
 #[test]
+fn a_default_bookmark_name_says_which_object_the_step_acted_on() {
+    let mut s = session_with_steps(1);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    let bookmark = s.execute("history.addBookmark", &json!({})).unwrap();
+    assert_eq!(bookmark["name"], json!("Move Rectangle"));
+}
+
+#[test]
 fn a_bookmark_added_near_the_shared_budget_trims_the_oldest_step() {
     let mut s = session_with_steps(12);
     let bytes = s.doc().unwrap().history.bytes();

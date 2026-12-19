@@ -201,7 +201,6 @@ impl VectorcraftApp {
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
-                #[cfg(any(windows, test))]
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
@@ -391,6 +390,9 @@ impl VectorcraftApp {
         let s = &mut self.services;
         if let Some(read) = s.read.take() {
             s.read = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| read(p))));
+        }
+        if let Some(open) = s.open_reader.take() {
+            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));

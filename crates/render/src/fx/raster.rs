@@ -251,8 +251,30 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
 /// The effects run in screen colors using a source that may be blended in both ink planes.
 /// The finished raster is converted into the destination plane.
 pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
-    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap);
+    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r));
     ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+}
+
+/// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
+/// effects of `effects` that [`Renderer::raster_fx`] draws (the last [`MAX_RASTERIZE`]).
+pub fn draws_transparent_bitmap(effects: &[vectorcraft_doc::Effect]) -> bool {
+    if !effects.iter().any(|e| e.visible && e.id == crate::effects::RASTERIZE) {
+        return false;
+    }
+    crate::effects::raster_effects(effects)
+        .iter()
+        .rev()
+        .filter_map(|fx| match fx {
+            RasterFx::Rasterize(r) => Some(r),
+            _ => None,
+        })
+        .take(MAX_RASTERIZE)
+        .any(transparent_bitmap)
+}
+
+/// Whether this Rasterize clears light pixels on a transparent background.
+pub(super) fn transparent_bitmap(r: &crate::effects::Rasterize) -> bool {
+    !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap
 }
 
 /// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
@@ -521,8 +543,9 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// reaching `reach` (device pixels) in a view of `screen` pixels: (left, top, width, height,
 /// scale). It covers what of the reach can show in the view, the blur's spread around it
 /// included, at `scale` raster pixels a device pixel: 1, or less to stay within
-/// [`PIXEL_BUDGET`]. At a high zoom the spread of a wide blur is tens of thousands of pixels a
-/// side, whatever the size of the view (#1706). `None`: nothing to draw.
+/// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
+/// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
+/// (#1706). `None`: nothing to draw.
 pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
@@ -543,7 +566,7 @@ pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, b
     if !(rw >= 1.0 && rh >= 1.0 && rw.is_finite() && rh.is_finite()) {
         return None;
     }
-    let side = f64::from(u16::MAX);
+    let side = f64::from(crate::options::MAX_CONTEXT_SIDE);
     let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
     let (w, h) = ((rw * k).floor().clamp(1.0, side), (rh * k).floor().clamp(1.0, side));
     Some((x0, y0, w as u16, h as u16, k))

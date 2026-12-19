@@ -272,14 +272,108 @@ pub(super) fn without_unused_resources(doc: &Document) -> Option<Document> {
 /// the symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
 /// drawing around it. An empty region list checks the whole document.
 pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
+    band_fallback_over(doc, regions, None, |artwork| {
+        let _ = crate::cmd::rasterfx::flatten_raster_effects(artwork);
+    })
+}
+
+/// Whether `prepare` draws a Rasterize image at the resolution of the drawing around it when it
+/// is given the artwork of `doc` that reaches any of `regions`, with only the symbols and
+/// patterns that artwork uses. Its fallbacks are not added to the thread's count. An empty region
+/// list gives it the whole document. When that artwork is `drew_fallback`, a document whose
+/// preparation already drew one, the answer is yes without preparing it again.
+fn band_fallback_over(doc: &Document, regions: &[craft_geom::Rect], drew_fallback: Option<&Document>, prepare: impl FnOnce(&Document)) -> bool {
     let artwork = raster_art_over_any(doc, regions);
     let used = without_unused_resources(&artwork);
     let artwork = used.as_ref().unwrap_or(&*artwork);
+    if drew_fallback.is_some_and(|d| d.layers == artwork.layers && d.symbols == artwork.symbols && d.patterns == artwork.patterns) {
+        return true;
+    }
     vectorcraft_render::without_rasterize_band_fallbacks(|| {
         let before = vectorcraft_render::rasterize_band_fallbacks();
-        let _ = without_lobe_fallback(|| crate::cmd::rasterfx::flatten_raster_effects(artwork));
+        without_lobe_fallback(|| prepare(artwork));
         vectorcraft_render::rasterize_band_fallbacks() != before
     })
+}
+
+/// Runs `prepare`, which prepares the raster effects of `prepared`, without adding its Rasterize
+/// band fallbacks to the thread's count, and returns its result with
+/// [`RASTERIZE_BAND_FALLBACK`](crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK) when it drew one and
+/// `check`, given the art of `written` that its files hold ([`band_fallback_over`]), draws one too.
+/// `written` is the art before preparation that the files can show and `regions` the areas they
+/// show. When that art is all of `prepared`, `check` does not run. When `shared` returns the
+/// flattener's lowest resolution (the flattener draws overlapping objects into one image, with one
+/// work allowance), `check` is given the art over [`with_overlapping_art`]'s areas instead.
+/// Writers that prepare the raster effects of more art than they write use it to warn only about
+/// the art they write.
+pub(super) fn with_band_warning_over<R>(
+    prepared: &Document,
+    written: &Document,
+    regions: &[craft_geom::Rect],
+    prepare: impl FnOnce() -> R,
+    shared: impl FnOnce(&R) -> Option<f64>,
+    check: impl FnOnce(&Document),
+) -> (R, Option<&'static str>) {
+    let (out, drew) = vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        let before = vectorcraft_render::rasterize_band_fallbacks();
+        let out = prepare();
+        (out, vectorcraft_render::rasterize_band_fallbacks() != before)
+    });
+    let written_drew = drew && {
+        let regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
+        band_fallback_over(written, &regions, Some(prepared), check)
+    };
+    (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
+}
+
+/// `regions` followed by one box per region, grown until the art reaching that region and its
+/// box draws nothing outside the box. Measures whole objects with a 1 pt antialiasing margin;
+/// groups and layers with their own appearance count whole. Each area reaches one flattener pixel
+/// further at `ppi`, as the flattener's images do. An empty list means the whole document when
+/// any region does not settle after 16 rounds, or when `regions` is empty.
+fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) -> Vec<craft_geom::Rect> {
+    // Matches the flattener's antialiasing margin.
+    const ANTIALIASING_MARGIN: f64 = 1.0;
+    let mut areas = regions.to_vec();
+    let symbols = doc.symbol_boxes();
+    let bounds = doc.layers.iter().filter(|l| l.visible).filter_map(|l| vectorcraft_render::drawn_bounds_with(&symbols, l)).reduce(|a, b| a.union(b));
+    let Some(bounds) = bounds else { return areas };
+    let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
+    let mut objects: Vec<_> = doc.layers.iter().map(AsRef::as_ref).collect();
+    let mut boxes = vec![];
+    while let Some(node) = objects.pop() {
+        if !node.visible {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::Layer { .. }) && !vectorcraft_render::effects::has_container_appearance(node) {
+            objects.extend(node.children().into_iter().flatten().map(AsRef::as_ref));
+        } else if let Some(bounds) = vectorcraft_render::drawn_bounds_with(&symbols, node) {
+            boxes.push(bounds.inflate(ANTIALIASING_MARGIN, ANTIALIASING_MARGIN));
+        }
+    }
+    for region in regions {
+        let mut grown = vec![region.inflate(margin, margin)];
+        let mut settled = false;
+        for _ in 0..16 {
+            let drawn = boxes.iter().copied().filter(|b| grown.iter().any(|r| b.overlaps(*r))).reduce(|a, b| a.union(b));
+            let Some(drawn) = drawn else {
+                settled = true;
+                break;
+            };
+            let drawn = drawn.inflate(margin, margin);
+            if grown.len() > 1 && grown.last().is_some_and(|last| last.contains_rect(drawn)) {
+                settled = true;
+                break;
+            }
+            grown.truncate(1);
+            grown.push(drawn);
+        }
+        if !settled {
+            return vec![];
+        }
+        areas.push(grown.last().copied().unwrap_or(*region));
+    }
+    areas
 }
 
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid

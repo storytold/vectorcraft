@@ -92,13 +92,12 @@ fn note_param(p: &Value, cmd: &str) -> Result<Option<String>> {
     Ok(Some(note.to_owned()))
 }
 
-/// The name of row `row`'s step as recorded: `Open` for the document as opened.
-fn step_label(st: &crate::DocState, row: usize) -> &str {
+/// The English name of row `row`'s step ([`crate::HistoryEntry::described`]): `Open` for the
+/// document as opened.
+fn step_name(st: &crate::DocState, row: usize) -> String {
     let h = &st.history;
-    match row.checked_sub(1) {
-        None => "Open",
-        Some(i) => h.undo.iter().chain(h.redo.iter().rev()).nth(i).map_or("Open", |e| e.label.as_str()),
-    }
+    let step = row.checked_sub(1).and_then(|i| h.undo.iter().chain(h.redo.iter().rev()).nth(i));
+    step.map_or_else(|| "Open".to_owned(), crate::HistoryEntry::described)
 }
 
 /// Refuse bookmark changes inside a batch, whose successful steps are journaled.
@@ -157,7 +156,7 @@ fn add_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("that state already has bookmark {}", b.id)));
     }
     let row = st.history.state_row(now, &state).ok_or_else(|| bad(C, "that history state is no longer available"))?;
-    let name = name.unwrap_or_else(|| default_name(step_label(st, row)).to_owned());
+    let name = name.unwrap_or_else(|| default_name(&step_name(st, row)).to_owned());
     let (id, row) = change_and_trim(
         s,
         C,

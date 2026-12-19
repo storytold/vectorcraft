@@ -113,6 +113,16 @@ pub fn file_name(name: &str) -> String {
 /// The readable format of a file: from its content (magic bytes) when that tells, else from the
 /// extension of `name`.
 pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
+    detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
+}
+
+/// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
+/// whose dictionary or record list is still arriving.
+pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {
+    detect_with(name, bytes, vectorcraft_freehand::may_be_drawing)
+}
+
+fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&'static Format> {
     let by_name = super::formats::recognized_format(&super::extension(name));
     if vectorcraft_affinity::is_affinity(bytes) {
         return format("affinity");
@@ -175,13 +185,16 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if let Some(f) = craft_image_codecs::detect(bytes).and_then(image_format) {
         return Some(f);
     }
-    // A PICT is known by its version opcodes after the picture's frame, at byte 522 of a file or
-    // byte 10 of a bare picture, so a format whose signature starts the file is checked first.
-    if vectorcraft_metafile::is_pict(bytes) {
+    // PICT application data can contain any signature. A FreeHand Data record
+    // can itself hold a picture, so check the surrounding container first.
+    if vectorcraft_metafile::is_pict(bytes) && !drawing(bytes) {
         return format("pict");
     }
     if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
         return format("svg");
+    }
+    if vectorcraft_freehand::is_freehand(bytes) {
+        return format("freehand");
     }
     // HP-GL has no signature: a file that starts with plotter instructions, named as one or with an
     // extension no other format (text, the formats VectorCraft names as unsupported, and the files
@@ -784,7 +797,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
     let fonts_generation = crate::cmd::fonts::generation();
-    let format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
+    let mut format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
@@ -1070,6 +1083,26 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
             let note = img.note.take();
             (image_doc(&title, img)?, note.into_iter().collect(), false)
+        }
+        "freehand" => {
+            // Only decoding can settle a collision with a plausible but unreadable
+            // FreeHand stream. Keep the original error if neither reader succeeds.
+            let (doc, warnings) = match super::freehand::import(bytes) {
+                Ok(drawing) => drawing,
+                Err(error) => {
+                    if bytes.len() <= super::freehand_input_limit()
+                        && vectorcraft_metafile::is_pict(bytes)
+                        && let Some(pict) = super::format("pict")
+                        && let Ok(picture) = super::metafile::import_pict(bytes)
+                    {
+                        format = pict;
+                        picture
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
+            (doc, warnings, false)
         }
         _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
@@ -1712,7 +1745,15 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let src = source(p, "file.newFromTemplate")?;
+    let src = match str_param(p, "path") {
+        Some(path) => Source { name: path, bytes: super::read_document_file(path)?, path: Some(path) },
+        None => {
+            if let Some(data) = str_param(p, "dataBase64") {
+                super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
+            }
+            source(p, "file.newFromTemplate")?
+        }
+    };
     let path = src.path.map(super::absolute_path);
     open_template(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.as_deref())
 }
