@@ -428,16 +428,24 @@ fn rotated_and_reflected_live_rectangles_scale_along_their_own_sides() {
 }
 
 #[test]
-fn shears_and_moves_keep_the_old_transform() {
-    // Scaling a rotated rectangle along the page axes shears it: `xf` takes it all, as before.
+fn shears_cut_corners_in_the_document_and_moves_keep_the_transform() {
+    // Scaling a rotated rectangle along the page axes shears it: its corners are cut on its
+    // outline in the document, with its radii scaled by the mean scale (#12608).
     let rot = Affine::rotate(30f64.to_radians());
     let mut n = live_rect(100.0, 50.0, 10.0, rot);
-    let before = n.clone();
     let a = Affine::scale_non_uniform(2.0, 1.0);
     n.transform(a, Scaling::default());
+    let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("not live") };
     assert_eq!(live_of(&n), (100.0, 50.0, [10.0; 4], a * rot));
-    let (NodeKind::Path { path, .. }, NodeKind::Path { path: old, .. }) = (&n.kind, &before.kind) else { panic!() };
-    assert_eq!(*path, old.transformed(a));
+    assert_eq!(*path, live.to_path());
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0 * 2f64.sqrt()), 4);
+    let mut kept = live_rect(100.0, 50.0, 10.0, rot);
+    kept.transform(a, KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
+    kept.transform(Affine::scale_non_uniform(1.5, 1.0), KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
     // A file saved with an uneven scale in `xf` keeps its exact geometry when moved...
     let legacy = Affine::translate((5.0, 5.0)) * Affine::scale_non_uniform(2.0, 1.0);
     let mut n = live_rect(100.0, 100.0, 20.0, legacy);

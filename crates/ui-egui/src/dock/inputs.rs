@@ -348,6 +348,7 @@ pub(crate) fn alignment(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
         prefs.align_glyph_bounds_point,
         prefs.align_glyph_bounds_area,
         prefs.align_optical_centers,
+        prefs.align_outside_edges,
     )
 }
 

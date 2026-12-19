@@ -135,6 +135,7 @@ mod objexpand;
 mod opacitymask;
 mod outlineobject;
 pub(super) mod outlinestroke;
+mod outside_align;
 mod overprint;
 mod package;
 #[cfg(not(target_arch = "wasm32"))]
@@ -987,16 +988,18 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     let undo = s.doc().unwrap().history.undo.len();
     let h = "`horizontal` must be one of left, center, right";
     let v = "`vertical` must be one of top, center, bottom";
+    let align_h = "`horizontal` must be one of left, center, right, outsideLeft, outsideRight";
+    let align_v = "`vertical` must be one of top, center, bottom, outsideTop, outsideBottom";
     let to = "`to` must be one of selection, artboard, key";
     let align_to = "`to` must be one of selection, artboard, key, auto";
     for (cmd, p, msg) in [
-        ("object.align", json!({"horizontal": "middle"}), h),
-        ("object.align", json!({"vertical": "centre"}), v),
-        ("object.align", json!({"horizontal": true}), h),
+        ("object.align", json!({"horizontal": "middle"}), align_h),
+        ("object.align", json!({"vertical": "centre"}), align_v),
+        ("object.align", json!({"horizontal": true}), align_h),
         ("object.align", json!({"horizontal": "left", "to": "page"}), align_to),
         ("object.align", json!({"horizontal": "left", "to": 0}), align_to),
         ("object.align", json!({"horizontal": "left", "bounds": false}), "`bounds` must be one of preview, geometric"),
-        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), v),
+        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), align_v),
         ("object.distribute", json!({"horizontal": "middle"}), h),
         ("object.distribute", json!({"vertical": "centre"}), v),
         ("object.distribute", json!({"horizontal": "left", "vertical": "middle"}), v),

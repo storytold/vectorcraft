@@ -13,9 +13,9 @@ use std::collections::{HashMap, HashSet};
 
 use craft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveNearest, PathSeg};
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape as _, SubPath};
-use craft_pathops::{
-    Adjacency, DEFAULT_PRECISION, SHAPE_BUILDER_MAX_SEGMENTS, Shape, adjacency, find_gaps, interior_point, try_find_gaps, unite_all,
-};
+#[cfg(test)]
+use craft_pathops::try_find_gaps;
+use craft_pathops::{Adjacency, DEFAULT_PRECISION, SHAPE_BUILDER_MAX_SEGMENTS, Shape, adjacency, find_gaps_with_report, interior_point, unite_all};
 
 /// Most panels one blank may have. Its hinges are the edges of a planar graph on its panels, so there
 /// are at most 3 × 256 - 6 = 762 of them.
@@ -354,38 +354,17 @@ fn shape_of_gaps(gaps: &[[Point; 2]]) -> Option<Shape> {
     (!gaps.is_empty()).then(|| Shape::new(PathData::new(gaps.iter().map(|g| SubPath::polyline(g, false)).collect()), FillRule::NonZero, 0))
 }
 
-/// The gaps [`find_gaps`] finds among `shapes`, or None when its search from open ends passes its
+/// The gaps [`find_gaps_with_report`] finds among `shapes`, or None when its search from open ends passes its
 /// work limit: the gaps it gives are then only those between closed paths. Past the limit of the
 /// search between closed paths, it still gives every gap from an open end; telling which search
 /// passed its limit then takes a few of the 16,777,216 units of work of the search from open ends.
 fn gaps_from_ends(shapes: &[Shape], max_gap: f64) -> Option<Vec<[Point; 2]>> {
-    if let Ok(gaps) = try_find_gaps(shapes, max_gap) {
-        return Some(gaps);
-    }
-    // Points this close count as one, so no shorter gap is found.
-    let same = (max_gap * 1e-4).max(1e-6);
-    if max_gap <= same {
+    // At or below this tolerance, no gap can be found.
+    if max_gap <= (max_gap * 1e-4).max(1e-6) {
         return Some(vec![]);
     }
-    // One of the two searches passed its limit. `find_gaps` gives no gap from an open end when the
-    // search from open ends is the one, so two lines with a gap between them, out of reach of the
-    // shapes, show which it was.
-    let bounds = shapes.iter().filter_map(|s| s.path.bounds()).reduce(|a, b| a.union(b))?;
-    let x = bounds.x1 + 20.0 * max_gap.max(bounds.x1.abs() * 1e-12);
-    let y = bounds.y1;
-    // The search looks up to 1.01 times the shortest length, so that rounding to a document's
-    // coordinates keeps the gap between the two lines within the lengths searched.
-    let up_to = max_gap.max(1.01e-6);
-    let (from, to) = (Point::new(x, y), Point::new(x, y + 0.5 * (same + up_to)));
-    let marks = [SubPath::polyline(&[Point::new(x, y - 2.0 * up_to), from], false), SubPath::polyline(&[to, Point::new(x, y + 3.0 * up_to)], false)];
-    let marked: Vec<Shape> = shapes.iter().cloned().chain(marks.map(shape)).collect();
-    let mut gaps = find_gaps(&marked, up_to);
-    let mark = gaps.iter().position(|g| g[0] == from || g[0] == to)?;
-    gaps.remove(mark);
-    if up_to > max_gap {
-        gaps.retain(|g| g[0].distance(g[1]) <= max_gap);
-    }
-    Some(gaps)
+    let report = find_gaps_with_report(shapes, max_gap);
+    (!report.loose_limited).then_some(report.gaps)
 }
 
 /// The gaps [`gaps_from_ends`] finds among `shapes`, the Cut lines `cuts`, up to `max_gap` long,
