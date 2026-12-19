@@ -427,3 +427,177 @@ fn source_shape_mixed_ends_keep_their_different_caps_after_expand() {
         assert!(!painted_at(&ink, outside_round), "the round end does not gain a projecting square corner: variable={variable}");
     }
 }
+
+fn mixed_outline(s: &mut Session, length: f64) -> u64 {
+    let bar = s.execute("shape.rectangle", &json!({"x":100,"y":92,"width":length,"height":16})).unwrap()["id"].as_u64().unwrap();
+    let tip = s.execute("shape.ellipse", &json!({"x":92.0+length,"y":92,"width":16,"height":16})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.pathfinder.unite", &json!({"ids":[bar,tip]})).unwrap()["ids"][0].as_u64().unwrap()
+}
+
+#[test]
+fn only_mixed_free_caps_split_and_both_pieces_undo_together() {
+    use vectorcraft_doc::LineCap;
+
+    let mut s = session();
+    let uniform = rectangle(&mut s, 10.0);
+    let mixed = mixed_outline(&mut s, 100.0);
+    let paint = s.doc().unwrap().doc.node(NodeId(mixed)).unwrap().appearance.fill_paint();
+    let before = s.doc().unwrap().history.undo.len();
+    let result = s.execute(COMMAND, &json!({"ids":[uniform,mixed],"variableWidth":true})).unwrap();
+    let ids: Vec<_> = result["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+    assert_eq!(ids.len(), 3, "one uniform branch plus two pieces of the mixed branch");
+    let doc = &s.doc().unwrap().doc;
+    let parts: Vec<_> = ids[1..].iter().map(|&id| doc.node(id).unwrap()).collect();
+    let strokes: Vec<_> = parts.iter().map(|n| n.appearance.stroke().unwrap()).collect();
+    assert!(strokes.iter().any(|stroke| stroke.cap == LineCap::Square));
+    assert!(strokes.iter().any(|stroke| stroke.cap == LineCap::Round));
+    assert!(strokes.iter().all(|stroke| stroke.paint == paint));
+    assert_eq!(strokes[0].width, strokes[1].width);
+    let end = |i: usize, first: bool| {
+        let anchors = &parts[i].path_data().unwrap().subpaths[0].anchors;
+        if first { anchors.first().unwrap().p } else { anchors.last().unwrap().p }
+    };
+    assert_eq!(end(0, false), end(1, true), "pieces share their seam anchor");
+    let left = strokes[0].profile.as_ref().unwrap();
+    let right = strokes[1].profile.as_ref().unwrap();
+    assert_eq!(left.at(1.0), right.at(0.0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(NodeId(uniform)).is_some());
+    assert!(doc.node(NodeId(mixed)).is_some());
+    assert!(ids.iter().all(|&id| doc.node(id).is_none()));
+}
+
+#[test]
+fn mixed_gradient_paint_refuses_the_entire_edit() {
+    let mut s = session();
+    let uniform = rectangle(&mut s, 10.0);
+    let mixed = mixed_outline(&mut s, 80.0);
+    s.execute(
+        "paint.editGradient",
+        &json!({"ids":[mixed],"kind":"linear",
+        "stops":[{"offset":0,"color":"#ff0000","opacity":0.5},{"offset":1,"color":"#0000ff"}]}),
+    )
+    .unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"ids":[uniform,mixed]})).unwrap_err().to_string();
+    assert!(error.contains("opaque solid fill"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn mixed_caps_without_room_for_the_seam_refuse_atomically() {
+    let mut s = session();
+    let source = mixed_outline(&mut s, 47.0);
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"ids":[source],"variableWidth":true})).unwrap_err().to_string();
+    assert!(error.contains("constant-width interior seam"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn a_mixed_cap_seam_keeps_the_painted_body_without_a_gap_or_bulge() {
+    use craft_geom::Point;
+
+    for variable in [false, true] {
+        let mut s = session();
+        let source = mixed_outline(&mut s, 100.0);
+        let ink = expanded_centerline_ink(&mut s, source, variable);
+        for x in (114..190).step_by(7) {
+            for y in [94.0, 106.0] {
+                assert!(painted_at(&ink, Point::new(f64::from(x), y)), "the joined body has no gap: variable={variable}, x={x}, y={y}");
+            }
+            for y in [90.0, 110.0] {
+                assert!(!painted_at(&ink, Point::new(f64::from(x), y)), "the cap overlap stays inside the body: variable={variable}, x={x}, y={y}");
+            }
+        }
+    }
+}
+
+fn compound_ring(s: &mut Session, outer: u64, inner: u64) -> u64 {
+    s.execute("select.set", &json!({"ids":[outer,inner]})).unwrap();
+    let source = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("path.setFillRule", &json!({"ids":[source],"rule":"evenOdd"})).unwrap();
+    source
+}
+
+fn d_outline(s: &mut Session, inset: f64) -> u64 {
+    let top = 40.0 + inset;
+    let height = 120.0 - 2.0 * inset;
+    let rect = s.execute("shape.rectangle", &json!({"x":top,"y":top,"width":60.0-inset,"height":height})).unwrap()["id"].as_u64().unwrap();
+    let arc = s.execute("shape.ellipse", &json!({"x":top,"y":top,"width":height,"height":height})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.pathfinder.unite", &json!({"ids":[rect,arc]})).unwrap()["ids"][0].as_u64().unwrap()
+}
+
+fn expanded_closed_ring_ink(s: &mut Session, source: u64) -> Vec<(craft_geom::kurbo::BezPath, craft_geom::FillRule)> {
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"ids":[source],"variableWidth":true})).unwrap_err().to_string();
+    assert!(error.contains("closed centerline rings"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+    let traced = s.execute(COMMAND, &json!({"ids":[source],"keepOriginal":true})).unwrap();
+    let ids = traced["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the filled frame creates closed centerlines");
+    for id in ids {
+        let path = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap();
+        assert!(!path.subpaths.is_empty());
+        assert!(path.subpaths.iter().all(|sub| sub.closed), "source corner recovery preserves editable closed topology");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.layers, before, "one Undo restores the exact original ring");
+    expanded_centerline_ink(s, source, false)
+}
+
+#[test]
+fn source_shape_closed_rectangle_keeps_all_four_sharp_corners_after_expand() {
+    use craft_geom::Point;
+
+    let mut s = session();
+    let outer = s.execute("shape.rectangle", &json!({"x":40,"y":40,"width":120,"height":120})).unwrap()["id"].as_u64().unwrap();
+    let inner = s.execute("shape.rectangle", &json!({"x":56,"y":56,"width":88,"height":88})).unwrap()["id"].as_u64().unwrap();
+    let source = compound_ring(&mut s, outer, inner);
+    let original = s.doc().unwrap().doc.node(NodeId(source)).unwrap().clip_shapes(None);
+    let ink = expanded_closed_ring_ink(&mut s, source);
+    assert!(painted_at(&ink, Point::new(100.0, 42.0)), "the expanded ring paints its straight top edge");
+    assert!(!painted_at(&ink, Point::new(100.0, 100.0)), "the frame's hole remains empty");
+    for (x, y) in [(41.0, 41.0), (159.0, 41.0), (159.0, 159.0), (41.0, 159.0)] {
+        let p = Point::new(x, y);
+        assert!(painted_at(&original, p), "the probe lies in a source corner");
+        assert!(painted_at(&ink, p), "closed rectangular source corner survives Expand: {p:?}");
+    }
+    for (x, y) in [(38.0, 42.0), (162.0, 158.0)] {
+        assert!(!painted_at(&ink, Point::new(x, y)), "the corner does not jut outside the source");
+    }
+}
+
+#[test]
+fn source_shape_closed_d_keeps_sharp_corners_and_the_round_side_after_expand() {
+    use craft_geom::Point;
+
+    let mut s = session();
+    let outer = d_outline(&mut s, 0.0);
+    let inner = d_outline(&mut s, 16.0);
+    let source = compound_ring(&mut s, outer, inner);
+    let original = s.doc().unwrap().doc.node(NodeId(source)).unwrap().clip_shapes(None);
+    let ink = expanded_closed_ring_ink(&mut s, source);
+    for p in [Point::new(42.0, 100.0), Point::new(80.0, 42.0), Point::new(158.0, 100.0)] {
+        assert!(painted_at(&original, p), "the body probe lies in the source ring");
+        assert!(painted_at(&ink, p), "straight and round parts retain their painted body");
+    }
+    assert!(!painted_at(&ink, Point::new(100.0, 100.0)), "the D-shaped ring retains its hole");
+    for p in [Point::new(41.0, 41.0), Point::new(41.0, 159.0)] {
+        assert!(painted_at(&original, p));
+        assert!(painted_at(&ink, p), "closed D-shaped source corner survives Expand: {p:?}");
+    }
+    for p in [Point::new(158.0, 120.0), Point::new(158.0, 150.0), Point::new(162.0, 100.0)] {
+        assert!(!painted_at(&original, p), "the negative probe lies outside the curved source");
+        assert!(!painted_at(&ink, p), "the round side does not gain a projecting corner");
+    }
+}
