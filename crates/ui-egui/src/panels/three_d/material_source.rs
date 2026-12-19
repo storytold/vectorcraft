@@ -175,11 +175,19 @@ fn status(app: &mut VectorcraftApp, result: Result<(), String>) {
     }
 }
 
+/// Complete catalog and download jobs even when the Materials panel is hidden.
+pub(super) fn poll(app: &mut VectorcraftApp) {
+    if app.three_d.library.source.job.is_some() {
+        let mut model = std::mem::take(&mut app.three_d.library.source);
+        model.poll(app);
+        app.three_d.library.source = model;
+    }
+}
+
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Keep one in-flight job even while cancellation is pending. Repeated cancel/retry clicks
     // cannot leave unbounded network workers running.
     let mut model = std::mem::take(&mut app.three_d.library.source);
-    model.poll(app);
     panel(app, ui, &mut model);
     app.three_d.library.source = model;
 }
