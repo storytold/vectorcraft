@@ -654,10 +654,12 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     }
 }
 
+type PageRects = Vec<(usize, Rect)>;
+
 /// Allocate competing counted holders together, including threaded shares and glyph-only regions.
 /// Carry the actual assigned occurrences forward, leaving unresolved allocations conservative.
 fn apply_counted_reservations(
-    objects: &mut [(Vec<Option<Rect>>, Placed, bool)],
+    objects: &mut [(PageRects, Placed, bool)],
     holders: &[Vec<PageHolder>],
     unknown_held: &mut [bool],
     takes: &mut std::collections::HashMap<usize, Takes>,
@@ -723,11 +725,16 @@ fn compare_page_type_measured(
 ) -> Option<PageComparison> {
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
     // each with where it is.
-    let mut objects: Vec<(Vec<Option<Rect>>, Placed, bool)> = shown
+    let mut objects: Vec<(PageRects, Placed, bool)> = shown
         .iter()
         .map(|o| {
             (
-                o.iter().map(|n| if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds() } else { None }).collect(),
+                o.iter()
+                    .enumerate()
+                    .filter_map(|(piece, n)| {
+                        if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds().map(|r| (piece, r)) } else { None }
+                    })
+                    .collect(),
                 if count.is_some() { placed_words(o) } else { vec![] },
                 false,
             )
@@ -780,7 +787,7 @@ fn compare_page_type_measured(
     let order = if !regions.is_empty() {
         budget = budget.checked_sub(regions.len().checked_mul(pieces)?)?;
         for ((rects, words, _), object) in objects.iter_mut().zip(shown) {
-            if regions.iter().any(|drawn| rects.iter().flatten().any(|r| holds(*drawn, r))) {
+            if regions.iter().any(|drawn| rects.iter().any(|(_, r)| holds(*drawn, r))) {
                 let bytes = object.iter().try_fold(0usize, |n, node| n.checked_add(plain_text(node).len()))?;
                 budget = budget.checked_sub(bytes)?;
                 lay_out_words(object, words);
@@ -792,7 +799,23 @@ fn compare_page_type_measured(
     };
     let mut seen_slots = Vec::new();
     let mut unknown_held = vec![false; objects.len()];
-    let mut covered_pieces: Vec<Vec<bool>> = objects.iter().map(|(rects, _, _)| vec![false; if count.is_some() { rects.len() } else { 0 }]).collect();
+    // The geometry retry must still know which pieces contain words, without comparing
+    // their spellings to the holders. Clear these flags as the geometry is found.
+    let mut missing_pieces: Vec<Vec<bool>> = shown
+        .iter()
+        .zip(&objects)
+        .map(|(o, (_, words, _))| {
+            if count.is_some() {
+                let mut pieces = vec![false; o.len()];
+                for (_, at) in words {
+                    pieces[at.piece] = true;
+                }
+                pieces
+            } else {
+                o.iter().map(|n| plain_text(n).chars().any(char::is_alphanumeric)).collect()
+            }
+        })
+        .collect();
     let mut takes = std::collections::HashMap::new();
     let mut slots: Vec<_> = (0..content.len()).collect();
     slots.sort_by_key(|slot| {
@@ -836,35 +859,44 @@ fn compare_page_type_measured(
         }
         for &index in &order {
             let (rects, words, held) = &mut objects[index];
-            let mut covered = rects.iter().enumerate().filter_map(|(piece, r)| r.filter(|r| holds(parts, r)).map(|_| piece));
+            let mut covered = rects.iter().filter_map(|&(piece, r)| holds(parts, &r).then_some(piece));
             let Some(first) = covered.next() else { continue };
             *held = true;
             if region.is_some() && seen_slots.last() != Some(&slot) {
                 seen_slots.push(slot);
             }
+            // A single-piece object, or one held in its entirety, needs no retained list of pieces.
+            missing_pieces[index][first] = false;
             if count.is_none() {
+                for piece in covered {
+                    missing_pieces[index][piece] = false;
+                }
                 continue;
             }
-            // A single-piece object, or one held in its entirety, needs no retained list of pieces.
-            covered_pieces[index][first] = true;
-            let covered = if rects.len() == 1 {
+            let covered = if shown[index].len() == 1 {
                 None
             } else {
                 let covered: Vec<_> = std::iter::once(first).chain(covered).collect();
                 for &piece in covered.iter().skip(1) {
-                    covered_pieces[index][piece] = true;
+                    missing_pieces[index][piece] = false;
                 }
-                (covered.len() != rects.len()).then_some(covered)
+                (covered.len() != shown[index].len()).then_some(covered)
             };
             if unavailable {
-                unknown_held[index] = true;
+                // An unavailable frame can defer only the words in the pieces its regions hold.
+                if let Some(covered) = covered {
+                    budget = budget.checked_sub(words.len())?;
+                    words.retain(|(_, at)| covered.binary_search(&at.piece).is_err());
+                } else {
+                    words.clear();
+                }
                 continue;
             }
             if let Some(holder) = &holder {
                 let counted = threaded || two;
                 // Ordinary matches do not change any occurrence table. A path-box match must
                 // remain in the object transaction until every piece has been accepted.
-                if !counted && !unknown_held[index] {
+                if !counted {
                     budget =
                         words.iter().try_fold(budget, |left, (word, _)| left.checked_sub(holder.spelled.len().saturating_add(word.len()).max(1)))?;
                     words.retain(|(word, at)| {
@@ -872,7 +904,7 @@ fn compare_page_type_measured(
                     });
                 }
                 let path_pieces = if two && !threaded {
-                    rects.iter().enumerate().filter_map(|(piece, r)| r.filter(|r| holds([parts[0]; 2], r)).map(|_| piece)).collect()
+                    rects.iter().filter_map(|&(piece, r)| holds([parts[0]; 2], &r).then_some(piece)).collect()
                 } else {
                     vec![]
                 };
@@ -899,8 +931,8 @@ fn compare_page_type_measured(
     let left_out = objects
         .iter()
         .zip(unknown_held)
-        .zip(covered_pieces)
-        .filter(|(((_, words, held), unknown), covered)| !held || (!words.is_empty() && !unknown) || words.iter().any(|(_, at)| !covered[at.piece]))
+        .zip(missing_pieces)
+        .filter(|(((_, words, held), unknown), missing)| !held || (!words.is_empty() && !unknown) || missing.iter().any(|&piece| piece))
         .count();
     Some(PageComparison { left_out, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
 }
@@ -1017,6 +1049,42 @@ struct WordDemand<'a> {
     slots: Vec<usize>,
     look: Option<&'a Look>,
     bounds: Option<PlaceBounds>,
+}
+
+/// Direct word needs of page objects that still require a joined match. These are
+/// tentative: they can guide competing assignments but cannot spend an occurrence
+/// before the whole object has matched.
+type JoinNeeds<'a> = std::collections::HashMap<&'a str, Vec<Vec<usize>>>;
+
+fn joined_object_needs<'a>(
+    words: &[&'a (String, At)],
+    eligible: &[usize],
+    by: &[&PageHolder],
+    needs: &mut JoinNeeds<'a>,
+    budget: &mut usize,
+) -> Option<bool> {
+    if !has_join_candidate(words.iter().copied(), by, false, budget)? {
+        return Some(false);
+    }
+    for &entry in words {
+        let (word, at) = entry;
+        // Keep join-capable words in the whole-object transaction. Its other
+        // direct words must still be represented in competing assignments.
+        if has_join_candidate(std::iter::once(entry), by, false, budget)? {
+            continue;
+        }
+        let mut candidates = vec![];
+        for page in by {
+            *budget = budget.checked_sub(page.holder.spelled.len().saturating_add(word.len()).max(1))?;
+            if page.counted && page.covers(at) && eligible.binary_search(&page.holder.slot).is_ok() && page.holder.spelled.contains(word.as_str()) {
+                candidates.push(page.holder.slot);
+            }
+        }
+        if !candidates.is_empty() {
+            needs.entry(word).or_default().push(candidates);
+        }
+    }
+    Some(true)
 }
 
 /// Assign one group to a holder with remaining capacity, moving earlier assignments along an
@@ -1192,12 +1260,13 @@ fn reserve_threaded_matches_with_usage<'a>(
         // A valid joined alternative can release a direct occurrence needed by an exclusive
         // copy. Keep its candidate edges for the component, but leave its object for the final
         // transactional comparison. An exhausted detection affects this component alone.
+        let mut join_needs = JoinNeeds::new();
         let local_words: Option<Vec<_>> = component
             .iter()
             .map(|&j| {
                 if let Some(holders) = holders {
                     let by: Vec<_> = holders[j].iter().collect();
-                    if has_join_candidate(words[j].iter().copied(), &by, budget)? {
+                    if joined_object_needs(&words[j], &eligible[j], &by, &mut join_needs, budget)? {
                         return Some(vec![]);
                     }
                 }
@@ -1214,7 +1283,8 @@ fn reserve_threaded_matches_with_usage<'a>(
         };
         let local_eligible: Vec<_> = component.iter().map(|&j| eligible[j].clone()).collect();
         let local_holders = holders.map(|holders| component.iter().map(|&j| holders[j].as_slice()).collect::<Vec<_>>());
-        let (reservations, allocated) = reserve_competing_words(&local_words, &local_eligible, spelled, budget, initial, local_holders.as_deref());
+        let (reservations, allocated) =
+            reserve_competing_words(&local_words, &local_eligible, spelled, budget, initial, local_holders.as_deref(), &join_needs);
         usage.extend(allocated);
         for (j, reservation) in component.into_iter().zip(reservations) {
             result[j] = reservation;
@@ -1233,6 +1303,7 @@ fn reserve_competing_words<'a>(
     budget: &mut usize,
     initial: Option<&std::collections::HashMap<usize, Takes>>,
     holders: Option<&[&[PageHolder]]>,
+    join_needs: &JoinNeeds<'a>,
 ) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
     // Initialize every competing demand to unchecked. An exhausted allocation cannot claim a
     // match or omission for a demand it has not resolved.
@@ -1301,25 +1372,20 @@ fn reserve_competing_words<'a>(
             }
         }
         for (word, mut demands) in by_word {
-            let (capacities, ends) = competing_capacities(&mut demands, word, spelled, budget, initial)?;
-            for demand in &demands {
-                if demand.slots.is_empty() {
-                    for &object in &demand.objects {
-                        result[object] = ThreadReservation::Unmatched;
-                    }
+            let direct_count = demands.len();
+            if let Some(needs) = join_needs.get(word) {
+                for slots in needs {
+                    *budget = budget.checked_sub(slots.len())?;
+                    demands.push(WordDemand { objects: vec![], slots: slots.clone(), look: None, bounds: None });
                 }
             }
-            let mut assigned = vec![None; demands.len()];
-            let mut occupants = std::collections::HashMap::new();
-            for (group, demand) in demands.iter().enumerate() {
-                if assign_demand(group, &demands, &capacities, &mut assigned, &mut occupants, budget)? {
-                    for &object in &demand.objects {
+            let (capacities, ends) = competing_capacities(&mut demands, word, spelled, budget, initial)?;
+            let assigned = assign_with_join_needs(&mut demands, direct_count, &capacities, budget)?;
+            for (demand, slot) in demands.iter().zip(&assigned) {
+                for &object in &demand.objects {
+                    if slot.is_some() {
                         result[object] = ThreadReservation::Matched;
-                    }
-                } else if !ambiguous_words.contains(word) {
-                    // With distinct single-word demands, maximum assignment establishes an
-                    // actual capacity shortage, even when there are several possible holders.
-                    for &object in &demand.objects {
+                    } else if demand.slots.is_empty() || !ambiguous_words.contains(word) {
                         result[object] = ThreadReservation::Unmatched;
                     }
                 }
@@ -1347,6 +1413,41 @@ fn reserve_competing_words<'a>(
         }
     }
     (result, usage)
+}
+
+/// Try an assignment that leaves every tentative joined object's direct demand
+/// available. Commit only the original single-word groups. If this complete
+/// assignment is impossible (including a potential repaint of a tentative
+/// demand), retain the original competing allocation and its shortage checks.
+fn assign_with_join_needs(
+    demands: &mut Vec<WordDemand<'_>>,
+    direct_count: usize,
+    capacities: &std::collections::HashMap<usize, usize>,
+    budget: &mut usize,
+) -> Option<Vec<Option<usize>>> {
+    let mut assigned = assign_all_demands(demands, capacities, budget)?;
+    if demands.len() > direct_count {
+        let complete = assigned.iter().all(Option::is_some);
+        demands.truncate(direct_count);
+        assigned.truncate(direct_count);
+        if !complete {
+            assigned = assign_all_demands(demands, capacities, budget)?;
+        }
+    }
+    Some(assigned)
+}
+
+fn assign_all_demands(
+    demands: &[WordDemand<'_>],
+    capacities: &std::collections::HashMap<usize, usize>,
+    budget: &mut usize,
+) -> Option<Vec<Option<usize>>> {
+    let mut assigned = vec![None; demands.len()];
+    let mut occupants = std::collections::HashMap::new();
+    for group in 0..demands.len() {
+        assign_demand(group, demands, capacities, &mut assigned, &mut occupants, budget)?;
+    }
+    Some(assigned)
 }
 
 /// Independently check each remaining word of a multiword object, without allocating any occurrences.
@@ -1746,7 +1847,7 @@ fn restore_object(takes: &mut std::collections::HashMap<usize, Takes>, undo: Obj
 /// original path box's priority have been established. An unlimited-only attempt that cannot confirm
 /// every word leaves the whole object for the complete comparison.
 fn reserve_page_objects(
-    objects: &mut [(Vec<Option<Rect>>, Placed, bool)],
+    objects: &mut [(PageRects, Placed, bool)],
     holders: &[Vec<PageHolder>],
     unknown_held: &[bool],
     order: &[usize],
@@ -1774,7 +1875,13 @@ fn reserve_page_objects(
         if by.is_empty() || (unlimited_only && !by.iter().any(|page| !page.counted || !page.path_pieces.is_empty())) {
             continue;
         }
-        let result = match_page_object(words.iter(), &by, takes, uncertain, budget, unlimited_only)?;
+        // A whole object with an original-path match has priority even when its
+        // other words must be taken from counted glyph regions. Keep that attempt
+        // transactional: a rejected object leaves every occurrence available.
+        let mut result = match_page_object(words.iter(), &by, takes, uncertain, budget, unlimited_only)?;
+        if unlimited_only && has_counted && result == ThreadReservation::Unmatched && has_path_match(words, &by, budget)? {
+            result = match_page_object(words.iter(), &by, takes, uncertain, budget, false)?;
+        }
         match result {
             ThreadReservation::Matched => words.clear(),
             ThreadReservation::Unchecked if !unlimited_only || !has_counted => {
@@ -1785,6 +1892,22 @@ fn reserve_page_objects(
         }
     }
     Some(unchecked)
+}
+
+fn has_path_match(words: &Placed, by: &[&PageHolder], budget: &mut usize) -> Option<bool> {
+    if !by.iter().any(|page| page.counted && !page.path_pieces.is_empty()) {
+        return Some(false);
+    }
+    for (word, at) in words {
+        *budget = budget.checked_sub(by.len())?;
+        for page in by.iter().filter(|page| page.counted && page.permissive(at)) {
+            *budget = budget.checked_sub(page.holder.spelled.len().saturating_add(word.len()).max(1))?;
+            if page.holder.spelled.contains(word.as_str()) {
+                return Some(true);
+            }
+        }
+    }
+    has_join_candidate(words, by, true, budget)
 }
 
 fn match_page_object<'a>(
@@ -1886,7 +2009,7 @@ fn join_follows(first: &Holder, second: &Holder, tail: &str) -> bool {
 
 /// Whether any word can use two holders' adjoining words. This identifies alternatives before
 /// spending direct occurrences, without reserving anything from either holder.
-fn has_join_candidate<'a>(words: impl IntoIterator<Item = &'a (String, At)>, by: &[&PageHolder], budget: &mut usize) -> Option<bool> {
+fn has_join_candidate<'a>(words: impl IntoIterator<Item = &'a (String, At)>, by: &[&PageHolder], path: bool, budget: &mut usize) -> Option<bool> {
     if by.len() < 2 {
         return Some(false);
     }
@@ -1899,7 +2022,10 @@ fn has_join_candidate<'a>(words: impl IntoIterator<Item = &'a (String, At)>, by:
             let Some((_, tail)) = join_start(word, &first.holder) else { continue };
             for second in by {
                 *budget = budget.checked_sub(tail.len().max(1))?;
-                if second.covers(at) && join_follows(&first.holder, &second.holder, tail) {
+                if second.covers(at)
+                    && (!path || (first.counted && first.permissive(at)) || (second.counted && second.permissive(at)))
+                    && join_follows(&first.holder, &second.holder, tail)
+                {
                     return Some(true);
                 }
             }
@@ -2087,6 +2213,7 @@ fn reserve_fallback_matches(
         let allocated = (|| {
             let mut eligible = vec![vec![]; component.len()];
             let mut remaining = vec![vec![]; component.len()];
+            let mut local_holders = vec![vec![]; component.len()];
             for (local, &j) in component.iter().enumerate() {
                 let object = &shown[j];
                 // Each coverage/near scan is charged only for an object that needs it.
@@ -2123,15 +2250,11 @@ fn reserve_fallback_matches(
                 }
                 if !remaining[local].is_empty() {
                     eligible[local] = p.eligible[j].clone();
-                    let holders = fallback_page_holders(near.iter().copied(), content, spelled, &shares.known, &mut matches.holders, budget)?;
-                    let by: Vec<_> = holders.iter().collect();
-                    if has_join_candidate(remaining[local].iter().copied(), &by, budget)? {
-                        remaining[local].clear();
-                    }
+                    local_holders[local] = fallback_page_holders(near.iter().copied(), content, spelled, &shares.known, &mut matches.holders, budget)?;
                 }
             }
             let order: Vec<_> = (0..component.len()).collect();
-            Some(reserve_threaded_matches_with_usage(&remaining, &eligible, &order, spelled, budget, Some(&matches.takes), None))
+            Some(reserve_threaded_matches_with_usage(&remaining, &eligible, &order, spelled, budget, Some(&matches.takes), Some(&local_holders)))
         })();
         if let Some((reservations, usage)) = allocated {
             commit_assigned_occurrences(&mut matches.takes, usage);
@@ -2877,7 +3000,11 @@ mod tests {
         let outline = Arc::new(Node::path(
             NodeId(4),
             craft_geom::shapes::rectangle(region),
-            vectorcraft_doc::Appearance::basic(vectorcraft_doc::Paint::None, vectorcraft_doc::Paint::None, 1.0),
+            vectorcraft_doc::Appearance::basic(
+                vectorcraft_doc::color::Paint::None,
+                vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
+                1.0,
+            ),
         ));
         let piece = review_page_piece(3, "TOP", 20.0);
         let shown = vec![vec![Arc::clone(&outline), Arc::clone(&piece)]; 1001];
@@ -3547,6 +3674,32 @@ mod tests {
             assert_eq!(parts.iter().map(|n| n.id).collect::<Vec<_>>(), if spare { vec![NodeId(11)] } else { vec![] });
             assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
         }
+    }
+
+    #[test]
+    fn fallback_plan_keeps_the_joined_objects_exclusive_direct_demand() {
+        let frame = |id, s, r| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
+        };
+        let first = Rect::new(0.0, 0.0, 250.0, 100.0);
+        let second = Rect::new(100.0, 0.0, 350.0, 100.0);
+        let alternative = Rect::new(0.0, 0.0, 120.0, 100.0);
+        let far = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let mut infos: Vec<_> = (0..2)
+            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
+            .collect();
+        infos.extend((2..4).map(|story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None }));
+        let shown = [vec![review_page_piece(10, "END", 30.0)], vec![review_page_piece(11, "END INA", 150.0)]];
+        let make = || {
+            vec![frame(1, "END IN", first), frame(2, "", far), frame(3, "END", alternative), frame(4, "", far), frame(5, "A", second), None]
+        };
+        let mut warn = vec![];
+        let content = plan(&infos, &[None, None, None, None], make(), None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+        assert!(!matches!(&content[5], Content::Page(parts) if !parts.is_empty()), "both page objects belong to the made type");
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
     }
 
     #[test]
