@@ -199,13 +199,13 @@ fn converted(conversion: craft_pbr::Conversion, mut read: impl FnMut(&TextureSou
     let mut mapping = None;
     for binding in source.textures {
         let role = match binding.input {
-            TextureInput::BaseColor => Role::BaseColor,
+            TextureInput::BaseColor | TextureInput::BaseColorFirst => Role::BaseColor,
             TextureInput::Metallic => Role::Metallic,
             TextureInput::Roughness => Role::Roughness,
             TextureInput::MetallicRoughness => Role::Roughness,
             TextureInput::Normal => Role::Normal,
             TextureInput::Occlusion => Role::AmbientOcclusion,
-            TextureInput::Emissive => Role::Emissive,
+            TextureInput::Emissive | TextureInput::EmissiveFirst => Role::Emissive,
             TextureInput::Opacity | TextureInput::OpacityRgb => Role::Opacity,
             TextureInput::Displacement => Role::Height,
             _ => {
@@ -230,6 +230,11 @@ fn converted(conversion: craft_pbr::Conversion, mut read: impl FnMut(&TextureSou
         };
         let bytes = read(&source)?;
         match input {
+            TextureInput::BaseColorFirst | TextureInput::EmissiveFirst => {
+                // A MaterialX float image uses its first channel as linear data. The color
+                // tint already lives in the surface factor, so every RGB sample gets that scalar.
+                imported.map(role, channel(&bytes, |p| p[0])?, true)?;
+            }
             TextureInput::MetallicRoughness => {
                 let metallic = imported.preset.surface.metallic;
                 orm(&mut imported, &bytes, false)?;

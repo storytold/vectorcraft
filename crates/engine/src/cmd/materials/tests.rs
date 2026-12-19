@@ -245,6 +245,43 @@ fn standalone_materialx_reopens_with_editable_texture_factors() {
     assert_eq!(image.to_luma16().get_pixel(0, 0).0[0], 32768);
 }
 
+/// A color3 tint times a float image samples just the first channel as linear data.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn materialx_tints_float_images_without_treating_the_channels_as_color() {
+    let directory = vectorcraft_testkit::TempDir::new("materialx-tinted-float");
+    std::fs::write(directory.join("color.png"), png()).unwrap();
+    let file = directory.join("tinted.mtlx");
+    std::fs::write(
+        &file,
+        r#"<materialx version="1.38">
+  <image name="Gray" type="float"><input name="file" type="filename" value="color.png" colorspace="srgb_texture"/></image>
+  <multiply name="Tint" type="color3"><input name="in1" type="color3" value="0.5,0.25,0.75"/><input name="in2" type="float" nodename="Gray"/></multiply>
+  <multiply name="Glow" type="color3"><input name="in1" type="color3" value="8,2,0.5"/><input name="in2" type="float" nodename="Gray"/></multiply>
+  <standard_surface name="Surface" type="surfaceshader">
+    <input name="base" type="float" value="0.5"/><input name="base_color" type="color3" nodename="Tint"/>
+    <input name="emission" type="float" value="0.5"/><input name="emission_color" type="color3" nodename="Glow"/>
+  </standard_surface>
+  <surfacematerial name="Material" type="material"><input name="surfaceshader" type="surfaceshader" nodename="Surface"/></surfacematerial>
+</materialx>"#,
+    )
+    .unwrap();
+    let mut s = set_up();
+    let result = command(&mut s, "material.import", json!({"path":file.to_string_lossy()}));
+    let doc = &s.doc().unwrap().doc;
+    let surface = &doc.material(result["name"].as_str().unwrap()).unwrap().surface;
+    assert_eq!(surface.base_color, Some([0.25, 0.125, 0.375, 1.0]));
+    assert_eq!(surface.emissive, [4.0, 1.0, 0.25]);
+    let base = &surface.maps[&Role::BaseColor];
+    let emissive = &surface.maps[&Role::Emissive];
+    assert!(base.linear && emissive.linear);
+    assert_eq!(base.key, emissive.key);
+    let (image, _) = vectorcraft_doc::decode::decode_within(&doc.images[&base.key].bytes, 1 << 20).unwrap().unwrap();
+    let rgba = image.to_rgba16();
+    assert_eq!(rgba.get_pixel(0, 0).0, [65535; 4]);
+    assert_eq!(rgba.get_pixel(7, 0).0, [5140, 5140, 5140, 65535]);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_uncreated_material_library_is_empty_but_an_invalid_library_path_reports_an_error() {
