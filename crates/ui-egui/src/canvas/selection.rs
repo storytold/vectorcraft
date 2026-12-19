@@ -2,8 +2,8 @@
 //! centre point, point type's origin, the key anchor). Each rule is a function of the app that returns what to draw;
 //! `show` hands the results to the framework's controls, which keep what they stroke between passes.
 
-use std::collections::HashMap;
 use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -29,6 +29,7 @@ use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
 use super::cursor::ViewKey;
 use super::outline::{
     ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
+    walk_visible_centers,
 };
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
@@ -89,6 +90,8 @@ pub(super) struct Dots {
     pub origins: Vec<(Point, Color32)>,
     /// The centre point of an object that shows it (Attributes › Show Center).
     pub centers: Vec<(Point, Color32)>,
+    /// The objects whose centers correspond to `centers`, so a move follows only its selected art.
+    center_ids: Vec<NodeId>,
     /// The key anchor (Align to Key Anchor).
     pub key_anchor: Option<(Point, Color32)>,
     /// Points bigger or smaller than the default anchor size.
@@ -611,22 +614,45 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
 pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     let mut out = Dots { grow: grow(&app.session.prefs), ..Dots::default() };
-    if hidden(app) || too_big(app, st) {
+    let over_budget = too_big(app, st);
+    if hidden(app) || (!app.ui.view.object_centers && over_budget) {
         return out;
     }
     let symbols = st.doc.symbol_boxes();
-    for id in &st.selection.objects {
-        let Some(node) = st.doc.node(*id) else { continue };
-        let color = c32(st.doc.layer_color(*id));
+    let hides = ViewHides::of(app);
+    let mut add = |node: &vectorcraft_doc::Node| {
         if node.shows_center()
             && let Some(c) = node.center_point_with(&symbols)
         {
-            out.centers.push((c, color));
+            out.centers.push((c, c32(st.doc.layer_color(node.id))));
+            out.center_ids.push(node.id);
         }
+    };
+    if app.ui.view.object_centers {
+        for layer in &st.doc.layers {
+            // `drawn_children` applies visibility below a root layer. Root layers are iterated
+            // directly, so apply the same visibility rule here before walking their contents.
+            if layer.visible && !layer.hidden_by_view(hides.templates, hides.guides) {
+                walk_visible_centers(layer, hides, &mut add);
+            }
+        }
+    } else {
+        for id in &st.selection.objects {
+            if let Some(node) = st.doc.node(*id) {
+                add(node);
+            }
+        }
+    }
+    drop(add);
+    if over_budget {
+        return out;
+    }
+    for id in &st.selection.objects {
+        let Some(node) = st.doc.node(*id) else { continue };
         if let NodeKind::Text(tx) = &node.kind
             && matches!(tx.kind, vectorcraft_doc::TextKind::Point)
         {
-            out.origins.push((tx.xf * Point::ZERO, color));
+            out.origins.push((tx.xf * Point::ZERO, c32(st.doc.layer_color(*id))));
         }
     }
     if let Some(((id, _), at)) = st.selection.key_anchor.zip(st.selection.key_anchor_point(&st.doc)) {
@@ -1386,7 +1412,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         app.canvas.hover_outline.clear();
     }
     let view = view_key(app, st, tool, tool_points);
-    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
+    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() && !app.ui.view.object_centers {
         // A temporary deselection paints no marks. Keep the last selection's marks only
         // while the same drawing and display settings still hold them.
         if app.canvas.selection_marks.as_ref().is_some_and(|kept| kept.view != view || kept.doc.as_ptr() != Arc::as_ptr(&st.doc)) {
@@ -1398,7 +1424,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let marks = match app.canvas.selection_marks.take() {
         Some(kept) if kept.key == key => kept,
         Some(kept) if kept.view == view && kept.selection == st.selection => {
-            kept.follow(st, key).unwrap_or_else(|| SelectionMarks::build(app, st, tool, tool_points, (key, view)))
+            kept.follow(st, key, app.ui.view.object_centers).unwrap_or_else(|| SelectionMarks::build(app, st, tool, tool_points, (key, view)))
         }
         _ => SelectionMarks::build(app, st, tool, tool_points, (key, view)),
     };
@@ -1427,6 +1453,10 @@ pub(crate) struct SelectionMarks {
     view: u64,
     /// The selection they show.
     selection: vectorcraft_doc::Selection,
+    /// Visible descendants of selected objects whose centers move with that selection.
+    moving_centers: HashSet<NodeId>,
+    /// Ancestor centers whose geometry changes when a selected descendant moves.
+    recomputed_centers: HashSet<NodeId>,
     /// The document they show.
     doc: Weak<Document>,
     /// A document they show moved by a distance: the one they were built for and no distance, or the document the
@@ -1445,10 +1475,25 @@ impl SelectionMarks {
         #[cfg(test)]
         tests::MARKS_BUILT.with(|built| built.set(built.get() + 1));
         let doc = Arc::downgrade(&st.doc);
+        let mut moving_centers = HashSet::new();
+        let mut recomputed_centers = HashSet::new();
+        let hides = ViewHides::of(app);
+        for id in &st.selection.objects {
+            if let Some(node) = st.doc.node(*id) {
+                walk_visible_centers(node, hides, &mut |child| {
+                    moving_centers.insert(child.id);
+                });
+            }
+            if let Some(ancestry) = st.doc.ancestry(*id) {
+                recomputed_centers.extend(ancestry.into_iter().take_while(|ancestor| ancestor != id));
+            }
+        }
         Self {
             key,
             view,
             selection: st.selection.clone(),
+            moving_centers,
+            recomputed_centers,
             from: (doc.clone(), Vec2::ZERO),
             doc,
             outlines: outlines(app, st),
@@ -1461,10 +1506,13 @@ impl SelectionMarks {
     /// The marks of `st`, whose [`marks_key`] is `key`, from these marks of the same selection and view: these marks
     /// when `st` shows the same document, these marks moved by `st`'s move when it took the document they show, or the
     /// document of [`SelectionMarks::from`], to the one `st` shows, else `None`.
-    fn follow(mut self, st: &DocState, key: u64) -> Option<Self> {
+    fn follow(mut self, st: &DocState, key: u64, global_centers: bool) -> Option<Self> {
         let now = Arc::as_ptr(&st.doc);
         if self.doc.as_ptr() != now {
             let moved = st.moved.as_ref().filter(|m| m.to.as_ptr() == now && m.selection == st.selection)?;
+            if global_centers && moved.roots.iter().any(|id| !self.moving_centers.contains(id)) {
+                return None;
+            }
             let by = if moved.from.ptr_eq(&self.doc) {
                 moved.by
             } else if moved.from.ptr_eq(&self.from.0) {
@@ -1472,7 +1520,7 @@ impl SelectionMarks {
             } else {
                 return None;
             };
-            self.translate(by);
+            self.translate(by, st);
             self.from = (moved.from.clone(), moved.by);
             self.doc = moved.to.clone();
         }
@@ -1487,7 +1535,7 @@ impl SelectionMarks {
 
     /// Moves every mark by `by`, and the kept mesh of the anchor marks with them when it can move as it is
     /// ([`KeptMesh::translate`]); otherwise the next paint tessellates the marks again.
-    fn translate(&mut self, by: Vec2) {
+    fn translate(&mut self, by: Vec2, st: &DocState) {
         let mesh = self.mesh.get_mut();
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
@@ -1503,8 +1551,19 @@ impl SelectionMarks {
             knot.out_ctrl += by;
         }
         let dots = &mut self.dots;
-        for (at, _) in dots.origins.iter_mut().chain(&mut dots.centers).chain(&mut dots.key_anchor) {
+        for (at, _) in dots.origins.iter_mut().chain(&mut dots.key_anchor) {
             *at += by;
+        }
+        let symbols = st.doc.symbol_boxes();
+        for (i, (at, _)) in dots.centers.iter_mut().enumerate() {
+            let Some(id) = dots.center_ids.get(i) else { continue };
+            if self.recomputed_centers.contains(id) {
+                if let Some(center) = st.doc.node(*id).and_then(|node| node.center_point_with(&symbols)) {
+                    *at = center;
+                }
+            } else if self.moving_centers.contains(id) {
+                *at += by;
+            }
         }
     }
 }
@@ -1523,7 +1582,7 @@ fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool)
 fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
     let mut h = DefaultHasher::new();
     let hides = ViewHides::of(app);
-    (st.uid, hides.templates, hides.guides, hidden(app), tool, tool_points).hash(&mut h);
+    (st.uid, hides.templates, hides.guides, hidden(app), app.ui.view.object_centers, tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
     (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
     h.finish()
