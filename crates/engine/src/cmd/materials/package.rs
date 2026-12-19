@@ -145,7 +145,13 @@ fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>) -> ReadR
     material.push(El::new("input").with_attr("name", "surfaceshader").with_attr("type", "surfaceshader").with_attr("nodename", "Surface"));
     if let Some(map) = s.maps.get(&Role::Height) {
         let file = files.get(&map.key).ok_or("The height map is missing")?;
-        root.push(El::new("tiledimage").with_attr("name", "map_height").with_attr("type", "float").with_child(constant("file", "filename", file)));
+        root.push(
+            El::new("tiledimage")
+                .with_attr("name", "map_height")
+                .with_attr("type", "float")
+                .with_child(constant("file", "filename", file))
+                .with_child(constant("uvtiling", "vector2", format!("{}, {}", s.repeat[0], s.repeat[1]))),
+        );
         root.push(
             El::new("displacement")
                 .with_attr("name", "Height")

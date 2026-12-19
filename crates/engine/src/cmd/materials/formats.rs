@@ -185,7 +185,15 @@ fn converted(conversion: craft_pbr::Conversion, mut read: impl FnMut(&TextureSou
     if source.sheen.is_some() {
         imported.warnings.push("Sheen is not drawn by these 3D effects".into());
     }
-    if !source.other_inputs.is_empty() {
+    // MaterialX's scalar multiplication of an occlusion texture is a per-sample operation,
+    // not the renderer's glTF occlusion-strength interpolation. Preserve it in the imported map.
+    let ao_factor = source
+        .other_inputs
+        .iter()
+        .find(|(name, _)| name == "occlusion")
+        .and_then(|(_, values)| values.first().copied())
+        .filter(|_| source.textures.iter().any(|binding| binding.input == TextureInput::Occlusion));
+    if source.other_inputs.iter().any(|(name, _)| name != "occlusion" || ao_factor.is_none()) {
         imported.warnings.push("Some additional shader inputs are not drawn".into());
     }
     let mut mapping = None;
@@ -230,9 +238,22 @@ fn converted(conversion: craft_pbr::Conversion, mut read: impl FnMut(&TextureSou
             TextureInput::OpacityRgb => {
                 imported.map(
                     Role::Opacity,
-                    channel(&bytes, |p| (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])).round() as u16)?,
+                    channel(&bytes, |p| {
+                        let value = |sample| {
+                            let value = f32::from(sample) / 65535.0;
+                            f64::from(if linear { value } else { craft_texture::srgb_to_linear(value) })
+                        };
+                        ((0.2126 * value(p[0]) + 0.7152 * value(p[1]) + 0.0722 * value(p[2])) * 65535.0).round() as u16
+                    })?,
                     true,
                 )?;
+            }
+            TextureInput::Occlusion => {
+                if let Some(factor) = ao_factor {
+                    imported.map(role, channel(&bytes, |p| (f32::from(p[0]) * factor).round() as u16)?, true)?;
+                } else {
+                    imported.map(role, bytes, linear)?;
+                }
             }
             _ => imported.map(role, bytes, linear)?,
         }
@@ -254,8 +275,8 @@ fn converted(conversion: craft_pbr::Conversion, mut read: impl FnMut(&TextureSou
 
 fn materialx(bytes: &[u8], mut resolve: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> ReadResult<Imported> {
     let parsed = craft_materialx::Document::parse(bytes).map_err(failure)?;
-    let material = parsed.read_material_strict(None).map_err(failure)?;
-    let converted_material = craft_pbr::try_from_materialx(&material).map_err(failure)?;
+    let material = parsed.read_material_with_factors(None).map_err(failure)?;
+    let converted_material = craft_pbr::try_from_factored_materialx(&material).map_err(failure)?;
     converted(converted_material, |source| match source {
         TextureSource::File(name) => resolve(name),
         TextureSource::Image(_) => Err("Invalid MaterialX texture reference".into()),

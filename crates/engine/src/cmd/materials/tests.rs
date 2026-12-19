@@ -196,3 +196,51 @@ fn a_material_reference_cannot_follow_a_link_outside_its_source_folder() {
     assert!(super::relative(&folder, "linked.png").is_err());
     assert!(super::relative(&folder, "../outside.png").is_err());
 }
+
+/// The standalone MaterialX file inside an exported package can be reopened with its images,
+/// even when the exported shader uses multiply nodes to retain edited scalar and color factors.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn standalone_materialx_reopens_with_editable_texture_factors() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    for role in ["roughness", "metallic", "height", "ambientOcclusion"] {
+        command(&mut s, "material.setMap", json!({"name":name,"role":role,"dataBase64":vectorcraft_format::base64_encode(&png())}));
+    }
+    let mut surface = s.doc().unwrap().doc.material(&name).unwrap().surface.clone();
+    surface.base_color = Some([0.5, 0.25, 0.75, 0.5]);
+    surface.metallic = 0.75;
+    surface.roughness = 0.25;
+    surface.occlusion_strength = 0.5;
+    surface.repeat = [2.0, 3.0];
+    command(&mut s, "material.set", json!({"name":name,"surface":surface}));
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let mut archive = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("materialx-exchange");
+    for index in 0..archive.len() {
+        let name = archive.entry_name(index).unwrap().unwrap();
+        if name == "material.mtlx" || name.starts_with("maps/") {
+            assert!(!craft_zip::has_traversal_component(&name));
+            let path = dir.join(&name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, archive.read(&name, 1 << 20).unwrap().unwrap()).unwrap();
+        }
+    }
+    let result = command(&mut s, "material.import", json!({"path":dir.join("material.mtlx").to_string_lossy(),"materialName":"Standalone"}));
+    let doc = &s.doc().unwrap().doc;
+    let back = &doc.material(result["name"].as_str().unwrap()).unwrap().surface;
+    assert_eq!(back.base_color, surface.base_color);
+    assert_eq!(back.roughness, surface.roughness);
+    assert_eq!(back.metallic, surface.metallic);
+    assert_eq!(back.repeat, surface.repeat);
+    for role in [Role::BaseColor, Role::Metallic, Role::Roughness, Role::Height] {
+        assert_eq!(back.maps[&role].key, surface.maps[&role].key);
+    }
+    // The exported MaterialX graph multiplies the AO image. The standalone importer bakes that
+    // operation, instead of mistaking it for glTF's distinct occlusion-strength interpolation.
+    assert_eq!(back.occlusion_strength, 1.0);
+    let ao = &doc.images[&back.maps[&Role::AmbientOcclusion].key];
+    let (image, _) = vectorcraft_doc::decode::decode_within(&ao.bytes, 1 << 20).unwrap().unwrap();
+    assert_eq!(image.to_luma16().get_pixel(0, 0).0[0], 32768);
+}
