@@ -1136,7 +1136,8 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
     let doc = &*super::access::with_readable_settings_folder(&doc);
-    let file = vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::default()).map_err(|e| EngineError::Other(e.to_string()))?;
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
     let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();

@@ -4,7 +4,7 @@
 use craft_geom::{PathData, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::{Appearance, CanvasKind, Document, MAX_COORD, Node, NodeKind};
-use vectorcraft_format::{FormatError, INFINITE_CANVAS_SINCE, SaveOptions, VERSION, load_file, save_with};
+use vectorcraft_format::{FormatError, INFINITE_CANVAS_SINCE, LIVE_STAR_SINCE, SaveOptions, VERSION, load_file, save, save_with};
 
 /// An infinite-canvas document holding a short line from `(x, -x)`, with its ruler origin there.
 fn far_doc(x: f64) -> (Document, vectorcraft_doc::NodeId) {
@@ -47,6 +47,22 @@ fn a_standard_canvas_writes_no_canvas_key_and_still_drops_far_art() {
     assert!(back.doc.node(id).is_none(), "a standard canvas removes the far line");
     assert_eq!(back.depth_notes.len(), 1, "{:?}", back.depth_notes);
     assert!(back.depth_notes[0].contains(&format!("more than {MAX_COORD} pt")), "{:?}", back.depth_notes);
+}
+
+/// Without a version asked for, a standard canvas is written as version 5 and reads back as a
+/// current file, and an infinite canvas is written as version 6.
+#[test]
+fn a_save_without_a_version_writes_5_for_a_standard_canvas_and_6_for_an_infinite_one() {
+    let (infinite, _) = far_doc(10.0);
+    let mut standard = infinite.clone();
+    standard.canvas = CanvasKind::Standard;
+    for (d, want) in [(&standard, LIVE_STAR_SINCE), (&infinite, INFINITE_CANVAS_SINCE)] {
+        for bytes in [save(d, false), save_with(d, &SaveOptions::for_doc(d)).unwrap()] {
+            let info = load_file(&bytes).unwrap().info;
+            assert_eq!(info.version, want, "{:?}", d.canvas);
+            assert!(!info.is_old(), "{:?}", d.canvas);
+        }
+    }
 }
 
 #[test]

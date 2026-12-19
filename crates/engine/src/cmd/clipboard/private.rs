@@ -85,7 +85,12 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
         };
         let side = serde_json::to_vec(&side).unwrap_or_default();
-        let options = vectorcraft_format::SaveOptions { compress: true, include_linked: true, ..Default::default() };
+        let options = vectorcraft_format::SaveOptions {
+            compress: true,
+            include_linked: true,
+            version: vectorcraft_format::version_for(&d),
+            ..Default::default()
+        };
         let doc = vectorcraft_format::save_with(&d, &options).unwrap_or_default();
         let mut out = Vec::with_capacity(HEADER + side.len() + doc.len());
         out.extend_from_slice(MAGIC);

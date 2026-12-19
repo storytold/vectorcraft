@@ -24,6 +24,44 @@ fn rect(s: &mut Session) -> Value {
     s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()
 }
 
+/// A save without `version` writes version 5 for a standard canvas, which apps that read version 5
+/// open, and version 6 for an infinite one; `file.formatOptions` reports the same version.
+#[test]
+fn a_save_without_a_version_writes_the_version_the_canvas_needs() {
+    for (kind, want) in [("standard", 5), ("infinite", 6)] {
+        let mut s = new_doc(kind);
+        let saved = s.execute("document.save", &json!({"format": "vectorcraft"})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+        assert_eq!(vectorcraft_format::load_file(&bytes).unwrap().info.version, want, "{kind}");
+        let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+        assert_eq!(options["options"]["version"]["value"], json!(want), "{kind}");
+    }
+}
+
+/// A document saved as version 5 and then given an infinite canvas saves as version 6, and one saved
+/// as version 6 and then given a standard canvas saves as version 5: a remembered version on the
+/// other side of 6 from the canvas is not reused.
+#[test]
+fn a_save_after_a_canvas_change_writes_the_version_the_canvas_needs() {
+    let dir = crate::tests_links::Folder::new("canvas-version");
+    let path = dir.file("art.vectorcraft");
+    let mut s = new_doc("standard");
+    s.execute("file.saveAs", &json!({"path": path, "version": 5})).unwrap();
+    let version = |s: &mut Session| s.execute("file.formatOptions", &json!({})).unwrap()["options"]["version"]["value"].clone();
+    assert_eq!(version(&mut s), json!(5));
+
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    assert_eq!(version(&mut s), json!(6));
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 6);
+
+    s.execute("file.saveAs", &json!({"path": path, "version": 6})).unwrap();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    assert_eq!(version(&mut s), json!(5), "a standard canvas is written as version 5 again");
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 5);
+}
+
 #[test]
 fn file_new_takes_the_canvas_and_refuses_other_values() {
     assert_eq!(canvas(&new_doc("infinite")), CanvasKind::Infinite);

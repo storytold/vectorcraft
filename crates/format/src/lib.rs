@@ -27,7 +27,9 @@
 //! [`INLINE_MAX`] bytes) after the JSON instead of in it: the JSON is followed by [`BLOB_MAGIC`] and
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
 //! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
-//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. Every
+//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
+//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
+//! standard one, so apps that read version 5 open it. Every
 //! version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
@@ -238,8 +240,9 @@ impl SaveOptions {
     }
 
     /// The defaults for saving `doc` to disk: pretty when small (see [`Self::pretty_fits`]).
+    /// The version is [`version_for`] the document.
     pub fn for_doc(doc: &Document) -> Self {
-        let o = Self::default();
+        let o = Self { version: version_for(doc), ..Self::default() };
         Self { pretty: o.pretty_fits(doc), ..o }
     }
 
@@ -374,10 +377,17 @@ pub fn placed_as_groups(d: &mut Document) {
     });
 }
 
-/// Serialize a document (pretty = human-diffable) in the current version. Editing-mode working
+/// Serialize a document (pretty = human-diffable) in [`version_for`] it. Editing-mode working
 /// copies are left out ([`Document::without_edit_modes`]).
 pub fn save(doc: &Document, pretty: bool) -> Vec<u8> {
-    save_with(doc, &SaveOptions { pretty, ..SaveOptions::default() }).unwrap_or_default()
+    save_with(doc, &SaveOptions { pretty, version: version_for(doc), ..SaveOptions::default() }).unwrap_or_default()
+}
+
+/// The version a save writes `doc` in when no version is asked for: [`INFINITE_CANVAS_SINCE`] for
+/// a document on an infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which
+/// holds everything such a document has and which apps that read version 5 open.
+pub fn version_for(doc: &Document) -> u32 {
+    if doc.canvas.is_infinite() { INFINITE_CANVAS_SINCE } else { LIVE_STAR_SINCE }
 }
 
 /// Documents up to this many objects are saved pretty-printed (readable, diffable); larger ones
@@ -559,9 +569,10 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
-    /// Written by an older version or under the former name: saving rewrites it in today's format.
+    /// Written by a version older than any [`version_for`] gives, or under the former name: saving
+    /// rewrites it in today's format.
     pub fn is_old(&self) -> bool {
-        self.legacy || self.version < VERSION
+        self.legacy || self.version < LIVE_STAR_SINCE
     }
 }
 
@@ -1407,12 +1418,17 @@ mod tests {
     fn file_info_tells_old_files() {
         let d = Document::new(10.0, 10.0);
         let current = save(&d, false);
-        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: VERSION, legacy: false, pdf_compatible: false, has_preview: false });
+        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: LIVE_STAR_SINCE, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(!load_info(&current).unwrap().1.is_old());
         let text = String::from_utf8(current).unwrap();
         let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
         assert!(load_info(legacy.as_bytes()).unwrap().1.is_old());
-        let v1 = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":1", 1);
+        // A version 6 file is current too.
+        let v6 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), &format!("\"version\":{VERSION}"), 1);
+        assert!(!load_info(v6.as_bytes()).unwrap().1.is_old());
+        let v4 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), "\"version\":4", 1);
+        assert!(load_info(v4.as_bytes()).unwrap().1.is_old());
+        let v1 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), "\"version\":1", 1);
         assert_eq!(load_info(v1.as_bytes()).unwrap().1, FileInfo { version: 1, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(load_info(v1.as_bytes()).unwrap().1.is_old());
     }
