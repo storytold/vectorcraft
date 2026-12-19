@@ -14,12 +14,13 @@ use serde_json::Value;
 use crate::panel_docking::FloatRect;
 use crate::theme::Brightness;
 
-/// Reads each floating panel record independently and treats a non-object field as empty.
+/// Reads each floating panel record independently, drops those with no usable rect and treats a non-object field as empty.
 fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, FloatRect>, D::Error> {
     let Value::Object(records) = Value::deserialize(deserializer)? else {
         return Ok(BTreeMap::new());
     };
-    Ok(records.into_iter().filter_map(|(panel, record)| serde_json::from_value(record).ok().map(|rect| (panel, rect))).collect())
+    let usable = |record| serde_json::from_value(record).ok().filter(|saved: &FloatRect| saved.rect().is_some());
+    Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
 }
 
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
