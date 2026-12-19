@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::analysis::{
     OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, outlined_text_as_drawn, outlined_text_in_place, overlapping,
@@ -1410,19 +1410,48 @@ pub(crate) fn mask_drops_on<'a>(
             || root.children().into_iter().flatten().any(|child| child.visible && may_draw_image(child))
     }
 
-    fn has_image_mask<'a>(doc: &'a Document, root: &Node, visited: &mut HashSet<&'a str>) -> bool {
-        if let NodeKind::SymbolInstance { symbol, .. } = &root.kind
-            && let Some(def) = doc.symbols.iter().find(|s| s.name == *symbol)
-            && visited.insert(def.name.as_str())
-            && has_image_mask(doc, &def.art, visited)
-        {
-            return true;
+    fn has_image_mask<'a>(
+        symbols: &vectorcraft_doc::SymbolBoxes<'a>,
+        def: &'a vectorcraft_doc::Symbol,
+        cache: &mut HashMap<&'a str, bool>,
+    ) -> Result<bool> {
+        vectorcraft_doc::cancel::check()?;
+        if let Some(&has_mask) = cache.get(def.name.as_str()) {
+            return Ok(has_mask);
         }
-        root.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art))
-            || root.children().into_iter().flatten().any(|child| has_image_mask(doc, child, visited))
+        // Visit each definition once, including definitions without masks and cyclic references.
+        let mut visited = HashSet::from([def.name.as_str()]);
+        let mut pending = vec![def.art.as_ref()];
+        while let Some(n) = pending.pop() {
+            vectorcraft_doc::cancel::check()?;
+            if n.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art)) {
+                cache.insert(def.name.as_str(), true);
+                return Ok(true);
+            }
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && visited.insert(symbol.as_str())
+            {
+                match cache.get(symbol.as_str()) {
+                    Some(true) => {
+                        cache.insert(def.name.as_str(), true);
+                        return Ok(true);
+                    }
+                    Some(false) => {}
+                    None => {
+                        if let Some(nested) = symbols.symbol(symbol) {
+                            pending.push(nested.art.as_ref());
+                        }
+                    }
+                }
+            }
+            pending.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+        }
+        // Every reachable definition was checked, so each is known to contain no image mask.
+        cache.extend(visited.into_iter().map(|name| (name, false)));
+        Ok(false)
     }
 
-    let probe = |art: Arc<Node>, bounds: Rect| -> std::ops::ControlFlow<Result<bool>> {
+    let probe = |art: Arc<Node>, bounds: Rect, masks_only: bool| -> std::ops::ControlFlow<Result<bool>> {
         let mut tmp = doc.clone();
         let mut layer = Node::layer(NodeId(u64::MAX), "mask", vectorcraft_doc::LayerColor::Preset(0));
         if let Some(children) = layer.children_mut() {
@@ -1434,33 +1463,38 @@ pub(crate) fn mask_drops_on<'a>(
         let height = (bounds.height() * scale.1).ceil().max(1.0) as u32;
         let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-bounds.x0, -bounds.y0));
         let mut renderer = vectorcraft_render::Renderer::new();
-        let failed = vectorcraft_render::decode_failures();
+        let failures: fn() -> u64 = if masks_only { vectorcraft_render::mask_decode_failures } else { vectorcraft_render::decode_failures };
+        let failed = failures();
         renderer.render(&tmp, width, height, view, opts);
         if let Err(e) = vectorcraft_doc::cancel::check() {
             return Break(Err(e.into()));
         }
-        if vectorcraft_render::decode_failures() > failed { Break(Ok(true)) } else { Continue(()) }
+        if failures() > failed { Break(Ok(true)) } else { Continue(()) }
     };
 
     let symbols = doc.symbol_boxes();
+    let mut image_masks = HashMap::new();
     for root in art {
         let found = walk_visible(root, raster, &symbols, opts.skip_templates, &mut |n, clip| {
-            // Rendering the instance applies its transform and evaluates its masks across the whole instance.
+            // Render the original instance so its masks keep their object bounds and clipping.
+            // Only failures that cause the renderer to drop a mask count here.
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && let Some(node_bounds) =
                     craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).filter(|b| b.intersect(clip).intersect(page).area() > 0.0)
-                && let Some(def) = doc.symbols.iter().find(|s| s.name == *symbol)
-                && has_image_mask(doc, &def.art, &mut HashSet::from([def.name.as_str()]))
+                && let Some(def) = symbols.symbol(symbol)
             {
-                if let Err(e) = vectorcraft_doc::cancel::check() {
-                    return Break(Err(e.into()));
-                }
+                let has_mask = match has_image_mask(&symbols, def, &mut image_masks) {
+                    Ok(has_mask) => has_mask,
+                    Err(e) => return Break(Err(e)),
+                };
                 let bounds = vectorcraft_render::painted_bounds_with(&symbols, n).filter(finite).unwrap_or(node_bounds).intersect(raster);
-                if bounds.area() > 0.0 {
+                if has_mask && bounds.area() > 0.0 {
                     if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
                         return Break(Ok(true));
                     }
-                    probe(Arc::new(n.clone()), bounds)?;
+                    let mut instance = n.clone();
+                    instance.extras_mut().mask = None;
+                    probe(Arc::new(instance), bounds, true)?;
                 }
             }
             let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && may_draw_image(&m.art)) else { return Continue(()) };
@@ -1495,7 +1529,7 @@ pub(crate) fn mask_drops_on<'a>(
             if !mask_art.visible {
                 Arc::make_mut(&mut mask_art).visible = true;
             }
-            probe(mask_art, bounds)
+            probe(mask_art, bounds, false)
         });
         if let Break(result) = found {
             return result;

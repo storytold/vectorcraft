@@ -1247,8 +1247,17 @@ fn printing_to_an_rgb_profile_rasterizes_a_process_colorized_image_under_other_a
             serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "color": {"profile": profile}})).unwrap();
         let doc = &s.doc().unwrap().doc;
         let saved = s.prefs.flattener_presets.clone();
-        let flat =
-            crate::cmd::printadvanced::prepare_noting("file.print", doc, &set, &saved, false, postscript, &mut vec![], &mut vec![]).unwrap().unwrap();
+        let flat = crate::cmd::printadvanced::prepare_noting(
+            "file.print",
+            doc,
+            &set,
+            &saved,
+            false,
+            postscript,
+            &mut crate::cmd::printadvanced::PreparedNotes::default(),
+        )
+        .unwrap()
+        .unwrap();
         colorized_images(&flat)
     };
     assert_eq!(print(&s, "", false), [(id, true, true)], "cyan kept over black without a printer profile");
@@ -1269,10 +1278,17 @@ fn separations_converting_spots_rasterize_a_spot_colorized_image_over_process_ar
     let print = |s: &Session, output: serde_json::Value| {
         let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "output": output})).unwrap();
         let saved = s.prefs.flattener_presets.clone();
-        let flat =
-            crate::cmd::printadvanced::prepare_noting("file.print", &s.doc().unwrap().doc, &set, &saved, false, false, &mut vec![], &mut vec![])
-                .unwrap()
-                .unwrap();
+        let flat = crate::cmd::printadvanced::prepare_noting(
+            "file.print",
+            &s.doc().unwrap().doc,
+            &set,
+            &saved,
+            false,
+            false,
+            &mut crate::cmd::printadvanced::PreparedNotes::default(),
+        )
+        .unwrap()
+        .unwrap();
         colorized_images(&flat)
     };
     assert_eq!(print(&s, json!({"mode": "separations"})), [(id, true, true)], "the spot ink kept over cyan");

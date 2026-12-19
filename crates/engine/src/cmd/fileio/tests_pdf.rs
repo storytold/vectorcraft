@@ -776,6 +776,72 @@ fn printing_ignores_an_unrelated_opacity_mask_off_the_damaged_tile() {
     }
 }
 
+/// A symbol whose valid opacity mask is on the first tile and whose damaged image, outside any
+/// mask, is on the last tile: only a job that prints the last tile gets the warning.
+#[test]
+fn printing_notes_a_damaged_image_in_a_symbol_only_on_its_tile() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let art = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let png = crate::tests_links::png(8, 8, [128, 128, 128]);
+    let r = s.execute("file.place", &json!({"name": "good.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let good = r["ids"][0].as_u64().unwrap();
+    let at = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(good)).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [good], "dx": board.x0 + 10.0 - at.x0, "dy": board.y0 + 10.0 - at.y0})).unwrap();
+    let mask = s.execute("object.group", &json!({"ids": [white, good]})).unwrap()["id"].clone();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 75.0 - at.x0, "dy": board.y0 + 60.0 - at.y0})).unwrap();
+    let see_through =
+        s.execute("shape.rectangle", &json!({"x": board.x0 + 70.0, "y": board.y0 + 55.0, "width": 25, "height": 20})).unwrap()["id"].clone();
+    s.execute("object.setProps", &json!({"ids": [see_through], "opacity": 50})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mixed", "ids": [art, cut.0, see_through], "keepArt": false})).unwrap();
+    let tiled = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull"});
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}}}),
+        json!({"format": "postscript"}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}),
+    ];
+    for job in &jobs {
+        for (tiles, count) in [("1", 0), ("4", 1)] {
+            let mut p = job.clone();
+            for (k, v) in tiled.as_object().unwrap() {
+                p["settings"][k] = v.clone();
+            }
+            p["settings"]["tileRange"] = json!(tiles);
+            let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), count, "{job} tiles {tiles:?}: {}", v["warnings"]);
+        }
+    }
+}
+
+/// With artboards ignored, the sheets follow the art: a damaged image the flattener or Print as
+/// Bitmap draws into an image gets the warning once.
+#[test]
+fn printing_with_artboards_ignored_warns_about_a_damaged_image() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 75.0 - at.x0, "dy": board.y0 + 60.0 - at.y0})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": board.x0 + 70.0, "y": board.y0 + 55.0, "width": 25, "height": 20})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [r["id"].as_u64().unwrap()], "opacity": 50})).unwrap();
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}, "artboards": "ignore"}}),
+        json!({"format": "postscript", "settings": {"artboards": "ignore"}}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}, "artboards": "ignore"}}),
+    ];
+    for p in &jobs {
+        let v = s.execute("file.print", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{p}: {}", v["warnings"]);
+    }
+}
+
 #[test]
 fn export_pdf_writes_a_path() {
     let mut s = session(2);

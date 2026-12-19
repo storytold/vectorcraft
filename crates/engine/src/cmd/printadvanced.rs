@@ -44,13 +44,22 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut vec![], &mut vec![])
+    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut PreparedNotes::default())
+}
+
+/// What [`prepare_noting`] reports about the art it prepares for printing.
+#[derive(Default)]
+pub(crate) struct PreparedNotes {
+    /// Notes on the options, such as an image Print as Bitmap prints below its resolution.
+    pub(crate) notes: Vec<String>,
+    /// What the printed art loses, such as an image that couldn't be decoded.
+    pub(crate) losses: Vec<String>,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
-/// added to `notes`, and the note on an image that couldn't be decoded and is missing from an
-/// image Print as Bitmap or the flattener makes where it shows on the printed sheets added to
-/// `losses`. When the sheets can't be laid out, a decode failure anywhere counts. `postscript`:
+/// added to `output.notes`, and the note on an image that couldn't be decoded and is missing from
+/// an image Print as Bitmap or the flattener makes where it shows on the printed sheets added to
+/// `output.losses`. When the sheets can't be laid out, a decode failure anywhere counts. `postscript`:
 /// the job prints PostScript, which prints the document's colors without the printer profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
@@ -59,8 +68,7 @@ pub(crate) fn prepare_noting(
     saved: &[FlattenerPreset],
     rich_black: bool,
     postscript: bool,
-    notes: &mut Vec<String>,
-    losses: &mut Vec<String>,
+    output: &mut PreparedNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
     let bitmap = set.advanced.print_as_bitmap && composite;
@@ -80,10 +88,10 @@ pub(crate) fn prepare_noting(
                 None => true,
             };
             if undecoded {
-                losses.push(super::rasterfx::UNDECODED.to_owned());
+                output.losses.push(super::rasterfx::UNDECODED.to_owned());
             }
         }
-        notes.extend(capped_note(set, lowest));
+        output.notes.extend(capped_note(set, lowest));
         return Ok(Some(out));
     }
     let Some(mut o) = flattener else { return Ok(None) };
@@ -117,7 +125,7 @@ pub(crate) fn prepare_noting(
         output_notes.undecoded
     };
     if undecoded {
-        losses.push(super::rasterfx::UNDECODED.to_owned());
+        output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }

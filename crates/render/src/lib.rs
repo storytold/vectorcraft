@@ -26,7 +26,7 @@ mod live;
 mod lru;
 mod paint;
 pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
-pub use paint::{decode_failures, image_decodes, reduced_size};
+pub use paint::{decode_failures, image_decodes, mask_decode_failures, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;

@@ -186,7 +186,7 @@ impl Renderer {
             note_band_work_fallback(work_fallback);
             crate::pattern::note_still_in_draft(showed_still);
             self.stats.contour_fallbacks += contour_fallbacks;
-            crate::paint::add_decode_failures(failed);
+            failed.replay();
             if lobe_fallback {
                 note_lobe_fallback();
             }
@@ -358,7 +358,7 @@ impl Renderer {
             self.stats.moved += usize::from(e.moved);
             self.stats.contour_fallbacks += e.contour_fallbacks;
             let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
-            crate::paint::add_decode_failures(e.failed);
+            e.failed.replay();
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
@@ -392,7 +392,7 @@ impl Renderer {
         let to_doc = view.inverse();
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
-        let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
+        let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::DecodeFailures::current(), self.stats.contour_fallbacks);
         let band_fallbacks = rasterize_band_fallbacks();
         let banded_pixels_before = self.banded_pixels;
         let outer_image_left_out = self.image_left_out.replace(false);
@@ -420,7 +420,7 @@ impl Renderer {
                 None => (None, self.content_raster(&frame, &chain, (wu, hu), paint), false),
             }
         });
-        let failed = crate::paint::decode_failures() - decoded;
+        let failed = decoded.since();
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
@@ -637,7 +637,7 @@ impl Renderer {
             content.kept.and_then(|k| k.image.borrow().clone())
         {
             note_band_work_fallback(work_fallback);
-            crate::paint::add_decode_failures(failed);
+            failed.replay();
             if lobe_fallback {
                 note_lobe_fallback();
             }
@@ -649,7 +649,7 @@ impl Renderer {
             self.stats.contour_fallbacks += contour_fallbacks;
             return Some(image);
         }
-        let failures = crate::paint::decode_failures();
+        let failures = crate::paint::DecodeFailures::current();
         let band_fallbacks = rasterize_band_fallbacks();
         let fallbacks = self.stats.contour_fallbacks;
         let outer_image_left_out = self.image_left_out.replace(false);
@@ -664,7 +664,7 @@ impl Renderer {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image.borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
-                crate::paint::decode_failures() - failures,
+                failures.since(),
                 left_out,
                 showed_still,
                 lobe_fallback,
@@ -1251,6 +1251,7 @@ impl Renderer {
         let live = (self.twice_drawn, self.offscreen_live, self.offscreen_budget);
         let (stats, image_left_out) = (self.stats, self.image_left_out);
         let failures = crate::paint::decode_failures();
+        let mask_failures = crate::paint::mask_decode_failures();
         let work_fallbacks = band_work_fallbacks();
         let band_fallbacks = rasterize_band_fallbacks();
         let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
@@ -1308,6 +1309,7 @@ impl Renderer {
         if let Some(rejection) = rejection {
             (self.stats, self.image_left_out) = (stats, image_left_out);
             crate::paint::restore_decode_failures(failures);
+            crate::paint::restore_mask_decode_failures(mask_failures);
             restore_band_work_fallbacks(work_fallbacks);
             restore_rasterize_band_fallbacks(band_fallbacks);
             crate::pattern::restore_tile_counts(tile_counts.0, tile_counts.1);

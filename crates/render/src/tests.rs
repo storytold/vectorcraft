@@ -1468,7 +1468,9 @@ fn opacity_mask_with_undecodable_image_leaves_out_object() {
     let pending = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { kept_images_only: true, ..opts.clone() });
     assert_eq!(pending.pixel(70, 70), [255, 0, 0, 255], "an image awaiting decoding does not invalidate the mask");
     let mut renderer = Renderer::new();
+    let before = mask_decode_failures();
     let img = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(mask_decode_failures() > before, "the dropped mask is counted");
     assert_eq!(img.pixel(70, 70), [255, 255, 255, 255], "missing mask image leaves out the object");
     let again = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
     assert_eq!(again.pixel(70, 70), [255, 255, 255, 255], "the cached raster keeps the mask incomplete");
@@ -1484,6 +1486,49 @@ fn opacity_mask_with_undecodable_image_leaves_out_object() {
 
     let working = Renderer::new().render(&masked_doc(false, false), 100, 100, Affine::IDENTITY, &opts);
     assert_eq!(working.pixel(80, 50), [255, 0, 0, 255], "a complete mask still draws the object");
+}
+
+#[test]
+fn cached_raster_replays_opacity_mask_decode_failures() {
+    use vectorcraft_doc::{Effect, ImageBlob, ImageObject, NodeKind, OpacityMask};
+
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert("broken-mask-image".into(), ImageBlob::new("image/png", b"not a PNG".to_vec()));
+    let image = ImageObject {
+        key: "broken-mask-image".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((30.0, 30.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+    let white = rect_node(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0), Paint::solid(Color::WHITE), Paint::None, 0.0);
+    let art = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(image)]);
+    let mut object = rect_node(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+
+    // The group's raster includes the masked child and an unmasked object.
+    let other = rect_node(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(object), Arc::new(other)]);
+    group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4.0}), visible: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut r = Renderer::new();
+    let before = mask_decode_failures();
+    let first = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let counted = mask_decode_failures() - before;
+    assert!(counted > 0, "the first draw counts the dropped mask");
+    assert_eq!(r.pixel_fx.len(), 1, "the group raster is cached");
+    let raster = r.pixel_fx.values().next().unwrap().image.clone();
+
+    let before = mask_decode_failures();
+    let second = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(mask_decode_failures() - before, counted, "the cached raster replays the dropped mask count");
+    assert_eq!(second.pixels, first.pixels);
+    assert!(Arc::ptr_eq(&raster, &r.pixel_fx.values().next().unwrap().image), "the group's raster is reused");
 }
 
 #[test]
