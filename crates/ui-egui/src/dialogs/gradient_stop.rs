@@ -362,7 +362,13 @@ fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSw
         }
         colors.push((swatch.name.clone(), own));
         let (_, global, spot) = crate::panels::swatches::shown(&st.doc, &index, swatch);
-        kinds.push(if spot { SwatchKind::Spot } else if global { SwatchKind::Global } else { SwatchKind::Process });
+        kinds.push(if spot {
+            SwatchKind::Spot
+        } else if global {
+            SwatchKind::Global
+        } else {
+            SwatchKind::Process
+        });
     }
     (colors, kinds, selected)
 }
