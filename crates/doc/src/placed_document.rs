@@ -557,6 +557,9 @@ const CACHE_SIZE: usize = 64;
 /// Past [`CACHE_SIZE`], the most bytes of files kept read (their own sizes, standing for what
 /// reading them holds).
 const CACHE_BYTES: usize = 256 << 20;
+/// Estimated retained parsed state, separate from source bytes because a small file can expand
+/// into many nodes and resources.
+const CACHE_RETAINED_COST: usize = 512 << 20;
 
 /// A placed document's file read: the art it shows, ready to draw with its own resources.
 #[derive(Clone, Debug, PartialEq)]
@@ -573,6 +576,55 @@ pub struct ReadDocument {
     pub art: Arc<Node>,
     /// The file's resources and setup (no layers: the art is `art`).
     pub doc: Arc<Document>,
+    /// Changes the read revision when this registered read's final owner releases it.
+    drop_revision: DropRevision,
+}
+
+struct DropRevision {
+    registered: std::sync::atomic::AtomicBool,
+    revision: &'static std::sync::atomic::AtomicU64,
+}
+
+impl DropRevision {
+    fn for_revision(revision: &'static std::sync::atomic::AtomicU64) -> Self {
+        Self { registered: std::sync::atomic::AtomicBool::new(false), revision }
+    }
+
+    fn arm(&self) {
+        self.registered.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Default for DropRevision {
+    fn default() -> Self {
+        Self::for_revision(&READS)
+    }
+}
+
+impl Clone for DropRevision {
+    fn clone(&self) -> Self {
+        Self::for_revision(self.revision)
+    }
+}
+
+impl std::fmt::Debug for DropRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropRevision").field("registered", &self.registered.load(std::sync::atomic::Ordering::Relaxed)).finish()
+    }
+}
+
+impl PartialEq for DropRevision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Drop for DropRevision {
+    fn drop(&mut self) {
+        if self.registered.load(std::sync::atomic::Ordering::Acquire) {
+            self.revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 type PreparedReads = Arc<BTreeMap<String, Arc<ReadDocument>>>;
@@ -602,7 +654,15 @@ impl Document {
     /// Keep this read with the output document. Its source bytes and resolved child art stay
     /// together even when another instance of the same file is read elsewhere.
     pub fn keep_placed_read(&mut self, p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-        let read = ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc) };
+        let read = ReadDocument {
+            key: p.key.clone(),
+            preview: false,
+            bytes,
+            frame,
+            art: Arc::new(art),
+            doc: Arc::new(doc),
+            drop_revision: DropRevision::default(),
+        };
         Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
     }
 
@@ -691,12 +751,17 @@ impl std::fmt::Debug for PlacedReads {
 
 struct Entry {
     e: Arc<ReadDocument>,
+    retained_cost: usize,
     used: u64,
 }
 
 #[derive(Default)]
 struct Cache {
     entries: std::collections::HashMap<(String, bool), Entry>,
+    /// Non-owning lookup for reads evicted under memory pressure while a prepared document still
+    /// owns them. Dead weak entries are pruned during insertion.
+    active_reads: std::collections::HashMap<(String, bool), std::sync::Weak<ReadDocument>>,
+    insertions_since_prune: u8,
     clock: u64,
 }
 
@@ -722,34 +787,142 @@ impl Cache {
     fn get(&mut self, key: &str, preview: bool, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
         self.clock += 1;
         let clock = self.clock;
-        let e = self.entries.get_mut(&(key.to_string(), preview))?;
-        if bytes.is_some_and(|b| !Arc::ptr_eq(&e.e.bytes, b)) {
-            return None;
+        let cache_key = (key.to_string(), preview);
+        if let Some(e) = self.entries.get_mut(&cache_key) {
+            if bytes.is_none_or(|b| Arc::ptr_eq(&e.e.bytes, b)) {
+                e.used = clock;
+                return Some(e.e.clone());
+            }
         }
-        e.used = clock;
-        Some(e.e.clone())
+        let e = self.active_reads.get(&cache_key)?.upgrade()?;
+        bytes.is_none_or(|b| Arc::ptr_eq(&e.bytes, b)).then_some(e)
     }
 
-    fn insert(&mut self, e: Arc<ReadDocument>) {
+    fn insert(&mut self, e: &Arc<ReadDocument>, retained_cost: usize) {
+        self.insert_with_cost_limits(e.clone(), retained_cost, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
+    }
+
+    #[cfg(test)]
+    fn insert_with_limits(&mut self, e: Arc<ReadDocument>, max_entries: usize, max_bytes: usize, max_retained_cost: usize) {
+        let retained_cost = retained_cost(&e);
+        self.insert_with_cost_limits(e, retained_cost, max_entries, max_bytes, max_retained_cost);
+    }
+
+    fn insert_with_cost_limits(
+        &mut self,
+        e: Arc<ReadDocument>,
+        retained_cost: usize,
+        max_entries: usize,
+        max_bytes: usize,
+        max_retained_cost: usize,
+    ) {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
-        self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
-        // The least recently used go while over both limits.
-        let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
-        while self.entries.len() > CACHE_SIZE && total > CACHE_BYTES {
-            let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
+        let key = (e.key.clone(), e.preview);
+        e.drop_revision.arm();
+        self.insertions_since_prune = self.insertions_since_prune.saturating_add(1);
+        if self.insertions_since_prune == 64 {
+            self.active_reads.retain(|_, read| read.strong_count() > 0);
+            self.insertions_since_prune = 0;
+        }
+        self.active_reads.insert(key.clone(), Arc::downgrade(&e));
+        if e.bytes.len() > max_bytes || retained_cost > max_retained_cost {
+            self.entries.remove(&key);
+            return;
+        }
+        self.entries.insert(key, Entry { e, retained_cost, used: self.clock });
+        self.trim(max_entries, max_bytes, max_retained_cost);
+    }
+
+    /// Keep each limit independently bounded. Retained cost is an estimate of the parsed graph.
+    fn trim(&mut self, max_entries: usize, max_bytes: usize, max_retained_cost: usize) {
+        let mut total = self.entries.values().fold(0usize, |n, x| n.saturating_add(x.e.bytes.len()));
+        let mut retained = self.entries.values().fold(0usize, |n, x| n.saturating_add(x.retained_cost));
+        while self.entries.len() > max_entries || total > max_bytes || retained > max_retained_cost {
+            let memory_pressure = total > max_bytes || retained > max_retained_cost;
+            let Some(k) = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| memory_pressure || Arc::strong_count(&entry.e) == 1)
+                .min_by_key(|(_, x)| x.used)
+                .map(|(k, _)| k.clone())
+            else {
+                // Prepared documents hold their reads independently. Keep those pinned entries
+                // available for rendering when only the soft count target is exceeded.
+                break;
+            };
             if let Some(x) = self.entries.remove(&k) {
                 total = total.saturating_sub(x.e.bytes.len());
+                retained = retained.saturating_sub(x.retained_cost);
             }
         }
     }
 
     /// Let go of the read of `key` (its preview's when `preview`).
     fn remove(&mut self, key: &str, preview: bool) {
-        if self.entries.remove(&(key.to_string(), preview)).is_some() {
+        let key = (key.to_string(), preview);
+        let removed = self.entries.remove(&key).is_some() | self.active_reads.remove(&key).is_some();
+        if removed {
             READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Estimate retained parsed state from existing node/resource accounting. Shared allocations may
+/// be charged more than once. This bounds cache admission conservatively without claiming an
+/// allocator-exact resident-size measurement.
+fn retained_cost(read: &ReadDocument) -> usize {
+    let node_cost = std::mem::size_of::<Node>().saturating_add(256);
+    // Count every owned art root. Graph designs and mounted artwork can retain substantial
+    // trees without appearing in layers, symbols, or patterns.
+    let document_nodes = roots(&read.doc).fold(0usize, |n, root| n.saturating_add(root.count_with_masks()));
+    let nodes = read.art.count_with_masks().saturating_add(document_nodes);
+    let anchors = roots(&read.doc).chain(std::iter::once(&read.art)).fold(0usize, |n, root| {
+        let mut count = 0usize;
+        walk_all(root, &mut |node| {
+            if let Some(path) = node.path_data() {
+                count = count.saturating_add(path.subpaths.iter().map(|subpath| subpath.anchors.len()).sum());
+            }
+        });
+        n.saturating_add(count)
+    });
+    let resource_bytes = read
+        .doc
+        .images
+        .values()
+        .fold(0usize, |n, image| n.saturating_add(image.bytes.len()).saturating_add(image.proxy.as_ref().map_or(0, |proxy| proxy.len())));
+    let table_bytes = read
+        .doc
+        .symbols
+        .iter()
+        .fold(0usize, |n, symbol| n.saturating_add(symbol.name.len()))
+        .saturating_add(read.doc.patterns.iter().fold(0usize, |n, pattern| n.saturating_add(pattern.name.len())))
+        .saturating_add(read.doc.images.iter().fold(0usize, |n, (key, image)| n.saturating_add(key.len()).saturating_add(image.mime.len())));
+    std::mem::size_of::<ReadDocument>()
+        .saturating_add(std::mem::size_of::<Document>())
+        .saturating_add(read.bytes.len())
+        .saturating_add(decoded_json_len(&read.doc))
+        .saturating_add(decoded_json_len(&read.art))
+        .saturating_add(resource_bytes)
+        .saturating_add(table_bytes)
+        .saturating_add(nodes.saturating_mul(node_cost))
+        .saturating_add(anchors.saturating_mul(std::mem::size_of::<craft_geom::Anchor>()))
+}
+
+/// Count serialized decoded document bytes without allocating a second document-sized buffer.
+fn decoded_json_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if serde_json::to_writer(&mut count, value).is_err() { usize::MAX } else { count.0 }
 }
 
 /// `p`'s file (`bytes`) read, from the cache when it was read already: what the renderer draws a
@@ -764,10 +937,20 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     }
     let loader = LOADER.get()?;
     let (doc, art, frame) = loader(p, bytes)?;
-    let e = Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
+    let e = Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: false,
+        bytes: bytes.clone(),
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        drop_revision: DropRevision::default(),
+    });
+    crate::cancel::check().ok()?;
+    let cost = retained_cost(&e);
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone());
+    cache.insert(&e, cost);
     Some(e)
 }
 
@@ -793,10 +976,20 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let xf = Affine::scale_non_uniform(frame.width() / w as f64, frame.height() / h as f64);
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
     let art = Node::new(art_id(), NodeKind::Group { children: vec![Arc::new(Node::new(art_id(), NodeKind::Image(Box::new(im))))], clip: false });
-    let e = Arc::new(ReadDocument { key: p.key.clone(), preview: true, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
+    let e = Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: true,
+        bytes: bytes.clone(),
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        drop_revision: DropRevision::default(),
+    });
+    crate::cancel::check().ok()?;
+    let cost = retained_cost(&e);
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone());
+    cache.insert(&e, cost);
     Some(e)
 }
 
@@ -855,7 +1048,17 @@ pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
 /// drawing it doesn't read it again.
 pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-    cache().insert(Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc) }));
+    let read = Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: false,
+        bytes,
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        drop_revision: DropRevision::default(),
+    });
+    let cost = retained_cost(&read);
+    cache().insert(&read, cost);
 }
 
 /// The id the read art's own nodes take (their object's, once expanded).
@@ -974,6 +1177,11 @@ impl Document {
         }
         let mut d = self.clone();
         let incomplete = d.mount_placements(placements.into_iter().map(|p| (p, None)), None, nested_read_limit, nested_inspection_limit);
+        // Keep the reads with this prepared document for later rendering. The global cache is a
+        // bounded cross-document LRU and cannot be the only owner of a large exact render's set.
+        let prepared: BTreeMap<_, _> =
+            d.placed_reads.files.iter().filter_map(|(key, read)| read.as_ref().map(|read| (key.clone(), read.clone()))).collect();
+        Arc::make_mut(&mut d.prepared_placed).extend(prepared);
         // Keep the reads recently used for callers that still expand through the global cache.
         {
             let mut cache = cache();
@@ -1186,6 +1394,260 @@ mod tests {
     use super::*;
     use crate::NodeId;
 
+    fn cache_entry(key: &str, byte_count: usize) -> Arc<ReadDocument> {
+        Arc::new(ReadDocument {
+            key: key.into(),
+            preview: false,
+            bytes: Arc::new(vec![0; byte_count]),
+            frame: Rect::new(0.0, 0.0, 1.0, 1.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(Document::new(1.0, 1.0)),
+            drop_revision: DropRevision::default(),
+        })
+    }
+
+    #[test]
+    fn cache_evicts_for_each_limit_and_keeps_live_readers_valid() {
+        let mut cache = Cache::default();
+        let first = cache_entry("first", 1);
+        cache.insert_with_limits(first.clone(), 3, 10, usize::MAX);
+        for i in 0..3 {
+            cache.insert_with_limits(cache_entry(&format!("tiny{i}"), 1), 3, 10, usize::MAX);
+        }
+        assert_eq!(cache.entries.len(), 3);
+        assert!(cache.entries.contains_key(&("first".into(), false)));
+        assert_eq!(first.key, "first", "count cleanup preserves active readers");
+
+        let mut byte_limited = Cache::default();
+        let older = cache_entry("older", 4);
+        byte_limited.insert_with_limits(older.clone(), 1, 4, usize::MAX);
+        byte_limited.insert_with_limits(cache_entry("newer", 1), 1, 4, usize::MAX);
+        assert_eq!(byte_limited.entries.len(), 1);
+        assert!(byte_limited.entries.contains_key(&("newer".into(), false)));
+        assert_eq!(older.key, "older", "byte eviction leaves active Arc readers valid");
+
+        let mut parsed_limited = Cache::default();
+        let small = cache_entry("small", 1);
+        let cost = retained_cost(&small);
+        parsed_limited.insert_with_limits(small.clone(), 1, 10, cost);
+        parsed_limited.insert_with_limits(cache_entry("too-large", 1), 1, 10, cost - 1);
+        assert_eq!(parsed_limited.entries.len(), 1, "an oversized parsed entry bypasses cache");
+        assert!(parsed_limited.entries.contains_key(&("small".into(), false)));
+        assert_eq!(small.key, "small", "uncached reads remain valid for active readers");
+
+        let mut aggregate_limited = Cache::default();
+        let oldest = cache_entry("oldest", 1);
+        let newest = cache_entry("newest", 1);
+        let oldest_cost = retained_cost(&oldest);
+        let newest_cost = retained_cost(&newest);
+        let combined_limit = oldest_cost.max(newest_cost);
+        aggregate_limited.insert_with_limits(oldest.clone(), 1, 10, combined_limit);
+        aggregate_limited.insert_with_limits(newest.clone(), 1, 10, combined_limit);
+        assert_eq!(aggregate_limited.entries.len(), 1, "aggregate estimated cost stays bounded");
+        assert!(aggregate_limited.entries.contains_key(&("newest".into(), false)), "LRU entry is evicted first");
+        assert_eq!(oldest.key, "oldest", "aggregate-cost eviction preserves active readers");
+    }
+
+    #[test]
+    fn newly_primed_read_survives_count_trim_with_other_reads_pinned() {
+        let mut cache = Cache::default();
+        let pinned: Vec<_> = (0..CACHE_SIZE)
+            .map(|i| {
+                let read = cache_entry(&format!("pinned-{i}"), 1);
+                cache.insert(&read, retained_cost(&read));
+                read
+            })
+            .collect();
+        assert_eq!(cache.entries.len(), CACHE_SIZE);
+
+        let primed = cache_entry("new-prime", 1);
+        let bytes = primed.bytes.clone();
+        cache.insert(&primed, retained_cost(&primed));
+        assert_eq!(cache.entries.len(), CACHE_SIZE + 1, "active reads may temporarily exceed the soft count target");
+        drop(primed);
+
+        assert!(cache.get("new-prime", false, Some(&bytes)).is_some(), "the cache retains the primed read after the caller releases its Arc");
+        assert_eq!(pinned.len(), CACHE_SIZE, "existing prepared owners remain alive during insertion");
+    }
+
+    #[test]
+    fn memory_eviction_keeps_active_reads_lookupable_without_retaining_them() {
+        let mut cache = Cache::default();
+        let held = cache_entry("held-read", 1);
+        let bytes = held.bytes.clone();
+        let pressure = cache_entry("pressure", 1);
+        let limit = retained_cost(&held).max(retained_cost(&pressure));
+        cache.insert_with_limits(held.clone(), 10, 10, limit);
+        cache.insert_with_limits(pressure, 10, 10, limit);
+        assert!(!cache.entries.contains_key(&("held-read".into(), false)), "memory pressure evicts the strong cache entry");
+        assert!(Arc::ptr_eq(&cache.get("held-read", false, Some(&bytes)).unwrap(), &held), "an active owner can still look up its exact read");
+
+        cache.remove("held-read", false);
+        assert!(cache.get("held-read", false, Some(&bytes)).is_none(), "explicit removal invalidates weak lookup");
+        drop(held);
+        assert!(cache.get("held-read", false, Some(&bytes)).is_none(), "the weak index does not retain an unused read");
+    }
+
+    #[test]
+    fn final_active_read_drop_advances_its_revision_without_global_cache_access() {
+        static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut cache = Cache::default();
+        let mut held = (*cache_entry("revision-held", 1)).clone();
+        held.drop_revision = DropRevision::for_revision(&REVISION);
+        let held = Arc::new(held);
+        let bytes = held.bytes.clone();
+        let pressure = cache_entry("revision-pressure", 1);
+        let limit = retained_cost(&held).max(retained_cost(&pressure));
+        cache.insert_with_limits(held.clone(), 10, 10, limit);
+        cache.insert_with_limits(pressure, 10, 10, limit);
+        assert!(!cache.entries.contains_key(&("revision-held".into(), false)));
+        assert!(cache.get("revision-held", false, Some(&bytes)).is_some());
+        assert_eq!(REVISION.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        drop(held);
+        assert!(cache.get("revision-held", false, Some(&bytes)).is_none());
+        assert_eq!(REVISION.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn active_weak_lookup_preserves_newest_byte_generation_and_preview_identity() {
+        let mut cache = Cache::default();
+        let old = cache_entry("same-key", 1);
+        let mut next = (*cache_entry("same-key", 2)).clone();
+        next.preview = true;
+        let next = Arc::new(next);
+        let old_bytes = old.bytes.clone();
+        let next_bytes = next.bytes.clone();
+        cache.insert_with_limits(old.clone(), 10, 10, usize::MAX);
+        cache.insert_with_limits(next.clone(), 10, 10, usize::MAX);
+        assert!(cache.get("same-key", false, Some(&old_bytes)).is_none(), "old byte generation cannot fall through to weak state");
+        assert!(Arc::ptr_eq(&cache.get("same-key", true, Some(&next_bytes)).unwrap(), &next), "preview identity selects its own generation");
+        assert!(cache.get("same-key", true, Some(&old_bytes)).is_none(), "different bytes never match the newer preview");
+        cache.remove("same-key", true);
+        assert!(cache.get("same-key", true, Some(&next_bytes)).is_none(), "remove invalidates the newest weak generation");
+        assert!(Arc::strong_count(&old) > 1, "an older external owner remains independent");
+    }
+
+    #[test]
+    fn public_cached_read_and_art_use_an_active_evicted_read() {
+        set_loader(stub_loader);
+        let p = placed("active-evicted-art-read");
+        let bytes = Arc::new(b"prepared-read-owner".to_vec());
+        let mut source = Document::new(100.0, 100.0);
+        source.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.as_ref().clone()));
+        let node = Node::new(NodeId(71), NodeKind::PlacedDocument(Box::new(p.clone())));
+        let layer = source.layers[0].id;
+        source.insert(Some(layer), 0, node.clone()).unwrap();
+        let prepared = source.with_placed_art().into_owned();
+        let held = prepared.mounted_placement(&p).expect("with_placed_art retains the loaded read").clone();
+        let prepared_bytes = &prepared.images.get(&p.key).expect("prepared placement bytes").bytes;
+        assert!(Arc::ptr_eq(prepared_bytes, &held.bytes), "the retained read is bound to the prepared source bytes");
+        let retained_limit = retained_cost(&held).saturating_sub(1);
+        cache().insert_with_limits(held.clone(), CACHE_SIZE, CACHE_BYTES, retained_limit);
+
+        assert!(!cache().entries.contains_key(&(p.key.clone(), false)), "the retained-cost gate rejects the strong global entry");
+        assert!(Arc::ptr_eq(&read_cached(&p).unwrap(), &held), "public cached read resolves the active evicted read");
+        assert!(!p.art(&node).is_empty(), "placed art remains available from its active owner");
+        drop(held);
+        drop(prepared);
+        assert!(read_cached(&p).is_none(), "the weak lookup expires after the prepared owner drops");
+    }
+
+    #[test]
+    fn retained_cost_includes_opacity_masks_in_the_child_document() {
+        let doc = Document::new(1.0, 1.0);
+        let unmasked = ReadDocument {
+            key: "mask-cost".into(),
+            preview: false,
+            bytes: Arc::new(vec![1]),
+            frame: Rect::new(0.0, 0.0, 1.0, 1.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(doc.clone()),
+            drop_revision: DropRevision::default(),
+        };
+        let mut masked_doc = doc;
+        let masked_id = masked_doc.alloc_id();
+        let mask_id = masked_doc.alloc_id();
+        let mut masked = Node::group(masked_id, vec![]);
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(mask_id, vec![]), true)));
+        let layer = masked_doc.layers[0].id;
+        masked_doc.insert(Some(layer), 0, masked).unwrap();
+        let masked = ReadDocument { doc: Arc::new(masked_doc), ..unmasked.clone() };
+
+        assert!(retained_cost(&masked) > retained_cost(&unmasked), "child mask art contributes to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_graph_and_mounted_art() {
+        let mut doc = Document::new(1.0, 1.0);
+        let art = Arc::new(Node::group(NodeId(90), vec![Arc::new(Node::group(NodeId(91), vec![]))]));
+        let base = ReadDocument {
+            key: "graph-mounted-cost".into(),
+            preview: false,
+            bytes: Arc::new(vec![1]),
+            frame: Rect::new(0.0, 0.0, 1.0, 1.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(doc.clone()),
+            drop_revision: DropRevision::default(),
+        };
+        doc.graph_designs.push(crate::GraphDesign { name: "Marker".into(), art: art.clone() });
+        let graph = ReadDocument { doc: Arc::new(doc.clone()), ..base.clone() };
+        assert!(retained_cost(&graph) > retained_cost(&base), "graph design art contributes to the estimate");
+
+        doc.mounted_art.push((art, serde_json::Value::Null));
+        let mounted = ReadDocument { doc: Arc::new(doc), ..base.clone() };
+        assert!(retained_cost(&mounted) > retained_cost(&graph), "mounted art contributes to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_decoded_document_bytes() {
+        let base = cache_entry("decoded-json-cost", 1);
+        let mut doc = base.doc.as_ref().clone();
+        doc.title = "retained decoded document text".repeat(32);
+        let expanded = ReadDocument { doc: Arc::new(doc), ..(*base).clone() };
+        assert!(retained_cost(&expanded) > retained_cost(&base), "decoded document bytes contribute to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_variable_size_read_art() {
+        let base = cache_entry("read-art-cost", 1);
+        let read_with_text = |content: &str| {
+            let text = crate::TextObject::point(craft_geom::Point::ZERO, content, Default::default());
+            ReadDocument { art: Arc::new(Node::new(NodeId(10), NodeKind::Text(Box::new(text)))), ..(*base).clone() }
+        };
+        let short = read_with_text("x");
+        let long = read_with_text(&"retained art text".repeat(128));
+        assert!(retained_cost(&long) > retained_cost(&short), "variable-size art text contributes to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_path_anchors() {
+        let base = cache_entry("anchor-cost", 1);
+        let path = Node::new(
+            NodeId(10),
+            NodeKind::Path {
+                path: craft_geom::PathData::single(craft_geom::SubPath::polyline(
+                    &[craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(1.0, 0.0), craft_geom::Point::new(1.0, 1.0)],
+                    false,
+                )),
+                rule: Default::default(),
+                live: None,
+                clipping: false,
+                guide: false,
+            },
+        );
+        let expanded = ReadDocument {
+            doc: Arc::new({
+                let mut doc = base.doc.as_ref().clone();
+                let layer = doc.layers[0].id;
+                doc.insert(Some(layer), 0, path).unwrap();
+                doc
+            }),
+            ..(*base).clone()
+        };
+        assert!(retained_cost(&expanded) > retained_cost(&base), "path anchors contribute to the estimate");
+    }
+
     fn placed(key: &str) -> PlacedDocument {
         PlacedDocument {
             link: LinkInfo::new("/art/logo.vectorcraft"),
@@ -1381,6 +1843,7 @@ mod tests {
             frame: Rect::new(0.0, 0.0, 100.0, 100.0),
             art: art.clone(),
             doc: Arc::new(source),
+            drop_revision: DropRevision::default(),
         });
         let mut doc = Document::new(100.0, 100.0);
         Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
@@ -1594,10 +2057,22 @@ mod tests {
             d.images.insert(key.clone(), ImageBlob::new("application/json", format!("doc {i}").into_bytes()));
             d.insert(Some(layer), i, Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(placed(&key))))).unwrap();
         }
-        let _prepared = d.with_placed_art();
+        let prepared = d.with_placed_art();
         let mut empty = 0;
-        d.visit_placed(|n, p| empty += usize::from(p.art(n).is_empty()));
-        assert_eq!(empty, 0, "every file of the document is kept read");
+        let mut scoped_reads = 0;
+        {
+            let _scope = prepared.use_prepared_placed_reads();
+            prepared.visit_placed(|n, p| {
+                let bytes = &prepared.images.get(&p.key).expect("placed file bytes").bytes;
+                scoped_reads += usize::from(prepared_read(p, Some(bytes)).is_some());
+                empty += usize::from(p.art_in(n, Some(&prepared)).is_empty());
+            });
+        }
+        assert_eq!(scoped_reads, n, "the render scope retains every read beyond the global LRU count target");
+        assert_eq!(empty, 0, "every file expands through the prepared document");
+        let mut legacy_empty = 0;
+        d.visit_placed(|n, p| legacy_empty += usize::from(p.art(n).is_empty()));
+        assert_eq!(legacy_empty, 0, "legacy art lookup uses the globally discoverable retained reads after scope exit");
     }
 
     #[test]
