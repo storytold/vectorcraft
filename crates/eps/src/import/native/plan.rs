@@ -845,10 +845,17 @@ fn compare_page_type_measured(
             if count.is_none() {
                 continue;
             }
-            let covered: Vec<_> = std::iter::once(first).chain(covered).collect();
-            for &piece in &covered {
-                covered_pieces[index][piece] = true;
-            }
+            // A single-piece object, or one held in its entirety, needs no retained list of pieces.
+            covered_pieces[index][first] = true;
+            let covered = if rects.len() == 1 {
+                None
+            } else {
+                let covered: Vec<_> = std::iter::once(first).chain(covered).collect();
+                for &piece in covered.iter().skip(1) {
+                    covered_pieces[index][piece] = true;
+                }
+                (covered.len() != rects.len()).then_some(covered)
+            };
             if unavailable {
                 unknown_held[index] = true;
                 continue;
@@ -860,14 +867,16 @@ fn compare_page_type_measured(
                 if !counted && !unknown_held[index] {
                     budget =
                         words.iter().try_fold(budget, |left, (word, _)| left.checked_sub(holder.spelled.len().saturating_add(word.len()).max(1)))?;
-                    words.retain(|(word, at)| covered.binary_search(&at.piece).is_err() || !holder.spelled.contains(word.as_str()));
+                    words.retain(|(word, at)| {
+                        covered.as_ref().is_some_and(|pieces| pieces.binary_search(&at.piece).is_err()) || !holder.spelled.contains(word.as_str())
+                    });
                 }
                 let path_pieces = if two && !threaded {
-                    covered.iter().copied().filter(|&piece| rects[piece].is_some_and(|r| holds([parts[0]; 2], &r))).collect()
+                    rects.iter().enumerate().filter_map(|(piece, r)| r.filter(|r| holds([parts[0]; 2], r)).map(|_| piece)).collect()
                 } else {
                     vec![]
                 };
-                holders[index].push(PageHolder { holder: Arc::clone(holder), counted, path_pieces, covered_pieces: Some(covered) });
+                holders[index].push(PageHolder { holder: Arc::clone(holder), counted, path_pieces, covered_pieces: covered });
             }
         }
     }
@@ -1146,13 +1155,18 @@ fn committed_repaint<'a>(
     let Some((cell @ (x, y), look)) = at.cell().zip(at.look.as_ref()) else { return Some((None, false)) };
     let mut contested = false;
     for &slot in eligible {
-        *budget = budget.checked_sub(look.len().max(1).saturating_mul(10))?;
-        let Some(groups) = initial.get(&slot).and_then(|takes| takes.0.get(word)).and_then(|taken| taken.places.get(look)) else { continue };
+        *budget = budget.checked_sub(word.len().max(1))?;
+        let Some(taken) = initial.get(&slot).and_then(|takes| takes.0.get(word)) else { continue };
+        *budget = budget.checked_sub(look.len().max(1))?;
+        let Some(groups) = taken.places.get(look) else { continue };
         for anchor in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy))) {
+            *budget = budget.checked_sub(1)?;
             let Some(original) = groups.get(&anchor).filter(|bounds| bounds.including(cell).is_some()) else { continue };
+            *budget = budget.checked_sub(look.len().saturating_add(word.len()).max(1))?;
             let key = (slot, word, look, anchor);
             let before = staged.get(&key).unwrap_or(original);
             if let Some(bounds) = before.including(cell) {
+                *budget = budget.checked_sub(look.len().saturating_add(word.len()).max(1).saturating_mul(2))?;
                 staged.insert(key, bounds);
                 return Some((Some(AssignedOccurrence { slot, word, end: None, place: Some((look, anchor, bounds)) }), contested));
             }
@@ -1687,8 +1701,8 @@ struct PageHolder {
     holder: Arc<Holder>,
     counted: bool,
     path_pieces: Vec<usize>,
-    /// Pieces covered by either box in the all-made comparison. The fallback planner's cached holders use its own
-    /// object-level placement test.
+    /// Pieces covered by either box in the all-made comparison. None means every piece is eligible, including the
+    /// fallback planner's cached holders that use its own object-level placement test.
     covered_pieces: Option<Vec<usize>>,
 }
 
