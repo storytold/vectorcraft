@@ -54,7 +54,7 @@ impl Hit {
 }
 
 /// Options for hit testing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitOptions {
     /// The isolated construction container, whose retained Shaper sources are hittable.
     pub scope: Option<NodeId>,

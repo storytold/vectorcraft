@@ -665,7 +665,7 @@ fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
             .as_ref()
             .map_or_else(blank, |(doc, art, _)| vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || thumbnail(doc, art)))
     };
-    Picture::new("", Revision::of(&key).get(), &image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
+    Picture::new("", Revision::of(&key).get(), image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
 }
 
 fn blank() -> egui::ColorImage {
