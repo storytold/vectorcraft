@@ -427,6 +427,12 @@ fn outcome(
     (r, (*st.doc).clone(), st.selection.clone(), st.history.undo.len())
 }
 
+/// The document, the selection and the undo history [`outcome`] runs its command on.
+fn untouched(selected: &[u64], slice: bool) -> (vectorcraft_doc::Document, vectorcraft_doc::Selection, usize) {
+    let (_, doc, selection, undo) = outcome("select.set", &json!({ "ids": selected }), selected, slice);
+    (doc, selection, undo)
+}
+
 /// With the rectangle apart (`d`) selected and with nothing selected, a list with an entry that is
 /// not a non-negative integer (a string, true, an object) is refused with an error naming the key,
 /// the entry and its value, a value that is not a list with an error naming the key, and the
@@ -478,12 +484,12 @@ fn an_ids_entry_that_is_not_an_id_is_refused_and_changes_nothing() {
     assert!(failures.is_empty(), "{} fail:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// With the rectangle apart (`d`) selected, the same commands with `ids` (or `slices`) left out and
-/// with it null do the same: what the selection's list does for the commands that take the
-/// selection, and the command's own default for the others (`object.slice.select` deselects the
-/// slices).
+/// With the rectangle apart (`d`) selected, the same commands with `ids` (or `slices`) left out do
+/// what the selection's list does for the commands that take the selection, and the command's own
+/// default for the others (`object.slice.select` deselects the slices). With it null they are
+/// refused, and the document, the selection and the undo history stay as they were.
 #[test]
-fn ids_left_out_or_null_take_the_selection_or_the_default() {
+fn ids_left_out_take_the_selection_or_the_default_and_null_is_refused() {
     let (_, [.., d], _) = doc_with_type();
     let mut failures = vec![];
     for (cmd, key, params, unset) in ids_cases(d) {
@@ -493,8 +499,9 @@ fn ids_left_out_or_null_take_the_selection_or_the_default() {
         let mut null = params.clone();
         null[key] = serde_json::Value::Null;
         let with_null = outcome(cmd, &null, &[d], slice);
-        if with_null != left_out {
-            failures.push(format!("{cmd} {key}: null does not do what leaving it out does ({:.160?})", left_out.0));
+        let untouched = untouched(&[d], slice);
+        if with_null.0.is_ok() || (&with_null.1, &with_null.2, with_null.3) != (&untouched.0, &untouched.1, untouched.2) {
+            failures.push(format!("{cmd} {key}: null is not refused, or changes something ({:.160?})", with_null.0));
         }
         let mut listed = params.clone();
         listed[key] = json!([d]);
@@ -512,12 +519,11 @@ fn ids_left_out_or_null_take_the_selection_or_the_default() {
     assert!(failures.is_empty(), "{} fail:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// The commands that read `ids` through [`cmd::checked_ids_or_selection`] take `ids: null` as left
-/// out: with the rectangle apart (`d`) or the type object (`t`) selected, null gives the same
-/// result or error, document, selection and undo history as leaving `ids` out. Print Ink Fixes
-/// runs in a CMYK document.
+/// The commands that read `ids` through [`cmd::checked_ids_or_selection`] refuse `ids: null`: with
+/// the rectangle apart (`d`) or the type object (`t`) selected, null is an error, and the document,
+/// the selection and the undo history stay as they were. Print Ink Fixes runs in a CMYK document.
 #[test]
-fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
+fn ids_null_is_refused_in_every_command_that_falls_back_to_the_selection() {
     let (_, [.., d], t) = doc_with_type();
     let mut failures = vec![];
     let (rect, both, text) = (&[d][..], &[d, t][..], &[t][..]);
@@ -550,25 +556,20 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.cleanup.alignInPlace", json!({"align": "left"}), text),
     ];
     for (cmd, params, selected) in cases {
-        let left_out = outcome(cmd, &params, selected, false);
         let mut null = params.clone();
         null["ids"] = serde_json::Value::Null;
         let with_null = outcome(cmd, &null, selected, false);
-        if with_null != left_out {
-            failures.push(format!("{cmd}: null gives {:.160?}; left out gives {:.160?}", with_null.0, left_out.0));
+        let untouched = untouched(selected, false);
+        if with_null.0.is_ok() || (&with_null.1, &with_null.2, with_null.3) != (&untouched.0, &untouched.1, untouched.2) {
+            failures.push(format!("{cmd}: null is not refused, or changes something ({:.160?})", with_null.0));
         }
     }
-    let print_fixes = |p: &serde_json::Value| {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk", "created": null})).unwrap();
-        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-        let r = s.execute("addon.color.printFixes", p).map_err(|e| e.to_string());
-        let st = s.doc().unwrap();
-        (r, (*st.doc).clone(), st.selection.clone(), st.history.undo.len())
-    };
-    let (left_out, with_null) = (print_fixes(&json!({"inkLimit": 200})), print_fixes(&json!({"inkLimit": 200, "ids": null})));
-    if with_null != left_out {
-        failures.push(format!("addon.color.printFixes: null gives {:.160?}; left out gives {:.160?}", with_null.0, left_out.0));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk", "created": null})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let before = (*s.doc().unwrap().doc).clone();
+    if s.execute("addon.color.printFixes", &json!({"inkLimit": 200, "ids": null})).is_ok() || *s.doc().unwrap().doc != before {
+        failures.push("addon.color.printFixes: null is not refused, or changes something".to_string());
     }
     assert!(failures.is_empty(), "{} fail:\n{}", failures.len(), failures.join("\n"));
 }

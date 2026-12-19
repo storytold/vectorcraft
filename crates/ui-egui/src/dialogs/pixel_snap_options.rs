@@ -17,6 +17,17 @@ pub const KIND: &str = "pixelSnapOptions";
 
 /// Open the dialog with the current options.
 pub fn open(app: &mut VectorcraftApp) {
+    let opened = app.ui_ctx.clone().and_then(|ctx| {
+        let (dialog, ok) = dialog(app, &ctx);
+        host::open_held(app, dialog, ok)
+    });
+    if opened.is_none() {
+        app.status(tl!("No window to show the dialog in.").to_string());
+    }
+}
+
+/// The dialog with the current options, and what its OK runs.
+pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, host::HeldOk<ParamResult>) {
     let mut params: Vec<Param> =
         [("drawing", "Snap to Pixel While Drawing"), ("moving", "Snap to Pixel While Moving"), ("scaling", "Snap to Pixel While Scaling")]
             .into_iter()
@@ -31,13 +42,8 @@ pub fn open(app: &mut VectorcraftApp) {
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         app.run("view.snapToPixel.options", Value::Object(form::json_of(&params, &result.fields))).map(|_| ())
     };
-    let opened = app.ui_ctx.clone().and_then(|ctx| {
-        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| {
-            ParamDialog::new(KIND, tl!("Pixel Snapping Options"), shown.clone()).values(Bind::bound(f))
-        });
-        host::open_held(app, dialog, ok)
+    let dialog = HostedParamDialog::new(ctx, KIND, fields, move |f| {
+        ParamDialog::new(KIND, tl!("Pixel Snapping Options"), shown.clone()).values(Bind::bound(f))
     });
-    if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
-    }
+    (dialog, Box::new(ok))
 }

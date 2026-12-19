@@ -21,15 +21,15 @@ fn pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
     pass_then(app, ctx, |_| ());
 }
 
-/// [`pass`], then `read` at the end of the pass: what it returns.
-fn pass_then<T>(app: &mut VectorcraftApp, ctx: &egui::Context, read: impl FnOnce(&egui::Context) -> T) -> T {
+/// [`pass`], then `read` at the end of the pass: what it returns. A frame may run more than one pass; the last one's
+/// reading counts.
+fn pass_then<T>(app: &mut VectorcraftApp, ctx: &egui::Context, read: impl Fn(&egui::Context) -> T) -> T {
     let time = ctx.input(|i| i.time) + 1.0;
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 800.0));
-    let mut read = Some(read);
     let mut got = None;
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
         show(app, ui);
-        got = read.take().map(|read| read(ui.ctx()));
+        got = Some(read(ui.ctx()));
     });
     out.textures_delta.clear();
     got.expect("the pass ran")
@@ -245,7 +245,7 @@ fn rename_opens_the_name_field_of_the_selected_object() {
     pass(&mut app, &ctx);
     assert_eq!(app.ui.layers_ui.rename, None, "the panel took the rename request");
     assert_eq!(reveal_of(&app), None, "and the reveal request");
-    apply(&mut app, LayersEvent::rename(row(a), "Sun"));
+    apply(&mut app, LayersEvent::rename(LayerRowKey::Layer(row(a)), "Sun"));
     assert_eq!(name(&app), "Sun");
     assert_eq!(undo_len(&app), steps + 1, "one undo step");
     app.session.execute("edit.undo", &json!({})).unwrap();

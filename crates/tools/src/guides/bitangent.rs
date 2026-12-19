@@ -1,7 +1,7 @@
 //! Snap to Tangent for a line drawn from one curve to another (the Line Segment tool): when the
 //! press lands on a convex closed path with curves and the pointer comes near another one, both
 //! ends of the line move onto a common tangent of the two, the start sliding along the first path.
-//! The tangents are [`vectorcraft_pathops::addons::pathtools::common_tangents`]'s.
+//! The tangents are [`craft_pathops::addons::pathtools::common_tangents`]'s.
 //!
 //! The closed subpaths in the window the line may end on are listed once, at the press, by their
 //! bounds, up to as many segments as Smart Guides gather. Each pointer move looks only at the
@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use vectorcraft_pathops::addons::pathtools::{Outline, Tangent, common_tangents};
+use craft_pathops::addons::pathtools::{Outline, Tangent, common_tangents};
 
 use super::snap::visible;
 use super::targets::{BUDGET, walk_but};

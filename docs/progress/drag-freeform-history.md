@@ -1,0 +1,1 @@
+Undo, Redo, and canceling an undo group update the freeform point selection saved during a held drag. Canceling the drag keeps the restored selection, including deselection after deleting the selected point.

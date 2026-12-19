@@ -462,11 +462,11 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // window and its captions act on it. The fallback layer has a title row of its own.
             let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
-                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win);
+                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win, true);
                 let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
                 tab_close |= bar.close_requested;
             } else {
-                tab_close = crate::chrome::window_tab(app, ui, win);
+                tab_close = crate::chrome::window_tab(app, ui, win, false);
             }
             let areas = [(win, ui.available_rect_before_wrap())];
             let unfitted = crate::canvas::panes::refit_resized(app, &areas);

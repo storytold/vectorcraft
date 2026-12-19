@@ -174,12 +174,17 @@ fn heap_bytes(max_memory: usize) -> usize {
     vectorcraft_js::Limits::default().heap_bytes.min(max_memory)
 }
 
+/// Does a run with memory cap `max_memory` take `bytes` of input and parameters together? Each
+/// UTF-8 byte may become a UTF-16 code unit of two bytes, and the parsed JSON takes more.
+pub(crate) fn takes(bytes: usize, max_memory: usize) -> bool {
+    bytes <= heap_bytes(max_memory) / 8
+}
+
 /// Runs `script`, the code of the plug-in `m` describes, on `call`'s input in a fresh realm → the
 /// output JSON. What it reported with `vc.progress` and `vc.log` goes to `report`.
 pub(crate) fn run(script: &Script, m: &Manifest, call: &Call<'_>, state: Run, report: &mut Report) -> Result<Vec<u8>> {
     let heap = heap_bytes(call.max_memory);
-    // Each UTF-8 byte may become a UTF-16 code unit of two bytes, and the parsed JSON takes more.
-    if call.input.len().saturating_add(call.params.len()) > heap / 8 {
+    if !takes(call.input.len().saturating_add(call.params.len()), call.max_memory) {
         return Err(Error::Limit(SELECTION_TOO_LARGE.into()));
     }
     // The host writes the input and the parameters with serde_json, so they are UTF-8.
@@ -205,7 +210,7 @@ fn run_realm(
     state: &Rc<RefCell<Run>>,
 ) -> Result<Vec<u8>> {
     let defaults = vectorcraft_js::Limits::default();
-    let fuel = call.limits.fuel_base.saturating_add((call.input.len() as u64).saturating_mul(call.limits.fuel_per_byte));
+    let fuel = call.limits.run_fuel(call.input.len());
     let limits = vectorcraft_js::Limits { fuel, heap_bytes: heap, ..defaults };
     let mut realm = Realm::with_options(options(), limits);
     realm.set_clock(|| f64::NAN);
@@ -270,7 +275,7 @@ fn js_error(realm: &Realm, e: RunError, tag: u32, named: &Named<'_>) -> Error {
         RunErrorKind::Syntax => Error::Module(located(&message, named, at)),
         RunErrorKind::Thrown | RunErrorKind::Limit(LimitKind::Host) => Error::Failed(located(&message, named, at)),
         RunErrorKind::Limit(LimitKind::Jobs) => Error::Limit(located(&message, named, at)),
-        RunErrorKind::Limit(LimitKind::Fuel | LimitKind::Unbroken) => Error::Limit(located("instruction budget", named, at)),
+        RunErrorKind::Limit(LimitKind::Fuel | LimitKind::Unbroken) => Error::Limit(located(crate::host::INSTRUCTION_BUDGET, named, at)),
         RunErrorKind::Limit(LimitKind::Heap) => Error::Limit(located("memory budget", named, at)),
         RunErrorKind::Limit(LimitKind::Frames | LimitKind::Reentry) => Error::Limit(located(CALL_DEPTH, named, at)),
         RunErrorKind::Limit(LimitKind::Interrupted) => Error::Cancelled,

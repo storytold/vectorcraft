@@ -27,26 +27,8 @@ fn data_param(m: &serde_json::Map<String, Value>) -> Result<Vec<(String, Option<
 }
 
 pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
-    check_switches(p, &["visible", "locked", "isolate", "knockoutShape"], "object.setProps")?;
-    check_numbers(p, &["opacity"], "object.setProps")?;
+    let Props { opacity, blend, data, knockout } = read_props(p)?;
     let ids = targets(s, p)?;
-    let opacity = p.get("opacity").and_then(Value::as_f64).map(percent);
-    let blend = match str_param(p, "blend") {
-        Some(b) => Some(BlendMode::parse(b).ok_or_else(|| bad("object.setProps", format!("unknown blend mode `{b}`")))?),
-        None => None,
-    };
-    let data = match p.get("data") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(m)) => Some(data_param(m)?),
-        Some(v) => return Err(bad("object.setProps", format!("data must be an object of key: value, not {v}"))),
-    };
-    let knockout = match p.get("knockout") {
-        Some(v) => Some(
-            Knockout::from_value(v)
-                .ok_or_else(|| bad("object.setProps", format!("knockout must be \"on\", \"off\", \"neutral\" or a bool, not {v}")))?,
-        ),
-        None => None,
-    };
     let hides = p.get("visible").and_then(Value::as_bool) == Some(false) || p.get("locked").and_then(Value::as_bool) == Some(true);
     // When every object already has every value given, the document and its undo history stay as
     // they are.
@@ -145,4 +127,45 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+struct Props {
+    opacity: Option<f32>,
+    blend: Option<BlendMode>,
+    data: Option<Vec<(String, Option<String>)>>,
+    knockout: Option<Knockout>,
+}
+
+fn read_props(p: &Value) -> Result<Props> {
+    crate::cmd::text_param(p, "name", "object.setProps")?;
+    check_switches(p, &["visible", "locked", "isolate", "knockoutShape"], "object.setProps")?;
+    check_numbers(p, &["opacity"], "object.setProps")?;
+    let opacity = p.get("opacity").and_then(Value::as_f64).map(percent);
+    let blend = match crate::cmd::text_param(p, "blend", "object.setProps")? {
+        Some(b) => Some(BlendMode::parse(b).ok_or_else(|| bad("object.setProps", format!("unknown blend mode `{b}`")))?),
+        None => None,
+    };
+    let data = match crate::cmd::given(p, "data") {
+        None => None,
+        Some(Value::Object(m)) => Some(data_param(m)?),
+        Some(v) => return Err(bad("object.setProps", format!("data must be an object of key: value, not {v}"))),
+    };
+    let knockout = match crate::cmd::given(p, "knockout") {
+        Some(v) => Some(
+            Knockout::from_value(v)
+                .ok_or_else(|| bad("object.setProps", format!("knockout must be \"on\", \"off\", \"neutral\" or a bool, not {v}")))?,
+        ),
+        None => None,
+    };
+    Ok(Props { opacity, blend, data, knockout })
+}
+
+/// Validate the later object edit before a transparency edit changes mesh points or a row.
+pub(crate) fn check_props(s: &Session, p: &Value) -> Result<()> {
+    read_props(p)?;
+    let ids = targets(s, p)?;
+    if let Some(name) = str_param(p, "name") {
+        crate::cmd::buildcmds::check_part_name(&s.doc()?.doc, &ids, name)?;
+    }
+    Ok(())
 }

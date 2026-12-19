@@ -33,6 +33,18 @@ fn app(web: bool) -> (VectorcraftApp, Log, [u64; 2]) {
             Ok(())
         }));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        services.write_new = Some(std::sync::Arc::new(|p, b| {
+            use std::io::Write;
+            match vectorcraft_engine::cmd::fileio::write_new_file_with(p, |f| f.write_all(b)) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
+        }));
+    }
+    services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string())));
     let mut app = VectorcraftApp::new(Session::new(), services);
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.session.paint.stroke = vectorcraft_color::Paint::None;
@@ -242,6 +254,21 @@ fn the_rows_are_the_shared_export_settings() {
     assert_eq!(log[0].0, "Untitled-1.zip");
 }
 
+/// Two identical rows write one file of an asset: the web downloads it as itself, not as a ZIP.
+#[test]
+fn identical_rows_download_one_asset_as_itself() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let row = json!({"format": "png", "scale": "1x", "suffix": ""});
+    app.run("assets.settings.set", json!({"formats": [row.clone(), row], "subfolders": false})).unwrap();
+    let mut p = panel(app);
+    p.click("Export");
+    let log = log.borrow();
+    let downloads: Vec<&str> = log.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(downloads.len(), 1, "{downloads:?}");
+    assert!(downloads[0].ends_with(".png"), "{downloads:?}");
+}
+
 /// The panel menu applies and saves presets, and lists presets imported while it is open.
 #[test]
 fn the_preset_menu_applies_saves_and_lists_presets() {
@@ -274,6 +301,29 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
         (Some(&json!("mobile")), Some(&json!("none")), Some(&json!(false))),
         "{again:?}"
     );
+}
+
+/// With the framework's comfortable gaps between items on a line and between stacked rows, the panel's format rows
+/// and its Save As Preset name field stay inside the panel, and the name typed there saves the preset.
+#[test]
+fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
+    use crate::tests::panel_harness::ROOM;
+    use craft::ui::contract::Role;
+    crate::theme::with_comfortable_gaps(|| {
+        let (mut app, _, [a, _]) = app(true);
+        app.run("assets.add", json!({"ids": [a]})).unwrap();
+        let mut p = panel(app);
+        apply_preset(&p, "Logo Package");
+        let applied = settings(&p);
+        run(&p, "ui.assetExport.savePresetAs", json!({}));
+        p.frame();
+        let name = p.rect_role("Name:", Role::TEXT_INPUT);
+        assert!(name.right() <= ROOM.x, "the name field {name:?} runs past the panel");
+        let format = p.rect_role("Format", Role::COMBO_BOX);
+        assert!(format.right() <= ROOM.x, "the first format row's Format {format:?} runs past the panel");
+        save_preset_as(&mut p, "Mine");
+        assert_eq!(saved_preset(&p, "Mine")["formats"], applied["formats"]);
+    });
 }
 
 #[test]
@@ -867,6 +917,194 @@ fn a_failed_3d_export_stops_the_picture_export() {
     assert!(p.app().ui.status.contains("Box"), "{}", p.app().ui.status);
 }
 
+/// Export asks before it replaces files that are in the folder, about the 3D assets' files and the
+/// pictures' at once: Cancel writes neither, and OK writes both.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_asks_before_replacing_files_that_are_there() {
+    use crate::dialogs::confirm::open_replace_files;
+    use crate::tests::picks::answer_replace;
+
+    let dir = vectorcraft_testkit::TempDir::new("asset-panel-replace");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, _, [a, b]) = app(false);
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    let ids: Vec<u64> = assets(&mut app).iter().map(|a| a["id"].as_u64().unwrap()).collect();
+    let (mesh, picture) = (dir.join("Box.usda"), dir.join("1x").join("Flat.png"));
+    std::fs::create_dir(dir.join("1x")).unwrap();
+    let named = |app: &VectorcraftApp| open_replace_files(app).map(|f| f.iter().map(|f| f.replace(&folder, "")).collect::<Vec<_>>());
+    for (proceed, there) in [(false, &["/1x/Flat.png"][..]), (true, &["/Box.usda", "/1x/Flat.png"])] {
+        std::fs::write(&picture, b"other art").unwrap();
+        if there.len() > 1 {
+            std::fs::write(&mesh, b"other mesh").unwrap();
+        }
+        super::asset_export::export(&mut app, ids.clone());
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert_eq!(named(&app).unwrap_or_default(), there, "{}", app.ui.status);
+        answer_replace(&mut app, proceed);
+        assert_eq!(named(&app), None);
+        if !proceed {
+            assert!(!mesh.exists(), "Cancel writes nothing");
+            assert_eq!(std::fs::read(&picture).unwrap(), b"other art");
+        }
+    }
+    assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"), "OK replaces the mesh");
+    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"), "OK replaces the picture");
+}
+
+/// Joint exports reject overlapping paths before writing, including in a folder not yet created.
+#[test]
+fn joint_exports_reject_overlapping_paths_before_writing() {
+    for (subfolders, mesh_name, picture_name) in
+        [(false, "Box", "Box-texture-1"), (true, "Box", "Box-texture-1"), (false, "ΟΣ", "οσ-texture-1"), (true, "ΟΣ", "οσ-texture-1")]
+    {
+        let dir = vectorcraft_testkit::TempDir::new("joint-export-overlap");
+        let folder = dir.join("new").to_string_lossy().replace('\\', "/");
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        app.run("threeD.addGraphic", json!({"name": "Mark", "ids": [b]})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [a]})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": mesh_name})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": picture_name})).unwrap();
+        app.run("assets.settings.set", json!({"subfolders": subfolders})).unwrap();
+        let ids = asset_ids(&mut app);
+        super::asset_export::export(&mut app, ids);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        crate::background::wait_all(&mut app);
+        if subfolders {
+            assert!(std::path::Path::new(&folder).join(format!("{mesh_name}.obj")).exists(), "{}", app.ui.status);
+            assert!(std::path::Path::new(&folder).join(format!("1x/{picture_name}.png")).exists());
+        } else {
+            assert!(app.ui.status.contains("same file"), "{}", app.ui.status);
+            assert!(!std::path::Path::new(&folder).exists(), "a refused joint export creates nothing");
+        }
+    }
+}
+
+/// A subfolder alias cannot make the picture replace a newly written mesh texture.
+#[cfg(unix)]
+#[test]
+fn joint_exports_reject_aliased_destinations_before_writing() {
+    for alias in ["1x", "pics"] {
+        let (subfolders, mesh_name, picture_name) = (true, "Box", "Box-texture-1");
+        let dir = vectorcraft_testkit::TempDir::new("joint-export-overlap");
+        let folder = dir.join("new").to_string_lossy().replace('\\', "/");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(".", std::path::Path::new(&folder).join(alias)).unwrap();
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        app.run("threeD.addGraphic", json!({"name": "Mark", "ids": [b]})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [a]})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": mesh_name})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": picture_name})).unwrap();
+        app.run("assets.settings.set", json!({"subfolders": subfolders, "formats": [{"format": "png", "folder": alias}]})).unwrap();
+        let ids = asset_ids(&mut app);
+        super::asset_export::export(&mut app, ids);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        crate::background::wait_all(&mut app);
+        assert!(app.ui.status.contains("same file"), "{}", app.ui.status);
+        assert!(!std::path::Path::new(&folder).join("Box.obj").exists());
+        assert!(!std::path::Path::new(&folder).join("Box-texture-1.png").exists());
+    }
+}
+
+/// A mesh appearing during the picture question is asked about before either half writes.
+#[test]
+fn joint_exports_recheck_late_mesh_collisions_and_stop_on_failure() {
+    for (outcome, between_checks) in [
+        ("cancel", false),
+        ("accept", false),
+        ("fail", false),
+        ("invalid", false),
+        ("cancel", true),
+        ("accept", true),
+        ("fail", true),
+        ("late-invalid", true),
+        ("encoded-invalid", true),
+    ] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-export-late");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mesh_checks = std::sync::atomic::AtomicUsize::new(0);
+        let missed_check = usize::from(outcome != "late-invalid");
+        app.services.exists = Some(std::sync::Arc::new(move |p: &str| {
+            if p.ends_with("/Box.usda") && between_checks && mesh_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == missed_check {
+                // Miss the initial check for late-invalid, so the second question precedes
+                // picture encoding. The other cases miss the worker check before encoding.
+                return false;
+            }
+            std::path::Path::new(p).exists()
+        }));
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let ids = asset_ids(&mut app);
+        std::fs::create_dir(dir.join("1x")).unwrap();
+        let picture = dir.join("1x/Flat.png");
+        let mesh = dir.join("Box.usda");
+        std::fs::write(&picture, b"old picture").unwrap();
+        super::asset_export::export(&mut app, ids);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![format!("{folder}/1x/Flat.png")]));
+        if outcome == "invalid" {
+            let picture_id = assets(&mut app).iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+            app.run("assets.remove", json!({"assets": [picture_id]})).unwrap();
+            crate::tests::picks::answer_replace(&mut app, true);
+            assert!(!mesh.exists(), "invalid pictures stop the joint export before mesh writes");
+            assert_eq!(std::fs::read(&picture).unwrap(), b"old picture");
+            continue;
+        }
+        std::fs::write(&mesh, b"late mesh").unwrap();
+        crate::tests::picks::answer_replace(&mut app, true);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![format!("{folder}/Box.usda")]));
+        assert_eq!(std::fs::read(&picture).unwrap(), b"old picture", "the picture waits for the mesh");
+        if matches!(outcome, "late-invalid" | "encoded-invalid") {
+            let picture_id = assets(&mut app).iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+            app.run("assets.remove", json!({"assets": [picture_id]})).unwrap();
+        }
+        if outcome == "fail" {
+            std::fs::remove_file(&mesh).unwrap();
+            std::fs::create_dir(&mesh).unwrap();
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        crate::background::wait_all(&mut app);
+        if outcome == "late-invalid" {
+            assert_eq!(std::fs::read(&mesh).unwrap(), b"late mesh", "invalid pictures stop the mesh retry");
+        }
+        if matches!(outcome, "accept" | "encoded-invalid") {
+            assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"), "{outcome}: approval writes the retained mesh");
+            assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"), "{outcome}: approval writes the retained picture");
+        } else {
+            assert_eq!(std::fs::read(&picture).unwrap(), b"old picture", "cancellation or mesh failure stops pictures");
+        }
+    }
+}
+
 /// The panel over `app`'s assets, with the tiles `picked` picked by clicks (Cmd adding after the first).
 fn picking(app: VectorcraftApp, picked: &[&str]) -> Panel {
     let mut p = panel(app);
@@ -1170,7 +1408,389 @@ fn an_assets_tile_image_holds_the_rendered_words_without_a_copy() {
         crate::canvas::clear_handed_over();
         let image = thumb_image(&mut r, doc, &art, 40).expect("the squares draw");
         assert_eq!(image.size, [40, 40], "{what}: the tile's size");
-        assert!(image.pixels.iter().any(|p| p.a() > 0), "{what}: the tile shows the art");
+        // The fixture's squares are white, on the tile's white paper.
+        assert_eq!(image.pixels.iter().filter(|p| **p != egui::Color32::WHITE).count(), 0, "{what}: the tile shows the art on its paper");
         crate::canvas::assert_handed_over(&image, what);
+    }
+}
+
+/// A translucent Gray object's tile in a CMYK document shows the color the page shows on white
+/// paper, and the paper around it stays white.
+#[test]
+fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(5.0, 5.0, 15.0, 15.0));
+    let mut n = Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+    n.opacity = 0.5;
+    let (id, layer) = (n.id, doc.layers[0].id);
+    doc.insert(Some(layer), 0, n).unwrap();
+    let page = vectorcraft_render::Renderer::new().render_region(&doc, doc.artboards[0].rect, 1.0, true).pixel(10, 10);
+    let image = thumb_image(&mut vectorcraft_render::Renderer::new(), &doc, &[doc.node(id).unwrap()], 40).expect("the square draws");
+    let got = image.pixels[20 * 40 + 20].to_array();
+    let off = (0..4).map(|i| got[i].abs_diff(page[i])).max();
+    assert!(off <= Some(1), "{got:?} vs the page's {page:?}");
+    assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
+}
+
+/// Encoding both halves precedes the final collision check, so a late picture can be canceled.
+#[test]
+fn joint_exports_check_late_pictures_before_writing_the_mesh() {
+    for outcome in ["cancel", "accept", "fail"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-late-picture");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        app.services.exists = Some(std::sync::Arc::new(move |p| {
+            if p.ends_with("/Flat.png") && checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::fs::create_dir_all(std::path::Path::new(p).parent().unwrap()).unwrap();
+                std::fs::write(p, b"late picture").unwrap();
+            }
+            std::path::Path::new(p).exists()
+        }));
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        let ids = asset_ids(&mut app);
+        super::asset_export::export(&mut app, ids);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        let mesh = dir.join("Box.usda");
+        let picture = dir.join("1x").join("Flat.png");
+        assert!(!mesh.exists(), "no mesh is written before the late picture question");
+        assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+        assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([picture.as_path()]));
+        app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+        if outcome == "fail" {
+            app.services.write_new = Some(std::sync::Arc::new(|_, _| Err("disk full".into())));
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        crate::background::wait_all(&mut app);
+        if outcome == "accept" {
+            assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
+            let pixels = image::open(&picture).unwrap().to_rgba8();
+            assert!(pixels.pixels().any(|pixel| pixel[0] > 200 && pixel[2] < 50), "the retained picture remains red");
+        } else {
+            assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+            assert!(!mesh.exists());
+            if outcome == "fail" {
+                assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+            }
+        }
+    }
+}
+
+/// A collision during commit resumes the staged picture without rewriting completed mesh files.
+#[test]
+fn joint_exports_resume_only_unwritten_files_after_a_commit_collision() {
+    for outcome in ["cancel", "accept", "fail"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-commit-collision");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.services.exists = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+        let create = app.services.write_new.clone().unwrap();
+        app.services.write_new = Some(std::sync::Arc::new(move |p, bytes| {
+            if p.ends_with("/Flat.png") {
+                std::fs::write(p, b"late picture").map_err(|e| e.to_string())?;
+                Ok(false)
+            } else {
+                create(p, bytes)
+            }
+        }));
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let ids = asset_ids(&mut app);
+        let before = app.session.journal.len();
+        super::asset_export::export(&mut app, ids);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        let mesh = dir.join("Box.usda");
+        let picture = dir.join("1x").join("Flat.png");
+        assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
+        let mesh_bytes = b"mesh changed while confirmation was open";
+        std::fs::write(&mesh, mesh_bytes).unwrap();
+        assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+        assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([picture.as_path()]));
+        let asset = assets(&mut app).into_iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+        app.run("assets.remove", json!({"assets": [asset]})).unwrap();
+        if outcome == "fail" {
+            std::fs::remove_file(&picture).unwrap();
+            std::fs::create_dir(&picture).unwrap();
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_none(), "completed outputs need no second approval");
+        assert_eq!(std::fs::read(&mesh).unwrap(), mesh_bytes);
+        if outcome == "accept" {
+            assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+        }
+        if outcome == "cancel" {
+            assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+        }
+        if outcome == "fail" {
+            assert!(picture.is_dir() && !app.ui.status.is_empty());
+        }
+        assert!(app.session.journal.since(before).iter().all(|(id, _)| id != "assets.export" && id != "assets.export3D"));
+    }
+}
+
+/// A folder alias created after destination planning is checked again after encoding, before any write.
+#[cfg(unix)]
+#[test]
+fn joint_exports_recheck_aliases_created_during_preparation() {
+    for mode in ["separate", "alias", "dangling"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-late-alias");
+        let folder = dir.to_string_lossy().into_owned();
+        let alias = dir.join("1x");
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.services.exists = Some(std::sync::Arc::new(move |p| {
+            if mode != "separate" && p.contains("/1x/") && std::fs::symlink_metadata(&alias).is_err() {
+                std::os::unix::fs::symlink(if mode == "alias" { "." } else { "missing" }, &alias).unwrap();
+            }
+            std::path::Path::new(p).exists()
+        }));
+        app.run("threeD.addGraphic", json!({"name": "Mark", "ids": [b]})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [a]})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Box-texture-1"})).unwrap();
+        app.run("assets.settings.set", json!({"subfolders": true})).unwrap();
+        let ids = asset_ids(&mut app);
+        super::asset_export::export(&mut app, ids);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_none(), "shared destinations are refused before writes");
+        if mode == "separate" {
+            assert!(dir.join("Box.obj").exists());
+            assert!(dir.join("1x").join("Box-texture-1.png").exists());
+        } else {
+            assert!(!dir.join("Box.obj").exists());
+            assert!(!dir.join("Box-texture-1.png").exists());
+            assert!(!app.ui.status.is_empty());
+            if mode == "alias" {
+                assert!(app.ui.status.contains("same file"), "{}", app.ui.status);
+            }
+        }
+    }
+}
+
+/// Mixed exports defer picture encoding as well as writes, and cancellation can stop the batch.
+#[test]
+fn joint_exports_encode_pictures_on_the_background_lane() {
+    use std::sync::{Arc, Mutex};
+    type DeferredJob = Box<dyn FnOnce() + Send>;
+    #[derive(Default)]
+    struct Deferred(Mutex<Option<DeferredJob>>);
+    impl craft::host::Jobs for Deferred {
+        fn spawn(&self, _: &str, job: Box<dyn FnOnce() + Send>) {
+            *self.0.lock().unwrap() = Some(job);
+        }
+    }
+    for outcome in ["foreground", "success", "cancel", "collision", "retry", "failure", "late-cancel"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-background-encoding");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, [a, b]) = app(false);
+        let jobs = Arc::new(Deferred::default());
+        crate::tests::background::with_jobs(&mut app, jobs.clone());
+        app.session.prefs.background_export = outcome != "foreground";
+        app.services.write_shared = Some(Arc::new(|p, b| {
+            vectorcraft_engine::cmd::fileio::write_file_with(p, &mut |f| std::io::Write::write_all(f, b)).map_err(|e| e.to_string())
+        }));
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        if outcome == "failure" {
+            app.services.write_new = Some(Arc::new(|_, _| Err("disk full".into())));
+        }
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let list = assets(&mut app);
+        let mesh_id = list.iter().find(|a| a["name"] == "Box").unwrap()["id"].clone();
+        let picture_id = list.iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+        let staged = crate::io::export::stage_joint_assets(
+            &mut app,
+            json!({"folder": folder, "assets": [mesh_id]}),
+            json!({"folder": folder, "assets": [picture_id], "subfolders": true}),
+        )
+        .unwrap();
+        let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+        staged.write(&mut app, asking).unwrap();
+        let mesh = dir.join("Box.usda");
+        let picture = dir.join("1x/Flat.png");
+        if outcome != "foreground" {
+            assert_eq!(app.background.jobs.len(), 1, "mixed picture encoding must be scheduled");
+            assert!(!picture.parent().unwrap().exists(), "the encoder has not run on the UI thread");
+            assert!(!mesh.exists(), "neither half is committed before the worker runs");
+            if outcome == "cancel" {
+                assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+            }
+            if matches!(outcome, "collision" | "retry") {
+                std::fs::create_dir(picture.parent().unwrap()).unwrap();
+                std::fs::write(&picture, b"late picture").unwrap();
+            }
+            let job = jobs.0.lock().unwrap().take().unwrap();
+            job();
+            if outcome == "late-cancel" {
+                crate::io::export::cancel_exports(&mut app);
+            }
+            crate::background::wait_all(&mut app);
+        }
+        match outcome {
+            "cancel" => assert!(!mesh.exists() && !picture.exists()),
+            "collision" | "retry" => {
+                assert!(!mesh.exists());
+                assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+                assert!(crate::dialogs::confirm::open_replace_files(&app).is_some());
+                if outcome == "retry" {
+                    // The retry must use staged bytes even after the source asset is removed.
+                    app.run("assets.remove", json!({"assets": [picture_id]})).unwrap();
+                    crate::tests::picks::answer_replace(&mut app, true);
+                    assert_eq!(app.background.jobs.len(), 1);
+                    let job = jobs.0.lock().unwrap().take().unwrap();
+                    job();
+                    crate::background::wait_all(&mut app);
+                    assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
+                    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+                } else {
+                    crate::tests::picks::answer_replace(&mut app, false);
+                }
+            }
+            "failure" => {
+                assert!(!mesh.exists() && !picture.exists());
+                assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+            }
+            _ => {
+                assert!(std::fs::read(mesh).unwrap().starts_with(b"#usda"));
+                assert!(std::fs::read(picture).unwrap().starts_with(b"\x89PNG"));
+                assert_ne!(app.ui.status, crate::io::export::EXPORT_CANCELLED);
+            }
+        }
+    }
+}
+
+/// A CMYK Gray asset, kept unchanged while its rendering inputs vary.
+fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAsset) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, ExportAsset, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let node = Node::path(
+        doc.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+    );
+    let asset = ExportAsset { id: 99, name: "Tile".into(), nodes: vec![node.id], format_3d: None };
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    (doc, asset)
+}
+
+/// Texture uploads for one asset frame, consumed as the drawing host consumes them.
+fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset: &vectorcraft_doc::ExportAsset, revision: u64) -> usize {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| {
+        let painter = ui.ctx().layer_painter(egui::LayerId::background());
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+        super::asset_export::paint_thumb(&painter, (808, revision), doc, asset, rect);
+    });
+    let uploads = out.textures_delta.set.len();
+    out.textures_delta.clear();
+    uploads
+}
+
+/// Profile changes upload a fresh asset texture; idle frames reuse it and missing art stays blank.
+#[test]
+fn asset_thumbnail_cache_follows_color_settings() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA51_CMYK, with_active};
+    let (doc, mut asset) = thumbnail_fixture();
+    let ctx = egui::Context::default();
+    let draw = |asset: &vectorcraft_doc::ExportAsset, revision| thumbnail_uploads(&ctx, &doc, asset, revision);
+    assert!(draw(&asset, 1) > 0, "the first frame uploads the asset");
+    assert_eq!(draw(&asset, 1), 0, "idle frames reuse the texture");
+    let settings = ColorSettings { cmyk: FOGRA51_CMYK.into(), ..Default::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        assert!(draw(&asset, 1) > 0, "changed settings upload a fresh texture without editing the art");
+        assert_eq!(draw(&asset, 2), 0, "unrelated edits reuse the texture");
+    });
+    asset.nodes = vec![vectorcraft_doc::NodeId(u64::MAX)];
+    assert_eq!(draw(&asset, 3), 0, "missing art uploads no stale image");
+}
+
+/// Reloaded profile contents invalidate images even when the active settings stay equal.
+#[test]
+fn asset_thumbnail_cache_follows_profile_generation() {
+    // Registry changes must not invalidate other tests' cached pictures between frames.
+    if !crate::testing::in_own_process("panels::tests_asset_export::asset_thumbnail_cache_follows_profile_generation") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let (doc, asset) = thumbnail_fixture();
+    let ctx = egui::Context::default();
+    let draw = || thumbnail_uploads(&ctx, &doc, &asset, 1);
+    assert!(draw() > 0, "the asset has an image");
+    assert_eq!(draw(), 0, "unchanged profiles reuse the texture");
+    assert!(cms::register_icc(b"invalid profile", None).is_err());
+    assert_eq!(draw(), 0, "a failed profile load keeps the texture");
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let profile = cms::register_icc(&bytes, Some("Asset thumbnail test profile".into())).unwrap();
+    assert!(draw() > 0, "registering profile contents refreshes the texture");
+    assert_eq!(draw(), 0, "the new generation reuses its texture");
+    assert!(cms::unregister_icc(&profile.name));
+}
+
+/// A mesh-only export retains its encoded payload through approval, including ZIP output.
+#[test]
+fn mesh_only_exports_retain_prepared_output_through_confirmation() {
+    for zip in [false, true] {
+        for outcome in ["accept", "cancel", "fail"] {
+            let dir = vectorcraft_testkit::TempDir::new("mesh-only-confirmation");
+            let (mut app, _, [node, _]) = app(false);
+            crate::tests::picks::scripted(&mut app);
+            app.services.exists = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+            app.run("layer.setProps", json!({"id": node, "name": "Box"})).unwrap();
+            app.run("assets.add3D", json!({"ids": [node]})).unwrap();
+            let ids = asset_ids(&mut app);
+            let expected = app.session.execute("assets.export3D", &json!({"assets": ids, "zip": zip})).unwrap();
+            let (name, data) = if zip {
+                (expected["name"].as_str().unwrap(), expected["dataBase64"].as_str().unwrap())
+            } else {
+                (expected["files"][0]["name"].as_str().unwrap(), expected["files"][0]["dataBase64"].as_str().unwrap())
+            };
+            let target = dir.join(name);
+            let bytes = vectorcraft_format::base64_decode(data).unwrap();
+            std::fs::write(&target, b"other mesh").unwrap();
+            let r =
+                crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "zip": zip, "folder": dir.to_str().unwrap()})).unwrap();
+            assert_eq!(r["pending"], "replaceFiles");
+            app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            if outcome == "fail" {
+                app.services.write = Some(Box::new(|_, _| Err("mesh write refused".into())));
+            }
+            crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+            if outcome == "accept" {
+                assert_eq!(std::fs::read(&target).unwrap(), bytes);
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"other mesh");
+                if outcome == "fail" {
+                    assert!(app.ui.status.contains("mesh write refused"));
+                }
+            }
+        }
     }
 }

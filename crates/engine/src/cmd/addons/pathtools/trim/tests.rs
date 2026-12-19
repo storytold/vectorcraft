@@ -3,7 +3,7 @@
 
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind, Selection};
+use vectorcraft_doc::{Node, NodeId, NodeKind, Selection};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Stretches};
 
 use crate::Session;
@@ -235,9 +235,9 @@ fn a_clipping_path_is_not_trimmed_and_does_not_count_as_crossing() {
     let mut s = session();
     let (h, v1, _) = across_and_uprights(&mut s);
     s.edit("clip", |d, _| {
-        if let NodeKind::Path { clipping, .. } = &mut d.node_mut(v1).unwrap().kind {
-            *clipping = true;
-        }
+        d.node_mut(v1).unwrap().set_clipping_path(true);
+        let id = d.alloc_id();
+        d.wrap(&[v1], |children| Node::new(id, NodeKind::Group { children, clip: true }))?;
         Ok(())
     })
     .unwrap();

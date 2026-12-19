@@ -18,8 +18,9 @@ Shift+F10 on its focused row for **Select and Zoom** and any available repair ac
 A font finding can select several objects. A finding inside a symbol, pattern, brush or opacity
 mask locates its first visible canvas owner. If some artwork cannot be selected, the status bar
 reports it and the panel still locates any selectable objects. **Find Font…**, **Relink…** and
-**Update Link** open the existing repair workflows;
-they do not apply an automatic font substitution or change artwork just by checking it.
+**Update Link** open the existing repair workflows; the web build has no **Relink…**, because a
+browser pick gives no path to link to. These actions do not apply an automatic font substitution
+or change artwork just by checking it.
 
 Results refresh after document edits, Undo/Redo, document switches and changes to the panel's
 options. During an interaction the panel waits for the edit to finish. External files are
@@ -30,6 +31,12 @@ Print settings with the chosen artboards, including which layers print and what 
 sheet; it also shows the existing print-preview geometry/settings warnings. Locked artwork is
 still checked because locking it does not prevent output. Hidden artwork is checked only if the
 Print settings include hidden layers.
+
+For PDF, a CMYK document that holds RGB images or RGB colors gets the warning that Save PDF shows
+for it with the default settings. Output › Color conversion › No conversion writes RGB images in
+RGB; to write them in CMYK, choose Convert to destination with a CMYK destination, or a PDF/X-1a
+preset. The warning uses the same linked image contents as PDF export. Preflight rechecks linked
+images shown as saved previews.
 
 ## Coverage limits
 

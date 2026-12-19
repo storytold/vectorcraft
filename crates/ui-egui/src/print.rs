@@ -11,21 +11,123 @@
 //! ([`crate::dialogs::script_run::PRINT_KIND`], [`send_script_prints`]).
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::print::{PreviewArtwork, to_postscript};
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
+use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
 
-/// A print job: a print-ready PDF, every copy and page in it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::time::Instant as PpdInstant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_time::Instant as PpdInstant;
+
+/// The external file state used by both PPD preview caches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PpdStamp {
+    path: String,
+    len: u64,
+    modified: std::time::SystemTime,
+    // Unix change time also changes when a replacement preserves modification time.
+    #[cfg(unix)]
+    changed: (i64, i64),
+    digest: Option<u64>,
+}
+
+impl PpdStamp {
+    pub(crate) fn was_read(&self) -> bool {
+        self.digest.is_some()
+    }
+}
+
+/// Retry failures and check content at most once a second when metadata is unchanged.
+pub(crate) const PPD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(crate) fn ppd_retry_due(failed: Option<PpdInstant>, now: PpdInstant) -> bool {
+    failed.is_some_and(|at| now.saturating_duration_since(at) >= PPD_RETRY)
+}
+
+/// Metadata changes refresh immediately; periodic bounded content checks cover preserved metadata.
+#[derive(Default)]
+pub(crate) struct PpdWatch {
+    stamp: Option<PpdStamp>,
+    checked: Option<PpdInstant>,
+}
+
+impl PpdWatch {
+    #[cfg(test)]
+    pub(crate) fn hold_digest(&mut self, path: &str) -> Option<PpdStamp> {
+        let digest = self.stamp.take()?.digest;
+        let mut stamp = self.stamp(path)?;
+        stamp.digest = digest;
+        self.stamp = Some(stamp.clone());
+        self.checked = Some(PpdInstant::now() + std::time::Duration::from_secs(86_400));
+        Some(stamp)
+    }
+
+    pub(crate) fn stamp(&mut self, path: &str) -> Option<PpdStamp> {
+        if path.is_empty() {
+            self.stamp = None;
+            self.checked = None;
+            return None;
+        }
+        let now = PpdInstant::now();
+        let metadata = vectorcraft_engine::file_access::check_read(path).ok().and_then(|_| std::fs::metadata(path).ok()).filter(|m| m.is_file());
+        let Some(metadata) = metadata else {
+            self.stamp = None;
+            self.checked = None;
+            return None;
+        };
+        let mut stamp = PpdStamp {
+            path: path.to_string(),
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
+            digest: None,
+        };
+        if let Some(previous) = &self.stamp {
+            stamp.digest = previous.digest;
+            if stamp == *previous && !ppd_retry_due(self.checked, now) {
+                return Some(previous.clone());
+            }
+        }
+        stamp.digest = ppd_digest(path);
+        self.checked = Some(now);
+        self.stamp = Some(stamp.clone());
+        Some(stamp)
+    }
+}
+
+/// Hash at most the parser's input limit plus one byte, including for oversized files.
+fn ppd_digest(path: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::io::Read;
+    vectorcraft_engine::file_access::check_read(path).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take((vectorcraft_eps::MAX_PPD_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// A print job: a print-ready PDF, every page in it.
 pub struct PrintJob<'a> {
     /// The printer; `None` = the system's default (the web: the browser's print dialog).
     pub printer: Option<&'a str>,
     /// The job's name in the print queue.
     pub title: &'a str,
     pub pdf: &'a [u8],
+    /// How many copies of `pdf` the print queue makes ([`PrintService::makes_copies`]); 1 when every copy is in it.
+    pub copies: u32,
+    /// Whether the queue's copies come out as complete sets.
+    pub collate: bool,
     /// The printer driver's keyword for the paper the job prints on (`Letter`, `CR80`, `iso_a4_210x297mm`), sent to
     /// CUPS as the job's `media`; `None` leaves the paper to the queue.
     pub paper: Option<&'a str>,
@@ -65,6 +167,11 @@ pub trait PrintService {
     /// `forPrinter`); Windows and the browser's print dialog turn them themselves.
     fn turns_landscape(&self) -> bool {
         true
+    }
+    /// Whether the print queue makes a job's copies ([`PrintJob::copies`]). Without it, every copy
+    /// is in the PDF.
+    fn makes_copies(&self) -> bool {
+        false
     }
     /// Whether Setup… can open the system's printer settings.
     fn has_setup(&self) -> bool {
@@ -114,9 +221,9 @@ const MAX_PAPERS: usize = 400;
 /// Longest paper label kept, in characters.
 const MAX_PAPER_LABEL: usize = 128;
 /// The smallest and largest paper side the print settings take (`media: custom`), in points.
-const PAPER_SIDE: std::ops::RangeInclusive<f64> = 72.0..=14400.0;
+const PAPER_SIDE: std::ops::RangeInclusive<f64> = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
 
-/// `paper`, unless the list is full, its key is taken or a side is outside 72–14400 pt.
+/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt.
 fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
     if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
@@ -125,7 +232,7 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
 }
 
 /// The paper sizes of a PPD: each `*PaperDimension` entry (`*PaperDimension CR80/CR80 Card: "153 243"`), named by
-/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 72–14400 pt, repeated keywords
+/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 3–14400 pt, repeated keywords
 /// and malformed lines are skipped.
 pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
     fn entry<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)> {
@@ -361,8 +468,8 @@ pub fn printers(app: &mut VectorcraftApp) -> Value {
 /// print; `None` otherwise.
 pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print())?;
-    let for_printer = !service.turns_landscape();
-    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer))
+    let (for_printer, spooler_copies) = (!service.turns_landscape(), service.makes_copies());
+    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer).with_spooler_copies(spooler_copies))
 }
 
 /// Runs the engine command `id`. A `script.run`, or a `script.startup.run` whose reason is not
@@ -422,12 +529,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         .map(|(_, notes)| notes)
                         .unwrap_or_else(|| {
                             failures.clear();
+                            app.ui.status_startup_note_text.clear();
                             Vec::new()
                         });
                     if failures.len() >= 64 {
                         let (_, index) = failures.remove(0);
                         if kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
                             kept.remove(index);
+                            app.ui.remove_note_slot(index);
                         }
                         for (_, i) in &mut failures {
                             if *i > index {
@@ -439,8 +548,9 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         *i += 1;
                     }
                     kept.insert(0, failure.clone());
+                    app.ui.insert_note_slot(0);
                     failures.push((app.ui.script_print_failures, 0));
-                    io::show_with_notes(app, failure, kept);
+                    show_with_kept_notes(app, failure, kept);
                     app.ui.script_print_failure_notes = failures;
                 })?;
                 let noted = app.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
@@ -459,12 +569,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                                 if !note.is_empty() {
                                     if kept.len() > 1 && kept.first() == app.ui.script_print_receipt.as_ref() {
                                         kept.remove(0);
+                                        app.ui.remove_note_slot(0);
                                     }
                                     kept.insert(0, note.clone());
+                                    app.ui.insert_note_slot(0);
                                     app.ui.script_print_receipt = Some(note);
                                 }
                                 if let Some(first) = kept.first().cloned() {
-                                    io::show_with_notes(app, first, kept);
+                                    show_with_kept_notes(app, first, kept);
                                 }
                             }
                             None => app.status(note),
@@ -482,6 +594,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         continue;
                     }
                     kept.remove(index);
+                    app.ui.remove_note_slot(index);
                     for (_, i) in &mut failures {
                         if *i > index {
                             *i -= 1;
@@ -489,20 +602,22 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                     }
                 }
                 if let Some(failure) = kept.iter().find(|n| n.starts_with(SCRIPT_PRINT_FAILED)).cloned() {
-                    io::show_with_notes(app, failure, kept);
+                    show_with_kept_notes(app, failure, kept);
                 } else {
                     let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
                     if !note.is_empty() && !kept.is_empty() {
                         if kept.first() == app.ui.script_print_receipt.as_ref() {
                             kept.remove(0);
+                            app.ui.remove_note_slot(0);
                         }
                         if !kept.is_empty() {
                             kept.insert(0, note.clone());
+                            app.ui.insert_note_slot(0);
                             app.ui.script_print_receipt = Some(note.clone());
                         }
                     }
                     match kept.first().cloned() {
-                        Some(first) => io::show_with_notes(app, first, kept),
+                        Some(first) => show_with_kept_notes(app, first, kept),
                         None => app.status(note),
                     }
                 }
@@ -521,7 +636,8 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
 fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jobs: &[PreparedPrint]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, direct_pdf: false }) {
+        let &PreparedPrint { copies, collate, .. } = job;
+        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, copies, collate, paper: None, direct_pdf: false }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
@@ -548,20 +664,24 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// `file.print` with settings: print the active document with `settings` (over the document's, or
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
-/// `path` or no print service. A PostScript file
-/// (`format: "postscript"` or a `.ps` path, at `level`, flattened with `flattenerPreset`) is saved
-/// the same way.
+/// `path` or no print service. PostScript is saved the same way, with `level`, `dataFormat`, and `flattenerPreset`.
+/// An explicit `format` takes precedence over the path suffix.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    run_with_preview(app, p, None)
+}
+
+pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
-    let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
-    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
+    let path = p.get("path").and_then(Value::as_str);
+    let postscript = to_postscript("file.print", p.get("format"), path).map_err(|err| err.to_string())?;
+    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || path.is_some() || postscript;
     let paper = paper_param(p)?;
     let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
+    for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
@@ -572,46 +692,67 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         q["format"] = json!("postscript");
     }
     if to_file || app.services.print.is_none() {
-        if let Some(path) = s("path") {
-            q["path"] = json!(path);
-        }
-        return io::run_to_file(app, "file.print", if postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
-            io::report_saved(app, &path, &v);
-            if !to_file {
-                app.ui.status.push_str(" (printing isn't available here: the job was saved as a PDF)");
-            }
-            v["path"] = json!(path);
-            v["printed"] = json!(false);
-            Ok(v)
-        });
+        return io::export::write_output(
+            app,
+            "file.print",
+            if postscript { "ps" } else { "pdf" },
+            q,
+            path.map(str::to_owned),
+            preview,
+            move |app, path, mut v| {
+                let mut status = io::save::saved_status(&path, &v);
+                if !to_file {
+                    status.push_str(" (printing isn't available here: the job was saved as a PDF)");
+                }
+                io::show_with_notes(app, status, io::notes_of(&v));
+                v["path"] = json!(path);
+                v["printed"] = json!(false);
+                Ok(v)
+            },
+        );
     }
     if app.services.print.as_ref().is_some_and(|s| !s.turns_landscape()) {
         q["forPrinter"] = json!(true);
     }
-    let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
+    // A printer's own PDF interpreter gets every copy in the PDF: nothing else asks it for them.
+    if !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.makes_copies()) {
+        q["spoolerCopies"] = json!(true);
+    }
+    let mut v = match preview {
+        Some(preview) => app.session.execute_print_preview(&q, preview),
+        None => app.session.execute("file.print", &q),
+    }
+    .map_err(|e| e.to_string())?;
     // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
     if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
         return Ok(v);
     }
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
+    let copies = v.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+    let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let printer = s("printer").filter(|n| !n.is_empty());
+    let warnings = io::notes_of(&v);
     let service = app.services.print.as_mut().ok_or("no print service")?;
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
+        let label = format!("Printing {title}");
+        let failed = format!("{label} failed");
         let mut pending = crate::background::run(
             app,
             true,
-            format!("Printing {title}"),
+            label,
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })
+                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })
                     .map(|note| json!({ "note": note, "printer": printer }))
             },
             move |app, result| {
-                let receipt = result?;
-                app.status(receipt.get("note").and_then(Value::as_str).unwrap_or_default());
+                let receipt = result.inspect_err(|e| {
+                    crate::background::show_print_failure(app, |app| show_failure(app, format!("{failed}: {e}")));
+                })?;
+                show_printed(app, receipt["note"].as_str().unwrap_or_default().to_string(), warnings);
                 Ok(json!({ "printer": receipt["printer"], "printed": true }))
             },
         )?;
@@ -628,9 +769,152 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })?;
-    app.status(done);
+    let done =
+        service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })?;
+    show_printed(app, done, warnings);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
     Ok(v)
+}
+
+pub(crate) fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
+    let Some(first) = warnings.first() else {
+        app.status(status);
+        return;
+    };
+    let receipt = warnings.iter().any(|warning| warning == STROKE_OUTLINE_LOBES).then(|| status.clone());
+    let mut parts = vec![status.clone(), first.clone()];
+    status.push_str(" — ");
+    status.push_str(first);
+    if let Some(receipt) = receipt {
+        if first != STROKE_OUTLINE_LOBES {
+            status.push_str(" — ");
+            status.push_str(STROKE_OUTLINE_LOBES);
+            parts.push(STROKE_OUTLINE_LOBES.into());
+        }
+        warnings.insert(0, receipt);
+    }
+    let tracked = std::mem::take(&mut app.ui.script_print_failure_notes)
+        .into_iter()
+        .filter_map(|(failure, index)| {
+            let note = app.ui.status_notes.as_ref()?.1.get(index)?.clone();
+            let index = warnings.len();
+            warnings.push(note);
+            Some((failure, index))
+        })
+        .collect();
+    io::show_with_notes(app, status, warnings);
+    app.ui.status_print_parts = Some((app.ui.status.clone(), parts));
+    app.ui.script_print_failure_notes = tracked;
+}
+
+#[cfg(test)]
+#[test]
+fn print_receipt_shows_the_final_outline_warning() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let receipt = "Sent to Office Laser";
+    let other = "Art is larger than the imageable area";
+    show_printed(&mut app, receipt.into(), vec![]);
+    assert_eq!(app.ui.status, receipt);
+    assert!(app.ui.status_notes.is_none());
+
+    show_printed(&mut app, receipt.into(), vec![other.into(), STROKE_OUTLINE_LOBES.into()]);
+    assert!(app.ui.status.starts_with(receipt));
+    assert!(app.ui.status.contains(STROKE_OUTLINE_LOBES));
+    let (_, notes) = app.ui.status_notes.unwrap();
+    assert_eq!(notes, [receipt, other, STROKE_OUTLINE_LOBES]);
+}
+
+/// Shows `failure` in the status bar and keeps the current hover notes or previously tracked script failures.
+fn show_failure(app: &mut VectorcraftApp, failure: String) {
+    let mut tracked = std::mem::take(&mut app.ui.script_print_failure_notes);
+    let mut notes =
+        app.ui.status_notes.take().filter(|(status, _)| *status == app.ui.status || !tracked.is_empty()).map(|(_, notes)| notes).unwrap_or_default();
+    if notes.is_empty() {
+        app.status(failure);
+        return;
+    }
+    notes.insert(0, failure.clone());
+    app.ui.insert_note_slot(0);
+    for (_, index) in &mut tracked {
+        *index += 1;
+    }
+    show_with_kept_notes(app, failure, notes);
+    app.ui.script_print_failure_notes = tracked;
+}
+
+fn show_with_kept_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
+    let startup_text = std::mem::take(&mut app.ui.status_startup_note_text);
+    io::show_with_notes(app, status, notes);
+    app.ui.status_startup_note_text = startup_text;
+}
+
+#[cfg(test)]
+mod ppd_watch_tests {
+    use super::*;
+
+    #[test]
+    fn print_warnings_keep_pending_script_failures() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let failure = format!("{SCRIPT_PRINT_FAILED}: printer busy");
+        io::show_with_notes(&mut app, failure.clone(), vec![failure.clone()]);
+        app.ui.script_print_failure_notes.push((4, 0));
+        let warning = "One linked image printed from its preview".to_string();
+        show_printed(&mut app, "Printed".into(), vec![warning.clone()]);
+        assert_eq!(app.ui.status_notes.unwrap().1, vec![warning, failure]);
+        assert_eq!(app.ui.script_print_failure_notes, vec![(4, 1)]);
+    }
+
+    #[test]
+    fn ppd_retries_only_after_the_interval() {
+        let origin = PpdInstant::now();
+        assert!(!ppd_retry_due(None, origin));
+        assert!(!ppd_retry_due(Some(origin), origin));
+        assert!(!ppd_retry_due(Some(origin), origin + PPD_RETRY / 2));
+        assert!(ppd_retry_due(Some(origin), origin + PPD_RETRY));
+        assert!(!ppd_retry_due(Some(origin + PPD_RETRY), origin));
+    }
+
+    #[test]
+    fn ppd_watch_reuses_unchanged_files_and_checks_preserved_metadata() {
+        let dir = vectorcraft_testkit::TempDir::new("vc-watch-ppd");
+        let path = dir.join("fixture.ppd");
+        let path = path.to_str().unwrap();
+        let mut watch = PpdWatch::default();
+        assert!(watch.stamp("").is_none());
+        assert!(watch.stamp(path).is_none());
+        std::fs::write(path, b"first").unwrap();
+        let denied = vectorcraft_engine::file_access::AutomationRoots::none();
+        vectorcraft_engine::file_access::confine(Some(&denied), || {
+            assert!(watch.stamp(path).is_none());
+            assert!(ppd_digest(path).is_none());
+        });
+        let first = watch.stamp(path).unwrap();
+        let checked = watch.checked.unwrap();
+        let held = checked + std::time::Duration::from_secs(86_400);
+        watch.checked = Some(held);
+        assert_eq!(watch.stamp(path), Some(first.clone()));
+        assert_eq!(watch.checked, Some(held), "no content read before the controlled deadline");
+        let expired = checked - PPD_RETRY;
+        watch.checked = Some(expired);
+        assert_eq!(watch.stamp(path), Some(first.clone()), "unchanged content keeps the cache key");
+        assert_ne!(watch.checked, Some(expired));
+        std::fs::write(path, b"other").unwrap();
+        watch.checked = Some(expired);
+        let changed = watch.stamp(path).unwrap();
+        assert_ne!(changed, first);
+        assert_ne!(changed.digest, first.digest, "content checks detect equal-length edits");
+        // Simulate a platform whose metadata remains unchanged after the edit.
+        watch.stamp.as_mut().unwrap().digest = first.digest;
+        watch.checked = Some(expired);
+        assert_eq!(watch.stamp(path), Some(changed));
+        std::fs::remove_file(path).unwrap();
+        assert!(watch.stamp(path).is_none());
+        assert!(ppd_digest(path).is_none());
+        assert!(watch.stamp(std::env::temp_dir().to_str().unwrap()).is_none());
+        assert!(ppd_digest(std::env::temp_dir().to_str().unwrap()).is_none());
+        std::fs::write(path, b"other").unwrap();
+        assert!(watch.stamp(path).is_some(), "restoration refreshes without waiting");
+        std::fs::remove_file(path).unwrap();
+    }
 }

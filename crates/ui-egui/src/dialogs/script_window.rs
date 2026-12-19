@@ -914,9 +914,13 @@ pub(crate) fn dialog_method(app: &mut VectorcraftApp, method: &str, params: &Val
         (_, None) => None,
         (_, Some(_)) => return Some(Err("`action` must be confirm or cancel".into())),
     };
-    // A dialog open over it, such as the quit question, takes its answer first.
-    if answer == Some(true) && with_host(app, |host, _| host.stack().has_child(dialog_id(KIND))).unwrap_or(false) {
-        return Some(Err("the dialog refuses OK while a dialog open over it waits for its answer".into()));
+    // A dialog open over it, such as the quit question, takes its answer first, for OK and Cancel alike.
+    if answer.is_some() && with_host(app, |host, _| host.stack().has_child(dialog_id(KIND))).unwrap_or(false) {
+        return Some(Err(if answer == Some(true) {
+            "the dialog refuses OK while a dialog open over it waits for its answer".into()
+        } else {
+            "the dialog refuses Cancel while a dialog open over it waits for its answer".into()
+        }));
     }
     // A set without an action sets a field, which the host's setter asks for when none is given.
     if method == "ui.dialog.set" && (answer.is_none() || params.as_object().is_some_and(|o| o.keys().any(|k| k != "dialog"))) {

@@ -431,6 +431,7 @@ font-technology	Variable	Variables
 	Changes made since it was last saved will be lost.	Se perderán los cambios hechos desde la última vez que se guardó.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Cambiar estos ajustes modifica el aspecto de los efectos ráster al exportar, acoplar o expandir.
 	Channel	Canal
+	Channels	Canales
 	Character	Carácter
 	Character Alignment	Alineación de caracteres
 	Character / Paragraph	Carácter / Párrafo
@@ -10986,3 +10987,13 @@ breakText	Glyphs	Glifos
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Editar original con:
 file-filter	Applications	Aplicaciones
+
+@msgplural	{n} instruction of kinds VectorCraft doesn't read was skipped|{n} instructions of kinds VectorCraft doesn't read were skipped	se omitió {n} instrucción de un tipo que VectorCraft no lee|se omitieron {n} instrucciones de tipos que VectorCraft no lee
+@msgplural	{n} record of kinds VectorCraft doesn't read was skipped|{n} records of kinds VectorCraft doesn't read were skipped	se omitió {n} registro de un tipo que VectorCraft no lee|se omitieron {n} registros de tipos que VectorCraft no lee
+@msgplural	{n} RGB colour|{n} RGB colours	{n} color RGB|{n} colores RGB
+@msgplural	{n} RGB image|{n} RGB images	{n} imagen RGB|{n} imágenes RGB
+@msg	this CMYK document has {converted}; and {kept}	este documento CMYK contiene {converted}; también contiene {kept}
+@msg	this CMYK document has {contents}	este documento CMYK contiene {contents}
+@msg	{colours} and {images}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{colours} y {images}: los ajustes de color los convierten a CMYK, por lo que los tonos oscuros pueden dar negros enriquecidos en varias planchas; usa colores CMYK (Edición › Editar colores › Convertir a CMYK) para obtener negro puro
+@msg	{source}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{source}: los ajustes de color hacen la conversión a CMYK, por lo que los tonos oscuros pueden dar negros enriquecidos en varias planchas; usa colores CMYK (Edición › Editar colores › Convertir a CMYK) para obtener negro puro
+@msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} imagen RGB guardada en RGB: para guardarla en CMYK, elige Salida › Conversión de color › Convertir al destino con un destino CMYK, o el ajuste preestablecido PDF/X-1a:2001|{n} imágenes RGB guardadas en RGB: para guardarlas en CMYK, elige Salida › Conversión de color › Convertir al destino con un destino CMYK, o el ajuste preestablecido PDF/X-1a:2001

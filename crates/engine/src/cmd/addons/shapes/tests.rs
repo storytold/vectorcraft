@@ -1,4 +1,4 @@
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 use vectorcraft_tools::addons::box3d::CustomShape;
@@ -9,6 +9,34 @@ fn new_session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
     s
+}
+
+#[test]
+fn inferred_shapes_keep_selection_only_when_the_outline_stays_equal() {
+    for (command, params) in [
+        ("addon.shapes.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "sides": 6})),
+        ("addon.shapes.spiral", json!({"cx": 100, "cy": 100, "radius": 60, "turns": 3})),
+    ] {
+        let mut s = new_session();
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let old = CustomShape::read(n).unwrap();
+        let mut new = old.clone();
+        match &mut new {
+            CustomShape::Rectangle { xf, .. } | CustomShape::Ellipse { xf, .. } | CustomShape::Polygon { xf, .. } => {
+                *xf = Affine::translate((10.0, 0.0)) * *xf;
+            }
+            CustomShape::Spiral { center, .. } => center.x += 10.0,
+            _ => panic!("{command}"),
+        }
+        assert!(!super::relaid(n, &old, &new), "{command}: a recognized shape keeps its layout");
+        let plain = vectorcraft_doc::Node::path(id, old.to_path(), vectorcraft_doc::Appearance::default_art());
+        assert!(CustomShape::read(&plain).is_none(), "{command}");
+        assert!(super::relaid(&plain, &old, &new), "{command}: inferred anchors have no established layout");
+        assert!(!super::relaid(&plain, &old, &old), "{command}: equal outlines keep their layout");
+    }
 }
 
 #[test]
@@ -144,6 +172,84 @@ fn shape_of(s: &Session, id: NodeId) -> CustomShape {
     CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()).unwrap()
 }
 
+fn path_of(s: &Session, id: NodeId) -> PathData {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Path { path, .. } = &n.kind else { panic!("expected path") };
+    path.clone()
+}
+
+/// Asserts that a 3D box draws one to three closed four-corner faces, each wound clockwise on
+/// screen (positive signed area), whose areas add up to the area of the box's outline (its convex
+/// hull). A face turned away from the viewer and drawn reversed lies over the faces in front of it,
+/// so the faces' areas add up to more than the outline. `three` asks for exactly three faces. In
+/// perspective the viewer is close to the box, so a face turned only slightly toward the viewer
+/// (the top and back faces at X 30, Y 105) is out of sight, and the box can show a single face.
+fn assert_visible_faces(path: &PathData, three: bool, what: &str) {
+    let count = path.subpaths.len();
+    assert!((1..=3).contains(&count), "{what}: {count} faces");
+    if three {
+        assert_eq!(count, 3, "{what}: {count} faces");
+    }
+    for sp in &path.subpaths {
+        assert!(sp.closed && sp.anchors.len() == 4, "{what}: a face is not a closed four-corner shape");
+        assert!(sp.signed_area() > 0.0, "{what}: a face is wound away from the viewer ({})", sp.signed_area());
+    }
+    let mut pts: Vec<Point> = path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect();
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let mut hull: Vec<Point> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let ordered: Vec<Point> = if pass == 0 { pts.clone() } else { pts.iter().rev().copied().collect() };
+        for p in ordered {
+            while hull.len() >= start + 2 && (hull[hull.len() - 1] - hull[hull.len() - 2]).cross(p - hull[hull.len() - 2]) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    let outline = SubPath::polyline(&hull, true).signed_area().abs();
+    let faces: f64 = path.subpaths.iter().map(|sp| sp.signed_area()).sum();
+    assert!(outline > 0.0, "{what}: the outline has no area");
+    assert!((faces - outline).abs() < 1e-6 * outline, "{what}: the faces cover {faces}, the outline {outline}");
+}
+
+/// A 3D box turned past 90 degrees on Y draws no face turned away from the viewer, when it is
+/// drawn there and when an existing box is turned there, with the command's default projection, in
+/// perspective and in parallel projection.
+#[test]
+fn a_box_turned_past_ninety_degrees_draws_no_face_turned_away() {
+    // (label, projection params, the parallel X, Y and Z flags they give, exactly three faces)
+    let projections = [
+        ("default projection", json!({}), (false, true, false), false),
+        ("perspective", json!({"parallelX": false, "parallelY": false, "parallelZ": false}), (false, false, false), false),
+        ("parallel", json!({"parallelX": true, "parallelY": true, "parallelZ": true}), (true, true, true), true),
+    ];
+    for (label, flags, parallel, three) in projections {
+        let mut s = new_session();
+        let params = |angle_y: f64| {
+            let mut p = json!({"x": 10.0, "y": 10.0, "width": 100.0, "height": 80.0, "angleX": 30.0, "angleY": angle_y, "angleZ": 0.0});
+            p.as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+            p
+        };
+        let drawn = id_of(&mut s, "addon.shapes.box3d", params(105.0));
+        assert!(
+            matches!(shape_of(&s, drawn), CustomShape::Box3d { parallel_x, parallel_y, parallel_z, .. } if (parallel_x, parallel_y, parallel_z) == parallel),
+            "{label}: the box keeps other projection flags"
+        );
+        let drawn_path = path_of(&s, drawn);
+        assert_visible_faces(&drawn_path, three, &format!("{label}: a box drawn at X 30, Y 105"));
+
+        let turned = id_of(&mut s, "addon.shapes.box3d", params(35.0));
+        let before = path_of(&s, turned);
+        s.execute("addon.shapes.configure", &json!({"ids": [turned.0], "angleY": 105.0})).unwrap();
+        assert!(matches!(shape_of(&s, turned), CustomShape::Box3d { angle_y, .. } if (angle_y - 105.0).abs() < 1e-9));
+        let after = path_of(&s, turned);
+        assert_ne!(after, before, "{label}: turning the box to Y 105 left its faces as they were");
+        assert_eq!(after, drawn_path, "{label}: a box turned to Y 105 draws other faces than one drawn there");
+    }
+}
+
 #[test]
 fn configuring_a_live_star_keeps_its_live_shape() {
     let mut s = new_session();
@@ -229,18 +335,22 @@ fn polygon_and_star_refuse_counts_that_are_not_whole_numbers_from_3_to_1000() {
     }
     refused(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0, "sides": "6"}), "`sides` must be a number");
     refused(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0, "points": [5]}), "`points` must be a number");
+    refused(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0, "sides": null}), "`sides` must be a number");
+    refused(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0, "points": null}), "`points` must be a number");
 
-    // The ends of the range are taken as given, and an omitted or null count is the default.
-    for (n, want) in [(json!(3), 3), (json!(1000), 1000), (json!(7.0), 7), (json!(null), 6)] {
+    // The ends of the range are taken as given, and an omitted count is the default.
+    for (n, want) in [(json!(3), 3), (json!(1000), 1000), (json!(7.0), 7)] {
         let id = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0, "sides": n}));
         assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides, spoke_ratio: None, .. } if sides == want), "{n}");
     }
     let id = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0}));
     assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides: 6, .. }));
-    for (n, want) in [(json!(3), 3), (json!(1000), 1000), (json!(null), 5)] {
+    for (n, want) in [(json!(3), 3), (json!(1000), 1000)] {
         let id = id_of(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0, "points": n}));
         assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides, spoke_ratio: Some(_), .. } if sides == want), "{n}");
     }
+    let id = id_of(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0}));
+    assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides: 5, spoke_ratio: Some(_), .. }));
 }
 
 #[test]
