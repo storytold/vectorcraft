@@ -859,10 +859,11 @@ mod tests {
         assert_eq!(plain(&app, id), "Hello");
     }
 
-    /// Opens the dialog `command` on type being edited, sets `fields` so that its preview shows, and types at the caret
-    /// with no press before it. The typed text takes none of the previewed formatting and is one undo step, which Cancel
-    /// keeps. OK keeps the typing as well: it then applies the dialog's values as a step of their own, or is refused
-    /// (`ok_refused`) when the dialog's range no longer holds the text it opened on.
+    /// Opens the dialog `command` on type being edited, sets `fields` so that its preview shows, and types with no press
+    /// before it: first the selected character again, which leaves the preview on show, and then text at the caret. The
+    /// typed text takes none of the previewed formatting and is one undo step, which Cancel keeps. OK keeps the typing as
+    /// well: it then applies the dialog's values as a step of their own, or is refused (`ok_refused`) when the dialog's
+    /// range no longer holds the text it opened on.
     fn typing_takes_no_previewed_formatting(command: &str, params: Value, fields: &[(&str, Value)], ok_refused: bool) {
         let open = |app: &crate::VectorcraftApp| app.dialogs().expect("a window").with(|h| h.open_dialogs().last().map(|d| d.id));
         let text = |app: &crate::VectorcraftApp, id: u64| app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
@@ -894,9 +895,15 @@ mod tests {
                 app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value.clone())).unwrap();
             }
             crate::dialogs::host::pump(&mut app, &ctx);
-            assert_ne!(text(&app, id), before, "{case}: the preview shows");
+            let shown = text(&app, id);
+            assert_ne!(shown, before, "{case}: the preview shows");
 
-            app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+            // Retyping the selected character edits nothing and leaves the caret after it.
+            app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+            type_at_caret(&mut app, "O");
+            assert!(!app.session.dialog_preview_suspended(), "{case}: the same character leaves the preview on show");
+            assert_eq!(text(&app, id), shown, "{case}: the same character leaves the preview on show");
+            crate::dialogs::host::pump(&mut app, &ctx);
             for input in ["a", "b"] {
                 type_at_caret(&mut app, input);
                 crate::dialogs::host::pump(&mut app, &ctx);

@@ -1365,6 +1365,113 @@ fn input_that_edits_no_text_leaves_a_dialog_preview_on_show() {
     assert!(!s.dialog_preview_suspended());
 }
 
+/// Typed, pasted and IME text, Enter and Tab that put back the selected characters edit no text: the caret goes after
+/// them, a dialog's preview stays on show and no undo step is made. The next input that changes the text is a step of
+/// its own, made without the preview.
+#[test]
+fn input_that_retypes_the_selection_leaves_a_dialog_preview_on_show() {
+    let inputs: [(&str, (usize, usize), TextEdit); 6] = [
+        ("typed text", (0, 2), |s| drop(s.tool_typed_text("On", view()).unwrap())),
+        ("plain pasted text", (0, 2), |s| drop(s.tool_text("On", view()).unwrap())),
+        ("type pasted with its formatting", (0, 2), |s| {
+            let id = NodeId(s.tool_options()["editing"].as_u64().unwrap());
+            let d = &s.doc().unwrap().interaction.as_ref().unwrap().doc;
+            let vectorcraft_doc::NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+            let copied = json!({"runs": [{"text": "On", "style": t.runs[0].style}]});
+            s.set_tool_option("copy", &copied);
+            s.tool_text("On", view()).unwrap();
+        }),
+        ("marked and then committed text", (0, 2), |s| {
+            s.tool_preedit("On", None, view()).unwrap();
+            assert!(s.tool_composing(), "the text is marked");
+            s.tool_typed_text("On", view()).unwrap();
+        }),
+        ("Enter", (3, 4), |s| drop(s.tool_key(ToolKey::Enter, Mods::default(), view()).unwrap())),
+        ("Tab", (5, 6), |s| drop(s.tool_key(ToolKey::Tab, Mods::default(), view()).unwrap())),
+    ];
+    for real_time in [true, false] {
+        for (name, (start, end), input) in &inputs {
+            let case = format!("{name}, real time {real_time}");
+            let (mut s, _) = session(real_time);
+            let text = json!({"x": 100, "y": 200, "text": "One\nT\two", "size": 12});
+            let id = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+            s.select_tool("type", view()).unwrap();
+            s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            s.begin_interaction("Format").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "tracking": 100})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            assert_ne!(shown, before, "{case}: the preview shows");
+
+            input(&mut s);
+            assert_eq!(s.doc().unwrap().doc, shown, "{case}: the preview stays on show");
+            assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview), "{case}");
+            assert!(!s.dialog_preview_suspended(), "{case}");
+            let options = s.tool_options();
+            assert_eq!((&options["caret"], &options["anchor"]), (&json!(end), &json!(end)), "{case}: the caret follows the characters");
+
+            s.tool_text("x", view()).unwrap();
+            assert!(s.dialog_preview_suspended(), "{case}: the next edit takes the preview off");
+            s.keep_typing().unwrap();
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{case}: the edit is the only step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{case}: Undo takes back the edit alone");
+        }
+    }
+}
+
+/// Type reading "XYOne" in which an IME marks the selected "On" as it is, so that no typing has begun. The "XY" is an
+/// undo step of its own.
+fn unchanged_text_marked() -> (Session, u64) {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "One", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+    s.tool_text("XY", view()).unwrap();
+    s.keep_typing().unwrap();
+    s.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    s.tool_preedit("On", None, view()).unwrap();
+    assert!(s.tool_composing() && !s.in_interaction(), "the text is marked with no typing begun");
+    (s, id)
+}
+
+/// The plain text of the type `id`.
+fn plain_text(s: &Session, id: u64) -> String {
+    let vectorcraft_doc::NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+    t.plain_text()
+}
+
+/// Undo ends the marking of text an IME left unchanged, so the IME's commit goes in at the caret and replaces no
+/// other characters.
+#[test]
+fn undo_ends_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain_text(&s, id), "One");
+    assert!(!s.tool_composing());
+    s.tool_typed_text("Q", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "QOne");
+}
+
+/// A command that changes the text ends the marking of text an IME left unchanged, and one that changes the formatting
+/// alone keeps it.
+#[test]
+fn an_outside_edit_ends_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndent": 40})).unwrap();
+    assert!(s.tool_composing());
+    s.tool_typed_text("ON", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "XYONe", "the commit replaces the marked text");
+
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 2, "insert": ""})).unwrap();
+    assert!(!s.tool_composing());
+    s.tool_typed_text("Q", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "OneQ", "the commit replaces no other characters");
+}
+
 /// A headless Place release after a failed dialog preview keeps the placement as its own undo step.
 #[test]
 fn a_place_release_after_a_failed_dialog_preview_has_its_own_undo_step() {
