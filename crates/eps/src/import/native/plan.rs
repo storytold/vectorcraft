@@ -167,7 +167,7 @@ pub(super) fn made_only(
         let (mut checks, mut unchecked) = (WordChecks::new(), false);
         let mut made_type = |o: &[Arc<Node>]| {
             covered(o, &content, &kept, |_| true)
-                && has_made_words(o, &content, &kept, &spelled, &mut checks, None, None).unwrap_or_else(|| {
+                && has_made_words(o, &content, &kept, &spelled, &mut checks, None).unwrap_or_else(|| {
                     unchecked = true;
                     true
                 })
@@ -317,17 +317,18 @@ impl WordChecks {
     }
 }
 
-/// Has made type that shows and draws where the page's text object `object` lies (where `held`
-/// says, see [`covered`]) every word of it ([`spelling`], each slot's in `spelled`), in any order?
-/// `None` once `checks` runs out before that is known.
+/// State of the budgeted threaded comparison across page objects.
+struct ThreadMatch<'a> {
+    budget: &'a mut usize,
+    takes: &'a mut std::collections::HashMap<usize, Takes>,
+    unknown: &'a std::collections::HashSet<usize>,
+    words: Option<&'a Placed>,
+}
+
+/// Has made type that shows and draws where the page's text object `object` lies every word of it
+/// ([`spelling`], each slot's in `spelled`), in any order? `None` once the answer cannot be checked.
 fn has_made_words(
-    object: &[Arc<Node>],
-    content: &[Content],
-    held: &[Option<Rect>],
-    spelled: &[String],
-    checks: &mut WordChecks,
-    mut byte_budget: Option<&mut usize>,
-    mut threaded_takes: Option<&mut std::collections::HashMap<usize, Takes>>,
+    object: &[Arc<Node>], content: &[Content], held: &[Option<Rect>], spelled: &[String], checks: &mut WordChecks, mut thread: Option<ThreadMatch<'_>>,
 ) -> Option<bool> {
     let Some(r) = extent(object) else { return Some(true) };
     if checks.spent() {
@@ -343,35 +344,59 @@ fn has_made_words(
         })
         .map(|(slot, (_, s))| (slot, s))
         .collect();
-    let mut words = placed_words(object);
-    if threaded_takes.as_ref().is_some_and(|takes| near.iter().any(|(slot, _)| takes.contains_key(slot))) {
-        let bytes = object.iter().try_fold(0usize, |n, node| n.checked_add(plain_text(node).len()))?;
-        let budget = byte_budget.as_deref_mut()?;
-        *budget = budget.checked_sub(bytes)?;
-        lay_out_words(object, &mut words);
-    }
-    for (w, at) in words {
-        let mut found = false;
-        for (slot, s) in &near {
-            checks.spend()?;
-            let taken = if let Some(takes) = threaded_takes.as_deref_mut().and_then(|takes| takes.get_mut(slot)) {
-                takes.take_one(&w, &at, s, byte_budget.as_deref_mut()?)?
-            } else {
-                if let Some(budget) = byte_budget.as_deref_mut() {
-                    *budget = budget.checked_sub(s.len().saturating_add(w.len()).max(1))?;
+    let own_words;
+    let words = if let Some(prepared) = thread.as_ref().and_then(|t| t.words) {
+        prepared
+    } else {
+        own_words = placed_words(object);
+        &own_words
+    };
+    let mut undo = std::collections::HashMap::<usize, Vec<TakeUndo<'_>>>::new();
+    let accepted = (|| {
+        for (w, at) in words {
+            let mut found = false;
+            for (slot, s) in &near {
+                checks.spend()?;
+                let taken = if let Some(t) = thread.as_mut() {
+                    if t.unknown.contains(slot) {
+                        continue;
+                    }
+                    if let Some(takes) = t.takes.get_mut(slot) {
+                        if t.words.is_none() {
+                            continue;
+                        }
+                        takes.take_one_recording(w, at, s, t.budget, Some(undo.entry(*slot).or_default()))?
+                    } else {
+                        *t.budget = t.budget.checked_sub(s.len().saturating_add(w.len()).max(1))?;
+                        s.contains(w.as_str())
+                    }
+                } else {
+                    s.contains(w.as_str())
+                };
+                if taken {
+                    found = true;
+                    break;
                 }
-                s.contains(w.as_str())
-            };
-            if taken {
-                found = true;
-                break;
+            }
+            if !found {
+                let unavailable = thread.as_ref().is_some_and(|t| {
+                    near.iter().any(|(slot, _)| t.unknown.contains(slot) || (t.words.is_none() && t.takes.contains_key(slot)))
+                });
+                return if unavailable { None } else { Some(false) };
             }
         }
-        if !found {
-            return Some(false);
+        Some(true)
+    })();
+    // The whole page object is either taken or left spare. A rejected object cannot spend some
+    // of the frame's occurrences; only its actual comparison work remains spent.
+    if accepted != Some(true) && let Some(t) = thread {
+        for (slot, changes) in undo {
+            if let Some(take) = t.takes.get_mut(&slot) {
+                take.restore(changes);
+            }
         }
     }
-    Some(true)
+    accepted
 }
 
 /// Note once in `warn` that some of the page's type wasn't checked against the text objects.
@@ -417,7 +442,7 @@ fn placed_words(o: &[Arc<Node>]) -> Placed {
                     let byte = (w.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
                     let len = w.len();
                     let w = spelling(w);
-                    (!w.is_empty()).then_some((w, At { piece, byte, len, start: None, look: None }))
+                    (!w.is_empty()).then_some((w, At { piece, byte, len, start: None, look: None, cell: None }))
                 })
                 .collect()
         })
@@ -531,7 +556,7 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 /// holds takes each of its words from the made type's text once, after the pieces the first box
 /// holds have taken theirs ([`Takes`]): a word the made type spells once holds one object. Past
 /// `MAX_PAIRS` comparisons, the characters of the page's type laid out for that
-/// ([`lay_out_words`]) among them, nothing is marked or counted (`None`). Without `count` no words
+/// ([`lay_out_words`]) among them, the count is unavailable (`None`), but coverage is marked. Without `count` no words
 /// are matched and no story is flowed: the made type is marked all the same, and the count is only
 /// of the objects no made type holds.
 ///
@@ -541,6 +566,16 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 /// another that holds it and draws after it, along the first one's lines, is theirs
 /// ([`joined_by_two`]).
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> Option<usize> {
+    let result = compare_page_type(content, boxes, shown, count);
+    // Word comparison can run out of work after geometry has been checked. Preserve the
+    // page's coverage marks independently of the unavailable comparison result.
+    if result.is_none() && count.is_some() {
+        let _ = compare_page_type(content, boxes, shown, None);
+    }
+    result
+}
+
+fn compare_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
     // each with where it is.
@@ -556,14 +591,35 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         a.area() + b.area() - a.intersect(b).area() >= 0.5 * r.area().max(1e-9)
     };
     let shares = match count {
-        Some(infos) => threaded_shares(infos, content, &mut budget)?,
+        Some(infos) => threaded_shares(infos, content, &mut budget),
         None => Default::default(),
     };
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
-    // Whether each object's words have been laid out ([`lay_out_words`]): once a threaded frame, or
-    // type on a path with two boxes, holds it.
-    let mut laid = vec![false; objects.len()];
+    // Establish stable repaint groups before any frame or glyph-only region spends an occurrence.
+    let regions: Vec<_> = if count.is_some() {
+        content.iter().enumerate().filter_map(|(slot, c)| {
+            let Content::Made(node, region, _) = c else { return None };
+            if shares.unknown.contains(&slot) { return None; }
+            let drawn = region.or_else(|| node.visual_bounds())?;
+            let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
+            (shares.known.contains_key(&slot) || parts[0] != parts[1]).then_some(parts)
+        }).collect()
+    } else { vec![] };
+    let order = if !regions.is_empty() {
+        budget = budget.checked_sub(regions.len().checked_mul(pieces)?)?;
+        for ((rects, words, _), object) in objects.iter_mut().zip(shown) {
+            if regions.iter().any(|&drawn| rects.iter().any(|r| holds(drawn, r))) {
+                let bytes = object.iter().try_fold(0usize, |n, node| n.checked_add(plain_text(node).len()))?;
+                budget = budget.checked_sub(bytes)?;
+                lay_out_words(object, words);
+            }
+        }
+        canonicalize_places(objects.iter_mut().map(|(_, words, _)| words), &mut budget)?;
+        canonical_order(objects.iter().map(|(_, words, _)| words), &mut budget)?
+    } else {
+        (0..objects.len()).collect()
+    };
     let mut seen_slots = Vec::new();
     for (slot, c) in content.iter().enumerate() {
         let Content::Made(node, region, _) = c else { continue };
@@ -572,7 +628,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
         let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
-                let text = shares.get(&slot).map_or_else(|| t.plain_text(), Clone::clone);
+                let text = shares.known.get(&slot).map_or_else(|| t.plain_text(), Clone::clone);
                 let [a, b, ..] = t.xf.as_coeffs();
                 // Its centre is that of where it drew before its glyphs had a box.
                 let at = parts[0].center();
@@ -584,12 +640,14 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         // With a second box (type on a path's glyphs), what the first box holds is matched first, as
         // before, and takes its words from the made type's text without being refused; what only
         // the glyphs' box holds takes what is left ([`Takes`]).
-        let threaded = shares.contains_key(&slot);
+        let threaded = shares.known.contains_key(&slot);
         let two = parts[0] != parts[1];
         // Words are matched only when counting (`count`): without it none are placed or laid out.
         let mut takes = (threaded || (two && count.is_some())).then(Takes::default);
         for first in [true, false].into_iter().take(if two { 2 } else { 1 }) {
-            for (((rects, words, held), by), (o, laid)) in objects.iter_mut().zip(&mut holders).zip(shown.iter().zip(&mut laid)) {
+            for &index in &order {
+                let (rects, words, held) = &mut objects[index];
+                let by = &mut holders[index];
                 let by_box = |b: [Rect; 2]| rects.iter().any(|r| holds(b, r));
                 let before = by_box([parts[0], parts[0]]);
                 if before != first || !(before || by_box(parts)) {
@@ -599,15 +657,11 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
                 }
+                if shares.unknown.contains(&slot) {
+                    continue;
+                }
                 match &mut takes {
                     Some(takes) => {
-                        if !*laid {
-                            // Laying out the object's type costs a search per character.
-                            let text: usize = o.iter().map(|n| if let NodeKind::Text(t) = &n.kind { t.plain_text().len() } else { 0 }).sum();
-                            budget = budget.checked_sub(text)?;
-                            lay_out_words(o, words);
-                            *laid = true;
-                        }
                         if threaded || !before {
                             takes.take(words, &spelled, &mut budget)?;
                         } else {
@@ -650,6 +704,9 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
             *seen = true;
         }
     }
+    if !shares.unknown.is_empty() {
+        return None;
+    }
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
 }
 
@@ -663,6 +720,7 @@ struct At {
     len: usize,
     start: Option<Point>,
     look: Option<Look>,
+    cell: Option<Cell>,
 }
 
 /// How a word's glyphs are drawn on the page: each glyph in turn, its font face, glyph ID, and em (the piece's matrix times the
@@ -681,10 +739,66 @@ type Look = Vec<(u32, u32, [i64; 4], [i64; 2])>;
 /// Words of the page, each with where it is.
 type Placed = Vec<(String, At)>;
 
-/// The size (points) of the cells the page's words start to draw in: two that start in one cell or in
-/// cells next to each other are at one place. So copies less than a cell apart are always at one
-/// place, and copies two cells (a point) apart or more never are.
+/// The size (points) of the cells the page's words start to draw in. A repaint group occupies
+/// at most two neighbouring cells per axis; copies two cells apart are never the same repaint.
 const SAME_PLACE: f64 = 0.5;
+type Cell = (i64, i64);
+type CopyCells<'a> = std::collections::HashMap<(&'a str, &'a Look), std::collections::BTreeMap<Cell, Vec<(usize, usize)>>>;
+
+/// Assign a stable repaint identity to each laid-out word. Neighbouring cells are grouped in sorted
+/// order, with a group constrained to a 2-by-2 cell rectangle. In an ambiguous chain of three
+/// cells the earliest compatible group wins, regardless of paint order. Each group's bounds are
+/// checked, so its middle copy cannot join two distinct end copies.
+fn canonicalize_places<'a>(objects: impl Iterator<Item = &'a mut Placed>, budget: &mut usize) -> Option<()> {
+    let mut objects: Vec<_> = objects.collect();
+    let mut groups = CopyCells::new();
+    for (object, words) in objects.iter().enumerate() {
+        for (word, (w, at)) in words.iter().enumerate() {
+            let Some((start, look)) = at.start.filter(|p| p.x.is_finite() && p.y.is_finite()).zip(at.look.as_ref()) else { continue };
+            *budget = budget.checked_sub(w.len().checked_add(look.len())?.checked_add(1)?)?;
+            let cell = (steps(start.x, SAME_PLACE), steps(start.y, SAME_PLACE));
+            groups.entry((w.as_str(), look)).or_default().entry(cell).or_default().push((object, word));
+        }
+    }
+    let mut places = Vec::new();
+    for cells in groups.into_values() {
+        // Anchors are the first cell of each group, with the group's minimum and maximum y.
+        // The x of the anchor is already the minimum x by sorted iteration.
+        let mut anchors: std::collections::HashMap<Cell, (i64, i64)> = Default::default();
+        for (cell @ (x, y), words) in cells {
+            let anchor = (-1..=0).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+                .filter(|a| anchors.get(a).is_some_and(|&(lo, hi)| hi.max(y) - lo.min(y) <= 1))
+                .min().unwrap_or(cell);
+            let bounds = anchors.entry(anchor).or_insert((y, y));
+            bounds.0 = bounds.0.min(y);
+            bounds.1 = bounds.1.max(y);
+            places.extend(words.into_iter().map(|(object, word)| (object, word, anchor)));
+        }
+    }
+    for (object, word, cell) in places {
+        objects[object][word].1.cell = Some(cell);
+    }
+    Some(())
+}
+
+fn canonical_order<'a>(objects: impl Iterator<Item = &'a Placed>, budget: &mut usize) -> Option<Vec<usize>> {
+    let objects: Vec<_> = objects.collect();
+    let weight = objects.iter().flat_map(|words| words.iter()).try_fold(0usize, |n, (w, at)| {
+        n.checked_add(w.len().checked_add(at.look.as_ref().map_or(0, Vec::len))?.checked_add(1)?)
+    })?;
+    let levels = usize::BITS - objects.len().max(1).leading_zeros();
+    *budget = budget.checked_sub(weight.checked_mul(levels as usize)?)?;
+    let positions: Vec<_> = objects.iter().enumerate().filter(|(_, words)| words.iter().any(|(_, at)| at.cell.is_some())).map(|(i, _)| i).collect();
+    let mut sorted = positions.clone();
+    sorted.sort_by(|&a, &b| {
+        objects[a].iter().map(|(w, at)| (at.cell, w, &at.look)).cmp(objects[b].iter().map(|(w, at)| (at.cell, w, &at.look)))
+    });
+    let mut order: Vec<_> = (0..objects.len()).collect();
+    for (position, object) in positions.into_iter().zip(sorted) {
+        order[position] = object;
+    }
+    Some(order)
+}
 
 /// The page's words that made type's text (a threaded frame's share, or the text of type on a path
 /// for the pieces its glyphs' box holds) has taken. A word is taken as many times as the text
@@ -706,6 +820,14 @@ struct Takes(std::collections::HashMap<String, Taken>);
 struct Taken {
     next: usize,
     places: std::collections::HashMap<Look, std::collections::HashSet<(i64, i64)>>,
+}
+
+/// The state changed by one attempted occurrence. Reversing these in order restores only the
+/// changed cursors and inserted places, without copying a frame's accumulated match table.
+struct TakeUndo<'a> {
+    word: &'a str,
+    previous: Option<usize>,
+    inserted: Option<((i64, i64), &'a Look)>,
 }
 
 impl Takes {
@@ -731,35 +853,67 @@ impl Takes {
     /// Take the page's word `w` at `at`, if a copy of it there took it already or made type's text
     /// spells it once more.
     fn take_one(&mut self, w: &str, at: &At, spelled: &str, budget: &mut usize) -> Option<bool> {
+        self.take_one_recording(w, at, spelled, budget, None)
+    }
+
+    fn take_one_recording<'a>(
+        &mut self, w: &'a str, at: &'a At, spelled: &str, budget: &mut usize, undo: Option<&mut Vec<TakeUndo<'a>>>,
+    ) -> Option<bool> {
+        let previous = self.0.get(w).map(|taken| taken.next);
+        // An unknown place or look never identifies a repaint.
+        let place = at.cell.zip(at.look.as_ref());
+        if let Some((cell, look)) = place
+            && self.0.get(w).and_then(|taken| taken.places.get(look)).is_some_and(|cells| cells.contains(&cell))
+        {
+            return Some(true);
+        }
+        let next = previous.unwrap_or_default();
+        let rest = spelled.get(next..)?;
+        // Each distinct word can scan a different suffix of this frame's spelling. Charge that
+        // work before searching, including the needle, even when the word occurs nowhere.
+        *budget = budget.checked_sub(rest.len().saturating_add(w.len()).max(1))?;
         let taken = match self.0.get_mut(w) {
             Some(taken) => taken,
             None => self.0.entry(w.to_owned()).or_default(),
         };
-        // A start that isn't a point on the page isn't known.
-        let start = at.start.filter(|p| p.x.is_finite() && p.y.is_finite());
-        let place = start.zip(at.look.as_ref()).map(|(p, look)| ((steps(p.x, SAME_PLACE), steps(p.y, SAME_PLACE)), look));
-        // The place's cell, and those round it: copies a cell apart are at one place too.
-        if let Some(((cx, cy), look)) = place
-            && taken.places.get(look).is_some_and(|cells| (-1..=1).any(|dx| (-1..=1).any(|dy| cells.contains(&(cx + dx, cy + dy)))))
-        {
-            return Some(true);
-        }
-        let rest = spelled.get(taken.next..)?;
-        // Each distinct word can scan a different suffix of this frame's spelling. Charge that
-        // work before searching, including the needle, even when the word occurs nowhere.
-        *budget = budget.checked_sub(rest.len().saturating_add(w.len()).max(1))?;
-        match rest.find(w) {
+        let mut inserted = None;
+        let found = match rest.find(w) {
             Some(i) => {
-                taken.next += i + w.len();
+                taken.next = next + i + w.len();
                 if let Some((cell, look)) = place {
                     taken.places.entry(look.clone()).or_default().insert(cell);
+                    inserted = Some((cell, look));
                 }
-                Some(true)
+                true
             }
             None => {
                 // Spelled no more times: don't look again.
                 taken.next = spelled.len();
-                Some(false)
+                false
+            }
+        };
+        if let Some(changes) = undo {
+            changes.push(TakeUndo { word: w, previous, inserted });
+        }
+        Some(found)
+    }
+
+    fn restore(&mut self, changes: Vec<TakeUndo<'_>>) {
+        for change in changes.into_iter().rev() {
+            let Some(next) = change.previous else {
+                self.0.remove(change.word);
+                continue;
+            };
+            if let Some(taken) = self.0.get_mut(change.word) {
+                taken.next = next;
+                if let Some((cell, look)) = change.inserted
+                    && let Some(cells) = taken.places.get_mut(look)
+                {
+                    cells.remove(&cell);
+                    if cells.is_empty() {
+                        taken.places.remove(look);
+                    }
+                }
             }
         }
     }
@@ -772,7 +926,14 @@ impl Takes {
 /// last frame doesn't show left out ([`vectorcraft_text::thread::shown_bytes`]). A story with a frame
 /// whose type isn't made, or that a look draws, or two slots of one frame, isn't flowed: each of its
 /// frames has its own text.
-fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize) -> Option<std::collections::HashMap<usize, String>> {
+#[derive(Default)]
+struct ThreadedShares {
+    known: std::collections::HashMap<usize, String>,
+    /// Eligible frames of stories whose layout exceeded the remaining comparison budget.
+    unknown: std::collections::HashSet<usize>,
+}
+
+fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize) -> ThreadedShares {
     #[cfg(test)]
     tests::FLOWS.with(|n| n.set(n.get() + 1));
     // Each story's frames and slots, in frame order.
@@ -782,7 +943,7 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize) 
             stories.entry(story).or_default().push((info.frame, slot));
         }
     }
-    let mut shares = std::collections::HashMap::new();
+    let mut shares = ThreadedShares::default();
     for mut frames in stories.into_values().filter(|f| f.len() > 1) {
         frames.sort_unstable();
         if frames.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -801,8 +962,13 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize) 
         let Some(texts) = texts else { continue };
         // Flowing a story can lay out its remaining text in each frame. Bound that work before
         // laying out any of it, including a second layout of the last frame to trim overflow.
-        let bytes = texts.iter().try_fold(0usize, |sum, t| sum.checked_add(t.plain_text().len()))?;
-        *budget = budget.checked_sub(bytes.checked_mul(texts.len().checked_add(1)?)?)?;
+        let cost = texts.iter().try_fold(0usize, |sum, t| sum.checked_add(t.plain_text().len()))
+            .and_then(|bytes| bytes.checked_mul(texts.len().saturating_add(1)));
+        let Some(remaining) = cost.and_then(|cost| budget.checked_sub(cost)) else {
+            shares.unknown.extend(frames.iter().map(|&(_, slot)| slot));
+            continue;
+        };
+        *budget = remaining;
         let runs = vectorcraft_text::thread::story(&texts);
         let paras = vectorcraft_text::thread::story_paras(&texts, &[]);
         let db = vectorcraft_text::FontDb::global();
@@ -823,10 +989,10 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize) 
                     text.truncate(fits);
                 }
             }
-            shares.insert(slot, text);
+            shares.known.insert(slot, text);
         }
     }
-    Some(shares)
+    shares
 }
 
 /// A made text object that holds a piece of the page's type: the centre of where it draws, the
@@ -925,37 +1091,71 @@ pub(super) fn plan(
     let shares = if shown.is_empty() {
         Default::default()
     } else {
-        threaded_shares(infos, &content, &mut flow_budget).unwrap_or_else(|| {
-            note_unchecked(warn);
-            Default::default()
-        })
+        threaded_shares(infos, &content, &mut flow_budget)
     };
+    if !shares.unknown.is_empty() {
+        note_unchecked(warn);
+    }
     let spelled: Vec<String> = content
         .iter()
         .enumerate()
         .map(|(slot, c)| match c {
             Content::Made(node, Some(_), _) => match &node.kind {
-                NodeKind::Text(t) => shares.get(&slot).map_or_else(|| spelling(&t.plain_text()), |s| spelling(s)),
+                NodeKind::Text(t) => shares.known.get(&slot).map_or_else(|| spelling(&t.plain_text()), |s| spelling(s)),
                 _ => String::new(),
             },
             _ => String::new(),
         })
         .collect();
-    let mut threaded_takes: std::collections::HashMap<_, _> = shares.keys().map(|&slot| (slot, Takes::default())).collect();
-    let mut spare: Vec<Vec<Arc<Node>>> = vec![];
+    let mut threaded_takes: std::collections::HashMap<_, _> = shares.known.keys().map(|&slot| (slot, Takes::default())).collect();
+    let prepared = if shares.known.is_empty() {
+        None
+    } else {
+        (|| {
+            let regions: Vec<_> = shares.known.keys().filter_map(|&slot| match content.get(slot) {
+                Some(Content::Made(_, Some(region), _)) => Some(*region),
+                _ => None,
+            }).collect();
+            let mut placed = Vec::with_capacity(shown.len());
+            flow_budget = flow_budget.checked_sub(shown.len().checked_mul(regions.len())?)?;
+            for (j, object) in shown.iter().enumerate() {
+                let bytes = object.iter().try_fold(0usize, |n, node| n.checked_add(plain_text(node).len()))?;
+                flow_budget = flow_budget.checked_sub(bytes)?;
+                let mut words = placed_words(object);
+                if owner.get(j).copied().flatten().is_none() && extent(object).is_some_and(|r| regions.iter().any(|region| !region.intersect(r).is_zero_area())) {
+                    flow_budget = flow_budget.checked_sub(bytes)?;
+                    lay_out_words(object, &mut words);
+                }
+                placed.push(words);
+            }
+            canonicalize_places(placed.iter_mut(), &mut flow_budget)?;
+            let order = canonical_order(placed.iter(), &mut flow_budget)?;
+            Some((placed, order))
+        })()
+    };
+    let ordinary_order: Vec<_> = (0..shown.len()).collect();
+    let order = prepared.as_ref().map_or(&ordinary_order, |(_, order)| order);
+    let mut is_spare = vec![false; shown.len()];
     // The word searches below are held to their own budget: past it, type where made type that shows
     // draws is taken to be that type (made type is there either way), and type where only made type
     // that doesn't show lies is spare type, as any type no text object takes: it goes into a slot
     // or with another text object's type, else it is left out with a note (taken as the hidden
     // type, it would be dropped unnoted).
     let (mut checks, mut unchecked) = (WordChecks::new(), false);
+    // Objects assigned to an unread slot retain their original painting order.
     for (j, object) in shown.iter().enumerate() {
-        match owner.get(j).copied().flatten() {
-            Some(k) => match content.get_mut(k) {
+        if let Some(k) = owner.get(j).copied().flatten() {
+            match content.get_mut(k) {
                 Some(Content::Page(p)) => p.extend(object.iter().cloned()),
                 Some(c) => *c = Content::Page(object.clone()),
                 None => {}
-            },
+            }
+        }
+    }
+    for &j in order {
+        let object = &shown[j];
+        match owner.get(j).copied().flatten() {
+            Some(_) => {},
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
@@ -966,8 +1166,12 @@ pub(super) fn plan(
                         &[],
                         &spelled,
                         &mut checks,
-                        (!shares.is_empty()).then_some(&mut flow_budget),
-                        Some(&mut threaded_takes),
+                        (!shares.known.is_empty() || !shares.unknown.is_empty()).then_some(ThreadMatch {
+                            budget: &mut flow_budget,
+                            takes: &mut threaded_takes,
+                            unknown: &shares.unknown,
+                            words: prepared.as_ref().and_then(|(words, _)| words.get(j)),
+                        }),
                     )
                     .unwrap_or_else(|| {
                         unchecked = true;
@@ -979,11 +1183,12 @@ pub(super) fn plan(
                         false
                     });
                 if !theirs && !hidden {
-                    spare.push(object.clone());
+                    is_spare[j] = true;
                 }
             }
         }
     }
+    let mut spare: Vec<_> = shown.iter().zip(is_spare).filter(|(_, spare)| *spare).map(|(object, _)| object.clone()).collect();
     if unchecked {
         note_unchecked(warn);
     }
@@ -1132,14 +1337,14 @@ mod tests {
         let missing = vec![Arc::new(text(1000, "Alpha beta"))];
         let one_word_everywhere = slots as usize;
         let mut short = WordChecks(one_word_everywhere - 1);
-        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut short, None, None), None, "past the budget the answer isn't known");
+        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut short, None), None, "past the budget the answer isn't known");
         assert!(short.spent());
         let mut enough = WordChecks(one_word_everywhere);
-        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut enough, None, None), Some(false));
+        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut enough, None), Some(false));
         // Words that the first made type has are found there, without searching the others.
         let present = vec![Arc::new(text(1001, "other TYPE"))];
         let mut few = WordChecks(one_word_everywhere);
-        assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few, None, None), Some(true));
+        assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few, None), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
     }
 
@@ -1572,6 +1777,70 @@ mod tests {
         assert!(warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "the second distinct copy must remain unmatched: {warn:?}");
     }
 
+    #[test]
+    fn rejected_page_object_does_not_spend_the_threaded_occurrence() {
+        let frame = |id, s, r| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
+        };
+        let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
+        let mut infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let page = |id, s, y| {
+            let mut piece = text(id, s);
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            t.xf = Affine::translate((10.0, y));
+            vec![Arc::new(piece)]
+        };
+        let shown = [page(10, "ONE", 14.0), page(11, "TWO EXTRA", 214.0), page(12, "TWO", 229.0)];
+        let mut warn = vec![];
+        let content = plan(&infos, &[None, None], vec![frame(1, "ONE\nTWO", first), frame(2, "", second), None], None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+        let Some(Content::Page(parts)) = content.get(2) else { panic!("expected spare point text: {warn:?}") };
+        assert_eq!(parts.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(11)]);
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
+    }
+
+    #[test]
+    fn neighbouring_repaint_cells_match_independent_of_paint_order() {
+        let left = [("TWO", 20.0, 50.0)];
+        let middle = [("TWO", 20.5, 50.0)];
+        let right = [("TWO", 21.0, 50.0)];
+        for order in [[&left[..], &middle[..], &right[..]], [&middle[..], &left[..], &right[..]], [&right[..], &middle[..], &left[..]]] {
+            assert_eq!(left_out_of_a_thread("ONE TWO", &order), Some(1));
+        }
+    }
+
+    #[test]
+    fn unavailable_threaded_share_preserves_coverage_without_claiming_text_loss() {
+        let first = Rect::new(0.0, 0.0, 200.0, 20.0);
+        let last = Rect::new(0.0, 200.0, 200.0, 240.0);
+        let frame = |id, s: &str, r| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
+        };
+        // This story's byte-by-frame estimate exceeds the matching budget, before any flow is attempted.
+        let story = "ONE ".repeat(550) + "TWO";
+        let count = 2000;
+        let infos: Vec<_> = (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let make = || (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == count - 1 { last } else { first })).collect::<Vec<_>>();
+        let mut piece = text(3000, "TWO");
+        let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+        t.xf = Affine::translate((10.0, 214.0));
+        let shown = [vec![Arc::new(piece)]];
+        let mut warn = vec![];
+        let content = plan(&infos, &[None], make(), None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+        assert!(warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
+        assert!(matches!(content.last(), Some(Content::Made(_, _, true))));
+        let (mut content, boxes, _) = made_content(&infos, make(), true);
+        assert_eq!(see_page_type(&mut content, &boxes, &shown, Some(&infos)), None);
+        assert!(matches!(content.last(), Some(Content::Made(_, _, true))));
+    }
+
     /// A threaded frame takes a word of the page as many times as it shows it: the page's "TWO" in
     /// two text objects, where the frame shows it once, leaves one of them out. The page's words
     /// don't take from each other: "NET" doesn't take the letters across "ONE" and "TWO" run
@@ -1603,9 +1872,10 @@ mod tests {
     #[test]
     fn a_word_far_out_on_the_page_is_taken_as_any_other() {
         let left = |start: Option<Point>| {
-            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![(0, 0, [1200, 0, 0, 1200], [0, 0]); 3]) };
+            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![(0, 0, [1200, 0, 0, 1200], [0, 0]); 3]), cell: None };
             let mut words = vec![("two".to_owned(), at.clone()), ("two".to_owned(), at.clone()), ("six".to_owned(), at)];
             let mut budget = MAX_PAIRS;
+            canonicalize_places(std::iter::once(&mut words), &mut budget).unwrap();
             Takes::default().take(&mut words, "onetwo", &mut budget).unwrap();
             words.into_iter().map(|(w, _)| w).collect::<Vec<_>>()
         };
@@ -1619,7 +1889,7 @@ mod tests {
         }
         assert_eq!(left(None), ["two", "six"]);
         // Nor are copies whose look isn't known.
-        let at = At { piece: 0, byte: 0, len: 3, start: Some(Point::new(20.0, 50.0)), look: None };
+        let at = At { piece: 0, byte: 0, len: 3, start: Some(Point::new(20.0, 50.0)), look: None, cell: None };
         let mut words = vec![("two".to_owned(), at.clone()), ("two".to_owned(), at)];
         let mut budget = MAX_PAIRS;
         Takes::default().take(&mut words, "onetwo", &mut budget).unwrap();
@@ -1744,7 +2014,7 @@ mod tests {
     /// spend the entire comparison budget.
     #[test]
     fn threaded_word_search_stops_at_the_work_budget() {
-        let at = At { piece: 0, byte: 0, len: 3, start: None, look: None };
+        let at = At { piece: 0, byte: 0, len: 3, start: None, look: None, cell: None };
         let mut words = vec![("one".to_owned(), at.clone()), ("two".to_owned(), at)];
         let mut budget = 8;
         assert!(Takes::default().take(&mut words, "xxxxx", &mut budget).is_none());
@@ -1764,7 +2034,9 @@ mod tests {
         let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         let content = [frame(1, "ONE TWO"), frame(2, "")];
         let mut budget = 1;
-        assert!(threaded_shares(&infos, &content, &mut budget).is_none());
+        let shares = threaded_shares(&infos, &content, &mut budget);
+        assert!(shares.known.is_empty());
+        assert_eq!(shares.unknown, [0, 1].into_iter().collect());
     }
 
     /// Copies of a word spaced otherwise are two: "TWO" twice where it starts, as big, one with its
