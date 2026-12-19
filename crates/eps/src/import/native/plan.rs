@@ -2437,8 +2437,8 @@ mod tests {
         let first = Rect::new(0.0, 0.0, 250.0, 100.0);
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let frames = [(0, 0, "FINAL IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2])];
-        let result = review_page_comparison(&frames, &[("FINAL INA", 150.0)]);
+        let frames = [(0, 0, "END IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2])];
+        let result = review_page_comparison(&frames, &[("END INA", 150.0)]);
         assert_eq!((result.left_out, result.unchecked), (0, false));
     }
 
@@ -2475,8 +2475,8 @@ mod tests {
         let first = Rect::new(0.0, 0.0, 250.0, 100.0);
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let frames = [(0, 0, "FINAL IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2])];
-        let result = review_page_comparison(&frames, &[("FINAL INA EXTRA", 105.0), ("FINAL INA", 185.0)]);
+        let frames = [(0, 0, "END IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2])];
+        let result = review_page_comparison(&frames, &[("END INA EXTRA", 105.0), ("END INA", 185.0)]);
         assert_eq!((result.left_out, result.unchecked), (1, false));
     }
 
@@ -2487,8 +2487,8 @@ mod tests {
         let unknown = Rect::new(100.0, 0.0, 180.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
         let large = "X".repeat(MAX_PAIRS / 3 + 1);
-        let frames = [(0, 0, "FINAL IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2]), (2, 0, large.as_str(), [unknown; 2]), (2, 1, "", [far; 2])];
-        let result = review_page_comparison(&frames, &[("FINAL INA", 110.0), ("FINAL INA", 185.0)]);
+        let frames = [(0, 0, "END IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2]), (2, 0, large.as_str(), [unknown; 2]), (2, 1, "", [far; 2])];
+        let result = review_page_comparison(&frames, &[("END INA", 110.0), ("END INA", 185.0)]);
         assert_eq!((result.left_out, result.unchecked), (0, true));
     }
 
