@@ -2091,6 +2091,11 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     s.execute("text.setFormat", &json!({"warichuCharsAfter": 4})).unwrap();
     assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(1, 4), (2, 4), (1, 4)]);
+    // text.setRangeStyle with one key alone sets it on the range, in one undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(5, 4), (2, 4), (1, 4)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
 
     let before = s.doc().unwrap().doc.clone();
     for (cmd, p, want) in [
@@ -2103,8 +2108,18 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
         assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
     }
     assert!(s.doc().unwrap().doc == before, "refused without an edit");
-    let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {"warichuCharsBefore": 12}})).unwrap_err();
-    assert!(e.to_string().contains("`warichuCharsBefore` must be a whole number from 1 to 10"), "{e}");
+    for (key, value) in [("warichuCharsBefore", json!(12)), ("warichuCharsAfter", json!(0))] {
+        let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {key: value}})).unwrap_err();
+        assert!(e.to_string().contains(&format!("`{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+
+    // A character style carries them to the characters it is applied to.
+    s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {"warichuCharsBefore": 6, "warichuCharsAfter": 7}})).unwrap();
+    let e = s.execute("charStyle.setAttrs", &json!({"name": "Breaks", "attrs": {"warichuCharsAfter": 11}})).unwrap_err();
+    assert!(e.to_string().contains("`warichuCharsAfter` must be a whole number from 1 to 10"), "{e}");
+    s.execute("charStyle.apply", &json!({"name": "Breaks", "id": id})).unwrap();
+    assert!(breaks(&s).iter().all(|r| (r.1, r.2) == (6, 7)) && !breaks(&s).is_empty(), "{:?}", breaks(&s));
 }
 
 /// Insert Aki Left and Right (Character panel, East Asian options): character attributes in

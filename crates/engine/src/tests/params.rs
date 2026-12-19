@@ -1138,6 +1138,7 @@ fn local_text_null_readers_reject_mixed_edits_and_replay() {
         "charDirection",
         "warichuLines",
         "warichuCharsBefore",
+        "warichuCharsAfter",
         "warichuGap",
         "warichuAlign",
         "tcyUpDown",
