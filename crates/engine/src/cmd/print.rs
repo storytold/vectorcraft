@@ -12,6 +12,7 @@ use vectorcraft_eps::{DataFormat, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJo
 use vectorcraft_pdf::{
     MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview, PrintSettings,
 };
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
@@ -361,6 +362,14 @@ pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> 
 }
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
+    let (result, fallback) = with_lobe_fallback(|| preview_job(s, p, cache));
+    let (mut preview, art) = result?;
+    add_print_lobe_warning(&mut preview, fallback);
+    Ok((preview, art))
+}
+
+/// Lay out the print job and collect its preview notes.
+fn preview_job(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     const C: &str = "print.preview";
     let state = s.doc()?;
     let doc = &state.doc;
@@ -376,7 +385,11 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     let _reads = full.use_prepared_placed_reads();
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let doc = filled.as_ref().unwrap_or(&full);
-    let mut pv = vectorcraft_pdf::preview_for_output(doc, &laid, postscript).map_err(|e| pdf_error(C, e))?;
+    let (pv, fallback) = with_lobe_fallback(|| vectorcraft_pdf::preview_for_output(doc, &laid, postscript));
+    let mut pv = pv.map_err(|e| pdf_error(C, e))?;
+    if fallback {
+        pv.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
     let bitmap = laid.advanced.print_as_bitmap && laid.output.mode == vectorcraft_pdf::OutputMode::Composite;
     let (mut warnings, typed) = art_warnings(doc, laid.print_layers, &areas(&pv), bitmap);
@@ -563,6 +576,28 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
+    with_print_lobe_warning(|| print_job(s, p, preview))
+}
+
+/// Report a fallback during preparation or writing once, preserving a writer's existing warning.
+fn with_print_lobe_warning(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (result, fallback) = with_lobe_fallback(run);
+    let mut result = result?;
+    add_print_lobe_warning(&mut result, fallback);
+    Ok(result)
+}
+
+fn add_print_lobe_warning(result: &mut Value, fallback: bool) {
+    if fallback
+        && let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut)
+        && !warnings.iter().any(|w| w.as_str() == Some(STROKE_OUTLINE_LOBES))
+    {
+        warnings.push(json!(STROKE_OUTLINE_LOBES));
+    }
+}
+
+/// Prepare the document and write the requested PDF or PostScript job.
+fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
@@ -643,8 +678,10 @@ pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&Previe
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     // Raster effects print as images at the document's raster effects resolution.
     let flat = super::rasterfx::flatten_raster_effects(warning_art);
+    let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
     // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
     let tile_images =
@@ -664,7 +701,8 @@ pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&Previe
             vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
-        let (mut warnings, typed) = art_warnings(warning_art, which, &areas(&laid_out), bitmap);
+        let printed_areas = areas(&laid_out);
+        let (mut warnings, typed) = art_warnings(warning_art, which, &printed_areas, bitmap);
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
         if spooler_copies {
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
@@ -674,6 +712,7 @@ pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&Previe
             .map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options.
         warnings.extend(r.warnings);
+        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
@@ -743,6 +782,7 @@ pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&Previe
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
+    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -757,4 +797,37 @@ pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&Previe
     warnings.extend(setting_notes);
     vectorcraft_doc::cancel::check()?;
     write_or_return(path, &out.bytes, json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings }))
+}
+
+/// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
+/// came from preparing the raster effects of all of `art`, and count only when the art over the
+/// printed `areas` reports one too. Later fallbacks came from drawing what prints.
+fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64) -> Option<String> {
+    let printed =
+        vectorcraft_render::rasterize_band_fallbacks() != flattened || flattened != before && super::fileio::rasterize_band_fallback_over(art, areas);
+    super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
+}
+
+/// A fallback during preparation reaches the reply even if writing reports none, and is only listed once.
+#[cfg(test)]
+#[test]
+fn print_reports_a_lobe_fallback_during_preparation() {
+    use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
+
+    with_trim_inner_lobes(true, || {
+        for writer_fallback in [false, true] {
+            let reply = with_print_lobe_warning(|| {
+                note_lobe_fallback();
+                let (_, fallback) = with_lobe_fallback(|| {
+                    if writer_fallback {
+                        note_lobe_fallback();
+                    }
+                });
+                let warnings: Vec<_> = fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().collect();
+                Ok(json!({ "warnings": warnings }))
+            })
+            .unwrap();
+            assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
+        }
+    });
 }

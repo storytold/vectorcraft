@@ -440,8 +440,9 @@ back shows when it is turned past 90°. The plane has a seam ([Seams](#seams)).
 
 **Front**, **Back**, **Left**, **Right**, **Top** and **Bottom** face the art that way. **Off-Axis** tilts each 20°
 down and 25° aside, so the top and the right show. **Isometric Left/Right/Top/Bottom** lay the art on that plane
-of an isometric view (each visible axis foreshortened equally). These are our own values, from the geometry of
-each view; the dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
+of an isometric view (each visible axis foreshortened equally, with a tilt of atan(1/√2), about 35.264°). These are
+our own values, from the geometry of each view. The Rotation X, Y and Z rows keep an angle to a thousandth of a
+degree, and an angle within 0.005° of a preset's still shows that preset's name. The dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
 otherwise. Revolve has the same **Presets** menu in its **View** section, above Rotation X/Y/Z. It opens and resets
 at Front (0°, 0°, 0°); Extrude & Bevel, Inflate and Rotate open at Off-Axis Front. A preset changes only the three
 rotation angles, preserving shape, perspective, material and lighting settings.
@@ -745,6 +746,10 @@ These rules are VectorCraft's own:
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
   of other symbols in it are drawn. Symbols may nest in its art up to 8 levels deep, and its objects may be nested
   up to 128 levels deep; commands refuse a graphic past either limit, and a loaded file draws the object without it.
+  Reading the art of one 3D effect's graphics and maps visits, copies or measures for 9-slice guides up to 262,144
+  objects together, hidden objects included, and each symbol is read and measured once however many graphics,
+  members or exported textures use it. Commands refuse a graphic past that limit, and a loaded file draws the
+  object without that graphic and the graphics read after it.
 - Without perspective, the graphic maps exactly. With perspective, straight lines stay straight and each curve is
   cut into 8 cubic pieces before it is mapped. The part of a graphic at or behind the eye is left out.
 - An object takes up to 64 graphics. One graphic draws up to 4,096 fills and strokes, and the graphics of one 3D

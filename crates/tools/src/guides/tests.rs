@@ -848,7 +848,13 @@ fn the_grid_mark_prefers_the_visible_edge_when_both_edges_align() {
     let (mut doc, _) = doc_with_rect();
     doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
     let (selection, paint) = (Selection::default(), paint());
-    let screen = ScreenFrame { origin: Point::new(95.0, 200.0), right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (200.0, 250.0) };
+    let screen = ScreenFrame {
+        origin: Point::new(95.0, 200.0),
+        right: Vec2::new(1.0, 0.0),
+        down: Vec2::new(0.0, 1.0),
+        size: (200.0, 250.0),
+        bars: (0.0, 0.0),
+    };
     let c = ToolContext { snap_to_grid: true, alignment_guides: true, screen: Some(screen), ..cx(&doc, &selection, &paint) };
     let marks = grid_move_guides(&c, Rect::new(40.0, 201.0, 240.0, 401.0), Point::new(150.0, 350.0));
     assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 240.0 && b.x == 240.0));
@@ -1491,7 +1497,7 @@ fn rotation_angle_guides_match_edges_revealed_by_zooming_out() {
     let mut selection = Selection::default();
     selection.objects.push(moving_id);
     let paint = paint();
-    let screen = ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) };
+    let screen = ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0), bars: (0.0, 0.0) };
     let start = ToolContext { screen: Some(screen), ..cx(&doc, &selection, &paint) };
     let mut edges = RotationEdges::begin(&start).unwrap();
     assert!(edges.overlays(&start, Affine::IDENTITY, false).is_none());
@@ -1565,7 +1571,13 @@ fn angle_guides_choose_visible_edges_and_keep_crossing_edges() {
     let selection = Selection::default();
     let paint = paint();
     let context = ToolContext {
-        screen: Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) }),
+        screen: Some(ScreenFrame {
+            origin: Point::ORIGIN,
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (500.0, 500.0),
+            bars: (0.0, 0.0),
+        }),
         ..cx(&doc, &selection, &paint)
     };
     let targets = Targets::for_angle_guides(&context, &[]);
@@ -1685,6 +1697,33 @@ fn drawing_angle_guides_refresh_effect_masks_when_outline_changes() {
         snap.hover(&context, a, &[], None);
         assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), outline);
     }
+}
+
+#[test]
+fn angle_guides_refresh_effect_masks_when_stroke_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (mut doc, a, b) = doc_with_stroke_lobe_clip();
+    let offset = Vec2::new(-100.0, 0.0);
+    let mut path = BezPath::new();
+    path.move_to(a + offset);
+    path.line_to(b + offset);
+    let id = angle_guide_path(&mut doc, &path, false);
+    let selection = Selection { objects: vec![id], ..Default::default() };
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut snap = DrawSnap::default();
+    let mut rotation = RotationEdges::begin(&cx).unwrap();
+    with_trim_inner_lobes(false, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_some());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_some());
+    });
+    with_trim_inner_lobes(true, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_none());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_none());
+    });
 }
 
 #[test]

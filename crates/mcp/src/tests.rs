@@ -49,6 +49,27 @@ fn text_of(result: &Value) -> String {
     result["content"].as_array().unwrap().iter().filter(|c| c["type"] == "text").map(|c| c["text"].as_str().unwrap().to_string()).collect()
 }
 
+#[test]
+fn font_folder_warnings_appear_once_as_they_arrive() {
+    let mut server = server();
+    let mut warnings = vec!["Folder ID differs".to_owned(), "First font file is missing".to_owned()];
+    let original = crate::ToolResult::text("Tool output");
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[0], original.content[0]);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nFolder ID differs\nFirst font file is missing"}));
+
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content, original.content);
+
+    warnings.push("Second font file is missing".to_owned());
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nSecond font file is missing"}));
+}
+
 /// A test's own folder under the temp dir, `vectorcraft-mcp-<tag>-<pid>`, made empty when created
 /// and removed with everything in it when dropped, also when the test panics. A removal that fails
 /// (a file still open) is ignored.

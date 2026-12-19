@@ -1072,6 +1072,8 @@ struct SegmentEdit {
     segment: usize,
     operation: SegmentOperation,
     revision: (u64, u64),
+    /// The setting used by the hit test that found this segment.
+    trim: u64,
 }
 
 impl SegmentEdit {
@@ -1091,7 +1093,7 @@ impl SegmentEdit {
         if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
             return None;
         }
-        Some(Self { id, subpath, segment, operation, revision: cx.revision })
+        Some(Self { id, subpath, segment, operation, revision: cx.revision, trim: vectorcraft_effects::stroke::trim_key() })
     }
 
     fn action(self) -> Action {
@@ -1103,7 +1105,7 @@ impl SegmentEdit {
     }
 
     fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
-        if self.revision != cx.revision {
+        if self.revision != cx.revision || self.trim != vectorcraft_effects::stroke::trim_key() {
             return None;
         }
         let sp = cx.doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?;
@@ -1144,8 +1146,7 @@ fn next_group(cx: &ToolContext, ancestry: &[NodeId]) -> Option<NodeId> {
 /// press on a member of a selected group keeps the group selected, and a drag moves the group
 /// whole, as for a path that is itself selected.
 pub(crate) fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
-    !cx.selection.objects.is_empty()
-        && (cx.selection.contains(id) || cx.doc.ancestry(id).is_some_and(|a| a.iter().any(|x| cx.selection.contains(*x))))
+    cx.selection.contains_object(cx.doc, id)
 }
 
 /// The selected objects and the objects inside them that Direct Selection may pick: the objects
@@ -2027,7 +2028,7 @@ impl DirectSelectionTool {
     /// Keep a modified press as a click until it moves beyond the normal drag threshold.
     fn continue_segment_edit(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, target: SegmentEdit) -> Vec<Action> {
         // Segment indices and the fallback selection belong to the press snapshot.
-        if target.revision != cx.revision {
+        if target.revision != cx.revision || target.trim != vectorcraft_effects::stroke::trim_key() {
             self.state = State::Idle;
             return vec![];
         }

@@ -196,6 +196,44 @@ fn preview_3d_align_and_spacing_measure_projected_edges() {
     }
 }
 
+#[test]
+fn optical_center_keeps_preview_bounds_for_projected_art() {
+    let mut s = session();
+    let id = projected_rect(&mut s, "threeD.extrude", false);
+    assert!(projected(&s, id).center().distance(geometric(&s, id).center()) > 1.0);
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    preview(&mut s, true);
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let center = projected(&s, id).center();
+    assert!(center.distance(Point::new(200.0, 200.0)) < 1e-6, "{center:?}");
+
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard", "bounds": "geometric"}));
+    let center = geometric(&s, id).center();
+    assert!(center.distance(Point::new(200.0, 200.0)) < 1e-6, "{center:?}");
+    assert!(projected(&s, id).center().distance(center) > 1.0);
+    assert!(s.execute("object.align", &json!({"horizontal": "center", "bounds": "visual"})).is_err());
+}
+
+#[test]
+fn optical_center_distribution_uses_preview_bounds_of_reshaped_art() {
+    let mut s = session();
+    let first = rect(&mut s, 0.0, 40.0, 0.0);
+    let last = rect(&mut s, 360.0, 40.0, 0.0);
+    let id = NodeId(run(&mut s, "path.create", json!({"d": "M80 0 H140 L80 90 Z"}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}, "ids": [id.0], "item": null}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "select.set", json!({"ids": [first.0, id.0, last.0]}));
+    preview(&mut s, true);
+    let mid = (geometric(&s, first).center().x + geometric(&s, last).center().x) / 2.0;
+    let preview_center = s.transform_bounds(&[id]).unwrap().center().x;
+    let centroid = |r: Rect| r.x0 + r.width() / 3.0;
+    assert!((preview_center - centroid(geometric(&s, id))).abs() > 1.0);
+    run(&mut s, "object.distribute", json!({"horizontal": "center"}));
+    assert!((s.transform_bounds(&[id]).unwrap().center().x - mid).abs() < 1e-6);
+    run(&mut s, "object.distribute", json!({"horizontal": "center", "bounds": "geometric"}));
+    assert!((centroid(geometric(&s, id)) - mid).abs() < 1e-6);
+}
+
 /// A group's and a symbol's projected members are measured as art rather than flat source paths.
 #[test]
 fn preview_3d_measures_projected_group_and_symbol_members() {
@@ -447,6 +485,24 @@ fn a_groups_own_fill_is_measured_on_its_members_where_they_are() {
     run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
     preview(&mut s, true);
     assert!(near(s.transform_bounds(&[g]).unwrap(), Rect::new(100.0, 100.0, 300.0, 200.0), 1e-6), "{:?}", s.transform_bounds(&[g]));
+}
+
+#[test]
+fn a_groups_own_contour_fill_is_measured_where_it_paints() {
+    // A group of an unstroked 100 pt square, with no stroke and an outward contour fill of its own
+    // 14 pt wide: the fill paints 14 pt past the square on every side.
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "prefs.set", json!({"key": "showContourGradient", "value": true}));
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "gradient": gradient}));
+    preview(&mut s, true);
+    let painted = Rect::new(86.0, 86.0, 214.0, 214.0);
+    assert!(near(s.transform_bounds(&[g]).unwrap(), painted, 1e-6), "{:?}", s.transform_bounds(&[g]));
+    assert!(near(s.transform_box(&[g]).unwrap().rect, painted, 1e-6), "{:?}", s.transform_box(&[g]));
 }
 
 #[test]
@@ -753,6 +809,47 @@ fn the_w_field_sets_the_visual_width() {
     run(&mut s, "object.setBounds", json!({"x": 0, "reference": 0}));
     assert!((s.transform_bounds(&[id]).unwrap().x0).abs() < 1e-9);
     assert!((geometric(&s, id).x0 - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_w_field_fits_a_group_whose_members_are_all_hidden_member_by_member() {
+    // A 10 pt square with a 40 pt stroke paints from 80 to 130; a 20 pt unstroked square paints from
+    // 100 to 120. Both are hidden, so the group is measured by its members' editing bounds. With
+    // strokes kept, the wider square sets the right edge once the group is scaled up.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 10.0, 40.0);
+    let b = rect(&mut s, 100.0, 20.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "object.hide", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap().width(), 50.0);
+    run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0, "strokes": false}));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!((v.width() - 200.0).abs() < 1e-6 && (v.x0 - 80.0).abs() < 1e-6, "{v:?}");
+}
+
+#[test]
+fn the_w_field_fits_a_hidden_nested_group_by_its_editing_bounds() {
+    // A visible group holds only a hidden group of a shown 10 pt square at x = 100 and a hidden
+    // 20 pt square at x = 200, both unstroked. The outer group is measured by its editing bounds,
+    // 120 pt wide, which take in both squares.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 10.0, 0.0);
+    let b = rect(&mut s, 200.0, 20.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let inner = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "object.hide", json!({"ids": [b.0]}));
+    run(&mut s, "object.hide", json!({"ids": [inner.0]}));
+    run(&mut s, "select.set", json!({"ids": [inner.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap().width(), 120.0);
+    run(&mut s, "object.setBounds", json!({"width": 240, "reference": 0, "proportional": false}));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!((v.width() - 240.0).abs() < 1e-6 && (v.x0 - 100.0).abs() < 1e-6, "{v:?}");
 }
 
 #[test]
@@ -1512,6 +1609,44 @@ fn set_bounds_gives_a_butt_path_with_slanted_corners_the_size_out_of_proportion(
     assert!((v.width() - 60.0).abs() < 1e-6 && (v.height() - 20.0).abs() < 1e-6, "{v:?}");
 }
 
+/// Shrinking a broad curve can introduce an inner lobe without changing the stroke weight.
+#[test]
+fn set_bounds_refits_a_curve_that_becomes_tight() {
+    use vectorcraft_render::effects::{preview as bounds, stroke};
+
+    stroke::with_trim_inner_lobes(true, || {
+        let mut d = Document::new(1200.0, 700.0);
+        let mut path = craft_geom::BezPath::new();
+        path.move_to((200.0, 100.0));
+        path.curve_to((200.0 + 640.0 / 3.0, 100.0), (200.0 + 640.0 / 3.0, 420.0), (200.0, 420.0));
+        // Set the right edge far from the curve so a small change in scale cannot hide a miss
+        // on the left by moving the curve out of its tight range.
+        path.move_to((900.0, 220.0));
+        path.line_to((900.0, 300.0));
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        let pen = appearance.stroke_mut().unwrap();
+        pen.cap = vectorcraft_doc::LineCap::Butt;
+        pen.join = vectorcraft_doc::LineJoin::Round;
+        let id = d.alloc_id();
+        let n = Node::path(id, craft_geom::PathData::from_bezpath(&path), appearance);
+        let mut shrunk = n.clone();
+        shrunk.transform(Affine::scale(0.25), false);
+        let symbols = d.symbol_boxes();
+        assert!(!bounds::draws_geometry(&symbols, &n));
+        assert!(bounds::draws_geometry(&symbols, &shrunk));
+        let target = bounds::visual_bounds(&symbols, &shrunk).unwrap();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let mut s = Session::new();
+        s.add_document(d, None);
+        preview(&mut s, true);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.setBounds", json!({"width": target.width(), "height": target.height(), "reference": 0, "strokes": false}));
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!((v.width() - target.width()).abs() < 0.05 && (v.height() - target.height()).abs() < 0.05, "{v:?}, target {target:?}");
+    });
+}
+
 #[test]
 fn set_bounds_gives_a_closed_path_with_beveled_or_mitered_corners_the_size_out_of_proportion() {
     // The bevel at the triangle's tip, the miter the limit bevels there and the miter spikes it
@@ -1571,8 +1706,8 @@ fn set_bounds_gives_a_group_whose_own_stroke_miters_a_slanted_corner_the_size_ou
 
 #[test]
 fn set_bounds_gives_a_stroked_group_with_a_hidden_subgroup_the_requested_width() {
-    // The hidden subgroup supplies the rightmost geometry, but the outer group's stroke paints
-    // only along the visible rectangle. Square corners keep the resize in the span solver.
+    // The outer group's stroke paints only along the visible rectangle. Its hidden subgroup
+    // stays out of the bounds while the square corners keep the resize in the span solver.
     let mut s = session();
     let shown = rect(&mut s, 100.0, 50.0, 0.0);
     rect(&mut s, 200.0, 50.0, 0.0);
@@ -1586,10 +1721,13 @@ fn set_bounds_gives_a_stroked_group_with_a_hidden_subgroup_the_requested_width()
     preview(&mut s, true);
     run(&mut s, "select.set", json!({"ids": [group.0]}));
     let before = s.transform_bounds(&[group]).unwrap();
-    assert!(close(before, Rect::new(95.0, 95.0, 250.0, 155.0)), "{before:?}");
+    assert!(close(before, Rect::new(95.0, 95.0, 155.0, 155.0)), "{before:?}");
     run(&mut s, "object.setBounds", json!({"width": 300, "reference": 0, "strokes": false}));
     let after = s.transform_bounds(&[group]).unwrap();
     assert!((after.width() - 300.0).abs() < 1e-6, "{after:?}");
+    let visible = geometric(&s, shown);
+    assert!((visible.width() - 290.0).abs() < 1e-6, "{visible:?}");
+    assert!(!s.doc().unwrap().doc.node(hidden).unwrap().visible);
 }
 
 #[test]

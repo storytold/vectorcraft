@@ -2107,6 +2107,9 @@ fn a_file_read_for_opening_has_its_links_read_and_its_type_laid_out() {
     }
     .unwrap();
     write(&tif, &tiff);
+    // The two opens compared below read the TIFF and the changed file at different times. With
+    // settled file times, both opens record the same link times however long each one takes.
+    settle(&tif);
     let (gone, changed) = (dir.file("gone.png"), dir.file("changed.png"));
     write(&gone, &png(300, 100, BLUE));
     write(&changed, &png(300, 100, BLUE));
@@ -2122,6 +2125,7 @@ fn a_file_read_for_opening_has_its_links_read_and_its_type_laid_out() {
     save(&mut s, &doc_path);
     std::fs::remove_file(&gone).unwrap();
     write(&changed, &png(200, 200, RED));
+    settle(&changed);
     let bytes = std::fs::read(&doc_path).unwrap();
     let away = dir.file("away.tif");
     for update in ["askWhenModified", "automatically"] {

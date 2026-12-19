@@ -376,7 +376,10 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|k| !keys.contains(&k.as_str())) {
+    match given.keys().find(|key| {
+        let key = key.as_str();
+        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
+    }) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
     }
@@ -535,6 +538,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_center(id, effect, params)?;
     check_effect_halftone_style(id, effect, params)?;
     check_effect_halftone_screening(id, effect, params)?;
+    check_effect_halftone_inks(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -558,6 +562,16 @@ pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &V
         return Ok(());
     }
     super::halftone::screening_param(id, params).map(|_| ())
+}
+
+/// Validates Vector Halftone's ink angles and visibility ([`super::halftone::inks_param`]).
+/// CMYK screens require at least one visible ink. `effect.setParams` also checks each edited
+/// effect's resulting mode and ink visibility.
+pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::inks_param(id, params).map(|_| ())
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -1121,8 +1135,7 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// [`check_params`] for a step of a batch when `in_batch`: batches can't nest, so the steps of a
-/// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
+/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
     if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
@@ -1143,15 +1156,18 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     if in_batch {
         crate::schemas::check(spec, params, false)?;
     }
-    if matches!(id, "command.batch" | "action.batch") && !in_batch {
-        for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-                let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
-                // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
-                match checked {
-                    Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
-                    checked => checked?,
-                }
+    let steps = match id {
+        "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
+        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    };
+    for (i, step) in steps.into_iter().flatten().enumerate() {
+        if let Some(step_id) = step.get("command").and_then(Value::as_str) {
+            let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
+            // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
+            match checked {
+                Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
+                checked => checked?,
             }
         }
     }

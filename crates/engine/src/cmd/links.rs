@@ -2660,8 +2660,13 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     // The writer draws placed documents' art with the pixels their files hold.
     let placed = d.with_placed_art();
     let d = &*placed;
+    names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
+}
+
+/// The art and resources an SVG writes, from a document with its placed files already mounted.
+pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let mut out = super::clipboard::Clipboard::gather(d, art).to_document();
+    let mut out = super::clipboard::Clipboard::gather(d, art);
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
@@ -2675,7 +2680,7 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    names_hidden_image(&out, base, link)
+    out
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
@@ -3702,7 +3707,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
             let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     // A file there that automation may not read isn't taken for the same file.
     let same = |to: &Path, m: &std::fs::Metadata| {
@@ -4437,7 +4442,7 @@ fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
         crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), create, |_, _| false) {
         Ok(Some(fileio::Placed::Copied(to) | fileio::Placed::Kept(to))) => Ok(to.to_string_lossy().into_owned()),

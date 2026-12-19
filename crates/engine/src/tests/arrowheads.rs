@@ -26,6 +26,35 @@ fn filled() -> Appearance {
     Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0)
 }
 
+fn symbol_with_complex_stroke(opacity: f32) -> Document {
+    let (s, id) = super::outlinestroke::filled_path_with_complex_stroke();
+    let mut stroked = s.doc().unwrap().doc.node(id).unwrap().clone();
+    stroked.appearance.items.retain(|item| !item.is_fill());
+    stroked.appearance.stroke_mut().unwrap().opacity = opacity;
+    // Use a separate fill whose contours are simple enough to form an arrowhead on their own.
+    let fill = polygon(&[(0.0, -10.0), (20.0, 0.0), (0.0, 10.0)], filled());
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "Complex", Node::group(NodeId(0), vec![Arc::new(fill), Arc::new(stroked)]));
+    d
+}
+
+/// A symbol is refused as an arrowhead when one of its strokes cannot be outlined, instead of
+/// loading without that stroke.
+#[test]
+fn a_symbol_with_a_stroke_too_complex_to_outline_is_refused() {
+    let read = heads_of(&symbol_with_complex_stroke(1.0));
+    assert!(read.heads.is_empty());
+    assert_eq!(read.skipped, vec![("Complex".to_owned(), "its shapes could not be combined into one".to_owned())]);
+}
+
+/// A symbol with a complex stroke at 0% opacity loads as an arrowhead from its visible fill.
+#[test]
+fn a_symbol_with_a_transparent_complex_stroke_loads_as_an_arrowhead() {
+    let read = heads_of(&symbol_with_complex_stroke(0.0));
+    assert_eq!(read.heads.len(), 1);
+    assert!(read.skipped.is_empty());
+}
+
 /// A folder of its own for test `name`, emptied.
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vectorcraft-arrowheads-{name}-{}", std::process::id()));

@@ -3109,3 +3109,31 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 1), "pixel ({x}, {y}): {got:?}, whole {want:?}");
     }
 }
+
+#[test]
+fn cached_text_effects_follow_discard_white_overprint_and_spot_inks() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut d = Document::new(200.0, 100.0);
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let swatch = "White ink";
+    d.swatches.push(vectorcraft_color::Swatch { name: swatch.into(), paint: Paint::solid(white), global: false, spot: false });
+    let red = filled(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), vec![]);
+    let style = CharStyle {
+        size: 50.0,
+        fill: Paint::Solid { color: white, swatch: Some(swatch.into()), tint: 1.0 },
+        overprint_fill: true,
+        ..Default::default()
+    };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 70.0), "Hamburg", style))));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(red), Arc::new(text)]);
+    group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 1.0})));
+    let mut d = with_art(d, vec![group]);
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    d.setup.discard_white_overprint = false;
+    draws_as_new(&mut d, &opts, &opts, |d| d.setup.discard_white_overprint = true);
+    let mut renderer = draws_as_new(&mut d, &opts, &opts, |d| d.swatch_mut(swatch).unwrap().spot = true);
+    let render = |r: &mut Renderer| r.render(&d, 200, 100, Affine::IDENTITY, &opts).pixels;
+    assert!(render(&mut renderer) == render(&mut Renderer::new()), "reusing the same spot inputs keeps the correct effect");
+}

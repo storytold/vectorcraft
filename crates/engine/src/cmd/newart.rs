@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Art Has Basic Appearance",
             ["Window", "Appearance"],
             None,
-            "{on?: bool (omitted: toggle)} the Appearance panel option (the preference newArtBasic, on by default): on, new art takes one fill and stroke (with the Stroke panel's options), the fill, stroke and weight the selection shares when it last changed; off, the whole appearance of the last selected object (every fill, stroke and effect, opacity and blend mode) → {on}",
+            "{on?: bool (omitted: toggle)} the Appearance panel option (the preference newArtBasic, on by default): on, new art takes one fill and stroke (with the Stroke panel's options), the fill, stroke and weight the selection shares when it last changed; off, the whole appearance of the last selected object (every fill, stroke and effect, opacity and blend mode), except a dot as path.freehand with dot: true draws it, which leaves it as it was → {on}",
             always,
             set_basic
         ),
@@ -233,10 +233,42 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         st.overprint = on;
     }
     let changed = look(s) != was;
-    if !changed {
+    if changed {
+        s.note_defaults_only();
+    } else {
         s.paint = before;
     }
     Ok(json!({ "changed": changed }))
+}
+
+/// Whether `n` is a dot as a Paintbrush click draws it (`path.freehand` with `dot: true`): a path
+/// of one open subpath of one zero-length segment without handles, with strokes as `dot: true`
+/// leaves them: a round or square cap, and no dashes, width profile, arrowheads or brush.
+fn is_dot(n: &Node) -> bool {
+    let strokes = || n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None });
+    let dot_stroke = |st: &StrokeLayer| {
+        st.cap != vectorcraft_doc::LineCap::Butt
+            && st.dash.is_none()
+            && st.profile.is_none()
+            && st.start_arrow.is_none()
+            && st.end_arrow.is_none()
+            && st.brush.is_none()
+            && st.brush_options.is_empty()
+    };
+    let dot_path = n.path_data().is_some_and(|pd| match pd.subpaths.as_slice() {
+        [sp] if !sp.closed && sp.anchors.len() == 2 => {
+            let at = sp.anchors[0].p;
+            sp.anchors.iter().all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| *q == at))
+        }
+        _ => false,
+    });
+    dot_path && strokes().next().is_some() && strokes().all(dot_stroke)
+}
+
+/// Whether the selection `sel` of `doc` gives new art no look: nothing is selected, or the first
+/// selected object (or the compound that draws it) is a dot ([`is_dot`]).
+fn gives_no_look(doc: &Document, sel: &vectorcraft_doc::Selection) -> bool {
+    sel.is_empty() || sel.subjects().first().and_then(|id| doc.node(*id)).is_some_and(|n| is_dot(super::appearance_owner(doc, n)))
 }
 
 /// `t` reduced to a basic appearance: an empty fill under its top stroke (options kept, without
@@ -497,8 +529,18 @@ impl Session {
         if matches!(&self.defaults_only_ran, Some(Some(ran)) if *ran == source) {
             return;
         }
+        // A selected dot (a Paintbrush click's) does not give new art its look: its stroke drops
+        // the dashes, profile and arrowheads that a zero-length segment cannot paint.
+        if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
+            return;
+        }
+        // A preview from a selection that gives new art no look (nothing, or a dot) keeps the
+        // paints from before it, which a cancel puts back.
         if self.previewing
-            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.selection.is_empty() && it.inherited_preview_paint.is_none())
+            && self
+                .active()
+                .and_then(|st| st.interaction.as_ref())
+                .is_some_and(|it| it.inherited_preview_paint.is_none() && gives_no_look(&it.doc, &it.selection))
         {
             let before = self.paint.clone();
             if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {

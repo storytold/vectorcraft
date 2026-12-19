@@ -65,11 +65,23 @@ impl Panel {
     }
 
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
-    pub(crate) fn showing(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
+    pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
+        Self::with_paint(app, draw, false)
+    }
+
+    /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
+    pub(crate) fn recording(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::with_paint(app, draw, true)
+    }
+
+    fn with_paint(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static, record: bool) -> Self {
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| draw(&mut shown.borrow_mut(), ui));
         fixture.room(ROOM);
+        if record {
+            fixture.record_paint();
+        }
         // A host the test installed on the app's window (a scripted file service) goes with it to the fixture's.
         if let Some(host) = app.borrow().ui_ctx.as_ref().and_then(craft::host::Host::try_of_ctx) {
             craft::host::Host::clone(&host).install(fixture.ctx());
@@ -87,9 +99,19 @@ impl Panel {
         self.app.borrow_mut()
     }
 
+    /// The cursor the latest frame asked the platform for.
+    pub(crate) fn cursor(&self) -> egui::CursorIcon {
+        self.fixture.cursor_icon()
+    }
+
     /// The egui context of the fixture.
     pub(crate) fn ctx(&self) -> &egui::Context {
         self.fixture.ctx()
+    }
+
+    /// Whether the completed frame or later work asked to draw another frame.
+    pub(crate) fn next_frame_asked(&self) -> bool {
+        self.fixture.next_frame_asked() || self.fixture.repaint_requested()
     }
 
     /// One frame with no input.
@@ -100,6 +122,7 @@ impl Panel {
     /// One frame with `events`, its input taken from the app first.
     pub(crate) fn frame_with(&mut self, events: Vec<Event>) {
         self.take_input();
+        crate::panels::properties::note_routed_text_input(self.fixture.ctx(), egui::ViewportId::ROOT, &events);
         self.fixture.frame(events);
         self.take_input();
     }
@@ -183,6 +206,15 @@ impl Panel {
         let item = self.aim(name, item);
         self.fixture.click(&item);
         self.after();
+    }
+
+    /// The center of the item named `name` of the open menu in the latest frame, where a control of the panel may have
+    /// the same name.
+    pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
+        let tree = self.fixture.tree();
+        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
+        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
+        self.aim(name, item).center()
     }
 
     /// Whether the item named `name` of the open menu takes input, where a control of the panel may have the same name.
@@ -373,6 +405,20 @@ impl Panel {
         self.after();
     }
 
+    /// A screen reader's `SetValue` carrying `text` for the control named `name`, which keeps the keyboard focus where
+    /// it is.
+    pub(crate) fn set_text(&mut self, name: &str, text: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: Some(egui::accesskit::ActionData::Value(text.into())),
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        self.after();
+    }
+
     /// Turns the wheel by `dy` points over `at`.
     pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);
@@ -434,6 +480,12 @@ impl Panel {
     /// Draws the panel in `room` from the next frame on.
     pub(crate) fn room(&mut self, room: Vec2) -> &mut Self {
         self.fixture.room(room);
+        self
+    }
+
+    /// Draws the panel in a window of exactly `size` from the next frame on, smaller than 800 by 600 points too.
+    pub(crate) fn exact_window(&mut self, size: Vec2) -> &mut Self {
+        self.fixture.window(size);
         self
     }
 
@@ -529,6 +581,12 @@ impl Panel {
         })
     }
 
+    /// Whether a drawn node named `name` is a live region of any politeness in the latest accessibility tree. The
+    /// frame's status node has no bounds, so it does not count; a notice of role status that is drawn does.
+    pub(crate) fn is_live(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| node.bounds().is_some() && node.label() == Some(name) && node.live().is_some())
+    }
+
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
     pub(crate) fn in_view(&self, name: &str) -> bool {
@@ -585,6 +643,11 @@ impl Panel {
     pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
         self.take_input();
         self.fixture.frame_clipped_shapes()
+    }
+
+    /// The recorded frames' latest shapes and accumulated texture uploads, including partial atlas updates.
+    pub(crate) fn take_paint(&mut self) -> egui::FullOutput {
+        self.fixture.take_paint().expect("the panel was constructed with paint recording")
     }
 
     /// The runs of text the latest frame painted, with their rects.
@@ -651,13 +714,17 @@ impl Panel {
 
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
     pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        self.find_role_with_value(role, value).unwrap_or_else(|| panic!("no {role:?} with value {value:?}")).rect
+    }
+
+    /// Whether the control of `role` reporting `value` has focus in the latest frame.
+    pub(crate) fn focused_role_with_value(&self, role: Role, value: &str) -> bool {
+        self.find_role_with_value(role, value).is_some_and(|target| self.fixture.tree().focused_key() == target.node)
+    }
+
+    fn find_role_with_value(&self, role: Role, value: &str) -> Option<Target> {
         let tree = self.fixture.tree();
-        self.fixture
-            .by_role(role)
-            .into_iter()
-            .find(|target| tree.value_of(target.node) == Some(value))
-            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
-            .rect
+        self.fixture.by_role(role).into_iter().find(|target| tree.value_of(target.node) == Some(value))
     }
 
     /// The value text of the control named `name`.
@@ -687,6 +754,16 @@ impl Panel {
     /// The description of the control named `name` (a list row's trailing texts).
     pub(crate) fn description(&self, name: &str) -> Option<String> {
         self.fixture.tree().description_of(self.look(name).node).map(str::to_owned)
+    }
+
+    /// The automation key (AccessKit author id) of the control named `name`.
+    pub(crate) fn automation_key(&self, name: &str) -> Option<String> {
+        self.fixture.tree().key_of(self.look(name).node).map(str::to_owned)
+    }
+
+    /// How many reported controls of the latest frame carry the automation key `key`.
+    pub(crate) fn count_keyed(&self, key: &str) -> usize {
+        self.fixture.tree().find_key(key).len()
     }
 
     /// The value texts of the latest frame's controls, in tree order.

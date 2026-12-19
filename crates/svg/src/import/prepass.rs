@@ -226,9 +226,14 @@ pub(super) fn prepass<'s>(
         }
     }
     if markers.contains("data-") || markers.contains("class") {
+        let generated = xml
+            .root_element()
+            .attribute(crate::export::GENERATED_CLASSES)
+            .and_then(|marker| marker.rsplit_once(':'))
+            .and_then(|(prefix, count)| count.parse::<usize>().ok().map(|count| (prefix, count)));
         for e in elements().filter(|e| OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
             let data = user_data(e);
-            let classes = user_classes(e);
+            let classes = user_classes(e, generated);
             if !data.is_empty() || !classes.is_empty() {
                 found.data.insert(edits.id(svg, e), (data, classes));
             }
@@ -347,17 +352,23 @@ fn tag_name_end(svg: &str, n: XNode) -> usize {
 /// What import keeps of an element's own attributes: its `data-*` attributes and CSS classes.
 pub(super) type Extras = (Vec<(String, String)>, Vec<String>);
 
-/// The most CSS classes kept per element (the file is untrusted).
-const MAX_CLASSES: usize = 64;
-
 /// The CSS classes of element `e`, in order and without repeats. Classes our own export
-/// generated (`cls-1`, with or without a prefix) aren't kept: export makes them again. A class list
+/// generated are identified by the prefix and count recorded on the exported root. A class list
 /// is split on SVG's five ASCII whitespace characters only, so a no-break space stays inside a name.
-fn user_classes(e: XNode) -> Vec<String> {
-    let generated = |c: &str| c.rsplit_once("cls-").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+fn user_classes(e: XNode, generated: Option<(&str, usize)>) -> Vec<String> {
+    let generated = |c: &str| {
+        generated.is_some_and(|(prefix, count)| {
+            c.rsplit_once('-').is_some_and(|(base, number)| {
+                base == prefix
+                    && number.as_bytes().first().is_some_and(|byte| matches!(*byte, b'1'..=b'9'))
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && number.parse::<usize>().is_ok_and(|index| index <= count)
+            })
+        })
+    };
     let mut out: Vec<String> = Vec::new();
     for c in e.attribute("class").into_iter().flat_map(|v| v.split(['\u{20}', '\t', '\n', '\u{c}', '\r']).filter(|c| !c.is_empty())) {
-        if out.len() < MAX_CLASSES && !generated(c) && !out.iter().any(|k| k == c) {
+        if out.len() < crate::source::MAX_CLASSES && !generated(c) && !out.iter().any(|k| k == c) {
             out.push(c.to_string());
         }
     }
@@ -485,19 +496,33 @@ pub(super) fn link(n: &mut Node, url: &str) {
     }
 }
 
+pub(super) struct Label {
+    pub(super) name: String,
+    pub(super) from_data_name: bool,
+    pub(super) explicit_id: bool,
+    /// This id ends in an export collision suffix and its unsuffixed id also exists.
+    pub(super) has_unsuffixed_id: bool,
+}
+
 /// The names apps keep beside element ids, by id: `data-name`, `inkscape:label`, `serif:id` or
 /// `aria-label` (the first one present).
-pub(super) fn labels(xml: &roxmltree::Document) -> HashMap<String, String> {
+pub(super) fn labels(xml: &roxmltree::Document) -> HashMap<String, Label> {
     const SERIF: &str = "http://www.serif.com/";
+    let ids: HashSet<&str> = xml.descendants().filter_map(|n| n.attribute("id")).collect();
     xml.descendants()
         .filter_map(|n| {
             let id = n.attribute("id").filter(|id| !id.is_empty())?;
-            let name = n
-                .attribute("data-name")
+            let data_name = n.attribute("data-name");
+            let explicit_id = n.attribute(crate::EXPLICIT_ID) == Some("true");
+            let name = data_name
                 .or_else(|| n.attribute((INKSCAPE, "label")))
                 .or_else(|| n.attribute((SERIF, "id")))
-                .or_else(|| n.attribute("aria-label"))?;
-            Some((id.to_string(), name.to_string()))
+                .or_else(|| n.attribute("aria-label"))
+                .or(explicit_id.then_some(id))?;
+            let has_unsuffixed_id = id.rsplit_once('-').is_some_and(|(stem, suffix)| {
+                matches!(suffix.as_bytes(), [b'2'..=b'9'] | [b'1'..=b'9', _, ..]) && suffix.bytes().all(|b| b.is_ascii_digit()) && ids.contains(stem)
+            });
+            Some((id.to_string(), Label { name: name.to_string(), from_data_name: data_name.is_some(), explicit_id, has_unsuffixed_id }))
         })
         .collect()
 }

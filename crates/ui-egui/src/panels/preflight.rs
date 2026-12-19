@@ -49,11 +49,13 @@ impl Default for Options {
     }
 }
 
+/// Document identity, revision, output, artboard scope, resolution threshold, and stroke trimming for output warnings.
+type ReportKey = (u64, u64, usize, Option<usize>, u64, Option<u64>);
+
 /// The last report and what it was made for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cache {
-    /// Document identity, revision, output, artboard scope and resolution threshold.
-    key: Option<(u64, u64, usize, Option<usize>, u64)>,
+    key: Option<ReportKey>,
     at: f64,
     /// Shared so a frame clones a pointer, not the report.
     report: Arc<Value>,
@@ -65,7 +67,9 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     let Some(st) = app.session.active() else { return Cache::default() };
     let (uid, revision) = (st.uid, st.revision);
     let board = o.active_only.then(|| app.view().map_or(0, |v| v.artboard));
-    let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits()));
+    let trim =
+        (o.output == 1 || o.output == 0 && st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(vectorcraft_render::effects::stroke::trim_key);
+    let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits(), trim));
     let now = clock(ui.ctx());
     let c = &app.ui.preflight_panel.cache;
     let due = force || c.key != key || now - c.at >= RECHECK;

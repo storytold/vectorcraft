@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::print::{PreviewArtwork, to_postscript};
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
+use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
@@ -776,13 +777,23 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     Ok(v)
 }
 
-fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
+pub(crate) fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
     let Some(first) = warnings.first() else {
         app.status(status);
         return;
     };
+    let receipt = warnings.iter().any(|warning| warning == STROKE_OUTLINE_LOBES).then(|| status.clone());
+    let mut parts = vec![status.clone(), first.clone()];
     status.push_str(" — ");
     status.push_str(first);
+    if let Some(receipt) = receipt {
+        if first != STROKE_OUTLINE_LOBES {
+            status.push_str(" — ");
+            status.push_str(STROKE_OUTLINE_LOBES);
+            parts.push(STROKE_OUTLINE_LOBES.into());
+        }
+        warnings.insert(0, receipt);
+    }
     let tracked = std::mem::take(&mut app.ui.script_print_failure_notes)
         .into_iter()
         .filter_map(|(failure, index)| {
@@ -793,7 +804,25 @@ fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<
         })
         .collect();
     io::show_with_notes(app, status, warnings);
+    app.ui.status_print_parts = Some((app.ui.status.clone(), parts));
     app.ui.script_print_failure_notes = tracked;
+}
+
+#[cfg(test)]
+#[test]
+fn print_receipt_shows_the_final_outline_warning() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let receipt = "Sent to Office Laser";
+    let other = "Art is larger than the imageable area";
+    show_printed(&mut app, receipt.into(), vec![]);
+    assert_eq!(app.ui.status, receipt);
+    assert!(app.ui.status_notes.is_none());
+
+    show_printed(&mut app, receipt.into(), vec![other.into(), STROKE_OUTLINE_LOBES.into()]);
+    assert!(app.ui.status.starts_with(receipt));
+    assert!(app.ui.status.contains(STROKE_OUTLINE_LOBES));
+    let (_, notes) = app.ui.status_notes.unwrap();
+    assert_eq!(notes, [receipt, other, STROKE_OUTLINE_LOBES]);
 }
 
 /// Shows `failure` in the status bar and keeps the current hover notes or previously tracked script failures.

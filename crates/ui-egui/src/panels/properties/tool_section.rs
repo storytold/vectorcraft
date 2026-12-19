@@ -9,7 +9,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizin
 use craft::ui::form::Field;
 use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::text::{NumberField, NumberOutput};
-use egui::{Shape, Ui};
+use egui::{Context, Event, Id, ImeEvent, Key, RawInput, Shape, Ui, ViewportId};
 use serde_json::{Map, json};
 use vectorcraft_tools::distort::liquify::LiquifyKind;
 
@@ -135,7 +135,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
         .tool_draft
         .take()
         .filter(|draft| draft.target.holds(draft.key, &edit_target) && opts[draft.key].as_f64() == draft.before);
-    let mut edited = |key: &'static str, shown: Option<f64>, out: &NumberOutput, text: Option<bool>, to_option: fn(f64) -> f64| {
+    let mut edited = |key: &'static str, shown: Option<f64>, out: &NumberOutput, text: Option<Option<bool>>, to_option: fn(f64) -> f64| {
         let before = opts[key].as_f64();
         let events = &out.edit.events;
         if let Some(value) = events.committed().copied().flatten().map(to_option)
@@ -156,6 +156,12 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
         if out.rejected || out.edit.rejected || out.escaped || out.submitted || out.text_lost_focus {
             draft = draft.take().filter(|draft| draft.key != key);
         } else if current || update.is_some() {
+            let text = match text {
+                // Retain the draft when the clipped field receives no input that could edit its text.
+                Some(None) if update.is_none() && !out.unparsed && current => return,
+                Some(text) => Some(text.unwrap_or(false)),
+                None => None,
+            };
             let value = match (text, &out.edit.shown) {
                 // A field can coalesce an update when the user re-enters the last proposed value.
                 (Some(true), Some(Mixed::Same(value))) if !out.unparsed => **value,
@@ -222,9 +228,9 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
     }
 }
 
-/// Observe the text run painted by this field. The pinned NumberOutput exposes a caret and a numeric
-/// proposal, but the text can change without a proposal.
-fn show_number(ui: &mut Ui, field: NumberField<'_>) -> (NumberOutput, Option<bool>) {
+/// Reads the field's painted text. A focused field that paints no text counts as unknown while the input leaves
+/// its text alone. If input may have edited the unseen text, the field has no press-ready number.
+fn show_number(ui: &mut Ui, field: NumberField<'_>) -> (NumberOutput, Option<Option<bool>>) {
     let ctx = ui.ctx().clone();
     let layer = ui.layer_id();
     let start = ctx.graphics(|graphics| graphics.get(layer).map_or(0, |paint| paint.next_idx().0));
@@ -237,9 +243,71 @@ fn show_number(ui: &mut Ui, field: NumberField<'_>) -> (NumberOutput, Option<boo
                 _ => None,
             })
         })
-        .unwrap_or(false)
+        .or_else(|| edits_text(ui).then_some(false))
     });
     (out, text)
+}
+
+/// Installs the input observer before the host installs Craft's input router.
+pub fn install_tool_draft_input(ctx: &Context) {
+    ctx.add_plugin(ToolDraftInput);
+}
+
+struct ToolDraftInput;
+
+impl egui::Plugin for ToolDraftInput {
+    fn debug_name(&self) -> &'static str {
+        "VectorCraft Tool Options text input"
+    }
+
+    fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        note_routed_text_input(ctx, input.viewport_id, &input.events);
+    }
+}
+
+fn routed_text_input_id(viewport: ViewportId) -> Id {
+    Id::unique(("vectorcraft.tool_options.routed_text_input", viewport))
+}
+
+/// Records whether the next pass has input that may edit text before Craft routes it.
+pub(crate) fn note_routed_text_input(ctx: &Context, viewport: ViewportId, events: &[Event]) {
+    if events.iter().any(routed_text_edit) {
+        let pass = ctx.cumulative_pass_nr_for(viewport);
+        ctx.data_mut(|data| data.insert_temp(routed_text_input_id(viewport), pass));
+    }
+}
+
+fn routed_text_edit(event: &Event) -> bool {
+    match event {
+        Event::Text(text) | Event::Paste(text) | Event::MiddleClickPaste { text, .. } => !text.is_empty(),
+        Event::Cut | Event::Ime(ImeEvent::Commit(_) | ImeEvent::Preedit { .. }) => true,
+        Event::Ime(ImeEvent::DeleteSurrounding { before_chars, after_chars }) => *before_chars != 0 || *after_chars != 0,
+        Event::Ime(ImeEvent::DeleteSurroundingBytes { before_bytes, after_bytes }) => *before_bytes != 0 || *after_bytes != 0,
+        Event::AccessKitActionRequest(request) => {
+            use egui::accesskit::{Action, ActionData};
+            matches!(request.action, Action::SetValue | Action::ReplaceSelectedText) && matches!(&request.data, Some(ActionData::Value(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the focused field could have received a text edit in this pass.
+fn edits_text(ui: &Ui) -> bool {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let id = routed_text_input_id(ctx.viewport_id());
+    ctx.data(|data| data.get_temp::<u64>(id)) == Some(pass)
+        || ui.input(|input| {
+            input.events.iter().any(|event| match event {
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    Key::Backspace | Key::Delete => true,
+                    Key::H | Key::K | Key::U | Key::W => modifiers.ctrl,
+                    Key::Z | Key::Y => modifiers.command,
+                    _ => false,
+                },
+                _ => routed_text_edit(event),
+            })
+        })
 }
 
 /// Classifies text the field's codec has already read. An x followed by a numeric operand is

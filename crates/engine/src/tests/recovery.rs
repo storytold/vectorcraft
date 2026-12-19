@@ -161,6 +161,26 @@ fn restored_recovery_copies_keep_the_original_pdf_preference() {
 }
 
 #[test]
+fn restored_recovery_copies_keep_the_original_preview_choice() {
+    let dir = crate::tests_links::Folder::new("recovered-preview-choice");
+    for preview in [false, true] {
+        let (mut s, store) = session();
+        s.execute("file.saveAs", &json!({"path": dir.file(&format!("original-{preview}.vectorcraft")), "preview": preview})).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 80, "y": 20, "width": 20, "height": 20})).unwrap();
+        let copied = s.execute("file.recovery.save", &json!({})).unwrap();
+        let file = format!("{}.vectorcraft", copied["saved"][0]["file"].as_str().unwrap());
+        assert!(vectorcraft_format::preview(&store.read(&file).unwrap()).is_none(), "the copy itself has none");
+        drop(s);
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(s.doc().unwrap().save_options.get("preview"), Some(&json!(preview)));
+        let saved = s.execute("document.save", &json!({})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+        assert_eq!(vectorcraft_format::preview(&bytes).is_some(), preview);
+    }
+}
+
+#[test]
 fn recovered_standard_svg_save_as_keeps_physical_size() {
     let dir = crate::tests_links::Folder::new("recovered-standard-svg-sizing");
     let source = dir.file("source.svg");
@@ -256,6 +276,7 @@ fn recovery_save_writes_modified_documents_once() {
     assert_eq!(store.list().unwrap(), [format!("{area}/Untitled-1-1.json"), format!("{area}/Untitled-1-1.vectorcraft")]);
     let doc = store.read(&format!("{area}/Untitled-1-1.vectorcraft")).unwrap();
     assert_eq!(vectorcraft_format::load(&doc).unwrap().node_count(), s.documents()[0].doc.node_count());
+    assert!(vectorcraft_format::preview(&doc).is_none(), "a recovery copy carries no preview");
     // Unchanged since: nothing written again.
     let again = s.execute("file.recovery.save", &json!({})).unwrap();
     assert!(again["saved"].as_array().unwrap().is_empty());

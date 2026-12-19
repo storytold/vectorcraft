@@ -118,7 +118,7 @@ pub struct DimensionTool {
     /// for that click (a snap or Shift can move the point away from it): placed with the pointer
     /// still at either, it is aligned.
     second: Option<(Point, Point)>,
-    /// The preview bounds the Linear picks measured, for the document's revision.
+    /// The preview bounds the Linear picks measured, for the revision and stroke trimming setting.
     preview_boxes: PreviewBoxes,
     /// While a Linear dimension is placed with its line on the level of another dimension's line:
     /// the ends of that other line. A Smart Guide runs along the level across both lines.
@@ -311,11 +311,10 @@ fn anchor_under_where(cx: &ToolContext, p: Point, keep: impl Fn(NodeId) -> bool)
 }
 
 /// The geometric bounds of the objects [`preview_snap`] looked at, and the preview bounds of
-/// those it measured, kept while the document is unchanged, so that the pointer moving over the
-/// art measures each object once.
+/// those it measured, kept while the document and stroke trimming are unchanged.
 #[derive(Default)]
 struct PreviewBoxes {
-    revision: Option<(u64, u64)>,
+    key: Option<((u64, u64), u64)>,
     geometric: HashMap<NodeId, Option<Rect>>,
     preview: HashMap<NodeId, Option<Rect>>,
     /// The editable path or type object holding each corner of a measured object's preview
@@ -571,8 +570,9 @@ fn preview_snap(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Preview
     if !cx.preview_bounds {
         return PreviewSnap::default();
     }
-    if cache.revision != Some(cx.revision) {
-        *cache = PreviewBoxes { revision: Some(cx.revision), ..Default::default() };
+    let key = Some((cx.revision, vectorcraft_effects::stroke::trim_key()));
+    if cache.key != key {
+        *cache = PreviewBoxes { key, ..Default::default() };
     }
     let mut w =
         Walk { symbols: None, doc: cx.doc, cache, p, reach: cx.tol(ANCHOR_REACH), budget: 20_000, work: PREVIEW_MEMBER_WORK, best: None, edge: None };
@@ -2305,6 +2305,33 @@ mod tests {
         cache.holders.insert(whole, [Some(hole); 4]);
         let corner = preview_snap(&c, Point::new(200.5, 200.5), &mut cache).corner.expect("the corner of the stroke");
         assert_eq!(corner.holder, hole, "the cached holder is used");
+    }
+
+    #[test]
+    fn preview_bounds_are_measured_again_when_stroke_trimming_changes() {
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        let (mut doc, id) = doc_with_rect();
+        let center = Point::new(200.0, 200.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, std::f64::consts::FRAC_PI_2, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut node = Node::path(id, craft_geom::PathData::from_bezpath(&path), vectorcraft_doc::Appearance::default_art());
+        node.appearance.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({"width": 150}), visible: true });
+        *doc.node_mut(id).unwrap() = node;
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = ToolContext { preview_bounds: true, ..cx(&doc, &selection, &paint) };
+        let mut cache = PreviewBoxes::default();
+        let mut measure = |trim| {
+            with_trim_inner_lobes(trim, || {
+                preview_snap(&cx, center, &mut cache);
+                cache.preview[&id].unwrap()
+            })
+        };
+        let untrimmed = measure(false);
+        let trimmed = measure(true);
+        assert!(trimmed.x0 > untrimmed.x0 && trimmed.y0 > untrimmed.y0);
     }
 
     /// A compound path with more members than one pointer move may read gives no corner, and is

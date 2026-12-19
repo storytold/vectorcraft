@@ -1314,3 +1314,75 @@ fn the_linux_desktop_entry_opens_every_readable_format() {
         }
     }
 }
+
+/// `prefix` + a byte (Unix) or an unpaired surrogate (Windows) that is not valid Unicode + `.svg`.
+#[cfg(any(unix, windows))]
+fn not_unicode_arg(prefix: &str) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec([prefix.as_bytes(), b"\xff.svg"].concat())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        let wide: Vec<u16> = prefix.encode_utf16().chain([0xD800]).chain(".svg".encode_utf16()).collect();
+        std::ffi::OsString::from_wide(&wide)
+    }
+}
+
+/// `read_command_line` over `args`, with no roots from the environment.
+fn read_args(args: Vec<std::ffi::OsString>) -> (Result<CommandLine, std::process::ExitCode>, automation_args::AutomationArgs) {
+    let mut control = automation_args::ControlArg::default();
+    let mut roots = automation_args::AutomationArgs::new(None, None);
+    let mut presentation = presentation::Overrides::default();
+    (read_command_line(args.into_iter(), &mut control, &mut roots, &mut presentation), roots)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_file_name_that_is_not_unicode_is_set_aside_and_the_other_files_still_open() {
+    let args = vec!["a.svg".into(), not_unicode_arg("b"), "--".into(), not_unicode_arg("-c"), "-d.svg".into()];
+    let Ok(command_line) = read_args(args).0 else { panic!("the command line was refused") };
+    assert_eq!(command_line.files, ["a.svg", "-d.svg"]);
+    assert_eq!(command_line.not_unicode, ["b\u{FFFD}.svg", "-c\u{FFFD}.svg"]);
+}
+
+#[test]
+fn a_file_name_with_a_replacement_character_is_an_ordinary_file() {
+    let Ok(command_line) = read_args(vec!["b\u{FFFD}.svg".into()]).0 else { panic!("the command line was refused") };
+    assert_eq!(command_line.files, ["b\u{FFFD}.svg"]);
+    assert!(command_line.not_unicode.is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn an_option_or_option_value_that_is_not_unicode_is_refused() {
+    assert!(read_args(vec!["--automation-read-root".into(), not_unicode_arg("/r")]).0.is_err(), "a root that is not Unicode was accepted");
+    let mut inline = std::ffi::OsString::from("--automation-read-root=");
+    inline.push(not_unicode_arg("/r"));
+    assert!(read_args(vec![inline]).0.is_err(), "an inline root that is not Unicode was accepted");
+    assert!(read_args(vec!["--control-token".into(), not_unicode_arg("t")]).0.is_err(), "a token that is not Unicode was accepted");
+    assert!(read_args(vec![not_unicode_arg("-x")]).0.is_err(), "an option that is not Unicode was taken as a file");
+    // The same root in Unicode is accepted, so the refusals above come from the encoding.
+    let (result, roots) = read_args(vec!["--automation-read-root".into(), "/r.svg".into()]);
+    assert!(result.is_ok());
+    assert_eq!(roots.read_roots, [std::path::PathBuf::from("/r.svg")]);
+}
+
+#[test]
+fn paths_that_are_not_unicode_are_reported_as_one_failed_open() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    // The status text includes the full path when the folder name contains invalid Unicode.
+    report_not_unicode(&mut app, &["/folder\u{FFFD}/b.svg".to_owned()]);
+    assert!(app.ui.status.contains("/folder\u{FFFD}/b.svg") && app.ui.status.contains(NOT_UNICODE), "{}", app.ui.status);
+
+    let first = "/c\u{FFFD}.svg";
+    let second = "/d\u{FFFD}.svg";
+    report_not_unicode(&mut app, &[first.to_owned(), second.to_owned()]);
+    assert!(app.ui.status.contains(first) && app.ui.status.contains(second), "{}", app.ui.status);
+
+    let status = app.ui.status.clone();
+    report_not_unicode(&mut app, &[]);
+    assert_eq!(app.ui.status, status);
+}
