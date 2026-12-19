@@ -413,10 +413,11 @@ impl TransformTool {
         }
     }
 
-    /// Where the dashed line from the reference point `o` ends for the drag `d`, with the first value
-    /// [`Self::solve`] gives for it: as far from `o` as the pointer, along the axis the selection
-    /// reflects across (Reflect), or along the pressed direction turned as the selection turns
-    /// (Rotate). Scale and Shear draw no such line.
+    /// Where the dashed line from the reference point `o` ends for the drag `d`, where `a` is the
+    /// first of the two readout values [`Self::solve`] gives for it: as far from `o` as the pointer,
+    /// along the axis the selection reflects across (Reflect), or along the pressed direction turned
+    /// as the selection turns (Rotate). With the pointer on `o` the line has no length. Scale and
+    /// Shear draw no such line.
     fn guide_end(&self, angle: f64, o: Point, d: SolveDrag, a: f64) -> Option<Point> {
         match self.kind {
             TransformKind::Reflect => Some(o + axis_vector(angle, d.p - o, d.shift)),
@@ -1311,7 +1312,9 @@ mod tests {
             matches!(a, [Action::Begin(l), Action::Preview(c, v), Action::Commit] if l == "Reflect" && c == "object.transform" && v["copy"] == copy),
             "{a:?}"
         );
-        matrix(&a[1])
+        let m = matrix(&a[1]);
+        assert!((m.determinant() + 1.0).abs() < 1e-9, "not a reflection: {m:?}");
+        m
     }
 
     /// The Reflect tool: a click sets the first point of an axis, and a second click reflects the
@@ -1392,7 +1395,8 @@ mod tests {
     }
 
     /// Anchors selected with Direct Selection reflect alone across steps from the page's axes, and
-    /// with Alt the whole object's copy across steps from its turned box: the hovered line follows.
+    /// with Alt the whole object's copy, or with the backquote key its pattern tiles, across steps
+    /// from its turned box: the hovered line follows.
     #[test]
     fn a_shift_hovered_reflect_axis_follows_what_the_second_click_transforms() {
         let (mut d, id) = doc_with_rect();
@@ -1404,19 +1408,20 @@ mod tests {
         let mut c = cx(&d, &s, &p);
         (c.smart_guides, c.snap_to_point) = (false, false);
         let (first, to) = (Point::new(60.0, 60.0), Point::new(65.0, 260.0));
-        let mut ends = vec![];
-        for alt in [false, true] {
+        for (alt, backquote) in [(false, false), (true, false), (false, true)] {
             let mods = Mods { shift: true, alt, ..Default::default() };
             let mut t = TransformTool::new(TransformKind::Reflect);
             click(&mut t, &c, first.x, first.y, Mods::default());
-            t.pointer(&c, &ev(PointerKind::Move, to.x, to.y).with_mods(mods));
+            let mut send = |kind| t.pointer(&c, &PointerEvent { backquote, ..ev(kind, to.x, to.y).with_mods(mods) });
+            assert!(send(PointerKind::Move).is_empty() && send(PointerKind::Down).is_empty());
+            let m = reflected(&send(PointerKind::Up), alt);
+            click(&mut t, &c, first.x, first.y, Mods::default());
+            t.pointer(&c, &PointerEvent { backquote, ..ev(PointerKind::Move, to.x, to.y).with_mods(mods) });
             let (_, end) = dashed_line(&t, &c).unwrap();
-            let m = reflected(&click(&mut t, &c, to.x, to.y, mods), alt);
-            assert!((m * end).distance(end) < 1e-9, "alt {alt}: {m:?}");
-            ends.push(end);
+            assert!((m * end).distance(end) < 1e-9, "alt {alt}, backquote {backquote}: {m:?}");
+            let on_page_axis = (end.x - first.x).abs() < 1e-9;
+            assert_eq!(on_page_axis, !alt && !backquote, "alt {alt}, backquote {backquote}: {end:?}");
         }
-        assert!((ends[0].x - first.x).abs() < 1e-9, "the page's vertical axis: {:?}", ends[0]);
-        assert!((ends[1].x - first.x).abs() > 1.0, "a step from the turned box: {:?}", ends[1]);
     }
 
     /// Alt on the second click reflects a copy and opens no dialog; Alt on a first click still opens
@@ -1478,6 +1483,7 @@ mod tests {
         click(&mut t, &c, 100.0, 100.0, none);
         assert!(click(&mut t, &c, 100.0, 100.0, none).is_empty());
         assert!(click(&mut t, &c, 101.0, 102.0, none).is_empty());
+        assert!(click(&mut t, &c, 101.0, 102.0, Mods { shift: true, ..none }).is_empty());
         assert!(t.ends_on_escape(&c));
         reflected(&click(&mut t, &c, 100.0, 200.0, none), false);
 
@@ -1770,7 +1776,10 @@ mod tests {
         s.add(id);
         let p = paint();
         let (o, press) = (Point::new(150.0, 150.0), Point::new(150.0, 250.0));
-        let to = about(o, Affine::rotate(31f64.to_radians())) * press;
+        // The pointer is farther from the center than the press, and the line is as long as that.
+        // Smart Guides have nothing to pull it to there.
+        let reach = 1.1;
+        let to = o + (about(o, Affine::rotate(31f64.to_radians())) * press - o) * reach;
         let free = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
         let ticked = ToolContext { smart_guides: true, rotation_angle_ticks: true, snap_to_point: false, ..cx(&d, &s, &p) };
         for (c, shift, turn) in [(&free, false, 31.0), (&free, true, 45.0), (&ticked, false, 30.0)] {
@@ -1780,8 +1789,8 @@ mod tests {
             assert!((turn_of(&drag[1]) - turn).abs() < 1e-9, "{drag:?}");
             let (a, b) = dashed_line(&t, c).unwrap();
             assert!(a.distance(o) < 1e-9, "{a:?}");
-            // The pointer is as far from the center as the press, so the pressed point turns onto the line's end.
-            assert!((matrix(&drag[1]) * press).distance(b) < 1e-9, "{b:?} for a turn of {turn}°");
+            let end = o + (matrix(&drag[1]) * press - o) * reach;
+            assert!(b.distance(end) < 1e-9, "{b:?} is not {end:?} for a turn of {turn}°");
         }
         for kind in [TransformKind::Scale, TransformKind::Shear] {
             let mut t = TransformTool::new(kind);
