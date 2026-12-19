@@ -13378,7 +13378,8 @@ has none, and a `holds` value that is not a usable hold shortcut fails the impor
 
 A shortcut can't be a mouse button: `shortcuts.set` refuses one, and `shortcuts.import` and Import Shortcut Set refuse a
 set that binds one and change nothing. When the settings load, a saved set that already binds a mouse button loses that
-binding, and an entry left with no binding gets its default shortcuts back, so `shortcuts.export` does not write it.
+binding, so `shortcuts.export` does not write it. An entry left with no binding gets its default shortcuts back, except
+those the set gives to another entry.
 
 ```json
 {"name":"run_command","arguments":{"command":"shortcuts.set","params":{"id":"paint.swap","hold":"X"}}}

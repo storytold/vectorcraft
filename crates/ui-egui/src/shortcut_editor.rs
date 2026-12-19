@@ -1534,20 +1534,24 @@ fn keep(app: &mut VectorcraftApp, keymap: &Keymap) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes: a command competes only at
-/// application scope, or as a dynamic menu row (a script, a workspace, a proof setup) that carries params. A panel,
-/// context or dialog command (Keyboard Shortcuts' Rename) does not.
+/// Whether the command of the stored key `key` competes with the app's commands `defs` for a shortcut: only at
+/// application scope, or as a dynamic menu row (a script, a workspace, a proof setup) that carries params or a
+/// plug-in's command, installed or not. A panel, context or dialog command (Keyboard Shortcuts' Rename) does not.
+fn competes(key: &str, defs: &[CommandDef]) -> bool {
+    let Some(command) = craft::keymap::CommandRef::parse_key(key) else { return false };
+    if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
+        return false;
+    }
+    command.key() != command.id
+        || vectorcraft_engine::cmd::plugin::is_command_id(&command.id)
+        || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
+}
+
+/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes ([`competes`]).
 fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
     let p = crate::keymap::platform();
     let defs = crate::keymap::catalog_defs(p, snapshot);
-    let is_app = |key: &str| {
-        let Some(command) = craft::keymap::CommandRef::parse_key(key) else { return false };
-        if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
-            return false;
-        }
-        command.key() != command.id || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
-    };
-    stored::pin_zoom_primary(overrides, p, &is_app)
+    stored::pin_zoom_primary(overrides, p, &|key| competes(key, &defs))
 }
 
 /// Hands the set in use to the key stage, each Effect menu item's shortcut under the command its
@@ -1556,7 +1560,7 @@ fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
 pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
     let mut overrides = active.clone();
-    drop_clicks(&mut overrides);
+    drop_clicks(&mut overrides, crate::keymap::platform());
     let snapshot = snapshot();
     let pin = pin_zoom(&mut overrides, &snapshot);
     if pin == stored::ZoomPin::Full {
@@ -1572,23 +1576,61 @@ fn is_click_text(text: &str) -> bool {
 }
 
 /// Removes the mouse-button bindings from a set's entries, which no VectorCraft shortcut runs
-/// from. An entry left with no binding is removed, so its command keeps its defaults, as an entry
-/// whose texts do not parse does. Returns whether anything was removed.
-pub(crate) fn drop_clicks(overrides: &mut Overrides) -> bool {
+/// from. An entry left with no binding gets its defaults on platform `p` back, without the ones
+/// the set gives to another command ([`restore_defaults`]). Returns whether anything was removed.
+pub(crate) fn drop_clicks(overrides: &mut Overrides, p: craft::keymap::Platform) -> bool {
     let changed: Vec<(String, Vec<String>)> = overrides
         .iter()
         .filter(|(_, texts)| texts.iter().any(|t| is_click_text(t)))
         .map(|(key, texts)| (key.to_string(), texts.iter().filter(|t| !is_click_text(t)).cloned().collect()))
         .collect();
     let any = !changed.is_empty();
+    let mut emptied = vec![];
     for (key, texts) in changed {
         if texts.is_empty() {
             overrides.remove(&key);
+            emptied.push(key);
         } else {
             overrides.insert(key, texts);
         }
     }
+    if !emptied.is_empty() {
+        restore_defaults(overrides, &emptied, p);
+    }
     any
+}
+
+/// Keeps the commands of the removed entries `emptied` from taking back a default shortcut that
+/// `overrides` gives to another command: such a command gets an entry with its other defaults. A
+/// key an entry shares by default, as Superscript does with Zoom In, does not count as given. A key
+/// of a plug-in that is not installed does: the settings load while the plug-ins still do.
+fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::keymap::Platform) {
+    let defs = crate::keymap::catalog_defs(p, &snapshot());
+    let defaults: HashMap<String, &[Binding]> = defs.iter().map(|d| (d.command.key(), d.defaults.as_slice())).collect();
+    let command_key = |key: &str| craft::keymap::CommandRef::parse_key(key).map(|c| c.key());
+    let mut present: HashSet<String> = HashSet::new();
+    let mut given: HashSet<Trigger> = HashSet::new();
+    for (key, texts) in overrides.iter() {
+        let Some(command) = command_key(key) else { continue };
+        // The keymap reads one entry per command: the plain key's, else the first other spelling of it.
+        let first = present.insert(command.clone());
+        let read = key == command || (first && overrides.get(&command).is_none());
+        if read && competes(key, &defs) {
+            let own = defaults.get(&command).copied().unwrap_or_default();
+            let app_wide = texts.iter().filter_map(|t| Binding::parse(t).ok()).filter(|b| b.scope.as_ref().is_none_or(|s| s.is_app()));
+            let triggers = app_wide.map(|b| b.trigger.effective(p));
+            given.extend(triggers.filter(|t| own.iter().all(|d| d.trigger.effective(p) != *t)));
+        }
+    }
+    for key in emptied {
+        // Another spelling of the same command in the set says what its shortcuts are.
+        let Some(command) = command_key(key).filter(|c| !present.contains(c)) else { continue };
+        let all = defaults.get(&command).copied().unwrap_or_default();
+        let free: Vec<String> = all.iter().filter(|b| !given.contains(&b.trigger.effective(p))).map(Binding::to_string).collect();
+        if free.len() < all.len() {
+            overrides.insert(key.clone(), free);
+        }
+    }
 }
 
 /// [`drop_clicks`] for every user set in `sets`, as the settings load, so the set in use, the
@@ -1602,7 +1644,7 @@ pub(crate) fn drop_saved_clicks(sets: &mut Profiles) {
         .iter()
         .filter_map(|(name, overrides)| {
             let mut overrides = overrides.clone();
-            drop_clicks(&mut overrides).then(|| (name.clone(), overrides))
+            drop_clicks(&mut overrides, crate::keymap::platform()).then(|| (name.clone(), overrides))
         })
         .collect();
     if cleaned.is_empty() {
@@ -2265,6 +2307,84 @@ mod tests {
         assert_eq!(saved.get(&stored_key("edit.undo")), None);
         assert_eq!(saved.get(&stored_key("edit.redo")), Some(&["F5".to_string()][..]));
         assert_eq!(sets.get("Other", &BUILTINS), Some(&other));
+    }
+
+    /// A command that loses its mouse button as the settings load does not take back a default key
+    /// the saved set gives to another command, so that command keeps its shortcut. Its other
+    /// defaults return.
+    #[test]
+    fn a_dropped_mouse_button_takes_no_key_the_saved_set_gives_away() {
+        use craft::keymap::{Active, Lookup};
+        let p = crate::keymap::platform();
+        let default_chord = |key: &str| keymap_with(Overrides::new()).default_bindings(&command_of(key))[0].to_string();
+        let (undo, cut) = (default_chord("edit.undo"), default_chord("edit.cut"));
+        let mut ui = crate::state::UiState::default();
+        let mut mouse = Overrides::new();
+        for (key, text) in [
+            ("edit.undo", "Shift+MMB"),
+            ("view.fitAll", undo.as_str()),
+            ("edit.cut", "MMB"),
+            ("tool:pen", "F2"),
+            ("view.zoomIn", "Shift+Mouse4"),
+            ("type.superscript", "Cmd+Shift+="),
+            ("edit.redo", "Mouse5"),
+        ] {
+            assert!(mouse.insert(stored_key(key), vec![text.to_string()]), "{key}");
+        }
+        ui.shortcut_sets.save_as("Mouse", mouse, &BUILTINS).unwrap();
+        let ui = ui.sanitized();
+        let saved = ui.shortcut_sets.get("Mouse", &BUILTINS).unwrap_or_else(|| panic!("no set Mouse"));
+        assert_eq!(saved.get("edit.undo"), Some(&[][..]), "Undo's only default is Fit All's now");
+        assert_eq!(saved.get("edit.redo"), None, "nothing else has Redo's defaults");
+        assert_eq!(saved.get("view.zoomIn"), None, "Superscript shares its default with Zoom In");
+        let km = keymap_with(saved.clone());
+        let runs = |text: &str| match km.lookup(&parse_chord(text).unwrap(), false, &Active::NONE) {
+            Lookup::Run(command) => Some(command),
+            _ => None,
+        };
+        assert_eq!(runs(&undo), Some(command_of("view.fitAll")));
+        assert_eq!(runs("F2"), Some(command_of("tool:pen")));
+        assert_eq!(runs(&cut), Some(command_of("edit.cut")), "Cut's other default returns");
+        assert_eq!(saved.get("edit.cut").is_none(), p.is_mac(), "Cut has no F2 on macOS");
+    }
+
+    /// A removed entry stays removed when the set holds the same command under another spelling of
+    /// its key, and a key held in one panel only is free for the command that gets its defaults. A
+    /// key of a plug-in that has not loaded yet is not free.
+    #[test]
+    fn restored_defaults_follow_the_set_s_other_entries() {
+        let p = craft::keymap::Platform::Windows;
+        let mut spelled_twice = Overrides::new();
+        for (key, text) in [("edit.cut", "MMB"), ("edit.cut {}", "F8"), ("tool:pen", "F2")] {
+            assert!(spelled_twice.insert(key, vec![text.to_string()]));
+        }
+        assert!(drop_clicks(&mut spelled_twice, p));
+        assert_eq!(spelled_twice.get("edit.cut"), None);
+        assert_eq!(spelled_twice.get("edit.cut {}"), Some(&["F8".to_string()][..]));
+        for first in ["view.fitAll", "view.fitAll null"] {
+            let mut unread = Overrides::new();
+            for (key, text) in [("edit.cut", "MMB"), (first, "F8"), ("view.fitAll {}", "F2")] {
+                assert!(unread.insert(key, vec![text.to_string()]));
+            }
+            let read = keymap_with(unread.clone()).bindings(&command_of("view.fitAll"));
+            assert_eq!(read, [Binding::parse("F8").unwrap()], "{first}");
+            assert!(drop_clicks(&mut unread, p));
+            assert_eq!(unread.get("edit.cut"), None, "{first}: the keymap does not read the entry with F2");
+        }
+        let mut in_a_dialog = Overrides::new();
+        for (key, text) in [("edit.cut", "MMB"), ("shortcutSets.rename", "F2")] {
+            assert!(in_a_dialog.insert(key, vec![text.to_string()]));
+        }
+        assert!(drop_clicks(&mut in_a_dialog, p));
+        assert_eq!(in_a_dialog.get("edit.cut"), None);
+        for plugin_key in ["plugin:test.ui.not-loaded", "plugin.test.ui.not-loaded.convert"] {
+            let mut to_a_plugin = Overrides::new();
+            for (key, text) in [("edit.cut", "MMB"), (plugin_key, "F2")] {
+                assert!(to_a_plugin.insert(stored_key(key), vec![text.to_string()]));
+            }
+            assert!(drop_clicks(&mut to_a_plugin, p));
+            assert_eq!(to_a_plugin.get("edit.cut"), Some(&["Cmd+X".to_string()][..]), "{plugin_key}");
+        }
     }
 
     /// A tool whose default has a modifier takes that default back after it was cleared; other
