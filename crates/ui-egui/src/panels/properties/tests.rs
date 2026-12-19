@@ -3396,6 +3396,49 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
     assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
 }
 
+/// Retype can identify outlined paths and placed raster images; opening its panel is no artwork edit.
+/// Two complete app fixtures include image placement and the panel-opening command frames.
+#[test]
+fn retype_quick_action_follows_supported_outline_and_image_selections() {
+    for raster in [false, true] {
+        let mut app = new_app();
+        if raster {
+            let pixels = craft_image_codecs::Image::from_raw(
+                8,
+                8,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![0; 8 * 8 * 4],
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        } else {
+            app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        }
+        let mut panel = Panel::new(app, show);
+        assert!(crate::menus::enabled(&panel.app(), "type.retype"), "the registered Retype command accepts this selection");
+        assert!(panel.shows("Retype"), "Properties offers Retype for raster={raster}");
+        let (before, selected, undo) = {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), undo_depth(&app))
+        };
+        panel.click("Retype");
+        assert!(crate::panel_docking::visible(&panel.app(), crate::panels::retype::ID), "the real Quick Action opens Retype");
+        {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before, "opening Retype preserves the artwork");
+            assert_eq!(st.selection, selected, "opening Retype preserves the selection");
+            assert_eq!(undo_depth(&app), undo, "opening Retype adds no undo step");
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Retype"), "clearing the selection removes the contextual action");
+    }
+}
+
 #[test]
 fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     use craft::ui::contract::Role;
