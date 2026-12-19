@@ -593,29 +593,37 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     PageComparison { left_out, unchecked: true }
 }
 
-/// Allocate competing known shares together. Carry the actual assigned occurrences forward, and
-/// keep only unresolved allocations conservative for subsequent direct and joined matches.
-fn apply_threaded_reservations(
+/// Allocate competing counted holders together, including threaded shares and glyph-only regions.
+/// Carry the actual assigned occurrences forward, leaving unresolved allocations conservative.
+fn apply_counted_reservations(
     objects: &mut [(Vec<Rect>, Placed, bool)],
-    eligible: &mut [Vec<usize>],
+    holders: &[Vec<PageHolder>],
     unknown_held: &mut [bool],
     takes: &mut std::collections::HashMap<usize, Takes>,
-    shares: &ThreadedShares,
     order: &[usize],
     budget: &mut usize,
 ) -> (bool, std::collections::HashSet<usize>) {
+    let mut eligible = vec![vec![]; objects.len()];
+    let mut labels = std::collections::HashMap::new();
     for (j, (_, words, _)) in objects.iter().enumerate() {
         if unknown_held[j] || words.is_empty() {
-            eligible[j].clear();
+            continue;
         }
+        for page in &holders[j] {
+            if page.counted {
+                eligible[j].push(page.holder.slot);
+                labels.entry(page.holder.slot).or_insert(&page.holder.spelled);
+            }
+        }
+        eligible[j].sort_unstable();
     }
     if !eligible.iter().any(|slots| slots.len() > 1) {
         return (false, Default::default());
     }
-    let slots = shares.known.keys().max().map_or(0, |&slot| slot + 1);
-    let spelled: Vec<_> = (0..slots).map(|i| shares.known.get(&i).map_or_else(String::new, |s| spelling(s))).collect();
+    let slots = labels.keys().max().map_or(0, |&slot| slot + 1);
+    let spelled: Vec<_> = (0..slots).map(|i| labels.get(&i).map_or_else(String::new, |s| s.to_string())).collect();
     let remaining: Vec<Vec<_>> = objects.iter().map(|(_, words, _)| words.iter().collect()).collect();
-    let (reservations, usage) = reserve_threaded_matches_with_usage(&remaining, eligible, order, &spelled, budget, true);
+    let (reservations, usage) = reserve_threaded_matches_with_usage(&remaining, &eligible, order, &spelled, budget, Some(takes));
     // Each allocated demand group is one distinct occurrence, including a group of matching repaints.
     // The allocator already measured the matching suffix, so carry its cursor without searching again.
     for AssignedOccurrence { slot, word, end } in usage {
@@ -664,7 +672,6 @@ fn compare_page_type(
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<PageHolder>> = vec![vec![]; objects.len()];
     // Establish a stable matching order before any frame or glyph-only region spends an occurrence.
-    let mut eligible = vec![vec![]; objects.len()];
     let regions: Vec<_> = if count.is_some() {
         content
             .iter()
@@ -676,7 +683,7 @@ fn compare_page_type(
                 }
                 let drawn = region.or_else(|| node.visual_bounds())?;
                 let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
-                (shares.known.contains_key(&slot) || parts[0] != parts[1]).then_some((slot, parts))
+                (shares.known.contains_key(&slot) || parts[0] != parts[1]).then_some(parts)
             })
             .collect()
     } else {
@@ -684,11 +691,8 @@ fn compare_page_type(
     };
     let order = if !regions.is_empty() {
         budget = budget.checked_sub(regions.len().checked_mul(pieces)?)?;
-        for (j, ((rects, words, _), object)) in objects.iter_mut().zip(shown).enumerate() {
-            let held: Vec<_> = regions.iter().filter(|(_, drawn)| rects.iter().any(|r| holds(*drawn, r))).map(|(slot, _)| *slot).collect();
-            eligible[j] = held.iter().copied().filter(|slot| shares.known.contains_key(slot)).collect();
-            eligible[j].sort_unstable();
-            if !held.is_empty() {
+        for ((rects, words, _), object) in objects.iter_mut().zip(shown) {
+            if regions.iter().any(|drawn| rects.iter().any(|r| holds(*drawn, r))) {
                 let bytes = object.iter().try_fold(0usize, |n, node| n.checked_add(plain_text(node).len()))?;
                 budget = budget.checked_sub(bytes)?;
                 lay_out_words(object, words);
@@ -730,7 +734,6 @@ fn compare_page_type(
                 direction: (a, b),
                 words: word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect(),
                 spelled: spelling(&text),
-                threaded,
             }))
         } else { None };
         let two = parts[0] != parts[1] && count.is_some();
@@ -763,10 +766,10 @@ fn compare_page_type(
             }
         }
     }
-    // Ordinary glyph-only matches are preferred to threaded capacity. Leave unresolved mixed
-    // objects for the combined pass, where direct and joined occurrences share an undo log.
-    let mut allocation_unchecked = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Ordinary, &mut budget)?;
-    let (threaded_unchecked, uncertain) = apply_threaded_reservations(&mut objects, &mut eligible, &mut unknown_held, &mut takes, &shares, &order, &mut budget);
+    // Unlimited ordinary joins take no counted occurrences. The connected allocation can then
+    // reserve direct words across every counted holder, including glyph-only regions.
+    let mut allocation_unchecked = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
+    let (threaded_unchecked, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut unknown_held, &mut takes, &order, &mut budget);
     allocation_unchecked |= threaded_unchecked;
     allocation_unchecked |= reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
     for slot in seen_slots {
@@ -994,7 +997,7 @@ fn reserve_threaded_matches(
     spelled: &[String],
     budget: &mut usize,
 ) -> Vec<ThreadReservation> {
-    reserve_threaded_matches_with_usage(words, eligible, order, spelled, budget, false).0
+    reserve_threaded_matches_with_usage(words, eligible, order, spelled, budget, None).0
 }
 
 struct AssignedOccurrence<'a> {
@@ -1009,14 +1012,14 @@ fn reserve_threaded_matches_with_usage<'a>(
     order: &[usize],
     spelled: &[String],
     budget: &mut usize,
-    record_usage: bool,
+    initial: Option<&std::collections::HashMap<usize, Takes>>,
 ) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
     let mut result = vec![ThreadReservation::Unmanaged; words.len()];
     let mut usage = Vec::new();
     for component in competing_components(eligible, order) {
         let local_words: Vec<_> = component.iter().map(|&j| words[j].clone()).collect();
         let local_eligible: Vec<_> = component.iter().map(|&j| eligible[j].clone()).collect();
-        let (reservations, allocated) = reserve_competing_words(&local_words, &local_eligible, spelled, budget, record_usage);
+        let (reservations, allocated) = reserve_competing_words(&local_words, &local_eligible, spelled, budget, initial);
         usage.extend(allocated);
         for (j, reservation) in component.into_iter().zip(reservations) {
             result[j] = reservation;
@@ -1028,7 +1031,7 @@ fn reserve_threaded_matches_with_usage<'a>(
 /// Reserve single remaining words in competing holders. Copies with equal candidate sets and
 /// compatible repaint bounds consume one occurrence. Multiword or unresolved allocations are
 /// unchecked instead of spending another object's known occurrence.
-fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<usize>], spelled: &[String], budget: &mut usize, record_usage: bool) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
+fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<usize>], spelled: &[String], budget: &mut usize, initial: Option<&std::collections::HashMap<usize, Takes>>) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
     // Initialize every competing demand to unchecked. An exhausted allocation cannot claim a
     // match or omission for a demand it has not resolved.
     let mut result: Vec<_> = words.iter().map(|w| if w.is_empty() { ThreadReservation::Unmanaged } else { ThreadReservation::Unchecked }).collect();
@@ -1097,7 +1100,7 @@ fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<
             }
         }
         for (word, mut demands) in by_word {
-            let (capacities, ends) = competing_capacities(&mut demands, word, spelled, budget, record_usage)?;
+            let (capacities, ends) = competing_capacities(&mut demands, word, spelled, budget, initial)?;
             for demand in &demands {
                 if demand.slots.is_empty() {
                     for &object in &demand.objects {
@@ -1120,7 +1123,7 @@ fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<
                     }
                 }
             }
-            if record_usage {
+            if initial.is_some() {
                 let mut used = std::collections::HashMap::<usize, usize>::new();
                 for slot in assigned.into_iter().flatten() {
                     let n = used.entry(slot).or_default();
@@ -1147,11 +1150,11 @@ fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<
 /// later, keep only as many occurrence boundaries as candidate demand edges can actually use.
 type Capacities = (std::collections::HashMap<usize, usize>, std::collections::HashMap<usize, Vec<usize>>);
 
-fn competing_capacities(demands: &mut [WordDemand<'_>], word: &str, spelled: &[String], budget: &mut usize, record_usage: bool) -> Option<Capacities> {
+fn competing_capacities(demands: &mut [WordDemand<'_>], word: &str, spelled: &[String], budget: &mut usize, initial: Option<&std::collections::HashMap<usize, Takes>>) -> Option<Capacities> {
     let mut capacities = std::collections::HashMap::new();
     let mut ends = std::collections::HashMap::new();
     let mut needed = std::collections::HashMap::<usize, usize>::new();
-    if record_usage {
+    if initial.is_some() {
         for demand in demands.iter() {
             *budget = budget.checked_sub(demand.slots.len())?;
             for &slot in &demand.slots {
@@ -1164,8 +1167,10 @@ fn competing_capacities(demands: &mut [WordDemand<'_>], word: &str, spelled: &[S
             if let std::collections::hash_map::Entry::Vacant(entry) = capacities.entry(slot) {
                 let text = spelled.get(slot)?;
                 *budget = budget.checked_sub(text.len().saturating_add(word.len()).max(1))?;
-                if record_usage {
-                    let positions: Vec<_> = text.match_indices(word).take(*needed.get(&slot)?).map(|(start, _)| start + word.len()).collect();
+                if let Some(takes) = initial {
+                    let start = takes.get(&slot).and_then(|t| t.0.get(word)).map_or(0, |taken| taken.next);
+                    let remaining = text.get(start..)?;
+                    let positions: Vec<_> = remaining.match_indices(word).take(*needed.get(&slot)?).map(|(at, _)| start + at + word.len()).collect();
                     entry.insert(positions.len());
                     ends.insert(slot, positions);
                 } else {
@@ -1413,7 +1418,6 @@ struct Holder {
     direction: (f64, f64),
     words: Vec<String>,
     spelled: String,
-    threaded: bool,
 }
 
 #[derive(Clone)]
@@ -1423,7 +1427,7 @@ struct PageHolder {
 }
 
 enum MatchPass<'a> {
-    Ordinary,
+    Unlimited,
     All(&'a std::collections::HashSet<usize>),
 }
 
@@ -1440,7 +1444,7 @@ fn restore_object(takes: &mut std::collections::HashMap<usize, Takes>, undo: Obj
 }
 
 /// Match each object's remaining direct and joined words together, after unknown coverage and the
-/// original path box's priority have been established. An ordinary-only attempt that cannot confirm
+/// original path box's priority have been established. An unlimited-only attempt that cannot confirm
 /// every word leaves the whole object for the complete comparison.
 fn reserve_page_objects(
     objects: &mut [(Vec<Rect>, Placed, bool)],
@@ -1452,8 +1456,8 @@ fn reserve_page_objects(
     budget: &mut usize,
 ) -> Option<bool> {
     let empty = std::collections::HashSet::new();
-    let (ordinary_only, uncertain) = match pass {
-        MatchPass::Ordinary => (true, &empty),
+    let (unlimited_only, uncertain) = match pass {
+        MatchPass::Unlimited => (true, &empty),
         MatchPass::All(uncertain) => (false, uncertain),
     };
     let mut unchecked = false;
@@ -1462,19 +1466,19 @@ fn reserve_page_objects(
         if words.is_empty() || unknown_held[index] {
             continue;
         }
-        let has_threaded = holders[index].iter().any(|h| h.holder.threaded);
-        // The ordinary pass already has every candidate for objects with no known threaded holder.
-        if !ordinary_only && !has_threaded {
+        let has_counted = holders[index].iter().any(|h| h.counted);
+        // The unlimited pass already has every candidate for objects with no counted holder.
+        if !unlimited_only && !has_counted {
             continue;
         }
-        let by: Vec<_> = holders[index].iter().filter(|h| !ordinary_only || !h.holder.threaded).collect();
+        let by: Vec<_> = holders[index].iter().filter(|h| !unlimited_only || !h.counted).collect();
         if by.is_empty() {
             continue;
         }
         let result = match_page_object(words, &by, takes, uncertain, budget)?;
         match result {
             ThreadReservation::Matched => words.clear(),
-            ThreadReservation::Unchecked if !ordinary_only || !has_threaded => {
+            ThreadReservation::Unchecked if !unlimited_only || !has_counted => {
                 unchecked = true;
                 words.clear();
             }
@@ -2484,6 +2488,29 @@ mod tests {
         let frames = [(0, 0, "FINAL IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2]), (2, 0, large.as_str(), [unknown; 2]), (2, 1, "", [far; 2])];
         let result = review_page_comparison(&frames, &[("FINAL INA", 110.0), ("FINAL INA", 185.0)]);
         assert_eq!((result.left_out, result.unchecked), (0, true));
+    }
+
+    #[test]
+    fn competing_glyph_only_holders_reserve_the_exclusive_copy() {
+        let path = Rect::new(0.0, 200.0, 400.0, 220.0);
+        let first = Rect::new(0.0, 0.0, 400.0, 100.0);
+        let second = Rect::new(0.0, 0.0, 70.0, 100.0);
+        let frames = [(0, 0, "TOP", [path, first]), (1, 0, "TOP", [path, second])];
+        let result = review_page_comparison(&frames, &[("TOP", 20.0), ("TOP", 200.0)]);
+        assert_eq!((result.left_out, result.unchecked), (0, false));
+    }
+
+    #[test]
+    fn competing_glyph_only_holders_keep_the_original_path_box_reservation() {
+        let path = Rect::new(0.0, 0.0, 70.0, 100.0);
+        let first = Rect::new(100.0, 0.0, 400.0, 100.0);
+        let far = Rect::new(0.0, 200.0, 400.0, 220.0);
+        let second = Rect::new(100.0, 0.0, 250.0, 100.0);
+        let frames = [(0, 0, "TOP", [path, first]), (1, 0, "TOP", [far, second])];
+        let result = review_page_comparison(&frames, &[("TOP", 20.0), ("TOP", 150.0)]);
+        assert_eq!((result.left_out, result.unchecked), (0, false));
+        let result = review_page_comparison(&frames, &[("TOP", 20.0), ("TOP", 150.0), ("TOP", 350.0)]);
+        assert_eq!((result.left_out, result.unchecked), (1, false));
     }
 
     #[test]
