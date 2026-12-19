@@ -15,7 +15,6 @@ mod edit;
 mod execute;
 mod undo;
 
-pub(crate) use edit::EditValidation;
-pub(crate) use edit::finish_snap_candidate;
+pub(crate) use edit::{Edit, EditValidation, finish_snap_candidate, settle};
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

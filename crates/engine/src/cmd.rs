@@ -75,6 +75,7 @@ pub mod packs;
 mod paint;
 mod panelcmds;
 pub mod params;
+pub mod patch;
 mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
@@ -107,7 +108,7 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
-mod svg_source;
+pub(crate) mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 mod swatch;
@@ -368,6 +369,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(patch::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());

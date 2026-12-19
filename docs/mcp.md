@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-18 · **Change:** `text.setFormat {composer}` and paragraph styles also take `balanced` and `standardBalanced`; existing values and responses unchanged; previously: `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-19 · **Change:** `document.patch` needs the `uid`, `revision` and `identity` its client's copy came from (`document.inspect` reports `identity` too), refuses a stale patch and returns them for the next one; previously: `text.setFormat {composer}` and paragraph styles also take `balanced` and `standardBalanced`; existing values and responses unchanged; previously: `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -1162,6 +1162,42 @@ node (layers and groups too) reports its opacity when it is below 1, in both sca
 the document stores and `opacityPct` the 0–100 % that `object.setProps`, `transparency.set`, `draw_path` and
 `draw_shape` take (so an agent passes `opacityPct` back, never `opacity`); and `blend` when it isn't Normal, as
 the label `object.setProps {blend}` takes (`"Multiply"`, `"Color Burn"`).
+
+A client that keeps its own copy of the document writes its changes back with `run_command document.patch`, as one
+undo step:
+
+- `replace` takes objects as `document.node {id}` returns them, and `insert` such an object as `node`, with its
+  `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
+- `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
+  the top one first).
+- `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
+  image data. To give an image object other data, also `replace` it with the new content key as its `key`.
+- What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
+  and opacity-mask art whose ids are missing or taken get ids of their own.
+
+Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
+returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
+File › Revert, is refused; so is one from an older revision (after an edit or a selection change of the user's), unless
+it carries `keep`.
+
+`keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
+lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and
+`skippedLayers` is true for the layer list's order. An order is left out when it writes a list that changed, its own or
+one it takes an object out of, and so is a thread through a frame that changed or whose thread did. During a drag, an
+insert into a container only the drag's preview has is left out too: `skippedInserts` lists it by index, its `ids`
+entry is null, and the other inserts keep their `{new: k}`. An insert into a list that changed goes on top. The reply's `step` names the undo step the patch recorded or extended;
+without it, as during a drag or when nothing changed, none was. `extend` with it adds the next patch to that step while it is the
+newest one, also once the edits after it are undone; otherwise the patch records its own. A patch that fails changes
+nothing.
+
+Locked art (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch
+that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is
+refused, unless it says `editLocked: true`, as a script engine does that acts for the user. What follows other art or a
+definition still does, as with other edits: a locked instance shows its symbol's new art, locked art its pattern's, and a
+locked dimension loses its link when the art it measures is removed.
+
+A patch sent during an interaction (a drag) applies beneath it and records no undo step: undoing the drag keeps it. It
+also leaves out what the drag changed, and reports that as skipped, without a `keep`.
 
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command
