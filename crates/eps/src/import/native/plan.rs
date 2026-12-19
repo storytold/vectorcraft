@@ -1173,8 +1173,7 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 220.0));
-        let infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         let page = |id, s, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -1382,8 +1381,7 @@ mod tests {
             t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
             Content::Made(Box::new(node), Some(r), false)
         };
-        let infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         let content = [frame(1, "ONE TWO"), frame(2, "")];
         let mut budget = 1;
         assert!(threaded_shares(&infos, &content, &mut budget).is_none());

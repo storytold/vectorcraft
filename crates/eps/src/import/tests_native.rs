@@ -5895,16 +5895,10 @@ fn threaded_area_type_takes_the_pages_type_in_its_later_frames() {
 /// later threaded frame still belongs to its own story, rather than the unread point text.
 #[test]
 fn threaded_later_frame_is_kept_when_another_text_slot_needs_page_art() {
-    let frames = [
-        area_frame(10.0, 60.0, 45.0, 80.0),
-        area_frame(55.0, 60.0, 90.0, 80.0),
-        point_frame(20.0, 20.0).replace("/2 << /2 [", "/2 << /0 9 /2 ["),
-    ];
-    let doc = document_of(
-        &frames,
-        &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0"), story("NOTE\\r", &[2], "/0 0", "/0 0 /1 14.0")],
-    )
-    .replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let frames =
+        [area_frame(10.0, 60.0, 45.0, 80.0), area_frame(55.0, 60.0, 90.0, 80.0), point_frame(20.0, 20.0).replace("/2 << /2 [", "/2 << /0 9 /2 [")];
+    let doc = document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0"), story("NOTE\\r", &[2], "/0 0", "/0 0 /1 14.0")])
+        .replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
     let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1) + &text_object(1))), &doc);
     let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
                 55 66 moveto (TWO) show 20 20 moveto (NOTE) show";
