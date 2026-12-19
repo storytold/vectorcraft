@@ -1839,6 +1839,19 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.hover_object(cx, p, mods))
     }
 
+    /// The topmost editable object of the active document under `p` with `options`, kept with the
+    /// hit of the Selection tool's hover at the same point ([`vectorcraft_tools::select::selection_hit`]).
+    pub fn selection_hit(&self, p: Point, options: vectorcraft_doc::hit::HitOptions) -> Option<vectorcraft_doc::hit::Hit> {
+        let st = self.active()?;
+        vectorcraft_tools::select::selection_hit(Some(&self.preview_memo), &st.doc, (st.uid, st.revision), p, options).0
+    }
+
+    /// How many times [`Self::selection_hit`] and the Selection tool's hover hit-tested a document
+    /// ([`vectorcraft_tools::select::PreviewMemo::hit_tests`]).
+    pub fn selection_hit_tests(&self) -> u64 {
+        self.preview_memo.hit_tests()
+    }
+
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }

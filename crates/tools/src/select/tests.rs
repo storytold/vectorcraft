@@ -383,6 +383,76 @@ fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
     assert_eq!(count(), after_miss, "the cursor also reuses a miss");
 }
 
+/// What `run` gives in a run during which no other test changed the fonts, hyphenation exceptions or plug-ins, or read a
+/// placed file: tests run in parallel, and a count of hit tests must not include one that such a change caused.
+fn undisturbed<T>(mut run: impl FnMut() -> T) -> T {
+    let inputs = || (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
+    loop {
+        let before = inputs();
+        let out = run();
+        if inputs() == before {
+            return out;
+        }
+    }
+}
+
+/// The kept hit tells art hit only inside an unfilled closed path from other hits: asked with Select Inside Unfilled
+/// Shapes off, it answers as a hit test without it does, and one asked for first without it is found again with it.
+#[test]
+fn a_kept_hit_inside_an_unfilled_path_answers_with_and_without_its_preference() {
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    d.insert(Some(layer), 0, Node::path(id, path, vectorcraft_doc::Appearance::default())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let (with_first, after_first, without_first, after_both) = undisturbed(|| {
+        let memo = PreviewMemo::default();
+        let off = ToolContext { revision: (1, 1), preview_memo: Some(&memo), unfilled_interiors: false, ..cx(&d, &s, &p) };
+        let on = ToolContext { unfilled_interiors: true, ..off };
+        let leaf = |c: &ToolContext, x: f64| hit_under(c, Point::new(x, 120.0)).map(|h| h.leaf);
+        let with_first = (leaf(&on, 120.0), leaf(&off, 120.0));
+        let after_first = memo.hit_tests();
+        (with_first, after_first, (leaf(&off, 130.0), leaf(&on, 130.0), leaf(&on, 130.0)), memo.hit_tests())
+    });
+    assert_eq!(with_first, (Some(id), None));
+    assert_eq!(after_first, 1, "one test answers both");
+    assert_eq!(without_first, (None, Some(id), Some(id)));
+    assert_eq!(after_both, 3, "a miss without the preference does not answer with it");
+}
+
+/// Art read from a placed file can change what is hit with the document as it was, so a read makes the next hit be
+/// found again.
+#[test]
+fn a_kept_hit_is_found_again_after_a_placed_file_is_read() {
+    let (d, id) = doc_with_rect();
+    let (s, p, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let tests = || {
+        let before = memo.hit_tests();
+        assert_eq!(hit_under(&c, Point::new(150.0, 150.0)).map(|h| h.leaf), Some(id));
+        memo.hit_tests() - before
+    };
+    let again = undisturbed(|| {
+        tests();
+        tests()
+    });
+    assert_eq!(again, 0, "the kept hit answers while nothing changes");
+    let page = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/kept-hit-page.pdf"),
+        key: "kept-hit-page".into(),
+        width: 20.0,
+        height: 20.0,
+        xf: Affine::IDENTITY,
+        bounding: false,
+        page_box: Default::default(),
+        placement: Default::default(),
+    };
+    let read = (Document::new(20.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 20.0, 20.0));
+    vectorcraft_doc::placed_document::prime(&page, std::sync::Arc::new(b"page".to_vec()), read);
+    assert_eq!(tests(), 1, "the document is hit-tested again after the read");
+}
+
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands
 /// exactly on it with Smart Guides, even where lining the bounds up would leave it beside it.
 #[test]

@@ -769,6 +769,100 @@ fn hover_outlines_the_object_under_the_pointer_unless_something_hides_it() {
     assert!(!hovered(&app, true), "a tool that is not a selection tool");
 }
 
+/// The hover outline under a resting pointer, whose hit the session keeps, follows everything that hit depends on: the
+/// document, isolation, the zoom, Outline view, the selection preferences, and whether guides show and are locked. Each
+/// step changes one of them and puts it back.
+#[test]
+fn the_hover_outline_under_a_resting_pointer_follows_what_its_hit_depends_on() {
+    let mut app = blank();
+    let filled_id = filled(&mut app, 100.0, 100.0, 80.0, 80.0, "#ff0000");
+    let unfilled = filled(&mut app, 220.0, 100.0, 60.0, 60.0, "#ff0000");
+    app.run("paint.setFill", json!({"ids": [unfilled.0], "none": true})).unwrap();
+    let grouped = [filled(&mut app, 310.0, 20.0, 30.0, 30.0, "#00ff00"), filled(&mut app, 350.0, 20.0, 30.0, 30.0, "#00ff00")];
+    app.run("select.set", json!({"ids": grouped.map(|id| id.0)})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("text.create", json!({"x": 40, "y": 260, "text": "MMM", "size": 40})).unwrap();
+    app.run("path.create", json!({"d": "M30 20 L30 200"})).unwrap();
+    app.run("view.guides.make", json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("selection");
+    let (fill, inside, lettering, guide) = (Point::new(120.0, 130.0), Point::new(240.0, 120.0), Point::new(60.0, 245.0), Point::new(30.0, 110.0));
+
+    // The changes that left the outline as it was before them, and the ones that did not give it back.
+    let mut stale = Vec::new();
+    let mut step = |app: &mut VectorcraftApp, name: &str, at: Point, first: bool, change: &dyn Fn(&mut VectorcraftApp, bool) -> f64| {
+        for (changed, shows) in [(false, first), (true, !first), (false, first)] {
+            let zoom = change(app, changed);
+            let outlined = hover(app, app.session.active().unwrap(), "selection", at, zoom, true).is_some();
+            if outlined != shows {
+                stale.push(format!("{name} {}", if changed { "changed" } else { "as it was" }));
+            }
+        }
+    };
+    step(&mut app, "Hide", fill, true, &|app, on| {
+        let (command, params) = if on { ("object.hide", json!({"ids": [filled_id.0]})) } else { ("object.showAll", json!({})) };
+        app.run(command, params).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        1.0
+    });
+    step(&mut app, "Lock", fill, true, &|app, on| {
+        let (command, params) = if on { ("object.lock", json!({"ids": [filled_id.0]})) } else { ("object.unlockAll", json!({})) };
+        app.run(command, params).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        1.0
+    });
+    step(&mut app, "isolation", fill, true, &|app, on| {
+        app.session.active_mut().unwrap().isolation = on.then_some(group);
+        1.0
+    });
+    step(&mut app, "zoom", Point::new(94.0, 130.0), false, &|_, on| if on { 0.25 } else { 4.0 });
+    step(&mut app, "Outline", fill, true, &|app, on| {
+        app.view_mut().unwrap().outline = on;
+        1.0
+    });
+    step(&mut app, "Object Selection by Path Only", fill, true, &|app, on| {
+        app.session.prefs.object_selection_by_path_only = on;
+        1.0
+    });
+    step(&mut app, "Type Object Selection by Path Only", lettering, true, &|app, on| {
+        app.session.prefs.type_selection_by_path_only = on;
+        1.0
+    });
+    step(&mut app, "Select Inside Unfilled Shapes", inside, false, &|app, on| {
+        app.session.prefs.select_inside_unfilled_shapes = on;
+        1.0
+    });
+    step(&mut app, "Hide Guides", guide, true, &|app, on| {
+        app.ui.view.guides = !on;
+        1.0
+    });
+    step(&mut app, "Lock Guides", guide, true, &|app, on| {
+        app.run("view.guides.lock", json!({"locked": on})).unwrap();
+        1.0
+    });
+    assert!(stale.is_empty(), "the outline does not follow {stale:?}");
+}
+
+/// Stroke trimming changes where strokes are hit, so a resting pointer's hit is found again when it changes, and only
+/// then.
+#[test]
+fn a_resting_hover_hit_tests_again_when_stroke_trimming_changes() {
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let app = hover_scene();
+    let tests = || {
+        let before = app.session.selection_hit_tests();
+        hovered(&app, true);
+        app.session.selection_hit_tests() - before
+    };
+    let on = trims_inner_lobes();
+    let counts = crate::testing::without_placed_reads(|| {
+        with_trim_inner_lobes(!on, tests);
+        [on, !on].map(|trim| with_trim_inner_lobes(trim, || [tests(), tests()]))
+    });
+    assert_eq!(counts, [[1, 0], [1, 0]]);
+}
+
 fn held(shift: bool, alt: bool, cmd: bool, space: bool) -> Mods {
     Mods { shift, alt, cmd, space, ..Mods::default() }
 }

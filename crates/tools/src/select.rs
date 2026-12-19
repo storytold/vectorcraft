@@ -46,7 +46,10 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
+use vectorcraft_doc::hit::{
+    Hit, HitKind, HitOptions, compound_part_at, hit_test, hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, painted_stroke_hit,
+    selected_hidden_at,
+};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
@@ -277,7 +280,7 @@ fn distance_target(cx: &ToolContext, p: Point, m: Mods) -> Option<DistanceTo> {
     if !(cx.smart_guides && cx.distance_guides && m.alt) || cx.selection.objects.is_empty() {
         return None;
     }
-    match hit_test(cx.doc, p, cx.selection_hit_options()).map(|h| (h.top_object(cx.isolation), h)) {
+    match hit_under(cx, p).map(|h| (h.top_object(cx.isolation), h)) {
         Some((id, h)) => selected_under(cx, &h, id).is_none().then_some(DistanceTo::Object(id)),
         None => cx.doc.artboard_at(p).map(DistanceTo::Artboard),
     }
@@ -553,6 +556,50 @@ struct MemoState {
     measurements: u64,
     /// How many times the memo has checked its key.
     checks: u64,
+    /// The last hit [`selection_hit`] found.
+    hit: Option<KeptHit>,
+    /// How many times [`selection_hit`] hit-tested the document.
+    hit_tests: u64,
+}
+
+/// What a hit of the selection tools depends on: the document as it is, what live art reads outside
+/// it, the point and the hit options (isolation, the tolerance at the view's zoom, Outline mode, the
+/// path-only preferences, and whether guides show and are locked).
+#[derive(PartialEq)]
+struct HitKey {
+    revision: (u64, u64),
+    /// The fonts, hyphenation exceptions, plug-ins and stroke trimming
+    /// ([`vectorcraft_doc::hit::live_inputs`]).
+    live: u64,
+    /// The placed files read ([`vectorcraft_doc::placed_document::reads_revision`]).
+    placed_reads: u64,
+    at: Point,
+    /// With `unfilled_interiors` off; [`KeptHit::interiors`] holds whether they were looked in.
+    options: HitOptions,
+}
+
+/// The hit at one [`HitKey`].
+struct KeptHit {
+    key: HitKey,
+    hit: Option<Hit>,
+    /// The hit lies only inside an unfilled closed path.
+    interior_only: bool,
+    /// Whether unfilled closed paths were looked in where nothing else was hit.
+    interiors: bool,
+}
+
+impl KeptHit {
+    /// What [`selection_hit`] answers for `key`, with or without the insides of unfilled closed
+    /// paths. None when the hit is another key's, or `interiors` asks for a look inside not yet made.
+    fn answer(&self, key: &HitKey, interiors: bool) -> Option<(Option<Hit>, bool)> {
+        if self.key != *key {
+            return None;
+        }
+        if !interiors {
+            return Some((if self.interior_only { None } else { self.hit.clone() }, false));
+        }
+        (self.interiors || self.hit.is_some()).then(|| (self.hit.clone(), self.interior_only))
+    }
 }
 
 /// The measurements for one key; a slot holds `None` until it is measured.
@@ -708,6 +755,12 @@ impl PreviewMemo {
         self.0.try_borrow().map_or(0, |st| st.checks)
     }
 
+    /// How many times [`selection_hit`] hit-tested the document: each hit it could not answer from
+    /// the last one.
+    pub fn hit_tests(&self) -> u64 {
+        self.0.try_borrow().map_or(0, |st| st.hit_tests)
+    }
+
     /// The measurements for the state `cx` shows, after the ones for any other state are dropped.
     fn current<'m>(st: &'m mut MemoState, cx: &ToolContext) -> &'m mut Measured {
         st.checks += 1;
@@ -764,6 +817,44 @@ fn remembered<T: Clone>(cx: &ToolContext, slot: impl Fn(&mut Measured) -> &mut O
         Some(memo) => memo.remember(cx, slot, measure),
         None => measure(),
     }
+}
+
+/// The topmost editable object of `doc` under `p` with `options`, and whether it was hit only inside
+/// an unfilled closed path ([`hit_test_with_unfilled_interior_origin`]). `memo` keeps the last hit, so
+/// the tool's hover, its cursor and the canvas's hover outline hit-test the document once for a point
+/// and not again while the pointer rests. `revision` is [`ToolContext::revision`]; without a memo, or
+/// once anything in the key changes, the document is hit-tested.
+pub fn selection_hit(
+    memo: Option<&PreviewMemo>,
+    doc: &vectorcraft_doc::Document,
+    revision: (u64, u64),
+    p: Point,
+    options: HitOptions,
+) -> (Option<Hit>, bool) {
+    let Some(memo) = memo else { return hit_test_with_unfilled_interior_origin(doc, p, options) };
+    let interiors = options.unfilled_interiors;
+    let outside = || (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
+    let (live, placed_reads) = outside();
+    let key = HitKey { revision, live, placed_reads, at: p, options: HitOptions { unfilled_interiors: false, ..options } };
+    if let Ok(st) = memo.0.try_borrow()
+        && let Some(answer) = st.hit.as_ref().and_then(|kept| kept.answer(&key, interiors))
+    {
+        return answer;
+    }
+    let (hit, interior_only) = hit_test_with_unfilled_interior_origin(doc, p, options);
+    if let Ok(mut st) = memo.0.try_borrow_mut() {
+        st.hit_tests += 1;
+        // Inputs that changed during the test leave the hit unkept.
+        if outside() == (live, placed_reads) {
+            st.hit = Some(KeptHit { key, hit: hit.clone(), interior_only, interiors });
+        }
+    }
+    (hit, interior_only)
+}
+
+/// The object a press of the selection tools at `p` would hit ([`selection_hit`]).
+fn hit_under(cx: &ToolContext, p: Point) -> Option<Hit> {
+    selection_hit(cx.preview_memo, cx.doc, cx.revision, p, cx.selection_hit_options()).0
 }
 
 /// Selection bounds used for the bounding box: visual bounds as drawn with Use Preview Bounds
@@ -1508,7 +1599,7 @@ fn selected_source_hit(cx: &ToolContext, p: Point) -> Option<(Hit, NodeId)> {
     let is_sources = |g: &NodeId| cx.doc.node(*g).is_some_and(|n| n.name.as_deref() == Some(vectorcraft_doc::shaper::SOURCES));
     let mut containers = cx.doc.paint_order(cx.selection.objects.iter().filter_map(|id| cx.doc.parent_of(*id)).filter(is_sources));
     containers.dedup();
-    let front = hit_test(cx.doc, p, cx.selection_hit_options());
+    let front = hit_under(cx, p);
     containers.into_iter().rev().find_map(|sources| {
         let group = cx.doc.parent_of(sources)?;
         if let Some(f) = &front
@@ -1594,14 +1685,11 @@ impl SelectionTool {
         let (hit, scope, interior_only) = match selected_source_hit(cx, p) {
             Some((h, sources)) => (Some(h), Some(sources), false),
             None if probe_unfilled => {
-                let (hit, interior_only) = vectorcraft_doc::hit::hit_test_with_unfilled_interior_origin(
-                    cx.doc,
-                    p,
-                    vectorcraft_doc::hit::HitOptions { unfilled_interiors: true, ..options },
-                );
+                let options = HitOptions { unfilled_interiors: true, ..options };
+                let (hit, interior_only) = selection_hit(cx.preview_memo, cx.doc, cx.revision, p, options);
                 (hit, cx.isolation, interior_only)
             }
-            None => (hit_test(cx.doc, p, options), cx.isolation, false),
+            None => (hit_under(cx, p), cx.isolation, false),
         };
         let label_only_center = if interior_only { hit.as_ref().map(|h| h.top_object(scope)) } else { None };
         let hit = if interior_only { None } else { hit };
@@ -2369,7 +2457,7 @@ impl Tool for SelectionTool {
         }
         // A plain arrow is the same over art and empty space when nothing is selected.
         if (m.alt || !cx.selection.objects.is_empty())
-            && let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options())
+            && let Some(h) = hit_under(cx, p)
             && (selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt)
         {
             return Cursor::SelectionMove;
