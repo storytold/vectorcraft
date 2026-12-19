@@ -37,6 +37,7 @@ pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__smartGuides", "Smart Guides", "Smart Guides (View → Smart Guides)"),
     ("__snapToGrid", "Guides & Grid", "Snap to Grid"),
     ("__taskBar", "General", "Enable Contextual Task Bar"),
+    ("__taskBarFollowsText", "General", "Follow Selected Text"),
 ];
 
 /// Whether User Interface shows VectorCraft Title Bar on Every Desktop (`appTitleBar`): Linux and the
@@ -269,6 +270,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     draft.set("__smartGuides", &app.ui.view.smart_guides);
     draft.set("__snapToGrid", &app.ui.view.snap_to_grid);
     draft.set("__taskBar", &app.ui.task_bar);
+    draft.set("__taskBarFollowsText", &app.ui.task_bar_follows_text_selection);
     if let Some(agents) = agent_settings(app) {
         draft.set(model::AGENTS_KEY, &agents);
     }

@@ -15,8 +15,8 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use craft_geom::{Point, Rect};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::{Ui, VectorcraftApp, json};
 
@@ -157,6 +157,44 @@ fn corners(r: Rect) -> Vec<Point> {
     vec![Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
 }
 
+/// The one-character byte range at the active caret edge, respecting UTF-8 boundaries.
+fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option<std::ops::Range<usize>> {
+    if caret >= end {
+        text.get(start..end)?.char_indices().next_back().map(|(offset, ch)| start + offset..start + offset + ch.len_utf8())
+    } else {
+        text.get(caret..end)?.char_indices().next().map(|(offset, ch)| caret + offset..caret + offset + ch.len_utf8())
+    }
+}
+
+/// Whether the selected characters occupy more than one layout line.
+fn selection_spans_text_lines(layout: &vectorcraft_text::TextLayout, start: usize, end: usize) -> bool {
+    end > start && layout.line_of(start) != layout.line_of(end - 1)
+}
+
+/// Whether a forward caret sits after a hard or soft return on a different, present layout line.
+fn forward_caret_after_return(layout: &vectorcraft_text::TextLayout, text: &str, start: usize, end: usize, caret: usize) -> bool {
+    caret == end
+        && end > start
+        && text.get(..caret).is_some_and(|prefix| prefix.ends_with('\n') || prefix.ends_with('\u{2028}'))
+        && layout.line_of(end - 1) != layout.line_of(end)
+}
+
+/// Selection highlight quads from a task bar's already-laid-out text, kept in the existing character-quads cache.
+fn laid_out_character_quads(
+    app: &mut VectorcraftApp,
+    key: (u64, u64, NodeId),
+    range: (usize, usize),
+    layout: &vectorcraft_text::TextLayout,
+    xf: craft_geom::Affine,
+    vertical: bool,
+) -> Vec<[Point; 4]> {
+    let (uid, revision, id) = key;
+    let (a, b) = range;
+    let quads = vectorcraft_text::selection_quads(layout, a, b).into_iter().map(|q| q.map(|p| xf * p)).collect::<Vec<_>>();
+    app.canvas.character_quads = Some(((uid, revision, id, a, b), (quads.clone(), vertical)));
+    quads
+}
+
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
 /// centred on them, so a rotated view keeps it below): the selected artboards or the selection; on a blank canvas,
 /// which has no selection, the active artboard when part of it is in view, else the canvas's center. Empty with
@@ -169,6 +207,67 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         });
         let shown = board.filter(|b| egui::Rect::from_points(&view.quad(*b)).intersects(view.rect));
         return shown.map_or_else(|| vec![view.to_doc(view.rect.center())], corners);
+    }
+    if !on_artboards
+        && app.ui.task_bar_follows_text_selection
+        && let Some((id, start, end)) = crate::panels::character::text_editing_shown(app).filter(|(_, start, end)| end > start)
+        && let Some(st) = app.session.active()
+    {
+        let caret = app.session.tool_options().get("caret").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(end);
+        let on_path = st.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(&t.kind, TextKind::OnPath { .. })));
+        let key = (st.uid, st.revision, id, start, end, caret);
+        let points = if let Some((cached, points)) = &app.canvas.task_bar_text_anchor
+            && *cached == key
+        {
+            points.clone()
+        } else {
+            let points = if on_path {
+                super::alternates_bar::character_quads(app, id, (start, end))
+                    .map(|(quads, _)| quads.into_iter().flatten().collect::<Vec<_>>())
+                    .filter(|points| !points.is_empty())
+                    .unwrap_or_default()
+            } else {
+                app.session
+                    .active()
+                    .and_then(|st| {
+                        let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
+                        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx);
+                        let text = tx.plain_text();
+                        let xf = tx.xf;
+                        let vertical = tx.vertical;
+                        let cache_key = (st.uid, st.revision, id);
+                        Some((layout, text, xf, vertical, cache_key))
+                    })
+                    .map(|(layout, text, xf, vertical, cache_key)| {
+                        let all = laid_out_character_quads(app, cache_key, (start, end), &layout, xf, vertical);
+                        if forward_caret_after_return(&layout, &text, start, end, caret) {
+                            let (top, bottom) = vectorcraft_text::caret_position(&layout, caret);
+                            return [xf * top, xf * bottom].to_vec();
+                        }
+                        let chosen = if selection_spans_text_lines(&layout, start, end) {
+                            let range = caret_character(&text, start, end, caret).unwrap_or(start..end);
+                            let active = laid_out_character_quads(app, cache_key, (range.start, range.end), &layout, xf, vertical);
+                            if active.is_empty() { all } else { active }
+                        } else {
+                            all
+                        };
+                        chosen.into_iter().flatten().collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            app.canvas.task_bar_text_anchor = Some((key, points.clone()));
+            points
+        };
+        if !points.is_empty() {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for p in points {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
+            }
+            return corners(Rect::new(x0, y0, x1, y1));
+        }
     }
     let bounds = if on_artboards { picked_artboards_bounds(app) } else { app.selection_bounds() };
     bounds.map(corners).unwrap_or_default()
@@ -867,3 +966,54 @@ const TASK_BAR_TO_SMOOTH: &str = "taskBar.toSmooth";
 
 /// The Contextual Task Bar's Unite button for two or more selected objects.
 const TASK_BAR_UNITE: &str = "taskBar.unite";
+
+#[cfg(test)]
+mod tests {
+    use super::{caret_character, forward_caret_after_return, selection_spans_text_lines};
+    use craft_geom::{Point, Rect, shapes};
+
+    #[test]
+    fn active_caret_character_uses_utf8_boundaries_in_both_directions() {
+        let text = "AéB";
+        assert_eq!(caret_character(text, 1, 4, 4), Some(3..4));
+        assert_eq!(caret_character(text, 1, 4, 1), Some(1..3));
+    }
+
+    #[test]
+    fn line_identity_distinguishes_lines_even_when_explicit_leading_overlaps_them() {
+        let style = vectorcraft_doc::CharStyle { size: 20.0, leading: Some(2.0), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "one\ntwo", style);
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert_eq!(layout.lines.len(), 2);
+        assert!(layout.lines[1].baseline - layout.lines[0].baseline < layout.lines[0].ascent + layout.lines[0].descent);
+        assert_ne!(layout.line_of(0), layout.line_of(4), "byte ranges use actual laid-out line identities instead of a geometric gap threshold");
+    }
+
+    #[test]
+    fn selected_text_line_identity_respects_exclusive_wrap_boundaries_and_explicit_returns() {
+        let style = vectorcraft_doc::CharStyle { size: 20.0, ..Default::default() };
+        let mut wrapped = vectorcraft_doc::TextObject::point(Point::ZERO, "one two three", style.clone());
+        wrapped.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 100.0)) };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &wrapped);
+        assert!(layout.lines.len() > 1, "the narrow area wraps the text");
+        let (start, end) = (layout.lines[0].start, layout.lines[1].start);
+        assert_eq!(layout.line_of(start), layout.line_of(end - 1), "the exclusive range ends with its last selected byte on line one");
+        assert_ne!(layout.line_of(start), layout.line_of(end), "the exclusive endpoint itself belongs to line two");
+        assert!(!selection_spans_text_lines(&layout, start, end), "a range wholly on the first line stays whole at its wrapped boundary");
+        assert!(!forward_caret_after_return(&layout, &wrapped.plain_text(), start, end, end), "an automatic wrap is not an explicit return");
+
+        for text in ["one\ntwo", "one\u{2028}two"] {
+            let layout =
+                vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &vectorcraft_doc::TextObject::point(Point::ZERO, text, style.clone()));
+            let end = if text.contains('\u{2028}') { "one\u{2028}".len() } else { "one\n".len() };
+            assert!(!selection_spans_text_lines(&layout, 0, end), "the selected return byte remains on the preceding line");
+            assert!(forward_caret_after_return(&layout, text, 0, end, end), "a forward caret after an explicit return advances to its next line");
+            let ordinary_end = text.len();
+            assert!(selection_spans_text_lines(&layout, 0, ordinary_end), "ordinary forward multiline content takes the active-character route");
+            assert!(
+                !forward_caret_after_return(&layout, text, 0, ordinary_end, ordinary_end),
+                "ordinary multiline content does not take the return-caret route"
+            );
+        }
+    }
+}

@@ -36,7 +36,7 @@ use crate::panels::glyphs;
 /// The document-space highlight quads of bytes `a..b` of text `id`, and whether the text is set
 /// vertically. Kept until the document or the selection changes, so the text is laid out once for
 /// each, not in every frame. Empty for a character the text does not draw (overset area type).
-fn character_quads(app: &mut VectorcraftApp, id: NodeId, (a, b): (usize, usize)) -> Option<(Vec<[Point; 4]>, bool)> {
+pub(super) fn character_quads(app: &mut VectorcraftApp, id: NodeId, (a, b): (usize, usize)) -> Option<(Vec<[Point; 4]>, bool)> {
     let st = app.session.active()?;
     let key = (st.uid, st.revision, id, a, b);
     if let Some((cached, quads)) = &app.canvas.character_quads
