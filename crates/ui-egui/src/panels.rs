@@ -1174,6 +1174,12 @@ pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static
     proxy_picks(app, picks);
 }
 
+/// The key of what [`proxy_replayed`] shows, for a view around it that replays while that holds still. How far the
+/// wells grow follows the width of that view, which its own place holds.
+pub(crate) fn proxy_key(app: &VectorcraftApp, ctx: &egui::Context) -> u128 {
+    craft::ui::contract::MemoKey::of(&ProxyInputs::of(app, ctx, &mut Vec::new(), true, false))
+}
+
 /// What a Fill/Stroke proxy shows and reads: the fill's and stroke's paints, whether each is "?", which one is active,
 /// and the active document its drags come from and its drops go to.
 #[derive(craft::ui::contract::MemoProps)]

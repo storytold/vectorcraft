@@ -12,6 +12,7 @@ use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
 mod color_flyout;
+mod tool_rail;
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
@@ -2197,18 +2198,18 @@ fn column_runs(h: &Harness) -> Vec<bool> {
     last_pass_memo_runs(&h.ctx).into_iter().filter(|(name, _, _)| name.contains("ColumnView<")).map(|(_, _, run)| run == MemoRun::Ran).collect()
 }
 
-/// While no panel changes, idle passes and pointer moves over the canvas replay the Properties column and the closed
-/// icon column: neither runs, the group's header does not run and the panel's menu rows are not built.
+/// While no panel changes, idle passes and pointer moves over the canvas replay the Tools column, the Properties column
+/// and the closed icon column: none runs, the group's header does not run and the panel's menu rows are not built.
 #[test]
 fn idle_passes_and_canvas_moves_replay_the_docked_columns() {
     let mut h = settled();
     assert_eq!(dock_runs_in(&mut h, |h| h.frames(10)), [0, 0], "idle passes replay the docked columns");
-    assert_eq!(column_runs(&h), [false, false], "the Properties column and the icon column replay in an idle pass");
+    assert_eq!(column_runs(&h), [false; 3], "the Tools, Properties and icon columns replay in an idle pass");
     let canvas = h.canvas();
     let moves = dock_runs_in(&mut h, |h| {
         for k in 0..10 {
             h.frame(vec![Event::PointerMoved(canvas.center() + vec2(k as f32 * 7.0, k as f32 * 3.0))]);
-            assert_eq!(column_runs(h), [false, false], "move {k} over the canvas replays both docked columns");
+            assert_eq!(column_runs(h), [false; 3], "move {k} over the canvas replays the three docked columns");
         }
     });
     assert_eq!(moves, [0, 0], "pointer moves over the canvas replay the docked columns");
@@ -2275,7 +2276,7 @@ fn a_replayed_docked_column_paints_what_its_last_run_painted() {
 fn a_right_click_on_a_replayed_icon_column_opens_the_icon_menu() {
     let mut h = settled();
     h.frames(5);
-    assert_eq!(column_runs(&h), [false, false], "both docked columns replay before the click");
+    assert_eq!(column_runs(&h), [false; 3], "the three docked columns replay before the click");
     let icon = h.icon("color").expect("the Color icon is drawn").center();
     let secondary = |pressed| Event::PointerButton { pos: icon, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
     h.frame(vec![Event::PointerMoved(icon), secondary(true)]);

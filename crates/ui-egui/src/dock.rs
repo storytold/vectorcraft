@@ -250,6 +250,11 @@ pub(crate) fn is_memoized(id: &str) -> bool {
 pub(crate) fn every_pass(ctx: &egui::Context) -> u64 {
     let mut key = MemoKey::new();
     key.feed_hash(&("every pass", ctx.cumulative_pass_nr()));
+    version_of(&key)
+}
+
+/// The version the dock gets for what `key` holds.
+pub(crate) fn version_of(key: &MemoKey) -> u64 {
     let key = key.finish();
     (key as u64) ^ ((key >> 64) as u64)
 }
@@ -286,8 +291,7 @@ pub(crate) fn body_version(app: &VectorcraftApp, ctx: &egui::Context, id: &str) 
     if id == "properties" {
         key.feed_hash(&panels::properties::quick_actions_version(app));
     }
-    let key = key.finish();
-    (key as u64) ^ ((key >> 64) as u64)
+    version_of(&key)
 }
 
 /// What a panel body shows: the app, read through [`BodyInputs`].
