@@ -613,12 +613,44 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
 /// Give `n` and its descendants a new id wherever one was already `seen` (the pieces evaluated art
 /// copies from its source keep ids of their own).
 pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>) {
-    if !seen.insert(n.id) {
+    fresh_ids_with(d, n, seen, None, &mut |_, _| {});
+}
+
+/// Give duplicated nodes new IDs and report each reassignment. With `masks`, the nodes in opacity
+/// mask art whose IDs it lists get new IDs too. Other mask art keeps its IDs, which seed its random
+/// Transform effects.
+pub fn fresh_ids_with(
+    d: &mut Document,
+    n: &mut Node,
+    seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>,
+    masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
+    renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
+) {
+    fresh_ids_in(d, n, seen, masks, false, renamed);
+}
+
+/// [`fresh_ids_with`] on `n`, which is mask art when `in_mask` is set.
+fn fresh_ids_in(
+    d: &mut Document,
+    n: &mut Node,
+    seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>,
+    masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
+    in_mask: bool,
+    renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
+) {
+    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) {
+        let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);
+        renamed(old, n.id);
     }
     for c in n.children_mut().into_iter().flatten() {
-        fresh_ids(d, Arc::make_mut(c), seen);
+        fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
+    }
+    if masks.is_some()
+        && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+    {
+        fresh_ids_in(d, Arc::make_mut(&mut mask.art), seen, masks, true, renamed);
     }
 }
 
@@ -1031,7 +1063,13 @@ pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<PathData, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
+/// `Ok(None)` as well when the placement work limit refuses the art.
 fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
+    if !reserve_placement_work(|| 0) {
+        return Ok(None);
+    }
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
         return Ok(Some(m));
     }
@@ -1044,12 +1082,18 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if crate::has_transform_art(n)
         && let Some(mut m) = reshape(doc, n, None)
     {
+        if !reserve_placement_work(|| 0) {
+            return Ok(None);
+        }
         bake_appearance_pieces(doc, &mut m, outline)?;
-        return Ok(Some(m));
+        return Ok(reserve_placement_work(|| 0).then_some(m));
     }
     let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
     let geometric = has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)));
     if !geometric && !n.appearance.items.iter().any(outlined) {
+        return Ok(None);
+    }
+    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| paints(item)).count().saturating_add(1)) {
         return Ok(None);
     }
     let Some((g, rule, ctx, mut m)) = leaf_base(n) else { return Ok(None) };
@@ -1069,19 +1113,10 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                 let outline = outline(&ig, rule, st)?;
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
-                    Some(g) => {
-                        let mut clip = Node::path(n.id, outline, Appearance::default());
-                        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                            *clipping = true;
-                        }
-                        let meshes = crate::stroke::gradient_meshes(&ig.to_bezpath(), rule, st, &g.gradient);
-                        let meshes = meshes.into_iter().map(|m| Node::new(n.id, NodeKind::Mesh(m)));
-                        let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
-                        let mut group = Node::new(n.id, NodeKind::Group { children, clip: true });
-                        (group.opacity, group.blend) = (st.opacity, st.blend);
-                        group.appearance.effects = st.effects.clone();
-                        Arc::new(group)
-                    }
+                    Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline) {
+                        Some(group) => Arc::new(group),
+                        None => return Ok(None),
+                    },
                     None => {
                         let effects = st.effects.clone();
                         let fill = FillLayer {
@@ -1105,6 +1140,36 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     Ok(Some(m))
 }
 
+/// Gradient meshes clipped to the stroke outline. The clip group was reserved as a paint item.
+fn bake_gradient_stroke(
+    id: vectorcraft_doc::NodeId,
+    path: &PathData,
+    rule: FillRule,
+    stroke: &vectorcraft_doc::StrokeLayer,
+    gradient: &vectorcraft_doc::color::Gradient,
+    outline: PathData,
+) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
+    if !reserve_placement_work(|| 1) {
+        return None;
+    }
+    let mut clip = Node::path(id, outline, Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let meshes = crate::stroke::gradient_meshes_reserving(&path.to_bezpath(), rule, stroke, gradient, || reserve_placement_work(|| 1));
+    if !reserve_placement_work(|| 0) {
+        return None;
+    }
+    let meshes = meshes.into_iter().map(|mesh| Node::new(id, NodeKind::Mesh(mesh)));
+    let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
+    let mut group = Node::new(id, NodeKind::Group { children, clip: true });
+    (group.opacity, group.blend) = (stroke.opacity, stroke.blend);
+    group.appearance.effects = stroke.effects.clone();
+    Some(group)
+}
+
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 /// On error, members baked before the error stay baked. The caller drops `n`.
 fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
@@ -1115,6 +1180,9 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
         return Ok(());
     }
     for c in n.children_mut().into_iter().flatten() {
+        if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
+            break;
+        }
         bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
     }
     Ok(())

@@ -87,9 +87,10 @@ pub struct Interaction {
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
-    /// A preview drew an object on, or attached one to, a plane held by Automatic Plane
-    /// Positioning: the plane goes back to its place once the drag is committed.
-    pub(crate) plane_placed: bool,
+    /// The point Automatic Plane Positioning held when a preview drew an object on, or attached
+    /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
+    /// holds this point. An inference made during the interaction starts a new hold and clears it.
+    pub(crate) plane_placed: Option<[f64; 3]>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
@@ -167,6 +168,11 @@ pub(crate) struct HeldInteraction {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
+    /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
+    /// command took entries of the interaction's document made before that out of the journal (a canceled undo group).
+    pub(crate) journal_start: Option<usize>,
+    /// The document had an open undo group when the command began.
+    pub(crate) undo_grouped: bool,
     /// The command returned an error.
     pub(crate) refused: bool,
 }

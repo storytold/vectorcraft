@@ -8,11 +8,14 @@ use vectorcraft_engine::Session;
 
 use crate::VectorcraftApp;
 
-/// A window on a drawing of a selected red square, with a frame driver whose clock moves each frame.
+/// A window on a drawing of a selected red square, with a frame driver whose clock moves each frame. The app reads the
+/// driver's clock, and the status bar shows `frame_ms` as the frame and render times, so its readouts change only when
+/// a test changes `frame_ms`.
 struct Window {
     app: VectorcraftApp,
     ctx: egui::Context,
     time: f64,
+    frame_ms: f64,
 }
 
 impl Window {
@@ -25,11 +28,14 @@ impl Window {
         app.run("select.all", json!({})).unwrap();
         // The two-column toolbar also shows Search.
         app.run("window.toolbarColumns", json!({"double": true})).unwrap();
-        Window { app, ctx, time: 0.0 }
+        Window { app, ctx, time: 0.0, frame_ms: 1.0 }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 0.25;
+        self.app.now_override = Some(self.time);
+        self.app.perf.frame_ms = self.frame_ms;
+        self.app.perf.render_ms = self.frame_ms;
         let screen_rect = Some(Self::screen());
         crate::testing::app_frame(&mut self.app, &self.ctx, egui::RawInput { time: Some(self.time), events, screen_rect, ..Default::default() })
     }
@@ -75,10 +81,10 @@ fn reported(out: &egui::FullOutput) -> Vec<Node> {
     found
 }
 
-/// The shapes a frame painted, without the status bar's frame times, which change from frame to frame.
+/// The shapes a frame painted, without empty shapes, which paint nothing. A slot that runs its controls can leave an
+/// empty shape that was reserved for paint and never filled; the same slot replaying its last run adds none.
 fn painted(out: &egui::FullOutput) -> Vec<Shape> {
-    let timing = |shape: &Shape| matches!(shape, Shape::Text(text) if [" ms", " fps"].iter().any(|unit| text.galley.text().ends_with(unit)));
-    crate::tests_labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !timing(shape)).collect()
+    crate::tests_labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !matches!(shape, Shape::Noop)).collect()
 }
 
 /// Opens a dialog over a settled window with `open` and checks that the window behind it paints as it did without the
@@ -120,6 +126,28 @@ fn about_keeps_the_window_colors() {
     keeps_the_window_colors(|app| {
         app.run("help.about", json!({})).unwrap();
     });
+}
+
+/// The window paints the same shapes whether its bars run their controls or replay their last run: new frame times run
+/// the status bar, and the next frame, with the same frame times, replays every bar.
+#[test]
+fn a_replayed_status_bar_paints_the_shapes_of_its_run() {
+    use craft::ui::testing::{MemoRun, last_pass_memo_runs};
+
+    let bars = |ctx: &egui::Context| -> Vec<(egui::Id, MemoRun)> {
+        last_pass_memo_runs(ctx).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).map(|(_, id, run)| (id, run)).collect()
+    };
+    let mut window = Window::new();
+    window.settled();
+    window.frame_ms = 2.0;
+    let run = window.frame(vec![]);
+    let ran: Vec<_> = bars(&window.ctx).into_iter().filter(|(_, run)| matches!(run, MemoRun::Ran)).map(|(id, _)| id).collect();
+    let [status] = ran[..] else { panic!("new frame times run the status bar alone, not {ran:?}") };
+    let replay = window.frame(vec![]);
+    let replayed = bars(&window.ctx);
+    assert!(replayed.iter().any(|(id, _)| *id == status), "the status bar shows as a memoized bar in the next frame");
+    assert!(replayed.iter().all(|(_, run)| matches!(run, MemoRun::Replayed)), "the same frame times replay every bar");
+    assert_eq!(painted(&run), painted(&replay), "a replayed bar paints the shapes its run painted");
 }
 
 /// The controls behind a dialog look as they did, and take no press: a click on a tool or on the canvas outside the

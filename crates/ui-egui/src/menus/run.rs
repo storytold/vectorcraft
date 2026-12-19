@@ -5,7 +5,7 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
 use super::slots::{recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
-use super::state::{checked, selected_image};
+use super::state::{checked, covered_document, selected_image};
 use super::ui_commands::UI_COMMANDS;
 use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zoom};
 use crate::UiState;
@@ -211,7 +211,11 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.newWithoutDialog" => crate::dialogs::new_document_without_dialog(app),
         "app.home" => {
+            // The marked text of a composition stays as typed before Home takes note of the document it covers, so
+            // keeping it does not count as an edit that shows the document again.
+            crate::type_editing::keep_marked_text(app);
             app.ui.home = Some(home_key(app));
+            app.ui.home_document = covered_document(app);
             Ok(Value::Null)
         }
         "file.open" => match s("path") {
@@ -287,6 +291,7 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.findFontsInFolder" => crate::dialogs::missing_fonts::find_in_folder_command(app, s("folder")),
         "file.clearRecent" => {
             app.ui.recent_files.clear();
+            app.ui.recent_keys.clear();
             Ok(Value::Null)
         }
         "file.recentFiles" => Ok(json!(io::recent_files(app).iter().filter(|path| recent_readable(path)).collect::<Vec<_>>())),
@@ -416,6 +421,18 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
             app.run("prefs.set", json!({"key": "usePreciseCursors", "value": on})).map(|_| {
+                crate::prefs_dialog::snapshot(app);
+                json!(on)
+            })
+        }
+        // The preference itself (File Handling › Save Changes to File Automatically), as
+        // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
+        "file.saveToFileAutomatically" => {
+            if crate::io::is_web(app) {
+                return Some(Err("the web version makes no automatic saves".into()));
+            }
+            let on = !app.session.prefs.save_to_file_automatically;
+            app.run("prefs.set", json!({"key": "saveToFileAutomatically", "value": on})).map(|_| {
                 crate::prefs_dialog::snapshot(app);
                 json!(on)
             })

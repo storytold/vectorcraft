@@ -17588,3 +17588,18 @@ fn the_asset_export_collection_is_written_within_the_readers_limits() {
     doc.assets.truncate(2);
     assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
 }
+
+#[test]
+fn generated_symbol_color_is_written_as_resolved_art() {
+    for dynamic in [false, true] {
+        let mut doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![]);
+        doc.symbols[0].dynamic = dynamic;
+        let color = solid(Color::rgb(1.0, 0.0, 0.0));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.node_mut(id).unwrap().extras_mut().repeater_color = Some(Box::new(color.clone()));
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|p| p == &color), "{fills:?}");
+        assert_ne!(doc.symbols[0].art.appearance.fill_paint(), color);
+    }
+}

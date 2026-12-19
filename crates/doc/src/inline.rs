@@ -72,10 +72,20 @@ impl Document {
         if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &self.symbol_boxes().with_names(&names)) }
     }
 
+    /// Measure the requested inline graphics with one cycle check and a shared symbol context.
+    /// Bounds are returned in the order of the names, including empty slots.
+    pub fn inline_art_bounds_for<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Option<Rect>> {
+        let (cyclic, symbol_names) = self.inline_cycles();
+        let boxes = self.symbol_boxes().with_names(&symbol_names);
+        names.into_iter().map(|name| if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &boxes) }).collect()
+    }
+
     /// The names of the symbols that reach themselves through the inline graphics in symbol art
     /// ([`InlineGraph`]), with each symbol name → the index of the first symbol of that name, found
     /// once while the symbols stay as they are.
     fn inline_cycles(&self) -> (Arc<HashSet<String>>, Arc<SymbolNames>) {
+        #[cfg(test)]
+        tests::CYCLE_CHECKS.with(|count| count.set(count.get() + 1));
         if let Some(found) = self.inline_cycles.get(&self.symbols) {
             return found;
         }
@@ -511,6 +521,19 @@ mod tests {
     thread_local! {
         /// How many nodes [`resolve_since`] has visited on this thread.
         pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CYCLE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn batch_inline_bounds_check_cycles_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = crate::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), crate::Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art: Arc::new(art) });
+        let expected = doc.inline_art_bounds("Inline");
+        assert!(expected.is_some());
+        CYCLE_CHECKS.set(0);
+        assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
+        assert_eq!(CYCLE_CHECKS.get(), 1);
     }
 
     /// The nodes visited since the last call.

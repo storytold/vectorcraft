@@ -171,7 +171,7 @@ fn visit_paint(p: &mut Paint, f: &mut ColorVisitor) {
 }
 
 /// Visit every colour of a node tree (fills, strokes, gradient stops, a freeform gradient's
-/// points, text runs, mesh points, an image's colorize color, the fills and strokes a dynamic
+/// points, text runs and frames, mesh points, an image's colorize color, the fills and strokes a dynamic
 /// symbol instance keeps for objects of its art, not opacity masks) with its swatch link, tint and
 /// process plates. Freeform points have no link or plates and mesh points no plates: those `f`
 /// gives them are dropped.

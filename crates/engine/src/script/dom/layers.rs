@@ -188,7 +188,7 @@ fn layer_set_name(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("a layer's name has at most {MAX_LAYER_NAME} characters")));
     }
     let params = json!({"name": &name});
-    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()), params)
+    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()) && n.extras().auto_layer_name.is_none(), params)
 }
 
 fn layer_visible(h: &Host, a: &[Data]) -> Answer {

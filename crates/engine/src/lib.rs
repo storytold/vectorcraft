@@ -10,6 +10,7 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+pub mod font_collection;
 mod font_components;
 mod font_design;
 pub mod font_export;
@@ -85,6 +86,16 @@ pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 pub(crate) enum BatchStepGroups {
     Command { documents: Vec<u64>, switched: Option<usize> },
     Selection(Option<u64>),
+}
+
+/// The values one action batch pass keeps for replay ([`Session::batch_input_notes`]).
+pub(crate) struct BatchInputNotes {
+    /// The batch depth whose steps are kept. Nested shape trails run deeper and keep their notes.
+    pub(crate) depth: u32,
+    /// What each step resolved beyond its requested params, in step order (null when nothing).
+    pub(crate) notes: Vec<Value>,
+    /// The estimated bytes the batch's kept values may still take; `None` once they exceeded it.
+    pub(crate) remaining: Option<usize>,
 }
 
 pub struct Session {
@@ -354,6 +365,8 @@ pub struct Session {
     /// Parameters the running top-level command resolved from the preferences or the clock, added
     /// to its journal entry so a replay does the same ([`Session::note_journal`]).
     journal_note: serde_json::Map<String, Value>,
+    /// The child parameters one action batch pass keeps for replay, at its batch depth.
+    pub(crate) batch_input_notes: Option<BatchInputNotes>,
     /// The depth of the command whose values [`Session::note_journal`] keeps: 1 (the top-level
     /// command), or a step's while a batch runs it ([`Session::execute_step`]).
     note_depth: u32,

@@ -55,7 +55,8 @@ vectorcraft-brush = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-tools = { workspace = true }
-vectorcraft-engine = { workspace = true }
+# `craft-objects`: the system clipboard reads and writes the other Craft apps' copies (sysclip.rs).
+vectorcraft-engine = { workspace = true, features = ["craft-objects"] }
 vectorcraft-svg = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }
@@ -114,6 +115,10 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # new crate.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "process"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+# Scoped jobs for the persistent monitor-profile pool. Already in Cargo.lock.
+rayon-core = "1.13"
 
 [dev-dependencies]
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.

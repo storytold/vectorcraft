@@ -530,7 +530,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let uid = app.session.active().map_or(0, |d| d.uid);
     let anchor = app.ui.artboards_ui.anchor.filter(|(u, _)| *u == uid).map(|(_, row)| row);
     let mut picked = Selection::new(picked(app, n), Some(active), anchor);
-    let mut list = PageList::new(tl!("Artboards"), &rows, &mut picked, active);
+    let mut list = PageList::new(tl!("Artboards"), &rows, &mut picked, active).select_all(false);
     if let Some(row) = app.ui.artboards_ui.rename.take() {
         list = list.start_rename(row);
     }

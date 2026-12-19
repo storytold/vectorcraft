@@ -818,6 +818,27 @@ fn an_active_row_of_a_graph_designs_art_is_not_applied_to_other_objects() {
     assert!(s.doc().unwrap().doc.node(art).unwrap().appearance.effects.is_empty());
 }
 
+#[test]
+fn an_enclosing_groups_active_row_accepts_an_effect_when_a_selected_child_is_graph_art() {
+    let (mut s, graph, _, art, _) = design_art();
+    s.execute("select.set", &json!({"ids": [graph.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addFill", &json!({"id": group.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    s.execute("select.add", &json!({"ids": [group.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[art, group]);
+    assert_eq!(s.first_appearance_subject().map(|node| node.id), Some(group));
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let art_was = look(&s, art);
+
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+
+    let owner = s.doc().unwrap().doc.node(group).unwrap();
+    assert_eq!(owner.appearance.items[0].effects().len(), 1);
+    assert!(owner.appearance.effects.is_empty());
+    assert_eq!(look(&s, art), art_was);
+}
+
 /// Expand Appearance leaves the art of a graph design in a series as the design draws it.
 #[test]
 fn expand_appearance_leaves_a_graph_designs_art() {
