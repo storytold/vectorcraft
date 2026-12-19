@@ -1308,6 +1308,26 @@ impl WidthTool {
         self.release(cx, ev)
     }
 
+    /// Stop the slid point at the profile limits.
+    fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
+        if Self::runs_round(cx, d.spot.owner) {
+            next_t = WidthProfile::off_seam(next_t);
+        }
+        if d.mode == Mode::Move
+            && let Some(g) = &d.group
+        {
+            let unclamped = d.spot.t + d.move_dt;
+            let clamped = g.stop(unclamped);
+            if unclamped <= 0.0 || unclamped >= 1.0 || clamped != unclamped {
+                let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
+                if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
+                    (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
+                }
+            }
+        }
+        (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
+    }
+
     fn with_select(mut params: serde_json::Value, select: bool) -> serde_json::Value {
         if select {
             params["select"] = json!(true);
@@ -1595,22 +1615,7 @@ impl Tool for WidthTool {
                         } else {
                             d.move_dt = next_t - d.spot.t;
                         }
-                        if Self::runs_round(cx, d.spot.owner) {
-                            next_t = WidthProfile::off_seam(next_t);
-                        }
-                        if d.mode == Mode::Move
-                            && let Some(g) = &d.group
-                        {
-                            let unclamped = d.spot.t + d.move_dt;
-                            let clamped = g.stop(unclamped);
-                            if unclamped <= 0.0 || unclamped >= 1.0 || clamped != unclamped {
-                                let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
-                                if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
-                                    (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
-                                }
-                            }
-                        }
-                        (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
+                        Self::stop_slide(cx, d, sp, (next_t, nq, nn));
                     }
                 }
                 vec![Self::preview(d, cx.select_width_edited_paths)]

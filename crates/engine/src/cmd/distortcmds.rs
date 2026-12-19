@@ -400,7 +400,14 @@ fn set_pair(
     // Both halves measure their neighbors from the point's place, so a point within SAME_T of the
     // outgoing half but not of that place is the point after the pair.
     if adjust {
+        // A lone neighbor changes with the incoming half if it changed.
+        let shared = round
+            .is_some_and(|(a, b)| points.iter().enumerate().filter(|(k, p)| *k != a && *k != b && (p.0 - at).abs() > SAME_T).take(2).count() == 1);
+        let incoming_changed = old_in != new_in;
         for (k, old, new, sides) in [(i, old_in, new_in, [true, false]), (j, old_out, new_out, [false, true])] {
+            if shared && (k == i) != incoming_changed {
+                continue;
+            }
             match round {
                 Some(ends) => adjust_adjoining_round(points, k, at, old, new, sides, ends),
                 None => adjust_adjoining(points, k, at, old, new, sides, None),

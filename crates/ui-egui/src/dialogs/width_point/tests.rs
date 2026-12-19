@@ -1305,6 +1305,36 @@ fn adjust_adjoining_looks_past_a_smooth_seam() {
     assert!(vectorcraft_doc::WidthProfile::has_smooth_seam(&after), "{after:?}");
 }
 
+#[test]
+fn discontinuous_point_adjusts_a_shared_neighbor_once() {
+    for incoming in [10.0, 20.0, 30.0] {
+        let (mut app, id) = closed_app();
+        let mut profile = vec![(0.0, 1.0, 1.0), (0.2, 1.0, 1.0), (0.2, 2.0, 2.0), (0.7, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut profile);
+        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
+        let factor = incoming / 10.0;
+        let neighbor = if incoming == 10.0 { 2.0 } else { factor };
+
+        // Check the profile editor used for multiple selected points.
+        let open = [
+            Entry { index: 1, t: 0.2, left: 10.0, right: 10.0, sets: [true, false], writes: Writes::default() },
+            Entry { index: 2, t: 0.2, left: 20.0, right: 20.0, sets: [false, true], writes: Writes::default() },
+        ];
+        let mut new = open.clone();
+        (new[0].left, new[0].right) = (incoming, incoming);
+        (new[1].left, new[1].right) = (40.0, 40.0);
+        let edited = edited_profile(&app, id, &open, &new, true).unwrap();
+        assert_eq!(edited[1..4], [[0.2, factor, factor], [0.2, 4.0, 4.0], [0.7, neighbor, neighbor]]);
+
+        app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 2]})).unwrap();
+        set(&app, "adjustAdjoining", json!(true));
+        set(&app, "side1", json!(incoming));
+        set(&app, "outSide1", json!(40));
+        ok(&mut app).unwrap();
+        assert_eq!(points(&app, id)[1..4], [(0.2, factor, factor), (0.2, 4.0, 4.0), (0.7, neighbor, neighbor)]);
+    }
+}
+
 /// [`app`]'s line with width points at a quarter (4 + 2 pt), the middle (4 + 4 pt) and three
 /// quarters (2 + 6 pt).
 fn three_app() -> (VectorcraftApp, u64) {

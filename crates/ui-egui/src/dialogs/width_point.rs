@@ -978,6 +978,7 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
     }
     // The first and last unselected points, next to each other round a smooth seam.
     let (first, last) = ((0..old.len()).find(|j| !selected(*j)), (0..old.len()).rev().find(|j| !selected(*j)));
+    let mut incoming_adjustment = None;
     for (o, e) in open.iter().zip(new).filter(|_| adjust) {
         if o.left == e.left && o.right == e.right {
             continue;
@@ -1006,6 +1007,11 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
             (before.filter(|_| o.sets[0]), after.filter(|_| o.sets[1]))
         };
         let after = after.filter(|&j| before != Some(j) && seam.is_none_or(|((a, b), _)| before != Some(a) || j != b));
+        // A shared neighbor changes with the incoming half if it changed.
+        let after = after.filter(|&j| !round || o.sets != [false, true] || incoming_adjustment != Some((o.index, j)));
+        if round && o.sets == [true, false] {
+            incoming_adjustment = before.map(|j| (o.index + 1, j));
+        }
         for j in before.into_iter().chain(after) {
             let q = &mut points[j];
             (q.1, q.2) = (scale(q.1, o.left / half, e.left / half), scale(q.2, o.right / half, e.right / half));

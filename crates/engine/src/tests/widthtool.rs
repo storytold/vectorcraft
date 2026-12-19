@@ -334,6 +334,26 @@ fn adjoining_points_are_found_round_a_smooth_start() {
     assert_eq!(profile(&s, id).unwrap()[1..3], [(5e-5, 3.0, 3.0), (5e-5, 2.0, 2.0)]);
 }
 
+#[test]
+fn discontinuous_point_adjusts_a_shared_neighbor_once() {
+    for incoming in [10.0, 20.0, 30.0] {
+        let (mut s, id, _) = circle();
+        let mut points = vec![(0.0, 1.0, 1.0), (0.2, 1.0, 1.0), (0.2, 2.0, 2.0), (0.7, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": points})).unwrap();
+        let both = json!({
+            "id": id.0, "index": 1, "t": 0.2, "left": incoming, "right": incoming,
+            "outIndex": 2, "outLeft": 40, "outRight": 40, "adjustAdjoining": true
+        });
+        s.execute("stroke.widthPoint.set", &both).unwrap();
+        let after = profile(&s, id).unwrap();
+        let factor = incoming / 10.0;
+        let neighbor = if incoming == 10.0 { 2.0 } else { factor };
+        assert_eq!(after[1..4], [(0.2, factor, factor), (0.2, 4.0, 4.0), (0.7, neighbor, neighbor)]);
+        assert!(WidthProfile::has_smooth_seam(&after));
+    }
+}
+
 /// A closed path that starts at a corner, and a profile whose ends were set before, keep their
 /// widths at the start when a width point is added.
 #[test]
