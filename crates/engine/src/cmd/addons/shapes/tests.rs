@@ -568,6 +568,37 @@ fn a_polygon_that_was_a_star_stays_as_edited_by_its_anchors() {
     assert_eq!(path_of(&s, star), rounded);
 }
 
+/// A star with stored settings stays as edited too, also when its outline still looks like a star.
+#[test]
+fn a_star_with_stored_settings_stays_as_edited_by_its_anchors() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    // An angle kept for a later arc mode is stored beside the live star.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "startAngle": 45})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id": star.0, "anchor": 0, "x": 100.0, "y": 49.0})).unwrap();
+    let path = path_of(&s, star);
+    assert!(CustomShape::detect_star_from_path(&path).is_some(), "the edited outline still looks like a star");
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "spokeRatio": 0.6})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), path);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// `spokeRatio` is applied after `isStar`, so the two together always give a star with that ratio.
+#[test]
+fn a_ratio_given_with_is_star_false_leaves_a_star() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false, "spokeRatio": 0.7})).unwrap();
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. } if (r - 0.7).abs() < 1e-9));
+
+    // The former ratio is not kept: made a polygon and a star again, it has the new one.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.7).abs() < 1e-9);
+}
+
 #[test]
 fn reset_keeps_a_stars_ratio() {
     let mut s = new_session();

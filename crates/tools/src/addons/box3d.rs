@@ -257,7 +257,7 @@ impl CustomShape {
     }
 
     /// Read a [`CustomShape`] from `n`: either from its `vc-shape-tools` attribute entry (synced with
-    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path.
+    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path when it has neither.
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = n
@@ -269,8 +269,8 @@ impl CustomShape {
             .and_then(|(_, text)| serde_json::from_str::<CustomShape>(text).ok());
         match (stored, live.as_deref()) {
             // A stored shape that has a live shape was written with it, so without one the path
-            // was expanded or edited and the stored settings no longer describe it.
-            (Some(s), None) if s.to_live_shape().is_some() => Self::detect_star_from_path(path),
+            // was expanded or edited and is not a shape any more, even when it still looks like a star.
+            (Some(s), None) if s.to_live_shape().is_some() => None,
             (Some(s), None) => Some(s),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
             (None, None) => Self::detect_star_from_path(path),
