@@ -122,6 +122,11 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
+    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
+    /// clipping paths, whole and selected;
+    /// Object › Clipping Mask › Release still removes the mask.
+    pub ungroup_keeps_clipping_masks: bool,
     pub transform_pattern_tiles: bool,
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
@@ -169,6 +174,11 @@ pub struct Prefs {
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
     /// move with Real-time Drawing off still moves the box.
     pub bounding_box_while_moving_and_drawing: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats (VectorCraft's own, off by
+    /// default). A selected radial repeat whose radius is above 0 shows a handle at the center of
+    /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
+    /// `center`), and the instance count and radius stay the same.
+    pub radial_repeat_center_handle: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -740,6 +750,7 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
@@ -756,6 +767,7 @@ impl Default for Prefs {
             key_hold_delay: KEY_HOLD_DELAY,
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
+            radial_repeat_center_handle: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),

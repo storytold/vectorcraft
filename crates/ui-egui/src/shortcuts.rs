@@ -21,8 +21,14 @@ pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
-/// with the Artboard tool selects artboards, and every other command runs as its menu item does.
+/// with the Artboard tool selects artboards, Paste types in an open value box, and every other command runs as its menu
+/// item does.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
+    // ([`crate::canvas::value_box::paste_command`]).
+    if crate::canvas::value_box::paste_command(app, ctx, fired) {
+        return;
+    }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
     // field that has the keys, as Cmd+A does: it goes to the field as the framework's edit command. The Type tool's
     // text is selected by the app's own Select All.
