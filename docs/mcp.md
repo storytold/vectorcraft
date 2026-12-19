@@ -23443,7 +23443,7 @@ warnings.
 | `open` | The cut lines enclose no area. |
 | `looseEnd` | An end of a cut line meets no other fold line within `tolerance`, and no gap is closed at it. `at` is the end. |
 | `gap` | An end of a cut line lies within `tolerance` of another cut line without touching it; the panels are built with the gap closed. `at` is the end. |
-| `tooComplex` | The lines have more than 65,536 segments, or a blank has more than 256 panels. |
+| `tooComplex` | The lines have more than 65,536 segments, a blank has more than 256 panels, or so many open cut lines lie close together that the search for gaps at their ends passes its work limit. |
 | `cutOverCrease` | A cut line and a crease, partial cut or perforation lie on top of each other. |
 | `duplicate` | Two cut lines, two crease, partial cut or perforation lines (of the same role or not), or two subpaths of one line, lie on top of each other. |
 | `danglingCrease` | A crease ends inside a panel. |
