@@ -383,6 +383,24 @@ fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
     assert_eq!(count(), after_miss, "the cursor also reuses a miss");
 }
 
+/// A press near a blend key's anchor grabs the blend by that anchor where the blend draws the key,
+/// a quarter turn from where it is stored.
+#[test]
+fn a_turned_blend_key_is_grabbed_by_its_drawn_anchor() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let bar = craft_geom::shapes::rectangle(Rect::new(70.0, 90.0, 130.0, 110.0));
+    let m = add_turned_blend_key(&mut d, Node::path(id, bar, vectorcraft_doc::Appearance::default_art()));
+    let (none, p) = (Selection::default(), paint());
+    let corner = m * Point::new(130.0, 110.0);
+    // With the blend isolated, the key itself is grabbed.
+    for isolation in [None, d.parent_of(id)] {
+        let c = ToolContext { smart_guides: true, isolation, ..cx(&d, &none, &p) };
+        let (at, label) = SelectionTool::hover_point(&c, corner + Vec2::new(0.5, -0.5)).unwrap();
+        assert!(label == "anchor" && at.distance(corner) < 1e-6, "{label} at {at:?}, not {corner:?}, isolating {isolation:?}");
+    }
+}
+
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands
 /// exactly on it with Smart Guides, even where lining the bounds up would leave it beside it.
 #[test]
