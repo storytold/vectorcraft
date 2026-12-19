@@ -3429,6 +3429,8 @@ with one malformed event sends none of its events:
 → `zoom` must be a number
 ```
 
+`view.setZoom` also refuses a `zoom` of 0 or less and changes nothing. A zoom above 0 is clamped to the range the canvas allows.
+
 Saved actions aren't checked this way. When the Actions panel plays an action (Play at any speed, an action's function
 key, the Batch dialog or `ui.action.play`), a key a command no longer reads, recorded by an older version, is ignored
 and the action still plays. `Session::replay` plays a journal the same way. The command still refuses an effect
