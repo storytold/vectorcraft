@@ -103,10 +103,13 @@ pub(crate) struct VcNewDocument {
     /// Recent keeps one entry per size and units, so these tell two entries of one size apart. None once a field
     /// other than the units or the orientation was edited in Preset Details.
     entry_units: Option<Unit>,
+    /// The units were chosen in Preset Details ([`Memory::units_chosen`], copied here for the card hooks, which are not
+    /// given the memory): the built-in cards show their sizes in those units instead of their own.
+    units_chosen: bool,
 }
 
 /// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, and
-/// `entry_units` only says which card the settings came from.
+/// `entry_units` and `units_chosen` only say which card the settings came from and how the cards show.
 impl PartialEq for VcNewDocument {
     fn eq(&self, other: &Self) -> bool {
         (&self.title, &self.settings) == (&other.title, &other.settings)
@@ -116,7 +119,7 @@ impl PartialEq for VcNewDocument {
 impl VcNewDocument {
     /// `settings` as they are, with an empty document name (a card's value).
     fn of(settings: DocSettings) -> Self {
-        Self { title: String::new(), settings, turn: None, entry_units: None }
+        Self { title: String::new(), settings, turn: None, entry_units: None, units_chosen: false }
     }
 
     /// The fields as `ui.dialog.set` and `file.new` name them.
@@ -147,7 +150,7 @@ impl VcNewDocument {
             None | Some(Value::Null) => None,
             Some(u) => Some(u.as_str().and_then(Unit::named).ok_or_else(|| format!("basedOnUnits: unknown units `{u}`"))?),
         };
-        Ok(Self { title, settings, turn, entry_units })
+        Ok(Self { title, settings, turn, entry_units, units_chosen: false })
     }
 }
 
@@ -197,7 +200,8 @@ pub(crate) struct Memory {
     more_open: bool,
     /// Manage Profiles' pop-up is open.
     profiles_open: bool,
-    /// The units were chosen (in the Units list or with `ui.dialog.set`): a card picked after keeps them.
+    /// The units were chosen (other units in the Units list, or any units with `ui.dialog.set`): a card picked after
+    /// keeps them, and the built-in cards show their sizes in them.
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
@@ -246,6 +250,7 @@ impl DocumentSettings for VcNewDocument {
             }
         }
         memory.units = Some(self.settings.units);
+        self.units_chosen = memory.units_chosen;
         if let Some(o) = self.turn.take().filter(|_| field == "orientation") {
             let name = self.settings.name.clone();
             if let Ok(turned) = self.settings.clone().with_params(&json!({ "orientation": o }), "ui.dialog.set") {
@@ -294,6 +299,7 @@ impl DocumentSettings for VcNewDocument {
             self.settings.set_units(units);
         }
         memory.units = Some(self.settings.units);
+        self.units_chosen = memory.units_chosen;
         memory.bleed_split = !self.settings.bleed.iter().all(|b| *b == self.settings.bleed[0]);
     }
 
@@ -323,7 +329,9 @@ impl DocumentSettings for VcNewDocument {
             Row::new().show(ui, |ui, _| {
                 size_field(ui, &width, &mut s.width, lengths);
                 let select = Select::new(text(tl!("Units")), Bind::given(unit), &units).sizing(Sizing::Content);
-                if let Some(u) = select.show(ui).events.committed().cloned() {
+                // Picking the units already shown changes nothing, so the built-in cards keep their own units: the
+                // dialog keeps its settings only when they changed, and the cards read the choice from them.
+                if let Some(u) = select.show(ui).events.committed().cloned().filter(|u| *u != unit) {
                     s.set_units(u);
                     memory.units_chosen = true;
                 }
@@ -424,15 +432,20 @@ impl DocumentSettings for VcNewDocument {
             cx.request_action(id);
         }
         memory.units = Some(values.settings.units);
+        values.units_chosen = memory.units_chosen;
         *cx.memory() = memory;
     }
 }
 
-/// The card of the built-in `preset`, in the units chosen in Preset Details and turned to the picked
-/// `orientation` (a square has none). A pixel preset in other units does not align new objects to the pixel grid.
+/// The card of the built-in `preset`, turned to the picked `orientation` (a square has none). The card is in the units
+/// chosen in Preset Details when units were chosen there, and otherwise in the preset's own units: pixels for the
+/// screen presets, Preferences › Units › General for the others. A pixel preset in other units does not align new
+/// objects to the pixel grid.
 fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Option<Orientation>) -> DocumentCard<VcNewDocument> {
     let mut s = preset.clone();
-    s.set_units(values.settings.units);
+    if values.units_chosen {
+        s.set_units(values.settings.units);
+    }
     let landscape = orientation.map(|o| o == Orientation::Landscape);
     if let Some(landscape) = landscape
         && s.width != s.height
@@ -441,7 +454,7 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
         std::mem::swap(&mut s.width, &mut s.height);
     }
     let line = s.size_label();
-    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
+    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None, units_chosen: false };
     DocumentCard::new(text(card_name(&preset.name)), line, value, CardSource::preset(None))
 }
 
@@ -751,7 +764,13 @@ fn first_settings(app: &VectorcraftApp, category: &str) -> Option<VcNewDocument>
     let own = !category.eq_ignore_ascii_case("Recent") || first.units == Unit::Pixels || as_saved;
     let units = if own { first.units } else { app.session.default_units() };
     let entry_units = Some(first.units);
-    Some(VcNewDocument { title: app.session.peek_untitled().to_string(), settings: DocSettings { units, ..first }, turn: None, entry_units })
+    Some(VcNewDocument {
+        title: app.session.peek_untitled().to_string(),
+        settings: DocSettings { units, ..first },
+        turn: None,
+        entry_units,
+        units_chosen: false,
+    })
 }
 
 /// The settings New Document opens on.
@@ -761,6 +780,7 @@ fn offered(app: &VectorcraftApp) -> VcNewDocument {
         settings: DocSettings { units: app.session.default_units(), ..DocSettings::default() },
         turn: None,
         entry_units: None,
+        units_chosen: false,
     })
 }
 
@@ -1749,10 +1769,63 @@ mod tests {
         // A built-in pixel card shows in the units chosen.
         let web = newdoc::find(&app.session, "Web 1920×1080").unwrap();
         let aligns = |units| {
-            let values = VcNewDocument::of(DocSettings { units, ..DocSettings::default() });
+            let values = VcNewDocument { units_chosen: true, ..VcNewDocument::of(DocSettings { units, ..DocSettings::default() }) };
             built_in_card(&web, &values, None).settings.settings.align_new_objects_to_pixel_grid
         };
         assert_eq!((aligns(Unit::Pixels), aligns(Unit::Inches)), (true, false));
+    }
+
+    /// With no units chosen in Preset Details, a built-in screen preset shows and opens in pixels with Align New Objects
+    /// to Pixel Grid on, though the dialog opened in points, and a print preset is in the general units (#12724).
+    /// Picking the units already shown in the Units list does not choose them. Units chosen in Preset Details still
+    /// apply to every built-in card.
+    #[test]
+    fn built_in_screen_presets_stay_in_pixels_until_units_are_chosen() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        const WEB: &str = "Web 1920×1080";
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1440.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        assert_eq!(fields(&panel.app())["units"], json!("Points"));
+        // Picking the units already shown in the Units list is not a choice of units.
+        panel.click("Units");
+        panel.frame();
+        panel.click("Points");
+        panel.frame();
+        // A card is named for its preset and its size line, so a click on the name in some units also checks the
+        // units the card shows.
+        let card = |preset: &str, units| {
+            let s = DocSettings { units, ..newdoc::find(&Session::new(), preset).unwrap() };
+            format!("{preset}, {}", s.size_label())
+        };
+        panel.click(&card("A4", Unit::Points));
+        panel.frame();
+        assert_eq!(fields(&panel.app())["units"], json!("Points"), "a print preset is in the general units");
+        panel.click("Web");
+        panel.frame();
+        panel.click(&card(WEB, Unit::Pixels));
+        panel.frame();
+        let f = fields(&panel.app());
+        assert_eq!((f["basedOn"].clone(), f["units"].clone(), f[KEY].clone()), (json!(WEB), json!("Pixels"), json!(true)));
+        panel.click("Create");
+        panel.frame();
+        let made = panel.app().session.active().map(|d| (d.doc.units, d.doc.setup.align_new_objects_to_pixel_grid));
+        assert_eq!(made, Some((Unit::Pixels, true)), "Create makes a pixel document aligned to the pixel grid");
+
+        open(&mut panel.app());
+        panel.frame();
+        set(&panel.app(), "units", json!("Millimeters")).unwrap();
+        panel.frame();
+        panel.click("Web");
+        panel.frame();
+        panel.click(&card(WEB, Unit::Millimeters));
+        panel.frame();
+        let f = fields(&panel.app());
+        assert_eq!((f["units"].clone(), f[KEY].clone()), (json!("Millimeters"), json!(false)), "chosen units apply to the card");
     }
 
     /// With Preferences › Units › General in millimeters, New Document opens on the most recent
@@ -1774,6 +1847,36 @@ mod tests {
         open(&mut app);
         assert_eq!(fields(&app)["units"], json!("Pixels"));
         assert_eq!(create_units(&mut app), Unit::Pixels);
+    }
+
+    /// Setting the units with `ui.dialog.set` before the first frame chooses them, the units already shown included, also
+    /// when the dialog opened in the general units over a Recent entry in other units: a built-in pixel card picked after
+    /// keeps them.
+    #[test]
+    fn units_set_before_the_first_frame_are_chosen() {
+        const WEB: &str = "Web 1920×1080";
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        for units in [Unit::Points, Unit::Millimeters] {
+            let mut app = app();
+            app.run("file.new", json!({"units": "Points"})).unwrap();
+            general_units(&mut app, "Millimeters");
+            let card = DocSettings { units, ..newdoc::find(&app.session, WEB).unwrap() };
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1440.0, 900.0));
+            open(&mut panel.app());
+            let initial = fields(&panel.app());
+            assert_eq!(initial["units"], "Millimeters");
+            assert_eq!(initial["basedOnUnits"], "Points");
+            set(&panel.app(), "units", json!(units.label())).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click("Web");
+            panel.frame();
+            panel.click(&format!("{WEB}, {}", card.size_label()));
+            panel.frame();
+            let f = fields(&panel.app());
+            assert_eq!((f["basedOn"].clone(), f["units"].clone(), f[KEY].clone()), (json!(WEB), json!(units.label()), json!(false)));
+        }
     }
 
     /// A Recent entry that is a saved preset in the units it was saved in opens in those units, so

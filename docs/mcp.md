@@ -14464,7 +14464,10 @@ Print category's Letter while Recent is empty. The dialog opens in Preferences �
 also when the Recent entry was made in other units. An entry made in pixels, and an entry that is a saved preset in
 the units it was saved in, keep their units. Clicking another Recent or Saved card brings back the units that card was
 made in. Units chosen in the dialog's Units menu, or set with `ui.dialog.set` (the `units` field), stay when another
-tab or preset is chosen. A Recent card whose size line is longer than 14 characters shows it with fewer decimals; Preset
+tab or preset is chosen, and the built-in cards show their sizes in them; picking the units already shown in the menu
+does not choose them. Without such a choice, a built-in preset shows and opens in its own units: pixels for the
+presets sized in pixels (Mobile, Web, Film & Video, Social and Branding's Logo), with Align New Objects to Pixel Grid
+on for Mobile and Web, and Preferences › Units › General for the others. A Recent card whose size line is longer than 14 characters shows it with fewer decimals; Preset
 Details shows the exact size. A built-in preset's card leaves the pixel size out of its name when no other preset of its
 category starts with the same name. These are VectorCraft's own rules. `file.newWithoutDialog` (Cmd/Ctrl+Alt+N) runs `file.new`
 with those settings and the next untitled name, without opening the dialog, and returns what `file.new` returns.
