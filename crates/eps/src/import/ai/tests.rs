@@ -573,6 +573,42 @@ fn a_line_width_of_zero_is_a_hairline() {
     assert_eq!((style.stroke_width, style.stroke.color(), style.fill.clone()), (0.25, red, Paint::None));
 }
 
+/// After an open gradient fill, `2 BB` closes only the last subpath before stroking; `1 BB` leaves it open.
+/// Coincident endpoints merge with their incoming handle and anchor kind, just as for a closed fill.
+#[test]
+fn gradient_stroke_closes_only_when_requested() {
+    for (end, closed) in [("1 BB", false), ("2 BB", true)] {
+        let body = format!(
+            "0 0 1 XA\n3 w\n10 10 m\n30 10 L\n30 30 L\n50 10 m\n90 10 L\n90 90 L\n\
+             Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\nF\n{end}\n"
+        );
+        let nodes = art(&read_ok(&format!("{G_DEFS}{}", layer(&body))).doc);
+        assert_eq!(nodes.len(), 1);
+        let NodeKind::Path { path, .. } = &nodes[0].kind else { panic!("the filled path: {:?}", nodes[0].kind) };
+        assert_eq!(path.subpaths.len(), 2);
+        assert!(!path.subpaths[0].closed, "{end}: the first subpath stays open");
+        assert_eq!(path.subpaths[1].closed, closed, "{end}: closure of the stroked subpath");
+        assert!(matches!(fill(&nodes[0]), Paint::Gradient(_)), "{end}: the gradient fill stays");
+        assert!(nodes[0].appearance.stroke().is_some(), "{end}: the path keeps its stroke");
+    }
+    let closed = [("F", "2 BB"), ("f", "1 BB")].map(|(paint, end)| {
+        let body = format!(
+            "0 0 1 XA\n3 w\n10 10 m\n90 10 L\n90 90 L\n30 90 10 30 10 10 c\n\
+             Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\n{paint}\n{end}\n"
+        );
+        let nodes = art(&read_ok(&format!("{G_DEFS}{}", layer(&body))).doc);
+        assert_eq!(nodes.len(), 1);
+        let NodeKind::Path { path, .. } = &nodes[0].kind else { panic!("the filled path: {:?}", nodes[0].kind) };
+        assert_eq!(path.subpaths.len(), 1);
+        assert!(path.subpaths[0].closed, "{paint} then {end}: the path is closed");
+        path.subpaths[0].clone()
+    });
+    assert_eq!(closed[0].anchors.len(), closed[1].anchors.len(), "both encodings merge the coincident endpoints");
+    for (actual, expected) in closed[0].anchors.iter().zip(closed[1].anchors.iter()) {
+        assert_eq!(actual, expected, "both encodings keep the same anchors and handles");
+    }
+}
+
 /// An art style's stroke of width 0 comes in as a hairline too.
 #[test]
 fn an_art_style_s_line_width_of_zero_is_a_hairline() {
@@ -983,6 +1019,172 @@ fn a_gradient_in_a_patterns_definition_is_placed_from_the_canvas() {
     assert!(geom.start.distance(Point::new(10.0, 0.0)) < 1e-9 && geom.end.distance(Point::new(10.0, -20.0)) < 1e-9, "{geom:?}");
 }
 
+/// An image in a pattern's definition is placed by a matrix written about the canvas point of art
+/// space's origin (here 7941, 7941), as the pattern's gradients are, in Illustrator's data and in
+/// VectorCraft's that says so: `[10 0 0 -10 -7941 7921]` spreads its 2 × 2 pixels over the 20 pt
+/// tile, which it would miss by about 7,900 pt read in plain art space. Data VectorCraft wrote
+/// before that, and other apps', have the matrix in the tile's own space, `[10 0 0 10 0 20]`.
+#[test]
+fn an_image_in_a_patterns_definition_is_placed_from_the_canvas() {
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7921 ]", "[ 10 0 0 10 0 20 ]");
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    for (creator, marker, m) in [
+        ("Adobe Illustrator(R) 24.0", "", about_canvas),
+        (own, marker.as_str(), about_canvas),
+        (own, "", in_tile),
+        ("test", marker.as_str(), in_tile),
+        ("Adobe IllustratorX 1.0", "", in_tile),
+    ] {
+        let tile = rect_path(0.0, 0.0, 20.0, 20.0).replace('\n', "\n%_");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Grain)\n(Grain) 0 0 20 20\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n%_{tile}n\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nABCDEFGHIJKL%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let file = stream(&format!("{pattern}{}", layer(&(rect_path(0.0, 0.0, 1.0, 1.0) + "f\n"))))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        let def = doc.pattern("Grain").unwrap();
+        let mut images = vec![];
+        let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+        while let Some(n) = stack.pop() {
+            match &n.kind {
+                NodeKind::Image(im) => images.push(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 2.0, 2.0))),
+                _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+            }
+        }
+        let [placed] = images[..] else { panic!("{creator} {marker}: {:#?}", def.art) };
+        // The pattern's space is y down: the tile is 0..20 × -20..0 there.
+        let room = def.tile.inflate(1e-6, 1e-6);
+        assert!(
+            def.tile.area() > 0.0 && room.contains(placed.origin()) && room.contains(Point::new(placed.x1, placed.y1)),
+            "{creator} {marker}: {placed:?} in {:?}",
+            def.tile
+        );
+        assert!(placed.area() > 0.9 * def.tile.area(), "{creator} {marker}: {placed:?} covers the tile {:?}", def.tile);
+    }
+}
+
+/// @yoriswind's cases from #10321: an embedded or linked image in a pattern's tile, under creators
+/// with and without the mark, with no `%%Creator` and with no template box. Under this template box
+/// the canvas point of art space's origin is (7860, 8559). Written about it, as Illustrator writes
+/// it (`[2 1 1 -3 -7855 8566]`), and in the tile's own space, as VectorCraft's earlier saves did
+/// (`[2 -1 1 3 5 -7]`), the image's pixel (0, 0) lands at (5, 7) in the pattern's y-down space,
+/// (2, 0) at (9, 9) and (0, 1) at (4, 10). Without a template box, or from a creator the reader
+/// doesn't take that way, the matrix is read in the tile's own space.
+#[test]
+fn pattern_rasters_use_the_canvas_origin_with_legacy_fallback() {
+    let template = "%AI3_TemplateBox: 331.5 367.5 331.5 367.5\n";
+    let canvas_matrix = "[2 1 1 -3 -7855 8566]";
+    let tile_matrix = "[2 -1 1 3 5 -7]";
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    for (creator, marker, template, matrix, linked) in [
+        (Some("Adobe Illustrator(R) 24.0"), "", template, canvas_matrix, false),
+        (Some("Adobe Illustrator"), "", template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), "", template, tile_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), "", tile_matrix, false),
+        (Some("Adobe Illustrator"), "", "", tile_matrix, false),
+        (None, "", template, tile_matrix, false),
+        (Some("Other App"), marker.as_str(), template, tile_matrix, false),
+    ] {
+        let raster = if linked {
+            raster7("(a.tif) 0 XG\n", matrix, (2, 1), "XF", "")
+        } else {
+            format!(
+                "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{matrix} 2 1 0 Xh\n{matrix} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+                 %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+            )
+        };
+        let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 -16 16 0\n{raster}E\n%AI3_EndPattern\n{}", layer(""));
+        let creator_line = creator.map_or_else(String::new, |name| format!("%%Creator: {name}\n"));
+        let header = format!("{creator_line}{marker}{template}");
+        let source = stream(&pattern).replacen("%%Creator: test\n", &header, 1);
+        let result = read(source.as_bytes()).unwrap();
+        let mut images = vec![];
+        result.doc.visit_images(|_, image| images.push(image));
+        assert_eq!(images.len(), 1, "{creator:?}, {matrix}: {:?}", result.warnings);
+        assert_eq!(images[0].link.is_some(), linked);
+        for ((u, v), (x, y)) in [((0.0, 0.0), (5.0, 7.0)), ((2.0, 0.0), (9.0, 9.0)), ((0.0, 1.0), (4.0, 10.0))] {
+            let got = images[0].xf * Point::new(u, v);
+            assert!((got - Point::new(x, y)).hypot() < 1e-9, "{creator:?}, {marker:?}, {matrix}: pixel ({u}, {v}) at {got:?}");
+        }
+    }
+}
+
+/// The asymmetric tile from @yoriswind's replay for #10320: a 20 × 40 tile whose only art is a
+/// 2 × 2 image of four colors over its upper half. Illustrator's data and VectorCraft's with the
+/// mark write the image's matrix about the canvas point (here 7941, 7941), `[10 0 0 -10 -7941 7901]`;
+/// the legacy control, VectorCraft's data without the mark, writes it in the tile's own space,
+/// `[10 0 0 10 0 40]`. All three come in the same: over the upper half, the first row on top. An
+/// image mirrored about the tile's y = 0 would land in the lower half with its rows reversed. A
+/// period of the tiling then needs one instance of the art (what SVG export places in its pattern),
+/// and `.ai` save writes the image once, in the pattern's definition, and reopens it in place.
+#[test]
+fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
+    // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
+    let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
+        let who = format!("{creator} {marker:?}");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Tall)\n(Tall) 0 0 20 40\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nzAAAzAAAzzzA%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let fill = format!("(Tall) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+        let file = stream(&format!("{pattern}{}", layer(&fill)))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        // The color at `p` in the pattern's space, `None` off the image.
+        let colors = |doc: &Document| {
+            let def = doc.pattern("Tall").unwrap();
+            let mut found = vec![];
+            let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+            while let Some(n) = stack.pop() {
+                match &n.kind {
+                    NodeKind::Image(im) => found.push(im.clone()),
+                    _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+                }
+            }
+            let [im] = &found[..] else { panic!("{who}: {:#?}", def.art) };
+            let rgba = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap().to_rgba8();
+            let at = |x: f64, y: f64| {
+                let q = im.xf.inverse() * Point::new(x, y);
+                ((0.0..2.0).contains(&q.x) && (0.0..2.0).contains(&q.y)).then(|| {
+                    let i = (q.y as usize * 2 + q.x as usize) * 4;
+                    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+                })
+            };
+            // The pattern's space is y down: the tile is 0..20 × -40..0, its upper half -40..-20.
+            [at(5.0, -35.0), at(15.0, -35.0), at(5.0, -25.0), at(15.0, -25.0), at(5.0, -15.0), at(15.0, -5.0)]
+        };
+        let want = [Some(red), Some(green), Some(blue), Some(yellow), None, None];
+        let def = doc.pattern("Tall").unwrap();
+        assert_eq!(def.tile, Rect::new(0.0, -40.0, 20.0, 0.0), "{who}");
+        assert_eq!(colors(&doc), want, "{who}");
+        let (pw, ph) = def.period();
+        assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)).len(), 1, "{who}");
+
+        let out = crate::ai_editing::export_ai_editing(&doc, &opts).unwrap();
+        let program = String::from_utf8_lossy(&out.program);
+        assert_eq!(program.matches("%AI5_BeginRaster").count(), 1, "{who}: {:?}", out.warnings);
+        let (_, def_text) = program.split_once("%AI3_BeginPattern: (Tall)").unwrap_or_else(|| panic!("{who}: {:?}", out.warnings));
+        // The saved document's canvas point of art space's origin is (8091, 8141).
+        assert!(def_text.contains("[10 0 0 -10 -8091 8101] 2 2 0 Xh"), "{who}: {def_text}");
+        let (private, _) = crate::ai_editing::private_data(&doc, &opts).unwrap();
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        assert_eq!(colors(&back), want, "{who}, saved and reopened");
+    }
+}
+
 /// A pattern whose definition it can't read whole isn't kept: a fill with it is something the file
 /// has that isn't read, where it shows. Its definition costs nothing else.
 #[test]
@@ -1261,6 +1463,283 @@ fn a_style_pattern_fill_is_placed_as_a_direct_one() {
         let (got, want) = (xf(&styled).as_coeffs(), xf(&direct).as_coeffs());
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{name}: {got:?} {want:?}");
     }
+}
+
+#[test]
+fn listed_pattern_styles_keep_the_tile_and_its_placement_in_a_library() {
+    let ops = "25 30 1.5 .75 30 1 45 10 0 [.8 .1 -.2 1.1 4 -6]";
+    let listed = "%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n";
+    let direct = format!("(Dots) {ops} p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let setup = format!("{DOTS}{}{listed}", tiled_style("Dots", ops));
+    let imported = read_ok(&format!("{setup}{}", layer(&direct)));
+    let style = imported.doc.graphic_styles.iter().find(|s| s.name == "Tiled").unwrap();
+    assert_eq!(style.appearance.fill_paint(), fill(&art(&imported.doc)[0]));
+
+    let has_dots = imported.doc.pattern("Dots").unwrap();
+    let library = super::read::graphic_styles(stream(&setup).as_bytes(), true, std::slice::from_ref(has_dots), None, true, &mut Default::default());
+    let [style] = library.styles.as_slice() else { panic!("the listed pattern style should be imported") };
+    let [tile] = library.patterns.as_slice() else { panic!("the style's pattern should travel with it") };
+    let Paint::Pattern { pattern, xf } = style.appearance.fill_paint() else { panic!("expected a pattern fill") };
+    let Paint::Pattern { xf: direct_xf, .. } = fill(&art(&imported.doc)[0]) else { panic!("expected a direct pattern fill") };
+    assert_eq!(pattern, tile.name);
+    assert_ne!(pattern, has_dots.name);
+    assert_eq!(xf, direct_xf);
+    assert_eq!(tile.art, has_dots.art);
+}
+
+#[test]
+fn a_pattern_style_library_reports_all_styles_lost_on_mixed_artboard_frames() {
+    let paint = |tile: &str| format!("({tile}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+    let styles = [
+        fill_style("Unavailable", &paint("Missing Tile")),
+        fill_style("Pattern A", &paint("Dots")),
+        fill_style("Pattern B", &paint("Dots")),
+        fill_style("Solid", "0 0 0 0 1 0 0 Xa\n"),
+    ];
+    let setup = format!("{DOTS}{}", styles_and_list(&styles, &["Unavailable", "Pattern A", "Pattern B", "Solid"]));
+    let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, false, &mut Names::default());
+    assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
+    let warning = result.warning.expect("unavailable styles need a warning");
+    assert!(crate::is_graphic_style_tile_loss(&warning));
+    for detail in ["Unavailable", "Missing Tile", "Pattern A", "Pattern B", "different orientations or scales"] {
+        assert!(warning.contains(detail), "missing {detail:?} in {warning:?}");
+    }
+}
+
+#[test]
+fn a_recovered_style_requires_its_pattern_raster_to_finish() {
+    let raster = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+    let read = |raster: &str| {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default())
+    };
+    let complete = read(&raster);
+    assert_eq!(complete.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Tiled"]);
+    assert!(!complete.images.is_empty() && complete.warning.is_none(), "the valid raster is kept");
+    let broken = read(&raster.replace("%AI5_EndRaster\n", ""));
+    assert!(broken.styles.is_empty(), "the incomplete artwork cannot supply the listed style");
+    let warning = broken.warning.expect("the missing style should name the tile");
+    assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+}
+
+#[test]
+fn rejected_pattern_replacements_do_not_reuse_earlier_artwork() {
+    let raster = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let complete = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+    let unfinished = complete.replace("%AI5_EndRaster\n", "");
+    let truncated = complete.replace("%FF0000", "%FF");
+    let styles = styles_and_list(&[tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]")], &["Tiled"]);
+    for earlier in [DOTS.to_string(), pattern7("Dots", "(0 g) @ _ &\n")] {
+        for name in ["Dots", "Dots\\n1"] {
+            for (replacement, accepted) in [(&complete, true), (&unfinished, false), (&truncated, false)] {
+                let setup = format!("{earlier}{replacement}{styles}").replace("(Dots)", &format!("({name})"));
+                let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+                assert_eq!(!result.styles.is_empty(), accepted, "{name}: {:?}", result.warning);
+                if accepted {
+                    assert!(result.warning.is_none());
+                    assert_eq!(result.patterns[0].art.len(), 2, "the later complete tile replaces the earlier one");
+                } else {
+                    assert!(result.patterns.is_empty());
+                    let warning = result.warning.unwrap();
+                    assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+                    assert!(read_ok(&format!("{setup}{}", layer(""))).doc.patterns.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_pattern_style_conversions_are_reported_alongside_valid_styles() {
+    let pattern = fill_filter("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
+    let missing = fill_filter("1 (Missing) 0 0 0 1 1 0 0 1 0 0 Bg");
+    for filters in [vec![pattern.clone()], vec![pattern.clone(), missing.clone()], vec![missing.clone(), pattern.clone()]] {
+        let accepted = filters.len() == 1;
+        let defs = [stacked_style(&filters), fill_style("Solid", "0 g\n")];
+        let setup = format!("{DOTS}{}", styles_and_list(&defs, &["Stacked", "Solid"]));
+        let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(result.styles.iter().any(|s| s.name == "Stacked"), accepted);
+        assert!(result.styles.iter().any(|s| s.name == "Solid"));
+        if accepted {
+            assert!(result.warning.is_none());
+        } else {
+            let warning = result.warning.expect("the rejected patterned style must be reported");
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Stacked"), "{warning}");
+            assert!(!warning.contains("Tile `Dots`"), "the tile itself was complete: {warning}");
+        }
+    }
+    // A failed ordinary style keeps the existing behavior when another listed style survives.
+    let setup = styles_and_list(&[stacked_style(&[missing]), fill_style("Solid", "0 g\n")], &["Stacked", "Solid"]);
+    let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+    assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
+    assert!(result.warning.is_none());
+    // A simple pattern fill can fail before its resolver runs, in either paint order.
+    let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    let unread = "(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n";
+    for (paints, xd, accepted, warned) in [
+        (pattern.to_string(), "0 1 Xd", true, false),
+        (format!("{pattern}{unread}"), "1 1 Xd", false, true),
+        (format!("{unread}{pattern}"), "1 1 Xd", false, true),
+        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, false),
+        (pattern.to_string(), "", false, true),
+        (format!("{pattern}{unread}"), "1 0 Xd", false, false),
+    ] {
+        let simple = format!("/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 O\n{paints}{xd}\n/Paint ;\n/Def ;\n");
+        let setup = format!("{DOTS}{}", styles_and_list(&[simple, fill_style("Solid", "0 g\n")], &["Simple", "Solid"]));
+        let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(result.styles.iter().any(|s| s.name == "Simple"), accepted);
+        if !warned {
+            assert!(result.warning.is_none());
+        } else {
+            let warning = result.warning.expect("a simple patterned style failure must also be reported");
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Simple"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn a_pattern_raster_without_an_image_header_is_rejected() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let no_header = complete.lines().filter(|line| !line.ends_with(" XI")).map(|line| format!("{line}\n")).collect::<String>();
+    let binary = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 1 0 0 1 2 2 ] 2 1 0 Xh\n[ 1 0 0 1 2 2 ] 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n%%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n";
+    let linked = raster7("(tile.png) 0 XG\n", "[ 1 0 0 1 2 2 ]", (1, 1), "XF", "");
+    let direct_link = linked.replace("%AI5_BeginRaster\n", "").replace("%AI5_EndRaster\n", "");
+    let unnamed_link = linked.replace("(tile.png) 0 XG\n", "");
+    for (raster, accepted) in [
+        ("", true),
+        ("%AI5_EndRaster\n", true),
+        (complete.as_str(), true),
+        (binary, true),
+        (linked.as_str(), true),
+        (direct_link.as_str(), true),
+        (unnamed_link.as_str(), false),
+        (no_header.as_str(), false),
+    ] {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted);
+        if accepted {
+            assert!(result.warning.is_none());
+        } else {
+            let warning = result.warning.unwrap();
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_dropped_rasters() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    for (samples, alpha, accepted) in [("%FF0000", false, true), ("%FF", false, false), ("%FF0000FF", true, true), ("%FF0000", true, false)] {
+        let mut raster = complete.replace("%FF0000", samples);
+        if alpha {
+            raster = raster.replace("8 3 0 0 0 0 XI", "8 3 1 0 0 0 XI");
+        }
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted, "{samples}");
+        if accepted {
+            assert!(result.warning.is_none() && !result.images.is_empty());
+        } else {
+            let warning = result.warning.unwrap();
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_replaced_rasters() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    for (first, accepted) in [(complete.clone(), true), (complete.replace("%AI5_EndRaster\n", ""), false)] {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{first}{complete}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted);
+        if accepted {
+            assert!(result.warning.is_none());
+            assert_eq!(result.patterns[0].art.len(), 3, "the vector and both images survive");
+        } else {
+            let warning = result.warning.unwrap();
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_overwritten_raster_operands() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let repeated = complete.replace("%FF0000", "[ 1 0 0 1 2 2 ] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000");
+    for (raster, accepted) in [(&complete, true), (&repeated, false)] {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted);
+        if !accepted {
+            assert!(crate::is_graphic_style_tile_loss(&result.warning.unwrap()));
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_replaced_rasters_in_symbols() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    for (first, accepted) in [(complete.clone(), true), (complete.replace("%AI5_EndRaster\n", ""), false)] {
+        let setup = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Pic", &format!("{first}{complete}"), 5)), layer(""));
+        let result = read_ok(&setup);
+        assert_eq!(!result.doc.symbols.is_empty(), accepted);
+    }
+}
+
+#[test]
+fn recovered_pattern_review_reports_every_unavailable_style() {
+    for known_frame in [true, false] {
+        let paint = |tile: &str| format!("({tile}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+        let defs = [fill_style("A", &paint("X")), fill_style("B", &paint("Y")), fill_style("Solid", "0 g\n")];
+        let data = stream(&styles_and_list(&defs, &["A", "A", "B", "Solid"]));
+        let result = graphic_styles(data.as_bytes(), false, &[], None, known_frame, &mut Names::default());
+        assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
+        let warning = result.warning.unwrap();
+        assert!(crate::is_graphic_style_tile_loss(&warning));
+        assert_eq!(warning.matches("`A`").count(), 1);
+        for detail in ["`A`", "`X`", "`B`", "`Y`"] {
+            assert!(warning.contains(detail), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_keeps_style_only_ink_definitions() {
+    let stroke = stroke_filter(2.0).replace("0 0 0 1 0 0 0 XA", "0 0 1 0 (Only Stroke) 0.75 0 XX");
+    let patterned = stacked_style(&[stroke, fill_filter("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")]);
+    let simple = "/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 0 1 0 (Only Simple) 0.75 0 XX\n2 w\n1 0 Xd\n/Paint ;\n/Def ;\n";
+    let patterned = patterned.replace("%AI9_EndArtStyles", &format!("{simple}%AI9_EndArtStyles"));
+    let setup = format!("{DOTS}{patterned}%AI9_BeginArtStyleList\n(Stacked)\n(Simple)\n%AI9_EndArtStyleList\n");
+    let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+    assert!(result.warning.is_none());
+    let document = read_ok(&format!("{setup}{}", layer(""))).doc;
+    for (style, ink) in [("Stacked", "Only Stroke"), ("Simple", "Only Simple")] {
+        let style = result.styles.iter().find(|s| s.name == style).unwrap();
+        let swatch = result.swatches.iter().find(|s| s.name == ink).expect("the style's ink definition survives");
+        assert!(swatch.spot);
+        assert_eq!(document.swatch(ink), Some(swatch));
+        assert_eq!(swatch.paint, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+        assert!(matches!(style.appearance.stroke_paint(), Paint::Solid { swatch: Some(name), tint, .. } if name == ink && tint < 1.0));
+    }
+    assert_eq!(result.swatches.len(), 2, "the two styles contribute exactly one spot ink each");
+    assert!(result.swatches.iter().all(|s| s.name == "Only Stroke" || s.name == "Only Simple"));
+}
+
+#[test]
+fn recovered_pattern_review_preserves_header_ink_definitions() {
+    let style = "/KnownStyle :\n(Solid) /Name ,\n/SimpleStyle :\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 0 Xd\n/Paint ;\n/Def ;\n";
+    let data = stream(&styles_and_list(&[style.into()], &["Solid"])).replace("%%EndComments", "%%CMYKCustomColor: 0 1 0 0 (Ink)\n%%EndComments");
+    let result = graphic_styles(data.as_bytes(), false, &[], None, true, &mut Names::default());
+    let ink = result.swatches.iter().find(|s| s.name == "Ink").unwrap();
+    assert_eq!(ink.paint, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+    assert!(ink.spot && result.warning.is_none());
 }
 
 /// An art style `Stacked` whose stack holds `filters` (basic filters, top first).
@@ -3136,8 +3615,10 @@ fn image_masks_are_colorized_with_the_fill() {
 }
 
 /// A gray image `w` × 1 (`bits` bits a pixel, `alpha` channels, data `data`) whose colour space is
-/// set by `xc` (the operands of `XC`) instead of `/DeviceGray XN`.
-fn ink_image(xc: &str, bits: u32, alpha: u32, w: u32, data: &[u8]) -> Vec<u8> {
+/// set by `xc` (the operands of `XC`) instead of `/DeviceGray XN`, with `flag` as the number after
+/// bin-ascii (ImageMask's place): 2 for samples that are the gray the ink shows (0 at 100 %), 3 for
+/// samples that are the ink's tints (255 at 100 %).
+fn ink_image(xc: &str, bits: u32, alpha: u32, flag: u32, w: u32, data: &[u8]) -> Vec<u8> {
     let mut out = image("[ 1 0 0 1 0 100 ]", (w, 1), ("DeviceGray", 1, alpha), data, data.len() + 3);
     // In place, as bytes: the samples aren't text.
     let mut swap = |from: &[u8], to: &[u8]| {
@@ -3145,17 +3626,18 @@ fn ink_image(xc: &str, bits: u32, alpha: u32, w: u32, data: &[u8]) -> Vec<u8> {
         out.splice(at..at + from.len(), to.iter().copied());
     };
     swap(b"/DeviceGray XN\n", format!("{xc} XC\n").as_bytes());
-    swap(format!(" 8 1 {alpha} 0 1 0 ").as_bytes(), format!(" {bits} 1 {alpha} 0 1 0 ").as_bytes());
+    swap(format!(" 8 1 {alpha} 0 1 0 ").as_bytes(), format!(" {bits} 1 {alpha} 0 1 {flag} ").as_bytes());
     out
 }
 
-/// An image in one ink's Separation space (`n [… (name) /Separation] XC`): its samples are the
-/// ink's tints (255 at 100 %), so it opens as a grayscale image of them, black at 100 %, colorized
-/// by the ink's spot swatch; its alpha channel becomes its opacity mask.
+/// An image in one ink's Separation space (`n [… (name) /Separation] XC`) opens as a grayscale
+/// image of the ink, black at 100 %, colorized by the ink's spot swatch; its alpha channel becomes
+/// its opacity mask. With the number 3 after bin-ascii its samples are the ink's tints (255 at
+/// 100 %), so they are inverted.
 #[test]
 fn separation_images_are_colorized_with_their_ink() {
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let r = read(&ink_image(black, 8, 0, 3, &[0, 128, 255])).unwrap();
+    let r = read(&ink_image(black, 8, 0, 3, 3, &[0, 128, 255])).unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     let a = art(&r.doc);
     let Some(Paint::Solid { color, swatch: Some(swatch), tint }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
@@ -3169,24 +3651,77 @@ fn separation_images_are_colorized_with_their_ink() {
 
     // An RGB alternate gives the ink's colour; an alpha channel becomes the opacity mask.
     let white = "1 [1 1 1 /DeviceRGB (White Ink) /Separation]";
-    let r = read(&ink_image(white, 8, 1, 2, &[255, 255, 255, 0])).unwrap();
+    let r = read(&ink_image(white, 8, 1, 2, 2, &[0, 0, 255, 0])).unwrap();
     let a = art(&r.doc);
     let Some(Paint::Solid { color, swatch: Some(swatch), .. }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
     assert_eq!((swatch.as_str(), color.to_rgba8(1.0)), ("White Ink", Color::rgb(1.0, 1.0, 1.0).to_rgba8(1.0)));
     assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
 
-    // 1 bit a pixel: a set bit is the ink at 100 % (101).
-    let r = read(&ink_image(black, 1, 0, 3, b"\xa0")).unwrap();
+    // 1 bit a pixel (101): with 3 a set bit is the ink at 100 %, with 2 a clear bit is.
+    let r = read(&ink_image(black, 1, 0, 3, 3, b"\xa0")).unwrap();
     let a = art(&r.doc);
     assert!(a[0].extras().colorize.is_some());
     let img = pixels(&r.doc).0;
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 255, 0]);
+    let r = read(&ink_image(black, 1, 0, 2, 3, b"\xa0")).unwrap();
+    assert!(art(&r.doc)[0].extras().colorize.is_some());
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 0, 255]);
 
-    // A device space, and the ink None (which paints nothing), leave the image as it was.
-    for xc in ["/DeviceGray", "1 [0 0 0 1 /DeviceCMYK (None) /Separation]"] {
-        let doc = read(&ink_image(xc, 8, 0, 2, &[0, 200])).unwrap().doc;
+    // A device space, and the ink None (which paints nothing), leave the image as it was, whatever
+    // the number after bin-ascii.
+    for (xc, flag) in [("/DeviceGray", 2), ("/DeviceGray", 3), ("1 [0 0 0 1 /DeviceCMYK (None) /Separation]", 3)] {
+        let doc = read(&ink_image(xc, 8, 0, flag, 2, &[0, 200])).unwrap().doc;
         assert!(art(&doc)[0].extras().colorize.is_none(), "{xc}");
         assert_eq!(pixels(&doc).0.get_pixel(1, 0).0, [200, 200, 200, 255], "{xc}");
+    }
+}
+
+/// Saved files write 2 after bin-ascii for most images in an ink: their samples are the gray the
+/// ink shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
+/// sample), so they open as they are, not inverted.
+#[test]
+fn separation_image_samples_marked_2_are_gray_levels() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    let r = read(&ink_image(ink, 8, 1, 2, 3, &[0, 128, 255, 255, 255, 0])).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert!(
+        matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+        "{:?}",
+        a[0].extras().colorize
+    );
+    assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255], "100 % ink, half, none");
+}
+
+/// Only 2 reads as gray levels: 0, a number no file seen so far writes, and no number at all (the
+/// operands end at bin-ascii) keep the reading from before 2 was told apart, samples as the ink's
+/// tints (255 at 100 %), inverted as 3's are.
+#[test]
+fn separation_image_samples_marked_0_or_unknown_are_still_tints() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    let samples = [0, 128, 255, 255, 255, 0];
+    let unmarked = {
+        let mut data = ink_image(ink, 8, 1, 0, 3, &samples);
+        let (from, to) = (b" 8 1 1 0 1 0 4 4 0 0\n".as_slice(), b" 8 1 1 0 1\n".as_slice());
+        let at = data.windows(from.len()).position(|w| w == from).unwrap();
+        data.splice(at..at + from.len(), to.iter().copied());
+        data
+    };
+    let cases = [("0", ink_image(ink, 8, 1, 0, 3, &samples)), ("7", ink_image(ink, 8, 1, 7, 3, &samples)), ("none", unmarked)];
+    for (flag, data) in cases {
+        let r = read(&data).unwrap();
+        assert!(r.warnings.is_empty(), "flag {flag}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert!(
+            matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+            "flag {flag}: {:?}",
+            a[0].extras().colorize
+        );
+        let img = pixels(&r.doc).0;
+        assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0], "flag {flag}: no ink, half, 100 % ink");
     }
 }
 
@@ -3194,10 +3729,10 @@ fn separation_images_are_colorized_with_their_ink() {
 /// Registration in the Registration colour.
 #[test]
 fn separation_images_of_process_plates_and_registration() {
-    let r = read(&ink_image("1 [0 0 0 1 /DeviceCMYK (Black) /Separation]", 8, 0, 2, &[0, 255])).unwrap();
+    let r = read(&ink_image("1 [0 0 0 1 /DeviceCMYK (Black) /Separation]", 8, 0, 2, 2, &[0, 255])).unwrap();
     assert_eq!(art(&r.doc)[0].extras().colorize.as_deref(), Some(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
     assert!(r.doc.swatches.iter().all(|s| !s.spot), "no spot swatch for a process plate");
-    let r = read(&ink_image("1 [1 1 1 1 /DeviceCMYK (All) /Separation]", 8, 0, 2, &[0, 255])).unwrap();
+    let r = read(&ink_image("1 [1 1 1 1 /DeviceCMYK (All) /Separation]", 8, 0, 2, 2, &[0, 255])).unwrap();
     let swatch = art(&r.doc)[0].extras().colorize.as_deref().and_then(|p| if let Paint::Solid { swatch, .. } = p { swatch.clone() } else { None });
     assert_eq!(swatch.as_deref(), Some(vectorcraft_color::swatch::REGISTRATION));
 }
@@ -3227,7 +3762,7 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
 #[test]
 fn a_reduced_separation_image_keeps_its_ink_and_its_alpha_as_a_mask() {
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let data = ink_image("1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]", 8, 1, 16, &samples);
+    let data = ink_image("1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]", 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&data).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     let a = art(&r.doc);
@@ -3257,10 +3792,10 @@ fn images_and_their_masks_are_stored_with_fast_compression() {
     let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
     assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    let ink = ink_image(black, 8, 1, 2, 2, &[0, 255, 255, 64]);
     assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let ink = ink_image(black, 8, 1, 16, &samples);
+    let ink = ink_image(black, 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");
@@ -3780,6 +4315,17 @@ fn included_bytes_that_arent_an_eps_file_leave_the_placed_file_unread() {
         assert!(!art(&r.doc).iter().any(|n| matches!(n.kind, NodeKind::PlacedDocument(_))), "{:?}", art(&r.doc));
         assert!(r.unread.iter().any(|(_, kinds)| kinds.iter().any(|k| k == "placed files")), "{:?}", r.unread);
     }
+}
+
+#[test]
+fn a_cancelled_included_eps_read_aborts_the_editing_read() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let data = placed_eps_file(&red_eps(80, 50, "\n"));
+    let token = CancelToken::new();
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || read(&data));
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
 }
 
 #[test]
@@ -4588,6 +5134,144 @@ fn art_texts(doc: &Document) -> Vec<vectorcraft_doc::TextObject> {
 /// Point type at (10, 50): `attrs`, then the characters `text`.
 fn point_type(attrs: &str, text: &str) -> String {
     format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n{attrs}\n({text}) Tx\nTO\n")
+}
+
+/// A synthetic area frame painted with `s` closes its last segment and keeps its stroke.
+#[test]
+fn legacy_area_type_closes_its_stroked_frame() {
+    let texts = legacy_texts(
+        "1 To\n1 0 0 1 10 110 0 Tp\n0 0 1 XA\n3 w\n10 10 m\n110 10 L\n110 110 L\n10 110 L\ns\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n",
+    );
+    assert_eq!(texts.len(), 1);
+    let t = &texts[0];
+    let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    assert!(frame.is_closed(), "the stroke includes the closing segment");
+    let paint = t.type_path_appearance().unwrap_or_else(|| panic!("the frame lost its stroke"));
+    assert!(paint.fill().is_none(), "{paint:?}");
+    let Paint::Solid { color, .. } = paint.stroke_paint() else { panic!("the frame lost its solid stroke: {paint:?}") };
+    let [red, green, blue] = color.to_rgb();
+    assert!(blue > red && blue > green, "{paint:?}");
+    assert!(paint.stroke_width() > 0.0, "{paint:?}");
+}
+
+/// An unresolved pattern on a frame's fill or stroke leaves that fill or stroke out with a
+/// warning, and the type is kept rather than queued for replacement by page art. A gradient that
+/// replaces the missing pattern, or a color that resets it, reads as it does on an ordinary path.
+#[test]
+fn legacy_type_path_reports_unresolved_paint_and_keeps_the_type() {
+    let path = rect_path(10.0, 10.0, 110.0, 90.0);
+    for (operator, draw, reset, flag) in [("p", "f", "0 0 0 1 k", ""), ("P", "s", "0 0 0 1 K", "1 ")] {
+        let missing = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] {operator}\n");
+        let gradient = format!("{flag}Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\n");
+        for replacement in ["", reset, gradient.as_str()] {
+            let paint_path = format!("{missing}{replacement}\n{path}{draw}\n0 BB\n");
+            let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint_path}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+            for grouped in [false, true] {
+                let wrap = |art: &str| if grouped { format!("u\n{art}U\n") } else { art.to_string() };
+                let source = |art: &str| type_stream7(&wrap(art)).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{G_DEFS}%%EndSetup"));
+                let ordinary = read(source(&paint_path).as_bytes()).unwrap();
+                let text = read(source(&frame).as_bytes()).unwrap();
+                let case = format!("{operator}, grouped={grouped}, replacement={replacement}");
+                assert!(text.unread.is_empty(), "{case}: the type is never replaced by page art");
+                assert!(text.hidden_unread.is_empty(), "{case}");
+                let mut types = vec![];
+                text.doc.walk(|n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        types.push(t.clone());
+                    }
+                });
+                assert_eq!(types.len(), 1, "{case}: the type is kept");
+                if replacement.is_empty() {
+                    assert!(text.warnings.iter().any(|w| w.contains("pattern fills")), "{case}: {:?}", text.warnings);
+                    let paint = types[0].type_path_appearance().cloned().unwrap_or_default();
+                    assert!(paint.items.is_empty(), "{case}: the unread row is left out: {paint:?}");
+                } else {
+                    assert_eq!(text.warnings, ordinary.warnings, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A frame painted with a readable fill and a stroke whose pattern isn't read keeps only the fill,
+/// also when `1 BB` or `2 BB` asks for the stroke after it.
+#[test]
+fn legacy_type_path_leaves_out_an_unread_stroke_after_bb() {
+    let path = rect_path(10.0, 10.0, 110.0, 90.0);
+    for bb in ["", "1 BB\n", "2 BB\n"] {
+        let paint = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n0 0 0 1 k\n{path}F\n{bb}");
+        let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+        let text = read(type_stream7(&frame).as_bytes()).unwrap();
+        let types = art_texts(&text.doc);
+        assert_eq!(types.len(), 1, "{bb:?}");
+        let ap = types[0].type_path_appearance().expect("the readable fill is kept");
+        assert!(ap.fill().is_some() && ap.stroke().is_none(), "{bb:?}: {ap:?}");
+        // Without `BB`, `F` asks for no stroke, so nothing is left out.
+        assert_eq!(text.warnings.iter().any(|w| w.contains("pattern fills")), !bb.is_empty(), "{bb:?}: {:?}", text.warnings);
+    }
+    // `B` already asked for the stroke that was left out, so a following `2 BB` doesn't close the
+    // path, as it doesn't after a stroke that is read.
+    let open = "10 10 m\n110 10 L\n110 90 L\n10 90 L\n";
+    let paint = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n0 0 0 1 k\n{open}B\n2 BB\n");
+    let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+    let types = art_texts(&read(type_stream7(&frame).as_bytes()).unwrap().doc);
+    let vectorcraft_doc::TextKind::Area { frame } = &types[0].kind else { panic!("area type expected") };
+    assert!(!frame.subpaths[0].closed, "2 BB after B leaves the frame as B painted it");
+}
+
+/// A frame whose fill pattern isn't read still takes the readable stroke `1 BB` or `2 BB` asks
+/// for, and `2 BB` still closes it.
+#[test]
+fn legacy_type_path_keeps_a_readable_bb_stroke_after_an_unread_fill() {
+    let open = "10 10 m\n110 10 L\n110 90 L\n10 90 L\n";
+    for (bb, closed) in [("1 BB", false), ("2 BB", true)] {
+        let paint = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 0 1 0 K\n3 w\n{open}F\n{bb}\n");
+        let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+        let text = read(type_stream7(&frame).as_bytes()).unwrap();
+        let types = art_texts(&text.doc);
+        let ap = types[0].type_path_appearance().expect("the readable stroke is kept");
+        assert!(ap.fill().is_none() && ap.stroke().is_some(), "{bb}: {ap:?}");
+        let vectorcraft_doc::TextKind::Area { frame } = &types[0].kind else { panic!("{bb}: area type expected") };
+        assert_eq!(frame.subpaths[0].closed, closed, "{bb}");
+        assert!(text.warnings.iter().any(|w| w.contains("pattern fills")), "{bb}: {:?}", text.warnings);
+    }
+}
+
+/// An area frame keeps its gradient fill and the stroke requested by `1 BB` or `2 BB`.
+/// After uppercase `F`, only `2 BB` closes the frame before stroking it.
+/// Neither paint changes the next path's solid fill or adds a stroke to it.
+#[test]
+fn legacy_type_path_consumes_its_gradient_paint() {
+    for (end, stroked, closed) in [
+        ("0 BB\nf", false, true),
+        ("f\n0 BB", false, true),
+        ("f\n1 BB", true, true),
+        ("f\n2 BB", true, true),
+        ("F\n2 BB", true, true),
+        ("F\n1 BB", true, false),
+    ] {
+        let frame = "1 To\n1 0 0 1 10 110 0 Tp\n0 1 0 Xa\n0 0 1 XA\n3 w\n10 10 m\n110 10 L\n110 110 L\n10 110 L\n\
+                     Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\nPAINT_FRAME\nTP\n\
+                     0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n";
+        let next = format!("1 0 0 Xa\n{}f\n", rect_path(120.0, 10.0, 180.0, 90.0));
+        let frame = frame.replace("PAINT_FRAME", end);
+        let source = type_stream7(&format!("{frame}{next}")).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{G_DEFS}%%EndSetup"));
+        let doc = read(source.as_bytes()).unwrap().doc;
+        let texts = art_texts(&doc);
+        let vectorcraft_doc::TextKind::Area { frame } = &texts[0].kind else { panic!("area type: {:?}", texts[0].kind) };
+        assert_eq!(frame.is_closed(), closed, "{end}: closure of the stroked frame");
+        let paint = texts[0].type_path_appearance().expect("the frame keeps its paint");
+        assert!(matches!(paint.fill_paint(), Paint::Gradient(_)), "{paint:?}");
+        assert_eq!(paint.stroke().is_some(), stroked, "{end}: {paint:?}");
+        if stroked {
+            assert_eq!(paint.stroke_paint().color(), Some(Color::rgb(0.0, 0.0, 1.0)), "the frame keeps its blue stroke");
+            assert!(paint.stroke_width() > 0.0, "{paint:?}");
+        }
+        let paths: Vec<_> = art(&doc).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fill(&paths[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "the next path keeps its solid fill");
+        assert!(paths[0].appearance.stroke().is_none(), "the next path remains unstroked");
+    }
 }
 
 /// Legacy type is set in the installed face of exactly the PostScript name its `Tf` gives, as type
@@ -6462,6 +7146,49 @@ fn ascii85_comment_lines(bytes: &[u8]) -> String {
     lines
 }
 
+#[test]
+fn an_embedded_pdf_reports_no_pages_and_an_already_canceled_editing_read_stops() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    use crate::import::native::layers::PDF_PART_RECOVERIES;
+
+    let page = PdfPage::new(10.0, 10.0, "0 0 1 rg 1 2 4 3 re f");
+    let pdf = pdf(&[page.clone(), page], None);
+    let foreign = format!(
+        "/ForeignObject :\n1 /Version ,\n2 0 0 2 100 50  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{};\n",
+        ascii85_comment_lines(&pdf)
+    );
+    let data = stream(&layer(&foreign));
+    let token = CancelToken::new();
+    let reports = Rc::new(Cell::new(0));
+    let sink: ProgressSink = {
+        let reports = reports.clone();
+        Rc::new(move |_, _, what| {
+            if what == vectorcraft_pdf::PAGE_STEP {
+                reports.set(reports.get() + 1);
+            }
+        })
+    };
+    let structure = cancel::scope(&token, Some(sink), || read(data.as_bytes())).unwrap();
+    assert!(art(&structure.doc).iter().any(|n| n.name.as_deref() == Some(read::NON_NATIVE_ART)));
+    assert_eq!(reports.get(), 0);
+
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || read(data.as_bytes()));
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+
+    let layers = crate::AiLayers::decoded(Ok(data.into_bytes()));
+    let recoveries = PDF_PART_RECOVERIES.with(Cell::get);
+    let cancelled = cancel::scope(&token, None, || {
+        crate::layered_ai_from(layers, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default())
+    });
+    assert_eq!(PDF_PART_RECOVERIES.with(Cell::get), recoveries);
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+}
+
 /// The PDF of non-native art is drawn by the PDF importer, its art fitted to the object's box:
 /// `/Bounds` in a space measured from `/Origin` with y down, then `/RTransform`. Two squares at
 /// 1..5 × 2..8 of a 10-point page, blue below red: bounds (1, 2)–(5, 8) → from the origin
@@ -7238,7 +7965,7 @@ fn a_style_library_reads_the_heads_of_symbols_defined_after_its_styles() {
         arrow_style("Arrowed", END_WEDGE, 2.0),
         symbols(&symbol("Wedge", WEDGE_ART, 5))
     ));
-    let (styles, _) = graphic_styles(data.as_bytes(), false, &mut obj::Names::default());
+    let styles = graphic_styles(data.as_bytes(), false, &[], None, true, &mut obj::Names::default()).styles;
     let stroke = styles.iter().find(|g| g.name == "Arrowed").and_then(|g| g.appearance.stroke());
     assert!(matches!(stroke.and_then(|s| s.end_arrow.as_ref()), Some(Arrowhead::Custom(h)) if h.name == "Wedge"), "{styles:?}");
 }
@@ -7717,7 +8444,10 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     );
     let list = "%AI24_BeginSymbolList\n(Tile)\n(Pair)\n(Lost)\n(Dot)\n%AI24_EndSymbolList\n";
     let body = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{defs}{list}");
-    let read = super::symbols(stream(&body).as_bytes(), &mut Names::default()).expect("the library's symbols");
+    let data = stream(&body);
+    let mut doc = Document::new(1.0, 1.0);
+    doc.graphic_styles = super::graphic_styles(data.as_bytes(), false, &[], None, true, &mut Names::default()).styles.into();
+    let read = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols");
     let names: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
     assert_eq!(names, ["Tile", "Pair", "Dot", "Pic"]);
     let registrations: Vec<u8> = read.symbols.iter().map(|(_, r)| r.0).collect();
@@ -7726,7 +8456,6 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     let Some(((tile, _), (pair, _))) = read.symbols.first().zip(read.symbols.get(1)) else { panic!("two symbols") };
     assert_eq!(tile.art.extras().graphic_style, Some(1), "{:#?}", tile.art);
     // Dot sits at (10, 5) in Pair's art.
-    let mut doc = Document::new(1.0, 1.0);
     doc.symbols = read.symbols.iter().map(|(s, _)| s.clone()).collect();
     assert_eq!(pair.art.visual_bounds_with(&doc.symbol_boxes()), Some(Rect::new(8.0, 3.0, 12.0, 7.0)));
     let keys: Vec<String> =
@@ -7734,7 +8463,13 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     assert_eq!(keys.len(), 1);
     assert_eq!(read.images.keys().cloned().collect::<Vec<_>>(), keys);
     // Without symbols there are none to give.
-    assert!(super::symbols(stream(&styles).as_bytes(), &mut Names::default()).is_none());
+    assert!(super::symbols(stream(&styles).as_bytes(), &doc, &mut Names::default()).is_none());
+    // A style left out of the displayed document leaves its symbol's drawn appearance in place.
+    doc.graphic_styles.clear();
+    let unlinked = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols without style links");
+    let (unlinked_tile, _) = unlinked.symbols.first().expect("the tile symbol");
+    assert_eq!(unlinked_tile.art.extras().graphic_style, None);
+    assert_eq!(unlinked_tile.art.appearance.fill_paint(), tile.art.appearance.fill_paint());
 }
 
 #[test]
@@ -7799,6 +8534,70 @@ fn without_a_style_list_the_default_graphic_styles_stay() {
     assert_eq!(art(&r.doc)[0].extras().graphic_style, None);
     let r = read_ok(&format!("{}{}", styles_and_list(&[shadow_style("Shadow")], &["Missing"]), layer("")));
     assert_eq!(style_names(&r.doc), defaults, "a list naming no style it can read");
+}
+
+/// A style list that names only styles the art styles don't define leaves the default graphic
+/// styles with a note saying so. A file without a style list, or with an empty one, gets no note.
+#[test]
+fn a_style_list_that_yields_no_style_is_noted() {
+    let defaults = style_names(&Document::new(1.0, 1.0));
+    let r = read_ok(&format!("{}{}", styles_and_list(&[shadow_style("Shadow")], &["Missing"]), layer(&styled_square("Missing"))));
+    assert_eq!(style_names(&r.doc), defaults);
+    assert_eq!(r.warnings.iter().filter(|w| *w == read::STYLES_UNREAD).count(), 1, "{:?}", r.warnings);
+    for (case, styles) in [("no list", ART_STYLES.to_string()), ("empty list", styles_and_list(&[shadow_style("Shadow")], &[]))] {
+        let r = read_ok(&format!("{styles}{}", layer("")));
+        assert!(!r.warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_unread_style_list_is_noted_after_the_warning_limit() {
+    let rect = rect_path(10.0, 10.0, 30.0, 30.0);
+    let art: String = (0..65).map(|i| format!("{rect}Bb\n1 (Missing {i}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nf\n")).collect();
+    let r = read_ok(&format!("{}{}", layer(&art), styles_and_list(&[], &["Missing style"])));
+    assert!(r.warnings.iter().filter(|w| w.contains("isn't defined in the file")).count() >= 64, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == read::STYLES_UNREAD), "{:?}", r.warnings);
+}
+
+/// Read without the layers (a graphic style library), a style list after an art style section with
+/// an unbalanced `(` is never reached, and one naming only undefined styles yields none: both are
+/// reported as unread. A list that yields a style, an empty list and no list are not.
+#[test]
+fn a_style_library_whose_list_yields_no_style_is_reported() {
+    let read = |body: &str| graphic_styles(stream(body).as_bytes(), false, &[], None, true, &mut obj::Names::default());
+    let red = |name: &str| fill_style(name, "0 0 0 0 1 0 0 Xa\n");
+    for (case, body) in [
+        ("unbalanced", styles_and_list(&[red("Red(")], &["Red"])),
+        ("inline begin after an error", styles_and_list(&[red("Red(")], &["Red"]).replace("%AI9_BeginArtStyleList", "Np %AI9_BeginArtStyleList")),
+        ("undefined", styles_and_list(&[red("Red")], &["Blue"])),
+    ] {
+        let library = read(&body);
+        assert!(library.styles.is_empty(), "{case}: {:?}", library.styles);
+        assert_eq!(library.warning.as_deref(), Some(read::STYLES_UNREAD), "{case}");
+    }
+    let library = read(&styles_and_list(&[red("Red")], &["Red"]));
+    assert_eq!(library.styles.len(), 1, "{:?}", library.styles);
+    assert_eq!(library.warning, None);
+    let art = layer(&format!("{RED}{}f", rect_path(10.0, 10.0, 30.0, 30.0)));
+    for (case, body) in [
+        ("empty list", styles_and_list(&[red("Red")], &[])),
+        ("no list", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("Red"))),
+        ("style named like the marker", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("BeginArtStyleList"))),
+        ("style named like the comment", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("%AI9_BeginArtStyleList"))),
+        ("style named like the comment with trailing space", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("%AI9_BeginArtStyleList "))),
+        ("unbalanced before an empty list", styles_and_list(&[red("Red(")], &[])),
+        (
+            "unbalanced before an empty list with an inline end marker",
+            styles_and_list(&[red("Red(")], &[]).replace("%AI9_EndArtStyleList", "(\\( % ignored) Np %AI9_EndArtStyleList"),
+        ),
+    ] {
+        let library = read(&body);
+        assert!(library.styles.is_empty(), "{case}: {:?}", library.styles);
+        assert_eq!(library.warning, None, "{case}");
+        let data = crate::AiLayers::decoded(Ok(stream(&format!("{art}{body}")).into_bytes()));
+        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default()).unwrap();
+        assert!(!warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {warnings:?}");
+    }
 }
 
 #[test]
@@ -9029,6 +9828,35 @@ fn warp_envelopes_read_every_style() {
         assert_eq!(a.len(), 1, "{id}: {a:#?}");
         assert_eq!(live_envelope(&a[0]).1, &want, "{id}");
     }
+}
+
+/// An envelope another app wrote whose contents hold a 1-bit image mask (8 × 2 pixels, 15 by 30
+/// points each, so magnified when compared) and whose drawn art holds the same pixels as an RGB
+/// image with an alpha channel, as a plain image comes in, opens live. The envelope check draws
+/// both with black-and-white colorized images smoothed, as other images are: drawn hard, the live
+/// mask would differ from the drawn image along every pixel edge.
+#[test]
+fn an_envelope_of_an_image_mask_drawn_as_a_plain_image_opens_live() {
+    // Black ('1') pixels take the fill; the mask's 0 bits are those pixels. Both bytes of samples
+    // are ASCII letters, so the mask's binary samples can be written on the contents' `%_` lines.
+    let rows = ["10010110", "10101001"];
+    // Pixels 15 by 30 points: the image fills the grid, 40 20 160 80.
+    let matrix = "[ 15 0 0 30 40 80 ]";
+    let samples: String = rows.iter().map(|r| char::from(!u8::from_str_radix(r, 2).unwrap())).collect();
+    assert!(samples.chars().all(|c| c.is_ascii_alphabetic()), "{samples:?}");
+    let mask = format!("{RED}0 O\n{matrix} 0 0 8 2 8 2 1 1 0 0 1 1\n%%BeginData: 2\r%_XI\r{samples}%_%%EndData\nXH\nF\n");
+    let pixels = || rows.iter().flat_map(|r| r.chars());
+    let rgb: String = pixels().map(|c| if c == '1' { "FF0000" } else { "FFFFFF" }).collect();
+    let alpha: String = pixels().map(|c| if c == '1' { "FF" } else { "00" }).collect();
+    let drawn = format!("%AI5_File:\n%AI5_BeginRaster\n{matrix} 0 0 8 2 8 2 8 3 1 0 0 0 XI\n%{rgb}{alpha}\n%AI5_EndRaster\nF\n");
+    let r = read_ok(&layer(&envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &mask, 2, &drawn)));
+    assert!(!r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let (content, ..) = live_envelope(&a[0]);
+    let mut colorized = 0;
+    content.iter().for_each(|c| c.walk(&mut |n| colorized += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())));
+    assert_eq!(colorized, 1, "the contents keep the image mask: {content:#?}");
 }
 
 /// An envelope made with a mesh opens as a live mesh envelope: its rows and columns, its points
@@ -13496,7 +14324,7 @@ fn a_symbol_librarys_art_has_notes_on_its_object_names() {
     let inner = format!("{}{}", dot(), vectorcraft_testkit::ai::named(KO_GRA));
     let data = stream(&symbols(&symbol(KO_RED, &inner, 5)));
     let mut names = obj::Names::new(NameEncoding::Korean);
-    assert!(super::symbols(data.as_bytes(), &mut names).is_some());
+    assert!(super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).is_some());
     let notes = names.notes();
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes.iter().any(|n| n.contains("`그라`")), "{notes:?}");
@@ -13590,4 +14418,69 @@ fn a_version_7_pattern_name_is_read_in_the_encoding_picked() {
     assert!(s.doc.pattern("빨강").is_some(), "{:?}", s.doc.patterns.iter().map(|p| &p.name).collect::<Vec<_>>());
     assert!(matches!(fill(&art(&s.doc)[0]), Paint::Pattern { pattern, .. } if pattern == "빨강"), "{:?}", s.warnings);
     assert_eq!(name_notes(&s).len(), 1, "{:?}", s.warnings);
+}
+
+/// The dictionary after an object that gives it the id `id` (`artId`), as Illustrator writes it.
+fn art_id(id: u32) -> String {
+    format!("%_/ArtDictionary :\n%_{id} /Real (artId) ,\n%_;\n%_\n")
+}
+
+/// The Asset Export collection of the `/Document` dictionary: each asset's key, name and the ids
+/// of the art it holds (`DocumentDict/ExportableAssetsKey`), in the order given.
+fn asset_record(assets: &[(&str, &str, &[u32])]) -> String {
+    let mut s = String::from("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Dictionary :\n");
+    for (key, name, arts) in assets {
+        let arts: String = arts.iter().map(|a| format!("%_1 /Bool ({a}) ,\n")).collect();
+        s += &format!(
+            "%_/Dictionary :\n%_({name}) /UnicodeString (AssetDict/AssetNameKey) ,\n%_/Dictionary :\n{arts}%_; (AssetDict/ArtsKey) ,\n%_; ({key}) ,\n"
+        );
+    }
+    s + "%_; (DocumentDict/ExportableAssetsKey) ,\n%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n"
+}
+
+/// A layer with the id 1 holding a square, a triangle and a circle-like square with the ids 2, 3
+/// and 4, from x 10, 60 and 110.
+fn asset_art() -> String {
+    let mut art = String::new();
+    for (i, id) in [2, 3, 4].into_iter().enumerate() {
+        let x = 10.0 + 50.0 * i as f64;
+        art += &format!("{RED}{}f\n{}", rect_path(x, 10.0, x + 30.0, 40.0), art_id(id));
+    }
+    format!("%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{}0 A\n0 Xw\n{art}\nLB\n%AI5_EndLayer--\n", art_id(1))
+}
+
+/// The assets of `doc` by name, with the left edge of each one's objects.
+fn asset_lefts(doc: &Document) -> Vec<(String, Vec<f64>)> {
+    let left = |id| doc.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.x0).unwrap();
+    doc.assets.iter().map(|a| (a.name.clone(), a.nodes.iter().map(|id| left(*id)).collect())).collect()
+}
+
+/// The Asset Export collection opens with the file (#9231): each asset under its name, holding
+/// the objects whose ids it lists, in the order of the assets' keys. The layer's id, which
+/// Illustrator lists with each asset's art, isn't an object to export.
+#[test]
+fn the_asset_export_collection_opens_with_its_assets_and_their_art() {
+    let record = asset_record(&[("3", "Asset 3", &[4, 1]), ("1", "Asset 1", &[1, 2]), ("2", "Logo", &[3, 1])]);
+    let doc = read_ok(&format!("{record}{}", asset_art())).doc;
+    let want = [("Asset 1".to_string(), vec![10.0]), ("Logo".to_string(), vec![60.0]), ("Asset 3".to_string(), vec![110.0])];
+    assert_eq!(asset_lefts(&doc), want);
+    let ids: std::collections::HashSet<u64> = doc.assets.iter().map(|a| a.id).collect();
+    assert_eq!(ids.len(), 3, "each asset has its own id");
+    assert!(doc.assets.iter().all(|a| doc.node(vectorcraft_doc::NodeId(a.id)).is_none()), "asset ids aren't object ids");
+    // An asset holding two objects keeps both; one whose art is all gone, or that names only the
+    // layer, doesn't open.
+    let record = asset_record(&[("1", "Pair", &[2, 4]), ("2", "Gone", &[9]), ("3", "Layer", &[1])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{record}{}", asset_art())).doc), [("Pair".to_string(), vec![10.0, 110.0])]);
+    // Without the collection, there are no assets.
+    assert!(read_ok(&asset_art()).doc.assets.is_empty());
+}
+
+/// Only the first `/Document` dictionary's Asset Export collection is read: when it has no assets,
+/// a later dictionary's collection doesn't supply them.
+#[test]
+fn an_empty_first_asset_export_collection_is_the_one_read() {
+    let later = asset_record(&[("1", "Later", &[2])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{later}{later}{}", asset_art())).doc), [("Later".to_string(), vec![10.0])]);
+    let doc = read_ok(&format!("{}{later}{}", asset_record(&[]), asset_art())).doc;
+    assert!(doc.assets.is_empty(), "{:?}", asset_lefts(&doc));
 }

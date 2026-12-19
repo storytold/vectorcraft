@@ -110,6 +110,9 @@ modules:
       # Already has the release's version and date substituted by package.sh.
       - install -Dm644 share/metainfo/ai.storyteller.vectorcraft.metainfo.xml /app/share/metainfo/ai.storyteller.vectorcraft.metainfo.xml
       - mkdir -p /app/share/icons /app/share/doc && cp -R share/icons/hicolor /app/share/icons/ && cp -R share/doc/vectorcraft /app/share/doc/
+      # The fonts the programs read from ../share/vectorcraft/fonts beside their folder (stable
+      # builds; nightly programs compile their fonts in).
+      - if [ -d share/vectorcraft/fonts ]; then mkdir -p /app/share/vectorcraft && cp -R share/vectorcraft/fonts /app/share/vectorcraft/; fi
     sources:
       - type: dir
         path: stage

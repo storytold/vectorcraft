@@ -11,6 +11,7 @@ mod attr_ranges;
 mod char_style;
 mod composite;
 mod file_fonts;
+mod fragment;
 mod kinsoku_set;
 mod object;
 mod para_style;
@@ -32,6 +33,7 @@ pub use composite::{
     CompositeClass, CompositeClasses, CompositeFont, CompositePart, CompositeParts, CustomCharSet,
 };
 pub use file_fonts::{FILE_FONT_MIME, FileFont, FileFontFace, FileFonts, MAX_FILE_FONTS, text_hash};
+pub use fragment::TypeFragment;
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
 pub use para_style::{
@@ -44,7 +46,10 @@ pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
-pub use wrap::{resolve_wrap, wrap_copy_units, wrap_outline, wrap_source_objects, wrap_sources, wrap_work};
+pub use wrap::{
+    changed_wrap_copy_units, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units,
+    wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+};
 
 /// A text object. `runs` split into paragraphs at `\n`.
 ///
@@ -146,6 +151,15 @@ pub struct TextObject {
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.
     #[serde(default, rename = "listLevelCounts", skip_serializing_if = "Vec::is_empty", deserialize_with = "tabs_lists::read_level_counts")]
     pub list_level_counts: Vec<u32>,
+    /// The type path's own fills and strokes (area type's frame, type on a path's path), in
+    /// document space like other art: they paint behind the characters. Direct Selection and Group
+    /// Selection select the type path ([`crate::Selection::type_paths`]), and the fill and stroke
+    /// commands then paint it. Point type has no type path, so it ignores this
+    /// ([`Self::type_path_appearance`]). `None` for new type and for documents from before it, and
+    /// saved only when set.
+    /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
+    #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
+    pub type_path_paint: Option<Box<Appearance>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,
@@ -164,7 +178,7 @@ pub struct TextObject {
 /// Conversion from stored character attributes to document-space type controls.
 /// Point size follows the transformed em-height axis; horizontal scale is the ratio of
 /// the two transformed em axes. Rotation, reflection and shear remain in the affine.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyleScale {
     pub points: f64,
     pub horizontal: f64,

@@ -202,6 +202,25 @@ fn a_16_bit_cmyk_tiff_with_alpha_places_at_16_bits() {
     }
 }
 
+#[test]
+fn mesh_create_keeps_the_transparency_of_a_placed_cmyk_tiff() {
+    let bytes = hand_tiff(5, 8, &[2], false, &[vec![204; 6], vec![0; 6], vec![0; 6], vec![0; 6], vec![64; 6]]);
+    let mut s = session(200.0, 200.0, 1);
+    let placed = s.execute("file.place", &json!({"name": "inks.tiff", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let state = s.doc().unwrap();
+    let NodeKind::Image(image) = &state.doc.node(id).unwrap().kind else { panic!("Place did not create an image") };
+    assert_eq!(state.doc.images[&image.key].mime, "image/png", "Place stores this TIFF as RGB");
+
+    s.execute("object.mesh.create", &json!({"ids": [id.0], "rows": 1, "cols": 1})).unwrap();
+    let NodeKind::Mesh(mesh) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("Create Gradient Mesh did not create a mesh") };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        assert!(matches!(point.color, vectorcraft_color::Color::Rgb { .. }));
+        assert!((point.opacity - 64.0 / 255.0).abs() < f32::EPSILON, "the mesh keeps the imported opacity");
+    }
+}
+
 /// An opaque 16-bit CMYK TIFF's inks are rounded to the nearest 8-bit level, chunky and planar, and
 /// the stored image keeps its 16-bit samples.
 #[test]
@@ -478,6 +497,13 @@ fn open_exts_cover_every_readable_format() {
     assert!(filters.contains(&("Export presets", SCREEN_EXPORT_PRESET_EXTS)), "File › Open imports export presets");
     assert!(filters.contains(&("Scripts", crate::cmd::scripts::EXTS)), "File › Open checks scripts");
     assert_eq!(filters.last(), Some(&("Plug-ins", crate::cmd::plugin::EXTS)), "File › Open installs plug-ins");
+}
+
+#[test]
+fn file_open_lists_javascript_and_module_files_in_the_scripts_filter() {
+    let (_, extensions) = open_filters().find(|(label, _)| *label == "Scripts").expect("File › Open offers a Scripts filter");
+    assert!(extensions.contains(&"js"), "the Scripts filter shows JavaScript files");
+    assert!(extensions.contains(&"mjs"), "the Scripts filter shows JavaScript module files");
 }
 
 #[test]

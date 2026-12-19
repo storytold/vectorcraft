@@ -678,7 +678,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             // its strokes outside the clip too, whether or not it is shown.
             if clips && let Some(path) = node.children().into_iter().flatten().next() {
                 let paint = path.clip_paint();
-                for part in [paint.fill, paint.stroke].into_iter().flatten() {
+                for part in [paint.background, paint.fill, paint.stroke].into_iter().flatten() {
                     if let Some(b) = vectorcraft_render::painted_bounds_with(&symbols, &part).and_then(cut) {
                         obstacles.push(b);
                     }

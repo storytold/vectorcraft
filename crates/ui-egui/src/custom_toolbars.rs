@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use vectorcraft_tools::tool_info;
 
 use crate::state::{CustomToolbar, UiState};
-use crate::toolbar::{Owner, strip_id};
+use crate::toolbar::Owner;
 use crate::{VectorcraftApp, panel_docking};
 
 pub(crate) mod items;
@@ -276,11 +276,7 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
     let k = index(&app.ui, name)?;
     let Some(bar) = app.ui.custom_toolbars.get(k) else { return Err(format!("no toolbar named `{name}`")) };
     let (id, bar_name) = (bar.id, bar.name.clone());
-    let mut panels: Vec<String> = crate::toolbar::strips(app, Some(&bar_name))
-        .iter()
-        .filter_map(|tools| tools.first())
-        .map(|first| strip_id(&Owner::Toolbar(id), first))
-        .collect();
+    let mut panels = crate::toolbar::open_strips(app, &Owner::Toolbar(id));
     panels.push(panel_id(id));
     close_drawer(&mut app.ui, &bar_name, None);
     close_panels(app, panels);
@@ -346,15 +342,9 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
 /// starts with another tool or holds one tool alone goes back); the others show the group's tools as
 /// they are, since a strip reads them from the toolbar's slot.
 pub(crate) fn keep_strips(app: &mut VectorcraftApp, id: u32) {
-    let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
-    let holds = |first: &str| bar.slots.iter().any(|s| s.len() > 1 && s.first().map(String::as_str) == Some(first));
-    let gone: Vec<String> = crate::toolbar::strips(app, Some(&bar.name))
-        .iter()
-        .filter_map(|tools| tools.first())
-        .filter(|first| !holds(first))
-        .map(|first| strip_id(&Owner::Toolbar(id), first))
-        .collect();
-    close_panels(app, gone);
+    if app.ui.custom_toolbars.iter().any(|b| b.id == id) {
+        crate::toolbar::close_gone_strips(app, &Owner::Toolbar(id));
+    }
 }
 
 /// Shows or hides the panel of toolbar `name` (none: toggles); returns whether it shows. Showing ends
@@ -914,7 +904,8 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) 
 /// name and shortcut in its tooltip (never the button's own label), with the reason under it while
 /// the command can't run; a screen reader says [`CommandLook::said`]. A click runs what the
 /// command's menu item runs, and the button is dimmed while that item is dimmed and pressed while
-/// it is checked. An item that is not built yet is dimmed and its tooltip says so. A command that is
+/// it is checked, or, for a Show or Hide item, while the setting its label follows is on
+/// ([`crate::menus::flip_state`]). An item that is not built yet is dimmed and its tooltip says so. A command that is
 /// gone shows its own label or its id, dimmed. Its context menu moves it up or down among the
 /// toolbar's command buttons (`place`: its place and how many there are), gives it a label of its
 /// own (Rename Button…) and takes it out; `measuring`: the rail measures its footer, which draws the
@@ -941,10 +932,16 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
     let row = Row::new()
         .show(ui, |ui, _| {
             let command = look.text.as_ref().filter(|_| !look.unbuilt()).map(|t| t.command.clone());
+            // A Show or Hide command reports no checked state, so its button reads the state its label follows.
+            let shown = command.as_ref().and_then(|c| crate::menus::flip_state(app, &c.id));
             if let Some(icon) = look.icon.map(IconId::new) {
                 let button = match command {
                     Some(command) => IconButton::command(icon, command).label(look.said()),
                     None => IconButton::new(icon).label(look.said()).enabled(false),
+                };
+                let button = match shown {
+                    Some(on) => button.selected(on),
+                    None => button,
                 };
                 response = Some(button.tooltip(tip.clone()).show(ui).response);
                 return;
@@ -952,6 +949,10 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
             let button = match command {
                 Some(command) => Button::command(command).label(look.said()),
                 None => Button::new(look.said()).enabled(false),
+            };
+            let button = match shown {
+                Some(on) => button.selected(on),
+                None => button,
             };
             // The face paints the label; the accessible name stays `said`.
             let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };
@@ -1102,6 +1103,7 @@ mod tests {
 
     use super::*;
     use crate::menus::Node;
+    use crate::toolbar::strip_id;
 
     fn app() -> VectorcraftApp {
         VectorcraftApp::new(Session::new(), Default::default())

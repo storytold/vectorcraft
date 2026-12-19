@@ -1,0 +1,329 @@
+//! The Properties panel's Tool Options section, shown with nothing selected: the active tool's main options and a
+//! button that opens its Tool Options dialog.
+
+use craft::behavior::{EditEvent, Mixed};
+use craft::i18n::decimal_digit;
+use craft::keymap::CommandRef;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::form::Field;
+use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::text::{NumberField, NumberOutput};
+use egui::{Context, Event, Id, ImeEvent, Key, RawInput, Shape, Ui, ViewportId};
+use serde_json::{Map, json};
+use vectorcraft_tools::distort::liquify::LiquifyKind;
+
+use crate::VectorcraftApp;
+
+/// A value being typed or scrubbed in the Tool Options section, not committed yet. The docked canvas is drawn before
+/// the panels, so a press on it sets the value itself ([`commit_tool_draft`]).
+#[derive(Clone, Debug)]
+pub(super) struct ToolDraft {
+    /// What the fields edited when the value was typed.
+    target: EditTarget,
+    /// The option's key in `tool.setOption`.
+    key: &'static str,
+    /// The press-ready value in option units, if the current edit has one.
+    value: Option<f64>,
+    /// The stored option at the time of the edit.
+    before: Option<f64>,
+    /// The section was drawn since [`drop_unshown_tool_draft`] last ran.
+    shown: bool,
+}
+
+/// The document and tool the section edits, and the settings that affect its fields. A draft is dropped when its
+/// field's target changes ([`EditTarget::holds`]).
+#[derive(Clone, Copy, Debug)]
+struct EditTarget {
+    /// The active document's uid, used in the Properties field ids.
+    document: Option<u64>,
+    /// The active tool.
+    tool: &'static str,
+    /// The General unit's label.
+    unit: &'static str,
+    /// The Numbers Without Units Are Points preference.
+    bare_points: bool,
+    /// The tool's Use Pressure Pen, which dims Intensity.
+    pressure: bool,
+}
+
+impl EditTarget {
+    fn of(app: &VectorcraftApp) -> Self {
+        let tool = app.session.tool_id();
+        EditTarget {
+            document: super::target_key(app),
+            tool,
+            unit: app.session.general_unit().label(),
+            bare_points: app.session.prefs.numbers_without_units_are_points,
+            pressure: app.session.tool_options_of(tool)["usePressure"].as_bool().unwrap_or(false),
+        }
+    }
+
+    /// Whether option `key` still has the same document, tool, and field settings in `now`.
+    fn holds(&self, key: &str, now: &Self) -> bool {
+        self.document == now.document
+            && self.tool == now.tool
+            && match key {
+                "width" | "height" => self.unit == now.unit && self.bare_points == now.bare_points,
+                "intensity" => self.pressure == now.pressure,
+                _ => true,
+            }
+    }
+}
+
+/// Sets the Tool Options draft before the tool handles the press. On the docked canvas, the field commits later in
+/// the pass and finds the value set. In a floating document window, the field may still be editing when the press
+/// arrives, and this sets the value the same way. An error goes to the status bar.
+pub(crate) fn commit_tool_draft(app: &mut VectorcraftApp) {
+    if let Some(draft) = app.ui.properties_panel.tool_draft.take()
+        && let Some(value) = draft.value
+        && panel_shows_options(app)
+        && draft.target.holds(draft.key, &EditTarget::of(app))
+        && app.session.tool_options_of(draft.target.tool)[draft.key].as_f64() == draft.before
+    {
+        set_options(app, draft.target.tool, Map::from_iter([(draft.key.to_owned(), json!(value))]));
+    }
+}
+
+/// Forgets a draft whose section was not drawn in the pass that ends: its field is gone, and the edit with it.
+pub(crate) fn drop_unshown_tool_draft(app: &mut VectorcraftApp) {
+    let draft = &mut app.ui.properties_panel.tool_draft;
+    if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
+        *draft = None;
+    }
+}
+
+/// Whether the current document and tool offer a Tool Options section.
+pub(super) fn eligible(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| !st.selection.has_objects_or_guides() && st.selection.slices.is_empty())
+        && crate::toolbar::has_options_dialog(app.session.tool_id())
+}
+
+/// The dock can change before the next panel pass. Check the actual panel body and section eligibility on press.
+fn panel_shows_options(app: &VectorcraftApp) -> bool {
+    crate::panel_docking::panel_body_shown(app, "properties") && eligible(app)
+}
+
+/// Draws the Liquify fields and the button that opens the active tool's dialog.
+pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let tool = app.session.tool_id();
+    super::section(tl!("Tool Options")).show(ui, |ui, _| {
+        if let Some(kind) = LiquifyKind::parse(tool) {
+            liquify_fields(app, ui, kind);
+        }
+        Button::command(CommandRef::with_params("tool.options", json!({ "tool": tool })))
+            .label(tl!("Tool Options…"))
+            .sizing(Sizing::FillWidth)
+            .show(ui);
+    });
+}
+
+/// The Liquify tool `kind`'s Width and Height (the Global Brush Dimensions the seven tools share), Intensity, and its
+/// Twirl Rate (Twirl) or Complexity (Scallop, Crystallize, Wrinkle). Intensity is dimmed while Use Pressure Pen is on,
+/// as in the dialog. Changed values are set with one `tool.setOption` on commit (Enter, Tab, a step or scrub release, or
+/// a press elsewhere). Escape cancels a typed edit or scrub without setting a value. An error goes to the status bar.
+fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
+    let opts = app.session.tool_options_of(kind.id());
+    let edit_target = EditTarget::of(app);
+    let EditTarget { tool: target, unit, bare_points, pressure, .. } = edit_target;
+    let length_target = (target, unit, bare_points);
+    let lengths = crate::canvas::rulers::general_lengths(app);
+    let mut set = Map::new();
+    let mut draft = app
+        .ui
+        .properties_panel
+        .tool_draft
+        .take()
+        .filter(|draft| draft.target.holds(draft.key, &edit_target) && opts[draft.key].as_f64() == draft.before);
+    let mut edited = |key: &'static str, shown: Option<f64>, out: &NumberOutput, text: Option<Option<bool>>, to_option: fn(f64) -> f64| {
+        let before = opts[key].as_f64();
+        let events = &out.edit.events;
+        if let Some(value) = events.committed().copied().flatten().map(to_option)
+            && before != Some(value)
+        {
+            set.insert(key.to_owned(), json!(value));
+        }
+
+        let current = draft.as_ref().is_some_and(|draft| draft.key == key);
+        let update = match events.last() {
+            Some(EditEvent::Update { value, .. }) => Some(*value),
+            None | Some(EditEvent::Begin { .. }) => None,
+            Some(_) => {
+                draft = draft.take().filter(|draft| draft.key != key);
+                return;
+            }
+        };
+        if out.rejected || out.edit.rejected || out.escaped || out.submitted || out.text_lost_focus {
+            draft = draft.take().filter(|draft| draft.key != key);
+        } else if current || update.is_some() {
+            let text = match text {
+                // Retain the draft when the clipped field receives no input that could edit its text.
+                Some(None) if update.is_none() && !out.unparsed && current => return,
+                Some(text) => Some(text.unwrap_or(false)),
+                None => None,
+            };
+            let value = match (text, &out.edit.shown) {
+                // A field can coalesce an update when the user re-enters the last proposed value.
+                (Some(true), Some(Mixed::Same(value))) if !out.unparsed => **value,
+                (Some(_), _) => None,
+                (None, _) if out.unparsed => None,
+                (None, _) => match update {
+                    Some(value) => value.filter(|value| Some(*value) != shown),
+                    None => return,
+                },
+            };
+            // Keep the edit after an expression or a blank withdraws its number.
+            let value = value.map(to_option).filter(|value| before != Some(*value));
+            draft = Some(ToolDraft { target: edit_target, key, value, before, shown: true });
+        }
+    };
+    for (key, name) in [("width", tl!("Width")), ("height", tl!("Height"))] {
+        let now = opts[key].as_f64();
+        Field::new(name).show(ui, |ui, _| {
+            let field = NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(length_target);
+            let (out, text) = show_number(ui, field);
+            edited(key, now, &out, text, |v| v);
+        });
+    }
+    // The tool keeps Intensity as a fraction. The field shows a whole percentage, as the dialog does, and sets the one shown.
+    let intensity = opts["intensity"].as_f64().map(|v| (v * 100.0).round());
+    Field::new(tl!("Intensity")).show(ui, |ui, _| {
+        let field = NumberField::new(tl!("Intensity"), Bind::given(intensity))
+            .unit_kind(UnitKind::Percent)
+            // The dialog's range.
+            .range(1.0..=100.0)
+            .whole_steps()
+            .commit_decimals(0)
+            .enabled(!pressure)
+            .scrub_by_label()
+            // A value typed is also dropped when Use Pressure Pen dims the field, and when the saved fraction changes
+            // without changing the whole percentage shown.
+            .edit_target((target, pressure, opts["intensity"].as_f64().map(f64::to_bits)));
+        let (out, text) = show_number(ui, field);
+        edited("intensity", intensity, &out, text, |v| v.round() / 100.0);
+    });
+    if kind == LiquifyKind::Twirl {
+        let now = opts["rate"].as_f64();
+        Field::new(tl!("Twirl Rate")).show(ui, |ui, _| {
+            let field = NumberField::new(tl!("Twirl Rate"), Bind::given(now))
+                .unit_kind(UnitKind::Degrees)
+                .range(-180.0..=180.0)
+                .scrub_by_label()
+                .edit_target(target);
+            let (out, text) = show_number(ui, field);
+            edited("rate", now, &out, text, |v| v);
+        });
+    }
+    if kind.has_affects() {
+        let now = opts["complexity"].as_f64();
+        Field::new(tl!("Complexity")).show(ui, |ui, _| {
+            let field = NumberField::new(tl!("Complexity"), Bind::given(now)).range(0.0..=15.0).step(1.0).scrub_by_label().edit_target(target);
+            let (out, text) = show_number(ui, field);
+            edited("complexity", now, &out, text, |v| v);
+        });
+    }
+    app.ui.properties_panel.tool_draft = draft.map(|draft| ToolDraft { shown: true, ..draft });
+    if !set.is_empty() {
+        set_options(app, target, set);
+    }
+}
+
+/// Reads the field's painted text. A focused field that paints no text counts as unknown while the input leaves
+/// its text alone. If input may have edited the unseen text, the field has no press-ready number.
+fn show_number(ui: &mut Ui, field: NumberField<'_>) -> (NumberOutput, Option<Option<bool>>) {
+    let ctx = ui.ctx().clone();
+    let layer = ui.layer_id();
+    let start = ctx.graphics(|graphics| graphics.get(layer).map_or(0, |paint| paint.next_idx().0));
+    let out = field.show(ui);
+    let text = out.caret.map(|_| {
+        let decimal = Env::of(ui).format().separators().0;
+        ctx.graphics(|graphics| {
+            graphics.get(layer)?.all_entries().skip(start).find_map(|entry| match &entry.shape {
+                Shape::Text(run) => Some(is_literal(&run.galley.job.text, decimal)),
+                _ => None,
+            })
+        })
+        .or_else(|| edits_text(ui).then_some(false))
+    });
+    (out, text)
+}
+
+/// Installs the input observer before the host installs Craft's input router.
+pub fn install_tool_draft_input(ctx: &Context) {
+    ctx.add_plugin(ToolDraftInput);
+}
+
+struct ToolDraftInput;
+
+impl egui::Plugin for ToolDraftInput {
+    fn debug_name(&self) -> &'static str {
+        "VectorCraft Tool Options text input"
+    }
+
+    fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        note_routed_text_input(ctx, input.viewport_id, &input.events);
+    }
+}
+
+fn routed_text_input_id(viewport: ViewportId) -> Id {
+    Id::unique(("vectorcraft.tool_options.routed_text_input", viewport))
+}
+
+/// Records whether the next pass has input that may edit text before Craft routes it.
+pub(crate) fn note_routed_text_input(ctx: &Context, viewport: ViewportId, events: &[Event]) {
+    if events.iter().any(routed_text_edit) {
+        let pass = ctx.cumulative_pass_nr_for(viewport);
+        ctx.data_mut(|data| data.insert_temp(routed_text_input_id(viewport), pass));
+    }
+}
+
+fn routed_text_edit(event: &Event) -> bool {
+    match event {
+        Event::Text(text) | Event::Paste(text) | Event::MiddleClickPaste { text, .. } => !text.is_empty(),
+        Event::Cut | Event::Ime(ImeEvent::Commit(_) | ImeEvent::Preedit { .. }) => true,
+        Event::Ime(ImeEvent::DeleteSurrounding { before_chars, after_chars }) => *before_chars != 0 || *after_chars != 0,
+        Event::Ime(ImeEvent::DeleteSurroundingBytes { before_bytes, after_bytes }) => *before_bytes != 0 || *after_bytes != 0,
+        Event::AccessKitActionRequest(request) => {
+            use egui::accesskit::{Action, ActionData};
+            matches!(request.action, Action::SetValue | Action::ReplaceSelectedText) && matches!(&request.data, Some(ActionData::Value(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the focused field could have received a text edit in this pass.
+fn edits_text(ui: &Ui) -> bool {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let id = routed_text_input_id(ctx.viewport_id());
+    ctx.data(|data| data.get_temp::<u64>(id)) == Some(pass)
+        || ui.input(|input| {
+            input.events.iter().any(|event| match event {
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    Key::Backspace | Key::Delete => true,
+                    Key::H | Key::K | Key::U | Key::W => modifiers.ctrl,
+                    Key::Z | Key::Y => modifiers.command,
+                    _ => false,
+                },
+                _ => routed_text_edit(event),
+            })
+        })
+}
+
+/// Classifies text the field's codec has already read. An x followed by a numeric operand is
+/// multiplication, while a unit spelling such as px can contain x.
+fn is_literal(text: &str, decimal: char) -> bool {
+    let text = text.trim();
+    let text = text.strip_prefix('-').unwrap_or(text).trim_start();
+    let number_char = |ch| ch == decimal || decimal_digit(ch).is_some();
+    text.starts_with(number_char)
+        && !text.contains(['+', '-', '*', '/', '×', '÷', '(', ')'])
+        && !text.match_indices(['x', 'X']).any(|(at, sign)| text[at + sign.len()..].trim_start().starts_with(number_char))
+}
+
+/// Sets `tool`'s options to `values`. An error goes to the status bar.
+fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<String, serde_json::Value>) {
+    if let Err(e) = crate::dialogs::tool_options::set_options(app, tool, values) {
+        app.status(e);
+    }
+}

@@ -3,7 +3,7 @@
 
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::Scaling;
+use vectorcraft_doc::{Document, Scaling};
 
 use super::object::choice;
 use super::panelcmds::{artboard_at, artboards_art, locked_and_hidden, named_or_selected, note_artboards, on_board};
@@ -131,7 +131,11 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
         artboards_art(s, &named, b.move_art, b.locked_art, true)?.into_iter().filter(|(i, _)| moved.contains(i)).collect();
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    s.edit(label, |d, _| {
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        moves.iter().zip(&arts).find(|(_, (_, art))| art.iter().any(|id| ancestors.contains(id))).map(|((_, dv), _)| (Affine::translate(*dv), sc))
+    };
+    s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         for ((i, dv), (_, art)) in moves.iter().zip(&arts) {
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + *dv;

@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Art Has Basic Appearance",
             ["Window", "Appearance"],
             None,
-            "{on?: bool (omitted: toggle)} the Appearance panel option (the preference newArtBasic, on by default): on, new art takes one fill and stroke (with the Stroke panel's options), the fill, stroke and weight the selection shares when it last changed; off, the whole appearance of the last selected object (every fill, stroke and effect, opacity and blend mode) → {on}",
+            "{on?: bool (omitted: toggle)} the Appearance panel option (the preference newArtBasic, on by default): on, new art takes one fill and stroke (with the Stroke panel's options), the fill, stroke and weight the selection shares when it last changed; off, the whole appearance of the last selected object (every fill, stroke and effect, opacity and blend mode), except a dot as path.freehand with dot: true draws it, which leaves it as it was → {on}",
             always,
             set_basic
         ),
@@ -233,10 +233,42 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         st.overprint = on;
     }
     let changed = look(s) != was;
-    if !changed {
+    if changed {
+        s.note_defaults_only();
+    } else {
         s.paint = before;
     }
     Ok(json!({ "changed": changed }))
+}
+
+/// Whether `n` is a dot as a Paintbrush click draws it (`path.freehand` with `dot: true`): a path
+/// of one open subpath of one zero-length segment without handles, with strokes as `dot: true`
+/// leaves them: a round or square cap, and no dashes, width profile, arrowheads or brush.
+fn is_dot(n: &Node) -> bool {
+    let strokes = || n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None });
+    let dot_stroke = |st: &StrokeLayer| {
+        st.cap != vectorcraft_doc::LineCap::Butt
+            && st.dash.is_none()
+            && st.profile.is_none()
+            && st.start_arrow.is_none()
+            && st.end_arrow.is_none()
+            && st.brush.is_none()
+            && st.brush_options.is_empty()
+    };
+    let dot_path = n.path_data().is_some_and(|pd| match pd.subpaths.as_slice() {
+        [sp] if !sp.closed && sp.anchors.len() == 2 => {
+            let at = sp.anchors[0].p;
+            sp.anchors.iter().all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| *q == at))
+        }
+        _ => false,
+    });
+    dot_path && strokes().next().is_some() && strokes().all(dot_stroke)
+}
+
+/// Whether the selection `sel` of `doc` gives new art no look: nothing is selected, or the first
+/// selected object (or the compound that draws it) is a dot ([`is_dot`]).
+fn gives_no_look(doc: &Document, sel: &vectorcraft_doc::Selection) -> bool {
+    sel.is_empty() || sel.subjects().first().and_then(|id| doc.node(*id)).is_some_and(|n| is_dot(super::appearance_owner(doc, n)))
 }
 
 /// `t` reduced to a basic appearance: an empty fill under its top stroke (options kept, without
@@ -314,6 +346,11 @@ impl NewArt {
         n.extras_mut().graphic_style = style.map(|i| d.graphic_style_id(i));
     }
 
+    /// The opacity and blend mode a new object takes from this look ([`NewArt::apply`]).
+    pub(crate) fn transparency(&self) -> (f32, BlendMode) {
+        (self.opacity, self.blend)
+    }
+
     /// The index in `d` of the graphic style this look links to: its style, while the style's
     /// fills, strokes, effects, opacity and blend mode are still the ones this look has.
     pub(crate) fn linked_style(&self, d: &Document) -> Option<usize> {
@@ -339,6 +376,19 @@ impl NewArt {
 }
 
 impl Session {
+    /// With nothing selected, the existing container a newly created path would draw inside.
+    /// Draw Inside reuses a clip group or creates a plain group at the target's position,
+    /// inheriting its parent's drawing.
+    pub fn new_art_parent(&self) -> Option<vectorcraft_doc::NodeId> {
+        let st = self.active()?;
+        if self.draw_mode == crate::DrawMode::Inside
+            && let Some(target) = self.draw_inside.filter(|id| st.doc.node(*id).is_some())
+        {
+            return st.doc.parent_of(target);
+        }
+        st.insertion_parent_for_path()
+    }
+
     /// The template as new art takes it now (an inherited one reduced to basic while New Art Has
     /// Basic Appearance is on).
     fn template(&self) -> Option<Cow<'_, Appearance>> {
@@ -479,8 +529,18 @@ impl Session {
         if matches!(&self.defaults_only_ran, Some(Some(ran)) if *ran == source) {
             return;
         }
+        // A selected dot (a Paintbrush click's) does not give new art its look: its stroke drops
+        // the dashes, profile and arrowheads that a zero-length segment cannot paint.
+        if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
+            return;
+        }
+        // A preview from a selection that gives new art no look (nothing, or a dot) keeps the
+        // paints from before it, which a cancel puts back.
         if self.previewing
-            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.selection.is_empty() && it.inherited_preview_paint.is_none())
+            && self
+                .active()
+                .and_then(|st| st.interaction.as_ref())
+                .is_some_and(|it| it.inherited_preview_paint.is_none() && gives_no_look(&it.doc, &it.selection))
         {
             let before = self.paint.clone();
             if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
@@ -505,14 +565,14 @@ impl Session {
     }
 
     /// What [`Session::inherit_new_art`] gives new art: the appearance of the active document's
-    /// first selected object, if any.
+    /// first selected object, if any (for a member of a compound path or compound shape, the
+    /// compound's, which draws it).
     pub(crate) fn new_art_source(&self) -> Option<NewArtSource> {
         let st = self.active()?;
-        let id = *st.selection.subjects().first()?;
-        let n = st.doc.node(id)?;
+        let n = super::appearance_owner(&st.doc, st.doc.node(*st.selection.subjects().first()?)?);
         Some(NewArtSource {
             doc: st.uid,
-            id,
+            id: n.id,
             appearance: super::style::captured(n),
             opacity: n.opacity,
             blend: n.blend,
@@ -538,10 +598,10 @@ impl Session {
             return;
         }
         let read = self.read_selection_paints();
-        let (fill_mixed, stroke_mixed) = read.as_ref().map_or_else(|| self.proxy_mixed(), |p| (p.fill_mixed(), p.stroke_mixed()));
+        let (fill_mixed, stroke_mixed) = self.proxy_mixed_with_tally(read.as_ref());
         let (fill, stroke) = self.proxy_paints();
-        let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(|st| st.stroke_mixed().weight), |p| p.weight_mixed());
-        let weight = self.shown_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
+        let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(crate::DocState::proxy_weight_mixed), |p| p.weight_mixed());
+        let weight = self.proxy_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
         // A proxy that shows the color the active tool paints with (the Shape Builder's fill) keeps it.
         if !fill_mixed && !self.tool_paints(false) {
             self.paint.fill = unplaced(&fill);
@@ -554,12 +614,11 @@ impl Session {
         }
     }
 
-    /// The [`SelectionPaints`] of the active document's selection, read now and kept in its
-    /// [`SelectionRecord`] when the record holds none. `None` when anything besides whole objects
-    /// is selected ([`objects_only`]), with an active Appearance item, when a selected object is in
-    /// a Live Paint group, and with gradient mesh points picked: the proxies then read the
-    /// selection with [`Session::proxy_mixed`] and [`crate::DocState::stroke_mixed`]. While the
-    /// Live Paint Bucket paints, [`Session::load_selection_paints`] returns before reading them.
+    /// The [`SelectionPaints`] of a whole-object selection ([`objects_only`]), read now and kept
+    /// in its [`SelectionRecord`] when the record holds none. A character range can override
+    /// either paint comparison while the tally still supplies the weight comparison.
+    /// Returns `None` with an active Appearance item, a selected object in a Live Paint group,
+    /// or picked gradient mesh points.
     fn read_selection_paints(&mut self) -> Option<SelectionPaints> {
         if self.appearance_item().is_some() {
             return None;

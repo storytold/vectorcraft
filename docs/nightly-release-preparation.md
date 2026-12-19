@@ -78,13 +78,10 @@ Read on 2026-11-24; re-read anything that may have moved before `nightly-signer`
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members who can push; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Learning Machines stable identities (Windows Authenticode publisher subject, Linux OpenPGP fingerprint, Apple Developer ID team `DJ6XS33FX8`) |
-| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), 9 jobs | Workflow list API; jobs that succeeded on recent main push runs |
+| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), aggregate gate checks (see `.github/nightly-signing-policy.json`) | Workflow list API; aggregate gate checks that succeeded on recent main push runs |
 | `candidate_policy.sonar` | `storytold` / `storytold_vectorcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on the nightly's commit |
 
-The signer reads the policy from `nightly-signer`, so a candidate whose CI built the tests once
-(`build`, `lint` and `test 1/5` to `test 5/5`) is admitted only after `nightly-signer` advances to
-a main commit with this policy. Candidates whose CI ran six shards (`cache warm` and `test 1/6` to
-`test 6/6`) should be signed before that advance.
+The signer reads the policy from `nightly-signer`, so a candidate is admitted once `nightly-signer` advances to a main commit whose `.github/nightly-signing-policy.json` matches the required aggregate gate checks.
 
 ## Ownership and interface
 
@@ -142,9 +139,9 @@ build root every helper stays inside). `packaging/nightly-tests.py` runs the syn
 runs them with the Windows PowerShell suites, and `.github/workflows/nightly-macos.yml` builds and
 verifies the unsigned bundle behind the `full-ci` label.
 
-Every packaged Linux Nightly format starts the app the same way, through one launcher
+Every packaged Linux Nightly format starts the GUI the same way, through one launcher
 (`packaging/linux/nightly-launch.sh`): the deb/rpm's `/usr/bin/vectorcraft-nightly`, the AppImage's
-`AppRun`, the Arch handoff's `bin/vectorcraft` and the Flatpak's `/app/bin/vectorcraft`. It runs the
+`usr/bin/vectorcraft` (which its `AppRun` starts), the Arch handoff's `bin/vectorcraft` and the Flatpak's `/app/bin/vectorcraft`. It runs the
 GUI beside it (`<app>-bin`, the standard Nightly layout;
 `/usr/lib/vectorcraft-nightly/vectorcraft-bin` for deb/rpm, `/app/libexec/vectorcraft-bin` inside the
 Flatpak) with `--launch-profile nightly-v1 --profile-root <dir> -- "$@"`, and passes a version query,
