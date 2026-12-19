@@ -959,6 +959,72 @@ fn render_takes_the_artboard_asked_for() {
     assert_eq!([&r["result"]["width"], &r["result"]["height"]].map(Value::as_u64), [Some(64), Some(64)], "null keeps the default: {r}");
 }
 
+/// `ui.render` warns as a PNG export does when an image couldn't be decoded and when a Rasterize
+/// image was made at the resolution of the drawing around it, also when it writes a file, and says
+/// nothing when neither happened.
+#[test]
+fn render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = written.clone();
+    let services = Services {
+        write: Some(Box::new(move |path: &str, _: &[u8]| {
+            sink.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Services::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services).with_control(rx);
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        reply.try_recv().unwrap()
+    };
+    let new = json!({"width": 1100, "height": 80, "units": "Points"});
+    request(&mut app, "engine.execute", json!({"command": "file.new", "params": new}));
+    let r = request(&mut app, "ui.render", json!({}));
+    assert_eq!(r["result"].get("warnings"), None, "{r}");
+
+    // A red PNG whose pixel data is cut short after the first `IDAT` chunk's type, as a document
+    // saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+    app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    app.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    app.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = app.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let r = request(&mut app, "ui.render", json!({}));
+    assert_eq!(r["result"]["warnings"], warnings, "ui.render warns as a PNG export does: {}", r["result"]["warnings"]);
+    let r = request(&mut app, "ui.render", json!({"path": "shot.png"}));
+    assert_eq!(r["result"]["warnings"], warnings, "ui.render with a path: {}", r["result"]["warnings"]);
+    assert_eq!(*written.lock().unwrap(), ["shot.png"]);
+}
+
 /// Each method of the control table reaches its handler and refuses a param of the wrong type before
 /// it changes anything; the app's own commands refuse one too, and omitting it or giving null keeps
 /// its default.
