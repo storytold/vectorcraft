@@ -169,6 +169,9 @@ pub struct RenderOptions {
     /// export can warn when the image uses the drawing's resolution.
     /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
     pub rasterize_bands: bool,
+    /// Draw positive object and paint opacity at full strength with Normal blending.
+    /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
+    pub coverage_opacity: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -260,6 +263,7 @@ impl Default for RenderOptions {
             solid_dashes: false,
             shadows_only: false,
             rasterize_bands: false,
+            coverage_opacity: false,
         }
     }
 }

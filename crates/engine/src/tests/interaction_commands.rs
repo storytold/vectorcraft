@@ -486,6 +486,84 @@ fn a_copy_from_a_dialog_preview_replays_after_undo() {
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
 }
 
+/// Each way a dialog's live preview ends without being kept journals the copy made inside it once, and a replay pastes
+/// the copied art.
+#[test]
+fn a_copy_from_a_dropped_dialog_preview_is_journaled_once() {
+    type End = fn(&mut Session);
+    let ends: [(&str, End); 8] = [
+        ("Cancel", |s| s.cancel_interaction().unwrap()),
+        ("the next preview", |s| {
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.commit_interaction().unwrap();
+        }),
+        ("a failed preview", |s| {
+            assert!(s.preview("object.move", &json!({"dx": "wide"})).is_err());
+            s.cancel_interaction().unwrap();
+        }),
+        ("a discarded preview", |s| s.discard_dialog_preview().unwrap()),
+        ("a canvas press", |s| {
+            pointer(s, PointerKind::Down, 200.0, 200.0);
+            pointer(s, PointerKind::Up, 200.0, 200.0);
+        }),
+        ("Undo", |s| s.execute("edit.undo", &json!({})).map(drop).unwrap()),
+        ("Clear History", |s| s.execute("edit.clearHistory", &json!({})).map(drop).unwrap()),
+        ("a batch", |s| s.execute("command.batch", &json!({"commands": [{"command": "select.none"}]})).map(drop).unwrap()),
+    ];
+    for (at, end) in ends {
+        for marked in [false, true] {
+            let at = format!("{at}, marked {marked}");
+            let (mut s, _, _) = two_squares(true);
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            let start = s.journal.len();
+            s.begin_interaction("Move").unwrap();
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.dialog_preview) = (marked, true);
+            s.preview("object.move", &json!({"dx": 60, "dy": 0})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            end(&mut s);
+            assert!(!s.in_interaction(), "{at}");
+            s.execute("edit.pasteInPlace", &json!({})).unwrap();
+
+            let entries = s.journal.since(start);
+            let copies =
+                entries.iter().flat_map(|(_, p)| p["commands"].as_array().into_iter().flatten()).filter(|step| step["command"] == "edit.copy");
+            assert_eq!(copies.count(), 1, "{at}: {entries:?}");
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}");
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{at}");
+            assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len(), "{at}");
+        }
+    }
+}
+
+/// A copy made during a tool's drag that joined an open preview is journaled when the drag's next move drops it, with
+/// Real-time Drawing on or off.
+#[test]
+fn a_copy_dropped_by_a_joined_drags_next_move_replays() {
+    for real_time in [true, false] {
+        let (mut s, _, _) = two_squares(real_time);
+        let mut replayed = Session::new();
+        replayed.prefs.real_time_drawing = real_time;
+        replay_from(&s, 0, &mut replayed);
+        let start = s.journal.len();
+        s.select_tool("rectangle", view()).unwrap();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 60, "dy": 0})).unwrap();
+        drag_with(&mut s, &[(200.0, 200.0), (230.0, 230.0), (260.0, 260.0)], |s| {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+        });
+        assert!(!s.in_interaction(), "real time {real_time}");
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        assert!(s.journal.since(start).iter().any(|(_, p)| p["discard"] == true), "real time {real_time}: the copy is journaled");
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "real time {real_time}");
+    }
+}
+
 /// A new document from the current History row uses the confirmed art, while past and redo rows keep their own art.
 #[test]
 fn history_rows_resolve_without_the_dialog_preview() {
@@ -938,6 +1016,19 @@ fn save_copy_replays_after_a_print_to_the_same_path_during_a_canceled_marked_pre
 #[test]
 fn save_as_replays_after_a_print_to_the_same_path_during_a_canceled_marked_preview() {
     check_preview_print_before_save(true, "file.saveAs", |s| s.discard_dialog_preview().unwrap());
+}
+
+/// The dialog's Cancel, or its next preview, drops a print already replayed before a save to the same path, so the
+/// replay does not print over the saved file.
+#[test]
+fn a_dropped_preview_does_not_replay_its_print_over_a_later_save() {
+    for marked in [false, true] {
+        check_preview_print_before_save(marked, "file.saveAs", |s| s.cancel_interaction().unwrap());
+        check_preview_print_before_save(marked, "file.saveCopy", |s| {
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.commit_interaction().unwrap();
+        });
+    }
 }
 
 /// Keeping the preview replays its edits without printing again over the later save.

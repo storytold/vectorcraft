@@ -495,6 +495,7 @@ struct World {
     draw_mode_picks: u64,
     clipboard: Clipboard,
     clipboard_copied: bool,
+    repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -642,6 +643,7 @@ impl World {
             draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
             clipboard_copied: s.clipboard_copied,
+            repeater_geometry_clipboard: s.repeater_geometry_clipboard.clone(),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -670,6 +672,7 @@ impl World {
         swap(&mut self.draw_mode_picks, &mut s.draw_mode_picks);
         swap(&mut self.clipboard, &mut s.clipboard);
         swap(&mut self.clipboard_copied, &mut s.clipboard_copied);
+        swap(&mut self.repeater_geometry_clipboard, &mut s.repeater_geometry_clipboard);
         swap(&mut self.untitled_counter, &mut s.untitled_counter);
         swap(&mut self.menu, &mut s.menu);
         swap(&mut self.last_solid, &mut s.last_solid);
@@ -685,8 +688,16 @@ impl World {
 /// The commands that can change the clipboard and still fail, or still be put back because their
 /// result cannot reach the script, and that do not put it back themselves. The clipboard can hold
 /// a great deal, so a savepoint copies it only for these.
-const CAN_FAIL_AFTER_COPYING: &[&str] =
-    &["action.batch", "artboard.copy", "artboard.cut", "clipboard.importSvg", "command.batch", "edit.copy", "edit.cut"];
+const CAN_FAIL_AFTER_COPYING: &[&str] = &[
+    "action.batch",
+    "artboard.copy",
+    "artboard.cut",
+    "clipboard.importSvg",
+    "command.batch",
+    "edit.copy",
+    "edit.cut",
+    "object.repeater.geometry.copy",
+];
 
 /// The commands that remove a document's undo history, or the document: a savepoint keeps a whole
 /// copy of the histories for these. Any other command that removes or changes a step under the
@@ -714,6 +725,7 @@ pub(crate) struct Savepoint {
     draw_mode_picks: u64,
     /// The clipboard, [`Session::clipboard_copied`] and [`Session::copies`].
     clipboard: Option<(Clipboard, bool, u64)>,
+    repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -753,6 +765,7 @@ impl Savepoint {
             draw_inside: s.draw_inside,
             draw_mode_picks: s.draw_mode_picks,
             clipboard: CAN_FAIL_AFTER_COPYING.contains(&id).then(|| (s.clipboard.clone(), s.clipboard_copied, s.copies)),
+            repeater_geometry_clipboard: s.repeater_geometry_clipboard.clone(),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -811,6 +824,7 @@ impl Savepoint {
             s.clipboard_copied = copied;
             s.copies = copies;
         }
+        s.repeater_geometry_clipboard = self.repeater_geometry_clipboard;
         s.untitled_counter = self.untitled_counter;
         s.menu = self.menu;
         s.last_solid = self.last_solid;
@@ -2892,7 +2906,7 @@ impl Session {
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
-                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks));
+                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
                 st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);

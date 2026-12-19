@@ -422,15 +422,20 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     assert!(!items.items.iter().any(|item| fonts(&item)), "Type › Font is not");
 }
 
-/// Each icon in the table is one the app has, stands for a command a toolbar can hold, and is no
-/// other's in the table.
+/// Each icon in the table is one the app has (the command icon set's are drawings it holds, which
+/// this test leaves unregistered), stands for a command a toolbar can hold, and is no other's in the
+/// table.
 #[test]
 fn the_icons_are_the_apps() {
     crate::icons::register();
+    let lazy = |name: &str| super::super::icons::COMMAND_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| String::from_utf8_lossy(svg));
     let mut seen = HashSet::new();
     for (id, name) in ICONS {
         assert!(can_hold(id), "{id}");
-        assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}");
+        match lazy(name) {
+            Some(svg) => assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{id}: {name} does not draw"),
+            None => assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}"),
+        }
         assert!(seen.insert(*name), "{name} is used twice");
         assert_eq!(icon(id, ToolIcons::Current), Some(*name));
     }

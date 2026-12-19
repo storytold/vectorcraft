@@ -19,7 +19,7 @@ use vectorcraft_color::{Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatc
 use vectorcraft_doc::pattern::pattern_paint;
 
 use super::clipboard::resources::numbered_name;
-use super::fileio::{create_dir, extension, read_file, read_file_head, write_file, write_new_file};
+use super::fileio::{self, create_dir, extension, read_file, write_file, write_new_file};
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
@@ -427,17 +427,20 @@ impl<L: LibraryFile> Libraries<L> {
         let name = text_param(p, "name", cmd)?;
         let bytes = match (path, data, data_base64) {
             (Some(path), ..) => match max {
-                Some(max) => {
-                    let bytes = read_file_head(path, max.saturating_add(1))?;
-                    if bytes.len() > max {
-                        return Err(bad(cmd, too_big_message(max)));
-                    }
-                    bytes
-                }
-                None => read_file(path)?,
+                Some(max) => fileio::with_read_limit(max, || fileio::read_document_file(path))
+                    .map_err(|e| if e.to_string() == fileio::READ_TOO_LARGE { bad(cmd, too_big_message(max)) } else { e })?,
+                None => fileio::read_document_file(path)?,
             },
-            (None, Some(text), _) => text.as_bytes().to_vec(),
-            (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(cmd, "bad dataBase64"))?,
+            (None, Some(text), _) => {
+                if text.len() > fileio::freehand_input_limit() {
+                    fileio::check_document_prefix(name.unwrap_or("Library"), text.as_bytes()).map_err(|e| bad(cmd, e.to_string()))?;
+                }
+                text.as_bytes().to_vec()
+            }
+            (None, None, Some(b64)) => {
+                fileio::check_document_data(name.unwrap_or("Library"), b64, fileio::freehand_input_limit())?;
+                vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(cmd, "bad dataBase64"))?
+            }
             _ => return Err(bad(cmd, "give `path`, `data` or `dataBase64`")),
         };
         let file = name.map(str::to_string).or_else(|| path.map(file_name)).unwrap_or_else(|| "Library".into());

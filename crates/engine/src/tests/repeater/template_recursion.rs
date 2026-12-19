@@ -121,6 +121,46 @@ fn template_repeater_uses_one_matching_source_per_area_and_survives_reopen() {
 }
 
 #[test]
+fn a_nested_repeater_cannot_lose_its_templates_only_source() {
+    let mut s = session();
+    let outer_boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+    name(&mut s, area, "Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let inner_boundary = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let inner = id_of(&s.execute("object.repeater.make", &json!({"ids": [inner_boundary.0, art.0], "boundary": inner_boundary.0})).unwrap());
+    name(&mut s, inner, "Tile");
+    // A ring wider than the boundary places no copies.
+    let params = json!({
+        "ids": [inner.0], "geometry": "shapes", "clipped": false,
+        "shapeOptions": {"guide": "circle", "radius": 500, "ringSpacing": 10, "rings": 1}
+    });
+    s.execute("object.repeater.options", &params).unwrap();
+    assert!(spec(&s, inner).expand(Some(&s.doc().unwrap().doc)).is_empty(), "the layout is valid and places nothing by itself");
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": inner.0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids": [outer_boundary.0, inner.0, template.0],
+            "boundary": outer_boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+        }),
+    )
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    let refused = [
+        s.execute("object.repeater.options", &params).is_err(),
+        s.execute("object.repeater.geometry.paste", &json!({"id": inner.0, "data": packet})).is_err(),
+    ];
+    assert_eq!(refused, [true; 2], "options, then paste");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    s.execute("object.repeater.options", &json!({"ids": [inner.0], "spaceX": 5})).unwrap();
+}
+
+#[test]
 fn template_areas_leave_out_compound_clipping_paths() {
     let mut s = session();
     let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
