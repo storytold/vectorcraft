@@ -975,8 +975,9 @@ struct DatasetOutput {
 /// without a format and the Folder destination write `default_ext` (`vectorcraft` when it is
 /// empty). The Folder destination saves without options, so the save takes the options the document
 /// remembers (`saved`): its artboard files count when the document remembers `separateArtboards` on
-/// (for EPS `useArtboards`, or artboards named without `useArtboards: false`), or when the last save
-/// step in that format that gives options (or `useRememberedOptions: false`) turns it on.
+/// (for EPS `useArtboards`, or artboards named without `useArtboards: false`; for AI also the
+/// legacy version), or when the last save step in that format that gives options (or
+/// `useRememberedOptions: false`) turns it on.
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_extensions(
     run: &Run<'_>,
@@ -993,8 +994,10 @@ fn dataset_output_extensions(
             "eps" => ("useArtboards", 2),
             _ => ("", usize::MAX),
         };
-        // An EPS save that names artboards without `useArtboards` writes a file for each of them.
+        // A legacy AI save writes a file for each of two or more artboards ([`writes_legacy_ai`]), and
+        // an EPS save that names artboards without `useArtboards` a file for each of them.
         let selects = |get: &dyn Fn(&str) -> Option<Value>| match get(key) {
+            _ if writes_legacy_ai("document.save", format_id, get("aiVersion").as_ref()) => doc.artboards.len() > 1,
             Some(Value::Bool(on)) => on,
             _ => format_id == "eps" && ["artboard", "artboards", "range"].iter().any(|k| get(k).is_some_and(|v| !v.is_null())),
         };
@@ -1009,7 +1012,8 @@ fn dataset_output_extensions(
                     "path" => false,
                     // A save that does not use the remembered options saves with the ones it gives.
                     "useRememberedOptions" => v.as_bool() == Some(false),
-                    "options" => v.as_object().is_some_and(|o| o.iter().any(|(k, v)| !v.is_null() && reads(k))),
+                    // A null in `options` counts as given, but one beside the path does not.
+                    "options" => v.as_object().is_some_and(|o| o.keys().any(|k| reads(k))),
                     _ => !v.is_null() && reads(k),
                 })
             })
@@ -2379,6 +2383,34 @@ mod tests {
         let (r, names) = remembered_artboards_batch("forget", json!({"overrideSave": false}), commands);
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(names, ["Alpha-Artboard-1.vectorcraft", "Alpha.vectorcraft"], "{r}");
+    }
+
+    /// A save step whose `options` give a null replaces the remembered options, as the save does, so
+    /// an artboard file already in the destination folder does not number the name.
+    #[test]
+    fn batch_folder_save_after_a_null_option_ignores_artboard_files() {
+        let commands = json!([{"command": "document.save", "params": {"options": {"preview": null}}}]);
+        let (r, names) = remembered_artboards_batch("null-option", json!({"overrideSave": false}), commands);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(names, ["Alpha-Artboard-1.vectorcraft", "Alpha.vectorcraft"], "{r}");
+    }
+
+    /// After a step saves the source file as legacy `.ai` files, the Folder destination's save
+    /// writes one for each artboard too, so an artboard file already there numbers the name.
+    #[test]
+    fn batch_folder_save_counts_the_artboard_files_of_a_remembered_legacy_ai() {
+        let src = tmp("remembered-legacy-ai-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 2})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.ai").to_string_lossy()})).unwrap();
+        let dest = tmp("remembered-legacy-ai-out");
+        std::fs::write(dest.join("a-Artboard-1.ai"), b"keep").unwrap();
+        let options = json!({"destination": "folder", "overrideSave": false});
+        let r = batch_into(&src, &dest, options, json!([{"command": "document.save", "params": {"aiVersion": "7"}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a-Artboard-1.ai")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), ["a-2-Artboard-1.ai", "a-2-Artboard-2.ai", "a-Artboard-1.ai"], "{r}");
     }
 
     /// Override Export writes an Export Assets step's files into a folder for each data set inside
