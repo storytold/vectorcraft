@@ -399,6 +399,13 @@ pub(crate) fn prepare_memo(app: &mut VectorcraftApp) {
     }
 }
 
+/// The key [`prepare_memo`] refreshes the Quick Actions on, while they show: a key that differs from the one the
+/// cache was built for means the panel lists other actions.
+pub(crate) fn quick_actions_version(app: &VectorcraftApp) -> Option<u64> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| quick_actions_key(app))
+}
+
 /// The displayed definitions and command states. The cache's refresh key is internal to Properties.
 pub(crate) fn memo_quick_actions(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
     let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
