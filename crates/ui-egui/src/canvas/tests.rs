@@ -3506,10 +3506,10 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
 /// A Pen drag over a frame the worker drew draws the press's anchor and each move's curve into
 /// that frame, here, in the frame of the press or the move: each shows the document's revision and
 /// queues nothing on the worker. When the frame shown drew effect rasters
-/// from before their objects moved, when a part drawn here would have differed from it, or when
-/// the previous UI patch took over 8 ms, the next move renders on the worker, and the moves after
-/// the worker's frame are drawn here again. A frame of an older revision on
-/// its way does not hold a move back.
+/// from before their objects moved, or when a part drawn here would have differed from it, the
+/// next move renders on the worker, and the moves after the worker's frame are drawn here again.
+/// A frame of an older revision on its way does not hold a move back. After a move whose patch
+/// took over 8 ms, the moves render on the worker.
 #[test]
 fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -3553,17 +3553,10 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         assert_eq!(shown(&app), revision(&app), "move {step}: the curve is drawn in its own frame");
         assert!(side.jobs.try_recv().is_err(), "move {step}: nothing is queued on the worker");
     }
-    for case in ["moved", "differs", "slow"] {
+    for case in ["moved", "differs"] {
         match case {
             "moved" => app.canvas.moved = true,
-            "differs" => app.canvas.whole_frames = true,
-            _ => {
-                let previous = super::raster::TEST_RENDER_MS.replace(20.0);
-                drag(&mut app);
-                super::raster::TEST_RENDER_MS.set(previous);
-                assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
-                assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
-            }
+            _ => app.canvas.whole_frames = true,
         }
         drag(&mut app);
         assert!(shown(&app) < revision(&app), "{case}: the move is not drawn here");
@@ -3596,6 +3589,16 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         }
         drag(&mut app);
         assert_eq!(shown(&app), revision(&app), "drawn here, the frame on its way arrived: {late}");
+    }
+    let previous = super::raster::TEST_RENDER_MS.replace(20.0);
+    drag(&mut app);
+    super::raster::TEST_RENDER_MS.set(previous);
+    assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
+    assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
+    for step in 0..3 {
+        drag(&mut app);
+        assert!(shown(&app) < revision(&app), "move {step} after the costly patch is not drawn here");
+        assert!(side.render(), "move {step} after the costly patch renders on the worker");
     }
     frame(&mut app, &ctx, vec![button(at, false)]);
     app.canvas.worker = None;
@@ -6013,20 +6016,37 @@ fn plain(app: &VectorcraftApp, id: u64) -> String {
     }
 }
 
-/// While the Type tool edits text, a click in the text, its press alone and an arrow key, which move the caret without
-/// an edit, build the menus' states again: the type rows read the caret's range.
+/// While the Type tool edits text, keys typed at a caret, Backspace and caret moves inside text of one style leave the
+/// menus as they are: what the rows read from the text stays the same. A caret move into text of another style, a
+/// selected range and a press that moves the caret there build the menus' states again, and the rows show the new state.
 #[test]
-fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
+fn keys_in_edited_text_rebuild_the_menus_only_when_the_rows_read_a_change() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The menus' key holds the process's plug-in revision and font generation: another test's plug-in or font, or the
+    // end of the installed-font scan, would build them again.
+    if !crate::testing::in_own_process("canvas::tests::keys_in_edited_text_rebuild_the_menus_only_when_the_rows_read_a_change") {
+        return;
+    }
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     let ctx = crate::testing::ui_context();
     let id = start_typing(&mut app, &ctx);
     typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
     typing_frame(&mut app, &ctx, vec![]);
-    let at = app.canvas_view().unwrap().to_screen(Point::new(101.0, 100.0));
-    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    let left = |pressed| Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    // "bc" underlined, the caret after it: typed characters take the underline.
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
+    app.run("ui.character.toggle", json!({"key": "underline"})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 3, "end": 3}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let underline = CommandRef::with_params("ui.character.toggle", json!({"key": "underline"}));
+    let underlined = |app: &VectorcraftApp| app.menus.states.get(&underline).and_then(CommandState::is_checked);
+    assert_eq!(underlined(&app), Some(true), "the caret takes the underline");
+    let key = |key, pressed, modifiers| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let tapped = |k| vec![vec![key(k, true, egui::Modifiers::NONE)], vec![key(k, false, egui::Modifiers::NONE)]];
     let rebuilds = |app: &mut VectorcraftApp, steps: Vec<Vec<Event>>| {
         let before = app.menus.rebuilds;
         for events in steps {
@@ -6034,18 +6054,146 @@ fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
         }
         app.menus.rebuilds - before
     };
-    let click = || vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]];
-    // The first click puts the caret there; the second leaves the document's revision as it is.
-    rebuilds(&mut app, click());
+    // A real key sends its press with the character, then its release.
+    let typed: Vec<Vec<Event>> = (0..20)
+        .flat_map(|_| {
+            [vec![key(egui::Key::X, true, egui::Modifiers::NONE), Event::Text("x".into())], vec![key(egui::Key::X, false, egui::Modifiers::NONE)]]
+        })
+        .collect();
+    assert_eq!(rebuilds(&mut app, typed), 0, "20 characters typed at a caret");
+    let backspaces: Vec<Vec<Event>> = (0..10).flat_map(|_| tapped(egui::Key::Backspace)).collect();
+    assert_eq!(rebuilds(&mut app, backspaces), 0, "10 Backspaces at a caret");
+    assert_eq!(plain(&app, id), format!("abc{}", "x".repeat(10)));
+    // The first caret move ends the typing session, an undo step of its own; the next ones move the caret alone.
+    let undo = |app: &VectorcraftApp| app.session.active().map(|d| d.history.undo.len());
+    let steps = undo(&app);
+    assert_eq!(rebuilds(&mut app, tapped(egui::Key::ArrowLeft)), 1, "the typing session ends");
+    assert_eq!(undo(&app), steps.map(|n| n + 1), "the typing is one undo step");
+    let lefts: Vec<Vec<Event>> = (0..5).flat_map(|_| tapped(egui::Key::ArrowLeft)).collect();
+    assert_eq!(rebuilds(&mut app, lefts), 0, "5 caret moves inside underlined text");
+    assert_eq!(app.session.tool_options()["caret"], json!(7));
+    assert_eq!(underlined(&app), Some(true));
+    // Home moves the caret before "a", which has no underline.
+    assert_eq!(rebuilds(&mut app, tapped(egui::Key::Home)), 1, "a caret move into text of another style");
+    assert_eq!(underlined(&app), Some(false), "the row follows the caret's style");
+    // A click at the caret leaves what the rows read as it is.
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let revision = app.session.active().map(|d| d.revision);
-    assert!(rebuilds(&mut app, click()) > 0, "a click in the text");
+    assert_eq!(rebuilds(&mut app, vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]]), 0, "a click at the caret");
     assert_eq!(app.session.active().map(|d| d.revision), revision, "the click changes no revision");
-    // The press moves the caret before the release comes.
-    assert!(rebuilds(&mut app, vec![vec![Event::PointerMoved(at), button(true)]]) > 0, "a press in the text");
-    rebuilds(&mut app, vec![vec![button(false)]]);
-    assert!(rebuilds(&mut app, vec![vec![left(true)], vec![left(false)]]) > 0, "an arrow key in the text");
-    assert_eq!(plain(&app, id), "abc", "neither edits the text");
+    // Shift+Right selects "a": the range comes, and each Shift+Right that grows it reads the new range.
+    let shift_right =
+        vec![vec![key(egui::Key::ArrowRight, true, egui::Modifiers::SHIFT)], vec![key(egui::Key::ArrowRight, false, egui::Modifiers::SHIFT)]];
+    assert_eq!(rebuilds(&mut app, shift_right.clone()), 1, "a selected range");
+    assert_eq!(rebuilds(&mut app, shift_right), 1, "a grown range");
+    assert_eq!(app.session.tool_options()["end"], json!(2));
+    // A press inside the underlined text moves the caret there before the release comes.
+    let inside = app.canvas_view().unwrap().to_screen(Point::new(140.0, 100.0));
+    let press = |pressed| Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    assert_eq!(rebuilds(&mut app, vec![vec![Event::PointerMoved(inside), press(true)]]), 1, "a press in underlined text");
+    rebuilds(&mut app, vec![vec![press(false)]]);
+    assert_eq!(underlined(&app), Some(true));
     assert!(app.session.tool_wants_text(), "editing goes on");
+}
+
+/// With Show East Asian Options on, the Glyphs panel menu's glyph form rows read all the text of the edited object at a
+/// caret: a Delete that leaves the caret's style as it was but changes the forms the text has builds the menus again.
+#[test]
+fn a_delete_that_changes_the_glyph_forms_of_edited_text_rebuilds_the_menus() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    app.session.prefs.show_east_asian_options = true;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    // "a" in Traditional Forms, the caret after it: "bc" keep the default forms.
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    app.run("ui.glyphs.glyphForm", json!({"form": "traditional"})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let traditional = CommandRef::with_params("ui.glyphs.glyphForm", json!({"form": "traditional"}));
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&traditional).and_then(CommandState::is_checked);
+    assert_eq!(checked(&app), Some(false), "not all of the text is in Traditional Forms");
+    let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let before = app.menus.rebuilds;
+    for _ in 0..2 {
+        typing_frame(&mut app, &ctx, vec![delete(true)]);
+        typing_frame(&mut app, &ctx, vec![delete(false)]);
+    }
+    assert_eq!(plain(&app, id), "a");
+    assert!(app.menus.rebuilds > before, "the forms of the text changed");
+    assert_eq!(checked(&app), Some(true), "all of the text is in Traditional Forms");
+}
+
+/// At a caret, the Character panel menu's Superscript row checks all the text of the edited object: a Delete that
+/// leaves the caret's style as it was but takes away the last character in another position builds the menus again.
+#[test]
+fn a_delete_that_changes_the_styles_of_edited_text_rebuilds_the_menus() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    // "a" in superscript, the caret after it: "bc" keep the normal position.
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    app.run("type.superscript", json!({})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let superscript = CommandRef::with_params("type.superscript", serde_json::Value::Null);
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&superscript).and_then(CommandState::is_checked);
+    assert_eq!(checked(&app), Some(false), "not all of the text is superscript");
+    let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let before = app.menus.rebuilds;
+    for _ in 0..2 {
+        typing_frame(&mut app, &ctx, vec![delete(true)]);
+        typing_frame(&mut app, &ctx, vec![delete(false)]);
+    }
+    assert_eq!(plain(&app, id), "a");
+    assert!(app.menus.rebuilds > before, "the styles of the text changed");
+    assert_eq!(checked(&app), Some(true), "all of the text is superscript");
+}
+
+/// The first Backspace in the edited text of a saved document gives it unsaved changes: File › Save turns on at that
+/// key, though the caret's style and the menus' revision stay as they were.
+#[test]
+fn a_key_that_leaves_unsaved_changes_in_edited_text_turns_save_on() {
+    use craft::keymap::CommandRef;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let st = app.session.active_mut().unwrap();
+    st.path = Some("saved.vectorcraft".into());
+    st.mark_saved();
+    // A caret move ends the typing session; the document is saved as it stands.
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::End, true)]);
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::End, false)]);
+    app.session.active_mut().unwrap().mark_saved();
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let save = CommandRef::new("file.save");
+    let enabled = |app: &VectorcraftApp| app.menus.states.get(&save).map(|s| s.is_enabled());
+    assert_eq!(enabled(&app), Some(false), "a saved document");
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::Backspace, true)]);
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::Backspace, false)]);
+    assert_eq!(plain(&app, id), "ab");
+    assert!(app.session.active().is_some_and(|d| d.is_dirty()), "the deleted character is an unsaved change");
+    assert_eq!(enabled(&app), Some(true), "Save turns on");
 }
 
 /// Starts editing new point type with the Type tool; returns its id.

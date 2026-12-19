@@ -14,6 +14,12 @@ impl VectorcraftApp {
             self.session.clear_lent_selection_override();
             self.canvas.hover_cursor = None;
         }
+        #[cfg(any(windows, test))]
+        if let Some((raw, modifiers)) =
+            ctx.data_mut(|data| data.remove_temp::<(egui::RawInput, egui::Modifiers)>(egui::Id::unique("vectorcraft.value-box.routed")))
+        {
+            crate::canvas::value_box::note_keys(self, ctx, &raw, modifiers);
+        }
         shortcuts::run_left_by_labels(self, ctx);
         self.write_formats_before_text_input(ctx);
         menus::native::run(self, ctx);

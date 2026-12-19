@@ -62,6 +62,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "scaleStrokes",
                     "trimInnerStrokeLobes",
                     "doubleClickToIsolate",
+                    "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
                 ],
@@ -208,7 +209,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "User Interface",
         sections: &[
-            section("Appearance", &["uiBrightness", "uiColorScheme", "uiAccent"]),
+            section("Appearance", &["uiBrightness", "uiColorScheme", "uiContrast", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "uiToolIcons", "__taskBar"]),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
@@ -228,7 +229,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
+            section(
+                "Saving",
+                &[
+                    "backgroundSave",
+                    "backgroundExport",
+                    "exportForScreensExtended",
+                    "useCompression",
+                    "hostSaveInPlace",
+                    "saveToFileAutomatically",
+                    "saveToFileInterval",
+                ],
+            ),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
@@ -259,6 +271,8 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("autosaveInterval", "autosave"),
     ("recoveryFolder", "autosave"),
     ("recoveryOffForComplex", "autosave"),
+    ("saveToFileAutomatically", "autosave"),
+    ("saveToFileInterval", "autosave"),
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
     ("renderThreads", "CPU cores"),
