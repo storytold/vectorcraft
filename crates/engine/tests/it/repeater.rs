@@ -526,6 +526,28 @@ fn a_failed_batch_or_script_keeps_the_geometry_copied_before_it() {
 }
 
 #[test]
+fn a_failed_batch_or_script_keeps_the_geometry_presets_saved_before_it() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    let save = |name: &str| json!({"id":id,"name":name,"scope":"preset"});
+    s.execute("object.repeater.geometry.save", &save("Wide")).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let before = s.prefs.repeater_presets.clone();
+    let step = |name: &str| json!({"command":"object.repeater.geometry.save","params":save(name)});
+    // One step replaces a preset and the next adds one.
+    let failing = json!({"commands":[step("Wide"), step("Narrow"), {"command":"no.such.command","params":{}}]});
+    assert!(s.execute("command.batch", &failing).is_err());
+    assert_eq!(s.prefs.repeater_presets, before, "the failed batch");
+    let source = format!("vc.run('object.repeater.geometry.save', {}); throw new Error('stop');", save("Wide"));
+    assert!(s.execute("script.run", &json!({"name":"t.js","source":source})).is_err());
+    assert_eq!(s.prefs.repeater_presets, before, "the failed script");
+    s.execute("command.batch", &json!({"commands":[step("Wide"), step("Narrow")]})).unwrap();
+    assert_ne!(s.prefs.repeater_presets["Wide"], before["Wide"], "a batch that ends keeps what it saved");
+    assert!(s.prefs.repeater_presets.contains_key("Narrow"));
+}
+
+#[test]
 fn style_geometry_apply_records_resolved_style_and_preset() {
     for scope in ["style", "preset"] {
         let mut s = session();

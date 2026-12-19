@@ -24,7 +24,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Copy Repeater Geometry",
             [],
             None,
-            "{id?: Repeater} copy its geometry into the session clipboard → {format, geometry}",
+            "{id?: Repeater} copy its geometry into the session clipboard; refused from outside a script, or a plug-in that calls commands, while it runs → {format, geometry}",
             has_doc,
             copy
         ),
@@ -42,7 +42,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Save Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, name, scope?: style|preset (style by default)} save its geometry as a reusable style in the drawing or a preset in preferences → {name}",
+            "{id?: Repeater, name, scope?: style|preset (style by default)} save its geometry as a reusable style in the drawing or a preset in preferences; a command.batch that fails takes back either one → {name}",
             has_doc,
             save
         ),

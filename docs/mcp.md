@@ -10524,6 +10524,9 @@ Template continues to place the source that matches each area's name.
 or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
 clipboard or the named style or preset. Apply accepts `data` in place of a name.
+While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
+refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
+the presets go back to what they were before the batch.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The Adjustment dialog previews edits before applying them in one step.

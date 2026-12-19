@@ -113,10 +113,10 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
     }
     // What an error rolls back besides the documents: session-level state a step may change
-    // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the Untitled-N count,
-    // a begun undo group, the Concept to Vector jobs, the selected gradient stop, midpoint and
-    // freeform point, its saved press selection, the Appearance panel's active row, the Caps Lock
-    // state and whether `view.capsLock` set it).
+    // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the Repeater geometry
+    // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
+    // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
+    // active row, the Caps Lock state and whether `view.capsLock` set it).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -135,6 +135,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
+    let repeater_presets = s.prefs.repeater_presets.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
@@ -178,6 +179,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
+            s.prefs.repeater_presets = repeater_presets;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
