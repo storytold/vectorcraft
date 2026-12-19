@@ -2293,6 +2293,69 @@ mod tests {
         plain: NodeId,
     }
 
+    /// The repeated text that Flatten Transparency must outline without changing the placement
+    /// of any already visible copy.
+    fn repeated_text_session(kind: &str, scaled: bool) -> (Session, NodeId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
+        let x = if kind == "object.repeat.radial" { 160.0 } else { 25.0 };
+        s.execute("text.create", &json!({"x": x, "y": 65, "text": "Hi", "size": 38})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+        if scaled {
+            s.execute("object.scale", &json!({"sx": 150, "sy": 80})).unwrap();
+        }
+        let params = match kind {
+            "object.repeat.radial" => json!({"instances": 4, "radius": 45}),
+            "object.repeat.mirror" => json!({"angle": 90}),
+            _ => json!({"rows": 3, "cols": 3, "hSpacing": 16, "vSpacing": 12}),
+        };
+        let id = NodeId(s.execute(kind, &params).unwrap()["id"].as_u64().unwrap());
+        if scaled && kind == "object.repeat.grid" {
+            s.execute("object.repeat.options", &json!({"flipCols": true, "flipRows": true, "gridType": "brickByRow"})).unwrap();
+        }
+        (s, id)
+    }
+
+    #[test]
+    fn flatten_repeat_text_outlines_keep_the_original_copy_placements() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        for (kind, scaled) in [("object.repeat.grid", false), ("object.repeat.grid", true), ("object.repeat.radial", false)] {
+            let (mut actual, id) = repeated_text_session(kind, scaled);
+            let (mut expected, expected_id) = repeated_text_session(kind, scaled);
+            expected.execute("select.set", &json!({"ids": [expected_id.0]})).unwrap();
+            expected.execute("object.repeat.expand", &json!({})).unwrap();
+            expected.execute("object.flattenTransparency", &json!({"ids": [expected_id.0], "textToOutlines": true})).unwrap();
+            let output = actual.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+            let id = NodeId(output["ids"][0].as_u64().unwrap());
+            let doc = &actual.doc().unwrap().doc;
+            doc.node(id).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "text must be outlined"));
+            let mut renderer = vectorcraft_render::Renderer::new();
+            let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+            let got = renderer.render_region(doc, region, 1.0, false);
+            let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{kind}, scaled {scaled}: copy placement changed");
+        }
+    }
+
+    #[test]
+    fn flatten_repeat_without_outline_option_stays_live() {
+        let (mut s, id) = repeated_text_session("object.repeat.grid", false);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": false})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Repeat(_)));
+        assert!(matches!(n.children().unwrap()[0].kind, NodeKind::Text(_)));
+    }
+
+    #[test]
+    fn flatten_mirror_outlines_source_without_expanding() {
+        let (mut s, id) = repeated_text_session("object.repeat.mirror", false);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Repeat(_)));
+        n.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "text must be outlined"));
+    }
+
     /// A document without transparency: `n` groups, then the other objects of [`KeptArt`].
     fn kept_session(n: usize) -> (Session, KeptArt) {
         let mut s = Session::new();
