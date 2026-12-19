@@ -42,6 +42,8 @@ impl Session {
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
+                undone_target: None,
+                reselect_changed: false,
                 journal: vec![],
                 steps: vec![],
                 label,
@@ -70,6 +72,8 @@ impl Session {
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
+                    undone_target: None,
+                    reselect_changed: false,
                     journal: vec![],
                     steps: vec![],
                     label: label.clone(),
@@ -164,6 +168,8 @@ impl Session {
         let mut swatches_restored = vec![];
         let active = self.active().map(|st| st.uid);
         let mut restored_item = None;
+        let held = self.held_interaction.as_ref().map(|h| h.uid);
+        let mut held_first = None;
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
@@ -172,6 +178,9 @@ impl Session {
             let group_step = g.has_undo_step(&st.history);
             if cancel {
                 if group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo) {
+                    if held == Some(st.uid) {
+                        held_first = g.journal.iter().map(|&(n, _)| n).min();
+                    }
                     journal.extend(g.journal);
                     steps.extend(g.steps);
                 }
@@ -247,6 +256,9 @@ impl Session {
                 swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
             }
+            if cancel {
+                restore_reselect_target(st, g.undone_target, g.reselect_changed);
+            }
         }
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
@@ -264,7 +276,7 @@ impl Session {
             let m = if group_paints_restored { m.matching_defaults(&paint, &self.paint) } else { m };
             self.apply_restored_gradient_marks(uid, m, group_paints_restored, restore_gradient_row);
         }
-        self.remove_undo_group_journal(journal, &steps);
+        self.remove_undo_group_journal(journal, &steps, held_first);
         // The shared budget, which waits while an undo group is open, applies again once none is.
         if self.depth == 0 {
             self.trim_histories();
@@ -275,8 +287,9 @@ impl Session {
         }
     }
 
-    /// Remove canceled entries and steps, keeping the parts of shared batches that still ran.
-    fn remove_undo_group_journal(&mut self, mut journal: Vec<(usize, Option<usize>)>, steps: &[BatchSteps]) {
+    /// Remove canceled entries and steps, keeping the parts of shared batches that still ran. `held_first` is the first
+    /// canceled entry of the document of the interaction set aside for the command that cancels the groups.
+    fn remove_undo_group_journal(&mut self, mut journal: Vec<(usize, Option<usize>)>, steps: &[BatchSteps], held_first: Option<usize>) {
         // A batch that edited two of the documents is in both groups.
         journal.sort_unstable();
         journal.dedup_by_key(|&mut (n, _)| n);
@@ -297,8 +310,16 @@ impl Session {
             }
         }
         let gone: Vec<usize> = journal.into_iter().filter(|(_, index)| index.is_none()).map(|(n, _)| n).collect();
-        self.journal.remove(&gone);
         let below = |n: usize| gone.partition_point(|&m| m < n);
+        // The preview of an interaction set aside for the command that cancels the groups acted on what its document's
+        // removed, replaced or rewritten entries made, so its entry is left out of the journal. Entries of other
+        // documents taken out before it only move it.
+        if let Some(held) = &mut self.held_interaction
+            && let Some(start) = held.journal_start
+        {
+            held.journal_start = if held_first.is_some_and(|n| n < start) { None } else { Some(start - below(start)) };
+        }
+        self.journal.remove(&gone);
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
             g.journal.retain(|(n, _)| gone.binary_search(n).is_err());
             for (n, _) in &mut g.journal {
@@ -595,8 +616,28 @@ impl Session {
         } else if let Some(paint) = canceled_paint {
             self.paint = paint;
         }
-        self.remove_undo_group_journal(journal, &steps);
+        let held_first = journal.first().map(|&(n, _)| n).filter(|_| self.held_interaction.as_ref().is_some_and(|h| h.uid == scope.uid));
+        self.remove_undo_group_journal(journal, &steps, held_first);
         // A canceled scope's Assign Profile is undone with it.
         self.sync_front_profiles();
+    }
+}
+
+/// Reconciles the Reselect target with the document and history after cancellation.
+fn restore_reselect_target(st: &mut crate::DocState, target: Option<crate::NodeId>, reselect_changed: bool) {
+    let Some(last) = &mut st.last_selection_cmd else { return };
+    if reselect_changed {
+        last.target = last.target.or(last.undone_target.take()).or(target).filter(|id| st.doc.node(*id).is_some());
+        return;
+    }
+    if let Some(target) = target
+        && last.target.is_none()
+        && last.undone_target.is_none()
+    {
+        if st.doc.node(target).is_some() {
+            last.target = Some(target);
+        } else if st.history.undo.iter().chain(&st.history.redo).any(|entry| entry.doc.node(target).is_some()) {
+            last.undone_target = Some(target);
+        }
     }
 }

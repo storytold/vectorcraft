@@ -1508,7 +1508,7 @@ fn brush_freehand_refuses_unknown_keys() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "select", "style"]
+        ["brush", "closed", "connect", "dot", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "select", "style"]
     );
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);

@@ -686,6 +686,7 @@ pub fn render(doc: &Document, s: &WebSettings) -> std::result::Result<WebRender,
         anti_alias: s.anti_alias,
         precise: true,
         supersample: true,
+        rasterize_bands: true,
         ..Default::default()
     };
     let img = vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts);
@@ -1289,11 +1290,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
 }
 
-/// Collect warnings for images left out and strokes that kept their lobes during rendering.
+/// Collect warnings for images left out, Rasterize images made at the drawing's resolution and
+/// strokes that kept their lobes during rendering.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let (result, fallback) = with_lobe_fallback(render);
-    let warnings = super::rasterfx::undecoded_warning(failed).into_iter().chain(fallback.then_some(STROKE_OUTLINE_LOBES)).collect();
+    let warnings = super::rasterfx::undecoded_warning(failed)
+        .into_iter()
+        .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(fallback.then_some(STROKE_OUTLINE_LOBES))
+        .collect();
     Ok((result?, warnings))
 }
 

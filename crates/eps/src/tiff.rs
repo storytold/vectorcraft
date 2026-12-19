@@ -1,6 +1,7 @@
 //! The TIFF preview (little-endian, PackBits strips, written by the raster exports' TIFF writer):
 //! 1-bit black and white, or 8-bit RGB with or without an alpha channel. Also the PNG thumbnail,
-//! and a reader for the palette previews other apps write that the `image` crate can't decode.
+//! and a reader for the palette previews other apps write that the shared decoder can't decode or
+//! would brighten.
 
 use std::borrow::Cow;
 
@@ -59,6 +60,9 @@ pub(crate) fn png(img: &Raster) -> Result<Vec<u8>, String> {
 
 /// Most pixels a palette preview may have.
 const MAX_PIXELS: usize = 1 << 26;
+/// Most pixels a side of a palette preview may have: the shared decoder's default width and
+/// height limit.
+const MAX_SIDE: usize = 1 << 18;
 /// Most values a TIFF field may have.
 const MAX_VALUES: usize = 1 << 20;
 
@@ -107,28 +111,23 @@ impl Tiff<'_> {
     }
 }
 
-/// An 8-bit palette TIFF, with or without an alpha sample (`ExtraSamples`), uncompressed and
-/// interleaved, as RGBA: the layout of other apps' EPS previews. `None` for anything else.
-pub(crate) fn palette_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
-    palette(bytes, None)
-}
-
-/// [`palette_rgba`] of the first directory when it has an alpha sample, the default orientation
-/// and the size `dimensions`, its colormap colors kept as stored whichever `ExtraSamples` value
-/// tags the alpha. `None` for anything else.
-pub(crate) fn palette_alpha_rgba(bytes: &[u8], dimensions: (u32, u32)) -> Option<image::RgbaImage> {
-    palette(bytes, Some(dimensions))
-}
-
-/// [`palette_rgba`], or [`palette_alpha_rgba`] when `dimensions` is given.
-fn palette(bytes: &[u8], dimensions: Option<(u32, u32)>) -> Option<image::RgbaImage> {
+/// The 8-bit palette image of the directory at byte `ifd` (`None`: the first directory), with or
+/// without an alpha sample (`ExtraSamples`), uncompressed, interleaved and without a `Predictor`,
+/// as RGBA in its stored orientation: the layout of other apps' EPS previews. Its colormap colors
+/// are kept as stored whichever `ExtraSamples` value tags the alpha. With `alpha_only`, a
+/// directory without an alpha sample gives `None`, as does a side over 262,144 pixels and anything
+/// else.
+pub(crate) fn palette_rgba(bytes: &[u8], ifd: Option<usize>, alpha_only: bool) -> Option<image::RgbaImage> {
     let big = match bytes.get(..4)? {
         b"II*\0" => false,
         b"MM\0*" => true,
         _ => return None,
     };
     let t = Tiff { b: bytes, big };
-    let ifd = t.u32(4)? as usize;
+    let ifd = match ifd {
+        Some(at) => at,
+        None => t.u32(4)? as usize,
+    };
     let entries = usize::from(t.u16(ifd)?);
     let mut fields = std::collections::HashMap::new();
     for i in 0..entries {
@@ -140,14 +139,20 @@ fn palette(bytes: &[u8], dimensions: Option<(u32, u32)>) -> Option<image::RgbaIm
     let (width, height) = (one(256)?, one(257)?);
     let samples = one(277).unwrap_or(1) as usize;
     let alpha = samples == 2 && matches!(get(338)?.as_slice(), [0..=2]);
-    if let Some(dimensions) = dimensions
-        && (dimensions != (width, height) || !alpha || one(274).unwrap_or(1) != 1)
-    {
+    if alpha_only && !alpha {
         return None;
     }
     let (w, h) = (width as usize, height as usize);
-    let plain = one(259).unwrap_or(1) == 1 && one(262)? == 3 && one(284).unwrap_or(1) == 1;
+    // A `Predictor` tag, when present, is the single value 1.
+    let unpredicted = match fields.get(&317) {
+        Some(at) => t.values(*at)?.as_slice() == [1],
+        None => true,
+    };
+    let plain = one(259).unwrap_or(1) == 1 && one(262)? == 3 && one(284).unwrap_or(1) == 1 && unpredicted;
     if !plain || !(samples == 1 || alpha) || get(258)?.iter().any(|b| *b != 8) || w == 0 || h == 0 || w.checked_mul(h)? > MAX_PIXELS {
+        return None;
+    }
+    if w.max(h) > MAX_SIDE {
         return None;
     }
     let map = get(320)?;
@@ -162,23 +167,23 @@ fn palette(bytes: &[u8], dimensions: Option<(u32, u32)>) -> Option<image::RgbaIm
     if per == 0 || offsets.len() != counts.len() || offsets.len() < h.div_ceil(per) || row * h > bytes.len() {
         return None;
     }
-    let mut data = Vec::with_capacity(row * h);
+    let mut strips = Vec::with_capacity(h.div_ceil(per));
     for (k, (at, n)) in offsets.iter().zip(&counts).take(h.div_ceil(per)).enumerate() {
         let want = per.min(h - k * per) * row;
         if (*n as usize) < want {
             return None;
         }
         let at = *at as usize;
-        data.extend_from_slice(bytes.get(at..at.checked_add(want)?)?);
+        strips.push(bytes.get(at..at.checked_add(want)?)?);
     }
     // Map entries are 16-bit.
     let channel = |c: usize, i: usize| map.get(c * 256 + i).map_or(0, |v| ((u64::from(*v).min(65_535) * 255 + 32_767) / 65_535) as u8);
-    let rgba = data
-        .chunks_exact(samples)
-        .flat_map(|px| {
-            let i = usize::from(px.first().copied().unwrap_or(0));
-            [channel(0, i), channel(1, i), channel(2, i), px.get(1).copied().unwrap_or(255)]
-        })
-        .collect();
+    // Expanded straight from the strips, without a copy of the samples.
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(w * h * 4).ok()?;
+    for px in strips.iter().flat_map(|s| s.chunks_exact(samples)) {
+        let i = usize::from(px.first().copied().unwrap_or(0));
+        rgba.extend([channel(0, i), channel(1, i), channel(2, i), px.get(1).copied().unwrap_or(255)]);
+    }
     image::RgbaImage::from_raw(w as u32, h as u32, rgba)
 }

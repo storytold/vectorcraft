@@ -853,6 +853,78 @@ fn a_click_in_a_plain_group_evaluates_only_its_member_with_effects() {
     assert_eq!(evaluated(), before + 1, "only the member with effects, once");
 }
 
+/// A document with a pattern and a group of 20 squares that a geometry effect of the group moves
+/// 100 pt to the right, and the group's id.
+fn shifted_group() -> (Document, NodeId) {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let tile = square(&mut d, 0.0, 0.0);
+    d.patterns.push(crate::PatternDef::new("Squares", vec![Arc::new(tile)]));
+    let members = (0..20).map(|_| Arc::new(square(&mut d, 0.0, 0.0))).collect();
+    let g = d.alloc_id();
+    let mut group = Node::group(g, members);
+    group.appearance.effects.push(effect("test.shift"));
+    d.insert(Some(l), 0, group).unwrap();
+    (d, g)
+}
+
+/// Over an unchanged document, a hover finds the kept art of a group with effects without reading
+/// the group's members or the art of the document's patterns: at most the group itself is compared
+/// with its kept copy, when it is culled and when its art is tested.
+#[test]
+fn a_second_hover_compares_no_member_of_a_group_with_effects() {
+    let (d, _) = shifted_group();
+    let opt = HitOptions::default();
+    let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
+    let compared = || crate::node::NODES_COMPARED.with(std::cell::Cell::get);
+    assert_eq!(hit_at(&d, 125.0, 25.0, opt).map(|h| h.1), Some(HitKind::Fill));
+    let before = (evaluated(), compared());
+    assert_eq!(hit_at(&d, 126.0, 25.0, opt).map(|h| h.1), Some(HitKind::Fill));
+    assert_eq!(evaluated(), before.0);
+    let read = compared() - before.1;
+    assert!(read <= 2, "{read} nodes compared");
+}
+
+/// The kept art of a group with effects is evaluated again when the group's effect, a member of it,
+/// or a pattern or a swatch of the document changes, and is found again for copies that are equal.
+#[test]
+fn a_hover_evaluates_a_groups_art_again_only_after_a_change() {
+    let (mut d, g) = shifted_group();
+    let opt = HitOptions::default();
+    let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
+    let hover = |d: &Document| {
+        let before = evaluated();
+        let hit = hit_at(d, 125.0, 25.0, opt).is_some();
+        (hit, evaluated() - before)
+    };
+    assert_eq!(hover(&d), (true, 1), "the first hover");
+    assert_eq!(hover(&d), (true, 0), "nothing changed");
+
+    // Equal art, none of it shared with the kept copy.
+    if let Some(members) = d.node_mut(g).and_then(Node::children_mut) {
+        for m in members.iter_mut() {
+            *m = Arc::new(Node::clone(m));
+        }
+    }
+    let tile = Arc::new(Node::clone(&d.patterns[0].art[0]));
+    d.patterns[0].art[0] = tile;
+    d.swatches = d.swatches.to_vec().into();
+    assert_eq!(hover(&d), (true, 0), "equal copies");
+
+    Arc::make_mut(&mut d.patterns[0].art[0]).opacity = 0.5;
+    assert_eq!(hover(&d), (true, 1), "a pattern's art");
+    d.swatches.push(vectorcraft_color::Swatch { name: "Added".into(), paint: Paint::solid(Color::BLACK), global: false, spot: false });
+    assert_eq!(hover(&d), (true, 1), "a swatch");
+    if let Some(members) = d.node_mut(g).and_then(Node::children_mut) {
+        Arc::make_mut(&mut members[19]).opacity = 0.5;
+    }
+    assert_eq!(hover(&d), (true, 1), "a member");
+    d.node_mut(g).unwrap().appearance.effects.push(effect("test.other"));
+    assert_eq!(hover(&d), (true, 1), "the group's effects");
+    assert_eq!(hover(&d), (true, 0), "nothing changed since");
+}
+
 /// A compound path that a geometry effect moves keeps its hole where it is drawn, for clicks and
 /// marquees.
 #[test]
@@ -1646,6 +1718,64 @@ fn a_marquee_meets_blends_and_envelopes_by_their_box() {
         assert_eq!(marquee(&d, r, None, false), vec![id]);
         assert_eq!(marquee(&d, r, None, true), vec![id]);
     }
+}
+
+/// Path Only and Outline select evaluated blend/envelope art, not their broad bounds.
+#[test]
+fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let square = |id, x: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), Appearance::default_art()));
+    let blend = d.alloc_id();
+    let keys = vec![square(d.alloc_id(), 0.0), square(d.alloc_id(), 100.0)];
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+
+    let between_steps = Point::new(25.0, 30.0);
+    let on_step_fill = Point::new(60.0, 30.0);
+    let on_step_outline = Point::new(60.0, 20.5);
+    assert_eq!(hit_test(&d, between_steps, HitOptions::default()).map(|h| h.leaf), Some(blend), "default retains bounding-box selection");
+    for options in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
+        assert_eq!(hit_test(&d, between_steps, options), None, "no evaluated step at this point");
+    }
+    assert_eq!(
+        hit_test(&d, on_step_fill, HitOptions { path_only: true, ..Default::default() }),
+        None,
+        "Path Only does not select a step by its fill"
+    );
+    assert_eq!(
+        hit_test(&d, on_step_outline, HitOptions { path_only: true, ..Default::default() }).map(|h| h.leaf),
+        Some(blend),
+        "Path Only hits the step path, not its fill"
+    );
+    assert_eq!(hit_test(&d, on_step_outline, HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(blend));
+
+    let envelope = d.alloc_id();
+    let outline_art = Arc::new(Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(150.0, 20.0, 250.0, 40.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    ));
+    d.insert(
+        Some(l),
+        0,
+        Node::new(
+            envelope,
+            NodeKind::Envelope {
+                content: vec![outline_art],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".to_string(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 100.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            },
+        ),
+    )
+    .unwrap();
+    let envelope_interior = Point::new(200.0, 30.0);
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
+    assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
 }
 
 /// A click just outside a blend's bounds, in the reach of its keys' strokes, tests only the steps

@@ -478,55 +478,58 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The plain art of instance `inst` in document space (fresh ids), with the instance's own
-/// appearance changes to a dynamic symbol's art when `own`, placed through its symbol's 9-slice
+/// appearance changes, stain and generated color, placed through its symbol's 9-slice
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
-/// the art, or on a group around it when the art has a mask of its own; a group added around the
-/// art takes the instance's box angle.
-fn expanded_instance(d: &mut Document, inst: &Node, own: bool) -> Option<Node> {
+/// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
+/// compositing, object effects and box angle.
+fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
-    let mut art = if own { vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst) } else { (*sym.art).clone() };
-    if let Some((color, amount)) = brush::stain(inst) {
-        brush::tint_node(&mut art, &color, amount);
-    }
+    let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
     let mut art = d.place_symbol_art(symbol, &art, *xf)?;
     let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
     if turn != 0.0 {
         art.turn_boxes(turn);
     }
     let mut art = d.reid_with_connectors(&art);
-    if inst.opacity < 1.0 || inst.blend != vectorcraft_color::BlendMode::Normal {
-        if !matches!(art.kind, NodeKind::Group { .. }) {
-            let id = d.alloc_id();
-            art = Node::group(id, vec![Arc::new(art)]);
-            art.bbox_angle = inst.bbox_angle;
-        }
-        art.opacity *= inst.opacity;
-        art.blend = inst.blend;
+    let mask = &inst.extras().mask;
+    if inst.isolate
+        || inst.knockout_shape
+        || inst.opacity < 1.0
+        || inst.blend != vectorcraft_color::BlendMode::Normal
+        || !inst.appearance.effects.is_empty()
+        || (mask.is_some() && art.extras().mask.is_some())
+    {
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        group.bbox_angle = inst.bbox_angle;
+        group.appearance.effects = inst.appearance.effects.clone();
+        group.opacity = inst.opacity;
+        group.blend = inst.blend;
+        group.isolate = inst.isolate;
+        group.knockout = vectorcraft_doc::Knockout::Off;
+        group.knockout_shape = inst.knockout_shape;
+        group.extras_mut().mask = mask.clone();
+        return Some(group);
     }
-    if let Some(mask) = &inst.extras().mask {
-        if art.extras().mask.is_some() {
-            let id = d.alloc_id();
-            art = Node::group(id, vec![Arc::new(art)]);
-            art.bbox_angle = inst.bbox_angle;
-        }
+    if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
     Some(art)
 }
 
-/// The most objects [`expanded_instance`] makes of instance `inst` in `d` (`own` as there): its
+/// The placement estimate for instance `inst` in `d`: its
 /// symbol's object count with the art of its opacity masks, or
 /// [`vectorcraft_doc::NineSliceMap::most_placed`] when it is placed through 9-slice guides, plus
-/// the group that opacity, a blending mode or the instance's opacity mask adds, plus the art of
-/// the instance's opacity mask. 0 for any other object.
-fn expanded_bound(d: &Document, inst: &Node, own: bool) -> u64 {
+/// a possible wrapper for instance compositing, effects or a mask, plus the
+/// art of the instance's opacity mask. 0 for any other object.
+fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0 };
     let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { return 0 };
-    let dynamic = own && !inst.extras().symbol_overrides.is_empty();
+    let extras = inst.extras();
+    let dynamic = !extras.symbol_overrides.is_empty();
     let most = match d.symbol_slice_map(symbol, *xf) {
-        Some(m) if dynamic => m.most_placed(&vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst), d),
+        Some(m) if dynamic || extras.repeater_color.is_some() => m.most_placed(&vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst), d),
         Some(m) => m.most_placed(&sym.art, d),
         None if dynamic => vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst).count_with_masks() as u64,
         None => sym.art.count_with_masks() as u64,
@@ -535,19 +538,24 @@ fn expanded_bound(d: &Document, inst: &Node, own: bool) -> u64 {
     most.saturating_add(1).saturating_add(mask)
 }
 
-/// Replace instances `ids` with their art ([`expanded_instance`], `own` as there). A hidden or
+/// Estimating a colored placement can copy its source. Stop estimating as soon as the request
+/// cannot fit, before paying to resolve the paints of the remaining instances.
+fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
+    costs.try_fold(MAX_EXPAND_NODES as u64, u64::checked_sub).is_some()
+}
+
+/// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
 /// locked instance's art stays hidden or locked. Returns each replaced instance's id with its art's
 /// id. Fails before any edit when the instances together would make more than
 /// [`MAX_EXPAND_NODES`] objects.
-fn break_links(d: &mut Document, ids: &[NodeId], own: bool) -> Result<Vec<(NodeId, NodeId)>> {
-    let total = ids.iter().filter_map(|id| d.node(*id)).fold(0u64, |sum, n| sum.saturating_add(expanded_bound(d, n, own)));
-    if total > MAX_EXPAND_NODES as u64 {
+fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>> {
+    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Err(EngineError::Other("Too many pieces to make at once".into()));
     }
     let mut out = vec![];
     for id in ids {
         let Some(inst) = d.node(*id).cloned() else { continue };
-        let Some(mut art) = expanded_instance(d, &inst, own) else { continue };
+        let Some(mut art) = expanded_instance(d, &inst) else { continue };
         let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
         art.visible &= inst.visible;
         art.locked |= inst.locked;
@@ -559,6 +567,31 @@ fn break_links(d: &mut Document, ids: &[NodeId], own: bool) -> Result<Vec<(NodeI
     Ok(out)
 }
 
+/// A sampled symbol stays linked when expansion would lose its projection or row effects.
+pub(crate) fn sampled_instance_stays_linked(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && n.extras().repeater_color.is_some()
+        && (n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible)))
+}
+
+/// Bake sampled symbol paints into editable art at this node. Leave its children to
+/// Repeat expansion, which must lay out their live Repeats before baking their sources.
+pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64, mut depth: usize) -> Result<usize> {
+    while matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() && !sampled_instance_stays_linked(art) {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        }
+        let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
+        *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
+        let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
+        placed.visible &= art.visible;
+        placed.locked |= art.locked;
+        *art = placed;
+        depth += 1;
+    }
+    Ok(depth)
+}
+
 /// Object › Expand: the symbol instances under `roots` of `d` ([`expandable_instances`]) replaced
 /// by their art, as Break Link places it, each keeping the instance's id and place. The instances
 /// that art holds stay instances. A hidden or locked instance's art stays hidden or locked. When
@@ -566,14 +599,13 @@ fn break_links(d: &mut Document, ids: &[NodeId], own: bool) -> Result<Vec<(NodeI
 /// instances. Returns whether any instance was expanded.
 pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Result<bool> {
     let ids = expandable_instances(d, roots);
-    let total = ids.iter().filter_map(|id| d.node(*id)).fold(0u64, |sum, n| sum.saturating_add(expanded_bound(d, n, true)));
-    if total > MAX_EXPAND_NODES as u64 {
+    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Ok(false);
     }
     let mut any = false;
     for id in ids {
         let Some(inst) = d.node(id).cloned() else { continue };
-        let Some(mut art) = expanded_instance(d, &inst, true) else { continue };
+        let Some(mut art) = expanded_instance(d, &inst) else { continue };
         let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         art.id = id;
         art.visible &= inst.visible;
@@ -617,7 +649,7 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
 }
 
 /// How many objects [`break_links`] and [`expand_instances_under`] may make at once.
-const MAX_EXPAND_NODES: usize = 1_000_000;
+pub(crate) const MAX_EXPAND_NODES: usize = 1_000_000;
 
 pub(super) fn selected_instances(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
@@ -642,7 +674,7 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let iso = s.doc()?.isolation;
     let out = s.edit("Break Link to Symbol", |d, sel| {
         let fresh = d.new_art.get();
-        let made = break_links(d, &ids, true)?;
+        let made = break_links(d, &ids)?;
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
         // selection, as is art on a locked artboard unless the instance it replaces was new art.
         let locks = d.locked_artboards();
@@ -793,7 +825,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 break;
             }
             if expand {
-                break_links(d, &inst, true)?;
+                break_links(d, &inst)?;
             } else {
                 remove_each(d, &inst)?;
             }
@@ -1469,6 +1501,15 @@ fn restack(d: &mut Document, ids: &std::collections::HashSet<NodeId>, back: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_budget_placement_skips_later_cost_estimates() {
+        let limit = MAX_EXPAND_NODES as u64;
+        let visited = std::cell::Cell::new(0);
+        assert!(!expansion_fits([limit - 1, 2, 1].into_iter().inspect(|_| visited.set(visited.get() + 1))));
+        assert_eq!(visited.get(), 2);
+        assert!(expansion_fits([limit - 1, 1, 0].into_iter()));
+    }
 
     fn instance(id: u64) -> Arc<Node> {
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }))

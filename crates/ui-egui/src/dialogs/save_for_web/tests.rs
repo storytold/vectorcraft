@@ -594,8 +594,10 @@ fn the_web_downloads_and_has_no_browser_preview() {
 
 #[test]
 fn preview_in_browser_stays_in_its_folder_and_is_the_persons_to_open() {
+    // The document title "../..", joined from its two steps.
+    let parents = ["..", ".."].join("/");
     for (title, name) in
-        [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled"), ("a/..", "Untitled"), ("..\\x", "Untitled"), (" ", "Untitled")]
+        [("Poster", "Poster"), (parents.as_str(), "Untitled"), ("..", "Untitled"), ("a/..", "Untitled"), ("..\\x", "Untitled"), (" ", "Untitled")]
     {
         assert_eq!(preview_folders::preview_name(title), name, "{title}");
     }

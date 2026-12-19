@@ -61,8 +61,13 @@ impl Rig {
 
     /// Clicks the node named `name`.
     pub(crate) fn click(&mut self, name: &str) {
+        self.click_with(name, Modifiers::NONE);
+    }
+
+    /// Clicks the node named `name` with `mods` held.
+    pub(crate) fn click_with(&mut self, name: &str, mods: Modifiers) {
         let target = self.target(name).unwrap_or_else(|| panic!("no node named {name:?}"));
-        self.fx.click(&target);
+        self.fx.hold(mods).click(&target).hold(Modifiers::NONE);
         self.settle();
     }
 
@@ -451,6 +456,43 @@ fn sizes(app: &VectorcraftApp, t: u64) -> Vec<(String, f64)> {
         NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.size)).collect(),
         k => panic!("{k:?}"),
     }
+}
+
+/// Type selected with the Selection tool, so the bar shows its Font Size beside the font controls; its id.
+fn type_with_a_size_list(app: &mut VectorcraftApp) -> u64 {
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap());
+    select(app, &[t]);
+    t
+}
+
+/// Opens the bar's Font Size presets with Alt+Down in the size field.
+fn open_the_size_list(rig: &mut Rig) {
+    let field = rig.painted("20 pt").into_iter().next().expect("the bar shows the size field").center();
+    rig.fx.click_at(field);
+    rig.fx.key(Key::ArrowDown, Modifiers::ALT);
+    rig.settle();
+    assert!(rig.has_text("24"), "the size presets are open");
+}
+
+/// A hovered Font Size preset resizes the type, and the bar and the list it opened stay where they were, so the row
+/// stays under the pointer: before, the bar followed the type and a different row came under the pointer, which previewed
+/// again (#12650).
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_size_previews_under_the_pointer() {
+    let mut app = app();
+    let t = type_with_a_size_list(&mut app);
+    on_canvas(&mut app, |rig| {
+        open_the_size_list(rig);
+        let before = offered(&mut rig.app()).expect("the bar hangs under the selected type").anchor;
+        let row = rig.painted("24").last().expect("a 24 row").center();
+        rig.fx.frame(vec![egui::Event::PointerMoved(row)]);
+        rig.settle();
+        assert_eq!(sizes(&rig.app(), t), [("Hello".to_string(), 24.0)], "the row under the pointer previews");
+        assert_eq!(offered(&mut rig.app()).unwrap().anchor, before, "the bar stays under where the type was");
+        let under = rig.painted("24").iter().any(|r| r.contains(row));
+        assert!(under, "the same row is still under the pointer");
+    });
 }
 
 #[test]

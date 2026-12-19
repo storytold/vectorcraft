@@ -50,7 +50,10 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() {
         app.session.script_printers = app.queued_script_printers.clone();
     }
+    // A slice that changes the document the Home screen covers shows the document again.
+    let covered = crate::menus::covered_document(app);
     let pumped = app.session.script_pump();
+    crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
     app.session.artboard_deletion_guard = previous_guard;
     if !app.session.script_running() {

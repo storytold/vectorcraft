@@ -32,6 +32,8 @@ pub struct NodeExtras {
     pub trace: Option<Box<serde_json::Value>>,
     /// Object → Text Wrap: area type below this object (in the same layer) flows around it.
     pub wrap: Option<crate::text::TextWrap>,
+    /// Number of an EPS-generated page layer while its name remains automatic.
+    pub auto_layer_name: Option<u64>,
     /// Graph object: the group's children are generated from this spec (Object → Graph).
     pub graph: Option<Box<crate::graph::GraphSpec>>,
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
@@ -112,11 +114,17 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
+    /// ordinary symbol staining so gradient paints follow direct copies too.
+    pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
+    /// print plate. Brush evaluation separates it for the sampled brush strokes.
+    pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// Source and rebased stroke geometry for brush seeds in mounted output.
     pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
@@ -178,6 +186,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask: None,
     trace: None,
     wrap: None,
+    auto_layer_name: None,
     graph: None,
     series_index: None,
     graph_design_art: false,
@@ -205,8 +214,10 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    repeater_color: None,
     plate_override_strokes: None,
     plate_stain: None,
+    plate_repeater_color: None,
     mounted_stroke_path: None,
     mounted_source_xf: None,
     mounted_live_source: None,

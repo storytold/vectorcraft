@@ -403,7 +403,7 @@ fn dropped_on_its_ruler_the_guide_is_deleted() {
     let mut s = Selection::default();
     s.set_guides([gid(&d, 1)]);
     // The window shows the document from (0, 0) at 100 %: above y = 0 is the top ruler.
-    let screen = ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0) };
+    let screen = ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
     let c = ToolContext { screen: Some(screen), ..cx(&d, &s, &p) };
     let m = Mods::default();
     let gesture = |to: Point, mods: Mods| {

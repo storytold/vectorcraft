@@ -24,6 +24,7 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
+pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -80,6 +81,10 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 /// was last drawn in, with any stroke lobe fallback.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
+/// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
+/// it was last used in ([`Renderer::sources_plain_in`]).
+type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
+
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
 /// (`fractional`) and whether they made its lower-resolution whole-object raster again (`rebuilt`).
@@ -102,6 +107,18 @@ struct FlatLayerBounds {
     children: Option<Arc<[Rect]>>,
 }
 
+/// The state of a Rasterize image drawn in bands ([`RenderOptions::rasterize_bands`]).
+#[derive(Clone, Copy)]
+enum RasterizeBand {
+    /// The bands are being drawn.
+    Drawing,
+    /// A band met an incomplete opacity mask or could not be drawn: the content draws at the frame's resolution.
+    Rejected,
+    /// A band exceeds a rendering budget. The content draws at the frame's resolution and its
+    /// raster stays out of caches for later frames.
+    WorkDenied,
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -118,6 +135,15 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    /// Objects with effects as Outline view draws and measures them, without those effects, by the
+    /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
+    /// it was last used in. The copy is kept, so `geom` and the other caches keep what they made
+    /// for it.
+    outline_plain: PtrMap<usize, (Arc<Node>, Arc<Node>, u64)>,
+    /// Live objects as Outline view evaluates them, their sources without their own effects (see
+    /// [`Self::sources_plain_in`]), or `None` for one whose sources have none, kept as
+    /// `outline_plain` keeps its copies.
+    outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
@@ -296,6 +322,16 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// The status of a Rasterize band draw in progress.
+    rasterize_band: Option<RasterizeBand>,
+    /// The current band draws into a nested Rasterize image on its fixed grid.
+    rasterize_band_fixed_grid: bool,
+    /// Symbol nodes charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_symbol_nodes: u64,
+    /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_stack_work: u64,
+    /// Source pixels reserved for Rasterize band plans in this frame.
+    banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
@@ -431,6 +467,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
+pub use threads::{MAX_THREADS, automatic_default_threads, default_threads, set_default_threads, set_usable_cores, usable_threads};
 #[cfg(test)]
 mod tests;

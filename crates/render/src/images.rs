@@ -262,6 +262,10 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// Whether the decoded pixels of a single colorized image, by their key, are black and white
+    /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
+    /// renderer, the canvas's quick fill too, which only draws kept pixels.
+    bilevel: HashMap<ImageKey, bool>,
 }
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
@@ -270,7 +274,16 @@ fn pixmap_bytes(pm: &Pixmap) -> usize {
 
 impl ImageStore {
     pub(crate) fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, tick: 0, added: 0, ids: HashMap::new(), undecodable: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            budget,
+            tick: 0,
+            added: 0,
+            ids: HashMap::new(),
+            undecodable: HashMap::new(),
+            bilevel: HashMap::new(),
+        }
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -293,6 +306,24 @@ impl ImageStore {
             self.added += 1;
             self.undecodable.insert(content, false);
         }
+    }
+
+    /// Whether the decoded pixels kept as `key` are black and white once colorized, when a
+    /// renderer has found it ([`Self::keep_bilevel`]).
+    pub(crate) fn kept_bilevel(&self, key: &ImageKey) -> Option<bool> {
+        self.bilevel.get(key).copied()
+    }
+
+    /// Keep whether the decoded pixels `key` are black and white once colorized. Past 1024
+    /// answers, those of images the store holds no pixels of go: a frame that only draws kept
+    /// pixels can still read the others.
+    pub(crate) fn keep_bilevel(&mut self, key: ImageKey, bilevel: bool) {
+        if self.bilevel.len() >= 1024 {
+            let Self { entries, bilevel, .. } = self;
+            let held: std::collections::HashSet<&Arc<str>> = entries.keys().map(|k| &k.content).collect();
+            bilevel.retain(|k, _| held.contains(&k.content));
+        }
+        self.bilevel.insert(key, bilevel);
     }
 
     /// The pixels of `key`, marked as just used.
@@ -825,6 +856,20 @@ pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, 
     }
     let (ow, oh) = (u16::try_from(ow).ok()?, u16::try_from(oh).ok()?);
     Some(out.into_iter().map(|data| Pixmap::from_parts(data, ow, oh)).collect())
+}
+
+/// Whether an image drawn with `m` (image pixels → device pixels) is magnified: each of its
+/// pixels covers at least a device pixel every way, rotated or skewed (the smaller singular value
+/// of the linear part is at least 1).
+pub(crate) fn magnified(m: craft_geom::Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
+    // The greater singular value, then the smaller from their product |q|: taking the smaller one
+    // as a difference of near-equal values loses it when one way is stretched far more than the other.
+    let greater = ((p + ((p * p - 4.0 * q * q).max(0.0)).sqrt()) / 2.0).sqrt();
+    let s = if greater > 0.0 { q.abs() / greater } else { 0.0 };
+    // Within rounding of 1:1 counts as magnified: nearest and bilinear sampling draw it alike.
+    s.is_finite() && s >= 1.0 - 1e-6
 }
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel

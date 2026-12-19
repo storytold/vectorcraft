@@ -58,6 +58,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pathtools.boundingCircle",
     "addon.pathtools.boundingRectangle",
     "addon.pathtools.bridge",
+    "addon.pathtools.centerline",
     "addon.pathtools.close",
     "addon.pathtools.commonTangents",
     "addon.pathtools.corner",

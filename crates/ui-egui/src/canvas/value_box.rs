@@ -277,7 +277,7 @@ impl Component for Shown<'_> {
             selected_ink: cx.color(tokens.color.state.text_selection_ink),
             caret: cx.color(tokens.color.overlay.caret),
             edge: cx.color(tokens.color.line.focus),
-            invalid: cx.color(tokens.color.status.bad.fg),
+            invalid: cx.color(tokens.color.status.bad.text),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             gap: tokens.space.gap.stack,
             radius: UiTokens::corner(tokens.shape.radius.control),

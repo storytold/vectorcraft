@@ -234,6 +234,42 @@ fn tools_open_their_options() {
     }
 }
 
+/// While Home covers the document, options that act on its art, print tiling or view refuse with a reason.
+#[test]
+fn tool_options_refuse_while_home_covers_the_document() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    for tool in ["rotate", "selection", "hand", "zoom", "rotateView", "printTiling"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool}");
+    }
+    assert!(!app.any_dialog_open(), "no dialog opened under the Home screen");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    // With nothing selected, the Home screen is still the reason given, not the empty selection.
+    app.session.execute("select.none", &json!({})).unwrap();
+    for tool in ["rotate", "selection", "typeOnPath"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool} with nothing selected");
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.ui.home = None;
+    assert_eq!(open_options(&mut app, "selection").unwrap()["dialog"], "move");
+    assert!(app.any_dialog_open(), "on the document, Move opens");
+
+    let mut graph = windowed(app_with(300, 200));
+    graph.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
+    graph.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut graph, "pieGraph"), Err("the Home screen covers the document".into()));
+    assert!(!graph.any_dialog_open());
+
+    let mut text = windowed(app_with(600, 400));
+    let path = text.run("path.create", json!({"d": "M100 200 L500 200"})).unwrap()["id"].clone();
+    let placed = text.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [300, 210]})).unwrap();
+    text.run("select.set", json!({"ids": [placed["id"]]})).unwrap();
+    text.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut text, "typeOnPath"), Err("the Home screen covers the document".into()));
+    assert!(!text.any_dialog_open());
+}
+
 #[test]
 fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hint() {
     let mut app = app_with(600, 400);
@@ -313,6 +349,31 @@ fn double_clicking_the_rotate_view_button_resets_the_rotation() {
     click(&mut app, &ctx, 2.15, at, 2000.0);
     assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
     assert_eq!(state(&app), before);
+}
+
+/// Under Home, a double click on Rotate View reports why its options refuse; a double click on a tool without options
+/// leaves the status line as it was.
+#[test]
+fn double_clicking_rotate_view_under_home_reports_the_refusal() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    let rotation = app.view().unwrap().rotation;
+    click(&mut app, &ctx, 1.0, at, 2000.0);
+    assert_ne!(app.ui.status, super::UNDER_HOME, "a single click only selects the tool");
+    click(&mut app, &ctx, 1.15, at, 2000.0);
+    assert_eq!(app.ui.status, super::UNDER_HOME);
+    assert_eq!(app.view().unwrap().rotation, rotation);
+
+    let at = tool_rect(&settled(&mut app, &ctx, 3.0, 2000.0), "rectangle").center();
+    app.ui.status = "unchanged".into();
+    click(&mut app, &ctx, 4.0, at, 2000.0);
+    click(&mut app, &ctx, 4.15, at, 2000.0);
+    assert_eq!(app.ui.status, "unchanged", "a tool without options stays silent");
 }
 
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
@@ -2014,6 +2075,59 @@ fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
     }
     click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
+}
+
+/// With no document open the paint controls under the tools are dimmed: the Fill and Stroke proxy with its Swap and
+/// Default buttons, the Color, Gradient and None chips and the drawing modes. Change Screen Mode stays on, and a new
+/// document turns the others on.
+#[test]
+fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let paint = [
+        "Fill",
+        "Swap Fill and Stroke",
+        "Default Fill and Stroke",
+        "Color (, or Shift+,)",
+        "Gradient (. or Shift+.)",
+        "None (/)",
+        "Draw Normal (Shift+D)",
+        "Draw Behind (Shift+D)",
+    ];
+    let disabled =
+        |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
+    let nodes = settled(&mut app, &ctx, 0.0, TALL);
+    let on: Vec<&str> = paint.into_iter().filter(|label| !disabled(&nodes, label)).collect();
+    assert!(on.is_empty(), "no document: {on:?} are not dimmed");
+    assert!(!disabled(&nodes, "Change Screen Mode (F)"), "Change Screen Mode needs no document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let nodes = settled(&mut app, &ctx, 1.0, TALL);
+    for label in paint {
+        assert!(!disabled(&nodes, label), "a document: {label} takes clicks");
+    }
+    // Home over the document leaves the paint controls on, since an edit made with one shows the document. The drawing
+    // modes change no artwork, so they stay off under Home, as their menu commands are.
+    app.run("app.home", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, 2.0, TALL);
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"];
+    let off: Vec<&str> = paint.into_iter().filter(|label| !modes.contains(label) && disabled(&nodes, label)).collect();
+    assert!(off.is_empty(), "Home over a document: {off:?} are dimmed");
+    for label in modes {
+        assert!(disabled(&nodes, label), "Home over a document: {label} is dimmed");
+    }
+}
+
+/// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
+/// document; a tool without options shows nothing.
+#[test]
+fn a_double_click_shows_why_a_tools_options_do_not_open() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(app.run("tool.options", json!({ "tool": "pen" })).is_err(), "the Pen tool has no options");
+    double_click_options(&mut app, "pen");
+    assert_eq!(app.ui.status, "", "a tool without options shows nothing");
+    double_click_options(&mut app, "artboard");
+    assert_eq!(app.ui.status, "no document");
 }
 
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
