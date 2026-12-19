@@ -609,11 +609,14 @@ struct FontRecord {
     truetype: bool,
     /// For a variable font, where in its design space the type is set (`/4`): each `fvar` axis in
     /// the font's order, in the axis's own units. Empty for a static font, which has none: without
-    /// it, an app that opens the file takes a variable font's default instance (#6388).
+    /// it, an app that opens the file takes a variable font's default instance (#6388). A static
+    /// face whose PostScript name an installed variable font's named instance also has is written
+    /// as that instance, with its design vector, unless the run selects the static version (#6756).
     design: Vec<f32>,
-    /// Its version string (`/5`, name ID 5): for a variable font, and for a static font whose
-    /// PostScript name alone gives the reader another installed copy (two copies of one font, see
-    /// the reader's `document_font`); else empty.
+    /// Its version string (`/5`, name ID 5): for a variable font (including the variable instance
+    /// a static face is written as, #6756), and for a static font whose PostScript name alone gives
+    /// the reader another installed copy (two copies of one font, see the reader's
+    /// `document_font`); else empty.
     version: String,
 }
 
@@ -622,6 +625,9 @@ struct FontRecord {
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
 /// `family-style` (the family alone for Regular), the form the reader's `family_style` splits.
+/// A static face whose PostScript name an installed variable font's named instance also has is
+/// written as that instance, with its design vector and the variable font's version, unless the run
+/// selects the static version, which keeps the static face's own record (#6756).
 /// A family named by another of its names (a localized family name, a full name or a PostScript
 /// name) is the installed face that name gives, as [`FontDb::canonical`] finds it. When another of
 /// a family's names asks for a style the family has no face in, the record keeps the name and
