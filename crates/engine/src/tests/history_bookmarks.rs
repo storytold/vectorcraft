@@ -986,3 +986,66 @@ fn scripts_and_plug_ins_cannot_run_the_bookmark_commands() {
         assert!(cmd::plugin_call::denied(spec).is_some(), "{id}");
     }
 }
+
+#[test]
+fn a_save_stamp_without_an_interaction_keeps_the_current_bookmark() {
+    let mut s = session_with_steps(1);
+    let id = add(&mut s, json!({"name": "Before"}));
+    let before = s.doc().unwrap().doc.clone();
+
+    cmd::fileio::stamp_save_dates(s.doc_mut().unwrap(), 1_900_000_000);
+    let st = s.doc().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&before, &st.doc));
+    assert_eq!(st.history.bookmark_row(st.history_document(), st.history.bookmark(id).unwrap()), Some(st.history.undo.len()));
+}
+
+#[test]
+fn enlarging_a_bookmark_note_trims_older_steps_to_fit_the_shared_budget() {
+    let mut s = session_with_steps(History::MIN_STEPS + 2);
+    let id = add(&mut s, json!({}));
+    let h = &s.doc().unwrap().history;
+    let depth = h.undo.len();
+    let note = "x".repeat(h.undo[0].bytes.min(cmd::bookmarks::MAX_NOTE_CHARS));
+    s.history_budget = h.bytes();
+
+    s.execute("history.editBookmark", &json!({"id": id, "note": note})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.history.undo.len() < depth);
+    assert!(st.history.bytes() <= s.history_budget);
+    let bookmark = st.history.bookmark(id).unwrap();
+    assert_eq!(bookmark.note, note);
+    assert_eq!(st.history.bookmark_row(st.history_document(), bookmark), Some(st.history.undo.len()));
+}
+
+#[test]
+fn a_bookmark_removed_during_an_undo_group_stays_removed_on_cancel() {
+    let mut s = session_with_steps(2);
+    let id = add(&mut s, json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert_eq!(s.execute("history.removeBookmark", &json!({"id": id})).unwrap()["removed"], json!(id));
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.layers, before.layers);
+    assert!(st.history.bookmark(id).is_none());
+}
+
+#[test]
+fn a_bookmark_removed_during_a_script_stays_removed_on_cancel() {
+    let mut s = session_with_steps(2);
+    let id = add(&mut s, json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    s.script_frames = true;
+    let source = "vc.run('shape.rectangle', {x: 20, y: 0, width: 5, height: 5}); confirm('Continue?');";
+    let run = s.execute("script.run", &json!({"source": source, "name": "bookmarks.js"})).unwrap();
+    assert_eq!(run["running"], true);
+    assert!(s.script_pump().is_none());
+    assert!(s.script_dialog().is_some());
+    assert_eq!(s.execute("history.removeBookmark", &json!({"id": id})).unwrap()["removed"], json!(id));
+    assert!(s.script_abandon());
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.layers, before.layers);
+    assert!(st.history.bookmark(id).is_none());
+}

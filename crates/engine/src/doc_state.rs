@@ -910,8 +910,8 @@ impl DocState {
             && std::ptr::eq(Arc::as_ptr(&it.doc), before.as_ptr())
         {
             it.doc = self.doc.clone();
-            self.history.rebind_bookmarks(before.as_ptr(), &it.doc);
         }
+        self.history.rebind_bookmarks(before.as_ptr(), &self.doc);
         self.unsaved_changes.replaced(before, &self.doc);
     }
     /// The document an undo step brings back for `start`, a document from before: the saved one

@@ -306,7 +306,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .fill()
         .footer(|ui, _| {
             if let Some(mark) = &editing {
-                let (changes, done) = editor(ui, document, mark, &rejected);
+                let (changes, done) = editor(ui, document, mark, &rejected, app.session.can_change_bookmarks());
                 if !ui.is_sizing_pass() {
                     edits = changes;
                     close_editor |= done;
@@ -466,20 +466,23 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The fields of the bookmark `mark` under the list: its name and its note, each sent with
-/// `history.editBookmark` when its edit commits, and Done. → the edits to send, and
-/// whether Done was pressed.
-fn editor(ui: &mut Ui, document: u64, mark: &Mark, rejected: &BookmarkEdits) -> (BookmarkEdits, bool) {
+/// `history.editBookmark` when its edit commits; both fields take input only when `enabled`.
+/// Returns the edits to send and whether Done was pressed.
+fn editor(ui: &mut Ui, document: u64, mark: &Mark, rejected: &BookmarkEdits, enabled: bool) -> (BookmarkEdits, bool) {
     let mut edits = BookmarkEdits::default();
     let target = (document, mark.id);
     let name = super::attributes::side_name(tl!("Name:"));
     Field::new(name.clone()).show(ui, |ui, _| {
-        let edit = TextField::new(name.clone(), Bind::given(rejected.name.as_ref().unwrap_or(&mark.name).clone())).edit_target(target).show(ui);
+        let edit = TextField::new(name.clone(), Bind::given(rejected.name.as_ref().unwrap_or(&mark.name).clone()))
+            .enabled(enabled)
+            .edit_target(target)
+            .show(ui);
         edits.name = edit.events.committed().cloned();
     });
     let note = super::attributes::side_name(tl!("Note:"));
     Field::new(note.clone()).layout(FieldLayout::Above).show(ui, |ui, _| {
         let text = rejected.note.as_ref().unwrap_or(&mark.note).clone();
-        let edit = TextField::new(note.clone(), Bind::given(text)).lines(3).edit_target(target).show(ui);
+        let edit = TextField::new(note.clone(), Bind::given(text)).lines(3).enabled(enabled).edit_target(target).show(ui);
         edits.note = edit.events.committed().cloned();
     });
     let done = Button::new(tl!("Done")).show(ui).clicks > 0;
@@ -878,6 +881,49 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_editor_fields_are_disabled_during_an_undo_group() {
+        let mut app = app_with_two_rectangles();
+        run(&mut app, "ui.history.addBookmark", &json!({})).unwrap().unwrap();
+        let mut h = history_harness(app);
+        let fields = |h: &Panel| (h.enabled_role("Name", Role::TEXT_INPUT), h.enabled_role("Note", Role::MULTILINE_TEXT_INPUT));
+        assert_eq!(fields(&h), (true, true));
+
+        h.app().session.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        h.frame();
+        assert_eq!(fields(&h), (false, false));
+
+        h.app().session.execute("edit.undoGroup.end", &json!({})).unwrap();
+        h.frame();
+        assert_eq!(fields(&h), (true, true));
+    }
+
+    #[test]
+    fn the_bookmark_editor_commits_and_clears_a_multiline_note() {
+        let mut app = app_with_two_rectangles();
+        run(&mut app, "ui.history.addBookmark", &json!({})).unwrap().unwrap();
+        let mut h = history_harness(app);
+        let note = "First pass\nSecond pass";
+        h.focus("Note");
+        h.type_text(note);
+        h.click("Done");
+        h.frame();
+        assert_eq!(marks(&h.app())[0].2, note);
+        assert!(h.app().ui.history_ui.editing.is_none());
+        assert!(h.texts().iter().any(|(text, _)| text.contains("First pass")), "the row shows the note");
+
+        h.secondary_click_nth(Role::LIST_ITEM, 2);
+        h.click_menu_item("Edit Bookmark…");
+        h.frame();
+        h.focus("Note");
+        h.key(egui::Key::A, egui::Modifiers::COMMAND);
+        h.key(egui::Key::Backspace, egui::Modifiers::NONE);
+        h.click("Done");
+        h.frame();
+        assert!(marks(&h.app())[0].2.is_empty());
+        assert!(!h.texts().iter().any(|(text, _)| text.contains("First pass")));
+    }
+
+    #[test]
     fn done_keeps_a_rejected_bookmark_name_open_for_correction() {
         let mut app = app_with_two_rectangles();
         let id = app.run("history.addBookmark", json!({ "index": 1, "name": "First" })).unwrap()["id"].as_u64().unwrap();
@@ -1190,6 +1236,100 @@ mod tests {
         assert!(name[1].top() > note[0].bottom(), "the fields under the list");
         assert_eq!(h.count_named("Rectangle"), 0, "only the bookmarked rows");
         assert_eq!(run(&mut h.app(), "ui.history.bookmarksOnly", &json!({ "on": false })).unwrap(), Ok(json!({ "on": false })));
+    }
+
+    #[test]
+    fn the_deferred_bookmark_picture_draws_the_requested_state() {
+        let mut app = app_with_two_rectangles();
+        app.run("history.addBookmark", json!({"index": 1})).unwrap();
+        app.run("history.addBookmark", json!({"index": 2})).unwrap();
+        let st = app.session.active().unwrap();
+        let key = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let source = BookmarkThumbs::of(&st.history);
+        let request = ThumbRequest::for_cell(32.0, 1.0);
+        let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("expected a deferred picture") };
+        let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("expected the picture") };
+        let expected = crate::canvas::color_image_owned(render_state(&st.history.undo[1].doc, request.side));
+        let current = crate::canvas::color_image_owned(render_state(&st.doc, request.side));
+        assert_ne!(expected.pixels, current.pixels);
+        assert_eq!(image.pixels, expected.pixels);
+    }
+
+    #[test]
+    fn a_canceled_bookmark_picture_job_returns_an_error() {
+        let mut app = app_with_two_rectangles();
+        app.run("history.addBookmark", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        let key = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let source = BookmarkThumbs::of(&st.history);
+        let request = ThumbRequest::for_cell(32.0, 1.0);
+        let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("expected a deferred picture") };
+        let cancel = craft::host::queue::Cancel::new();
+        cancel.cancel();
+        assert!(matches!(job(&cancel), Err(craft::ui::primitives::LoadFailure::Message(message)) if message == "cancelled"));
+    }
+
+    #[test]
+    fn bookmark_picture_cache_reuses_unchanged_states_and_redraws_a_rebound_state() {
+        use craft::ui::primitives::{Priority, TextureState};
+        use std::cell::RefCell;
+
+        struct Counted<'a> {
+            source: BookmarkThumbs,
+            renders: &'a RefCell<HashMap<BookmarkThumb, usize>>,
+        }
+        impl ThumbSource<BookmarkThumb> for Counted<'_> {
+            fn revision(&self, key: &BookmarkThumb, request: &ThumbRequest) -> Revision {
+                self.source.revision(key, request)
+            }
+
+            fn revision_guard(&self, key: &BookmarkThumb, request: &ThumbRequest) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+                self.source.revision_guard(key, request)
+            }
+
+            fn render(&self, key: &BookmarkThumb, request: &ThumbRequest) -> ThumbRender {
+                *self.renders.borrow_mut().entry(*key).or_default() += 1;
+                self.source.render(key, request)
+            }
+        }
+
+        let mut app = app_with_two_rectangles();
+        app.run("history.addBookmark", json!({"index": 0})).unwrap();
+        app.run("history.addBookmark", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        let old = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let current = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[1].id };
+        let ctx = crate::testing::ui_context();
+        let renders = RefCell::new(HashMap::new());
+        let request = ThumbRequest::for_cell(32.0, 1.0);
+        let frame = |app: &VectorcraftApp| {
+            let source = Counted { source: BookmarkThumbs::of(&app.session.active().unwrap().history), renders: &renders };
+            let mut ready = (false, false);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let thumbs = Thumbnails::in_context(ui.ctx(), "history-cache-test", ThumbnailOptions::new().lanes(0));
+                ready.0 = matches!(thumbs.state(ui.ctx(), &source, &old, &request, Priority::VISIBLE), TextureState::Ready(_));
+                ready.1 = matches!(thumbs.state(ui.ctx(), &source, &current, &request, Priority::VISIBLE), TextureState::Ready(_));
+            });
+            out.textures_delta.clear();
+            ready
+        };
+        let counts = || (renders.borrow()[&old], renders.borrow()[&current]);
+
+        // One queued render completes per frame with zero lanes.
+        frame(&app);
+        frame(&app);
+        assert_eq!(frame(&app), (true, true));
+        assert_eq!(counts(), (1, 1));
+        assert_eq!(frame(&app), (true, true));
+        assert_eq!(counts(), (1, 1));
+
+        let st = app.session.active_mut().unwrap();
+        let before = st.doc.clone();
+        vectorcraft_engine::cmd::fileio::stamp_save_dates(st, 1_900_000_000);
+        assert!(!Arc::ptr_eq(&before, &st.doc));
+        frame(&app);
+        assert_eq!(frame(&app), (true, true));
+        assert_eq!(counts(), (1, 2));
     }
 
     #[test]
