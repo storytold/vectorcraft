@@ -301,13 +301,13 @@ impl StackDialog for DxfImportDialog {
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
         let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
+        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let (revision, image) = match &self.preview {
             Some((revision, image)) => (*revision, Some(image.clone())),
             None => (Revision::default(), None),
         };
         let picture = || image.as_ref().map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |i| ColorImage::clone(i));
-        let declared = format!("DXF {} · {}", self.version, self.units);
+        let declared = format!("DXF {} · {}", self.version, tl!(&self.units));
         let (token, scale_range) = (self.file.token, *vectorcraft_cad::SCALE_RANGE.start()..=*vectorcraft_cad::SCALE_RANGE.end());
         let shown = craft::ui::patterns::form_dialogs::FormDialog::new(title, Bind::bound(&mut self.choices))
             .opening(self.opening.clone())
@@ -317,7 +317,7 @@ impl StackDialog for DxfImportDialog {
             .show(ui, |ui, form, c| {
                 Row::new().show(ui, |ui, _| {
                     Stack::new().show(ui, |ui, _| {
-                        Picture::new(tl!("Preview"), token, &picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+                        Picture::new(tl!("Preview"), token, picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
                         Text::new(declared.clone()).show(ui);
                     });
                     Stack::new().show(ui, |ui, _| {
@@ -1040,6 +1040,28 @@ mod tests {
     #[test]
     fn actual_unit_popup_escape_restores_the_import_unit() {
         canceled_choice_keeps_the_original_import("Unit");
+    }
+
+    /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
+    /// language, and the field keeps the English name. The caption keeps the drawing's unit when another is chosen.
+    #[test]
+    fn the_unit_menu_shows_the_units_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [millimeters, centimeters] = ["Millimeters", "Centimeters"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([millimeters, centimeters], ["Millimeters", "Centimeters"], "pt-br translates both units");
+        crate::i18n::set_current(pt);
+        let mut panel = actual_dialog();
+        let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+        set(&panel.app(), "unit", json!("Centimeters"));
+        panel.frame();
+        let picked = (panel.shows_value(centimeters), panel.shows_value("Centimeters"));
+        let texts: Vec<String> = panel.texts().into_iter().map(|(t, _)| t).collect();
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!([shown, picked], [(true, false); 2], "{:?}", panel.values());
+        let declared: Vec<&String> = texts.iter().filter(|t| t.starts_with("DXF ") && t.contains(" · ")).collect();
+        assert!(matches!(declared[..], [d] if d.ends_with(&format!("· {millimeters}"))), "{texts:?}");
+        assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Centimeters");
     }
 
     #[test]
