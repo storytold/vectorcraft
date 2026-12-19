@@ -72,22 +72,17 @@ pub struct WrapShape {
 
 impl WrapShape {
     /// The members of a group, if the saved boundaries describe a valid partition.
-    pub fn group_members(&self) -> Option<Vec<PathData>> {
-        if self.member_ends.is_empty() {
+    pub fn group_members(&self) -> Option<impl Iterator<Item = &[craft_geom::SubPath]> + Clone + '_> {
+        let end = self.path.subpaths.len();
+        if self.member_ends.first().is_none_or(|&first| first == 0)
+            || self.member_ends.last().is_some_and(|&last| last >= end)
+            || self.member_ends.windows(2).any(|pair| pair[0] >= pair[1])
+        {
             return None;
         }
-        let mut start = 0;
-        let mut members = Vec::new();
-        for end in self.member_ends.iter().copied().chain(std::iter::once(self.path.subpaths.len())) {
-            if end <= start || end > self.path.subpaths.len() {
-                return None;
-            }
-            let mut path = PathData::default();
-            path.subpaths.extend(self.path.subpaths[start..end].iter().cloned());
-            members.push(path);
-            start = end;
-        }
-        Some(members)
+        let starts = std::iter::once(0).chain(self.member_ends.iter().copied());
+        let ends = self.member_ends.iter().copied().chain(std::iter::once(end));
+        Some(starts.zip(ends).map(move |(start, end)| &self.path.subpaths[start..end]))
     }
 
     /// A common boundary for the members' filled areas, including their remaining holes.

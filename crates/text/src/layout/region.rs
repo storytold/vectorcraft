@@ -896,9 +896,9 @@ fn grown_band(polys: &[Vec<Point>], off: f64, top: f64, bottom: f64, (lo, hi): (
 }
 
 /// A group is filled as the union of its members before the wrap offset is measured.
-/// If the bounded curve sweep refuses a group, keep text clear of each member (or
-/// inside each member for Invert Wrap). A negative outside offset is then omitted:
-/// eroding members separately could admit text into the interior of their union.
+/// If the bounded curve sweep refuses a group, keep text outside its bounding rectangle
+/// (or inside one member for Invert Wrap). These conservative shapes admit less text
+/// and avoid a separate band calculation for every member of a very large group.
 fn flat_wrap(w: &vectorcraft_doc::WrapShape, union_budget: &mut usize) -> Vec<FlatWrap> {
     let offset = wrap_offset(w.wrap.offset);
     let invert = w.wrap.invert;
@@ -906,26 +906,29 @@ fn flat_wrap(w: &vectorcraft_doc::WrapShape, union_budget: &mut usize) -> Vec<Fl
     if !in_range(&original) {
         return vec![];
     }
-    let Some(members) = w.group_members() else {
+    let Some(mut members) = w.group_members() else {
         return polygons(&original).filter(|p| !p.is_empty()).map(|p| vec![(p, offset, invert)]).unwrap_or_default();
     };
     // Bound the additional sweep work across all the groups in one text frame.
     let segments = original.elements().len();
     if let Some(remaining) = union_budget.checked_sub(segments.saturating_mul(segments)) {
         *union_budget = remaining;
-        if let Ok(path) = vectorcraft_doc::WrapShape::unite_members(&members)
+        let paths = members.clone().map(|subpaths| craft_geom::PathData::new(subpaths.to_vec())).collect::<Vec<_>>();
+        if let Ok(path) = vectorcraft_doc::WrapShape::unite_members(&paths)
             && let Some(p) = polygons(&path.to_bezpath())
         {
             return vec![(p, offset, invert)];
         }
     }
-    let conservative_offset = if invert { offset } else { offset.max(0.0) };
-    members
-        .iter()
-        .filter_map(|member| polygons(&member.to_bezpath()))
-        .filter(|p| !p.is_empty())
-        .map(|p| (p, conservative_offset, invert))
-        .collect()
+    if invert {
+        members
+            .next()
+            .and_then(|member| polygons(&craft_geom::PathData::new(member.to_vec()).to_bezpath()))
+            .map(|p| vec![(p, offset, true)])
+            .unwrap_or_default()
+    } else {
+        polygons(&original.bounding_box().to_path(0.1)).map(|p| vec![(p, offset.max(0.0), false)]).unwrap_or_default()
+    }
 }
 
 impl Region {
@@ -1169,7 +1172,7 @@ fn text_wrap_around_group_members_excludes_the_overlap_but_preserves_a_hole() {
 fn a_group_wrap_with_no_union_budget_keeps_text_out_of_overlapping_members() {
     let mut path = craft_geom::shapes::rectangle(Rect::new(20.0, 10.0, 65.0, 90.0));
     path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(55.0, 10.0, 80.0, 90.0)).subpaths);
-    let wrap = vectorcraft_doc::WrapShape {
+    let mut wrap = vectorcraft_doc::WrapShape {
         path,
         member_ends: vec![1],
         wrap: vectorcraft_doc::TextWrap { offset: -10.0, invert: false },
@@ -1179,6 +1182,9 @@ fn a_group_wrap_with_no_union_budget_keeps_text_out_of_overlapping_members() {
     cells[0].wraps = flat_wrap(&wrap, &mut budget).into();
     // Eroding the two members independently would leave a hole in their shared interior.
     assert_spans(&cells[0].spans(40.0, 60.0), &[(0.0, 20.0), (80.0, 100.0)]);
+    wrap.wrap = vectorcraft_doc::TextWrap { offset: 0.0, invert: true };
+    cells[0].wraps = flat_wrap(&wrap, &mut budget).into();
+    assert_spans(&cells[0].spans(40.0, 60.0), &[(20.0, 65.0)]);
 }
 
 /// A line stays inside a frame whose right edge pinches in to a point between any fixed heights of
