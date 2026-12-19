@@ -8,7 +8,10 @@
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
-//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. Between two paths or
+//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. A fill with a color or
+//!   gradient against no fill keeps its paint at every step. A front key's stroke against a back
+//!   key's stroke with no paint is drawn at every step as it is, its weight growing from 0; a back
+//!   key's stroke against a front key's stroke with no paint is not drawn. Between two paths or
 //!   compound paths of which one is a single point, the point takes the other key's fills and
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
@@ -237,7 +240,8 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, t: f32) -> Option<Gradien
 }
 
 /// Interpolate paints: solid↔solid, gradients of one kind (stops resampled to a common set),
-/// solid↔gradient; otherwise switch halfway.
+/// solid↔gradient; otherwise switch halfway. Blend steps keep a color or gradient against no
+/// paint before they get here ([`lerp_appearance`]).
 pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
     match (a, b) {
         // Two tints of one swatch blend into tints of that swatch (a spot stays a spot on export).
@@ -261,6 +265,29 @@ pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
         }
         _ => (if t < 0.5 { a } else { b }).clone(),
     }
+}
+
+/// For a step at `t` strictly between the keys, the side of a pair of paints that draws a color or
+/// gradient while the other side has no paint: `Some(Side::A)` or `Some(Side::B)`. `None` at the
+/// keys themselves (`t` of 0 or 1), when both or neither paint, or when the painted side is a
+/// pattern, which [`lerp_paint`] still switches halfway.
+fn painted_against_none(a: &Paint, b: &Paint, t: f64) -> Option<Side> {
+    let draws = |p: &Paint| matches!(p, Paint::Solid { .. } | Paint::Gradient(_));
+    if !(t > 0.0 && t < 1.0) {
+        return None;
+    }
+    match (a, b) {
+        (Paint::None, y) if draws(y) => Some(Side::B),
+        (x, Paint::None) if draws(x) => Some(Side::A),
+        _ => None,
+    }
+}
+
+/// One of the two keys of a pair: `A` is the back key and `B` the front key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    A,
+    B,
 }
 
 /// Interpolate dash patterns. A solid stroke counts as the other's pattern with its gaps closed,
@@ -718,8 +745,82 @@ fn lerp_stroke(
     o.wheel = lerp_pressure(x.wheel.as_ref(), y.wheel.as_ref(), t);
 }
 
+/// The paint a stroke was given: its `plate_source` when a separation plate replaced its paint
+/// (an overprinting ink that the plate does not print has no paint there), else its paint.
+fn source_paint(s: &StrokeLayer) -> &Paint {
+    s.plate_source.as_deref().unwrap_or(&s.paint)
+}
+
+/// The paint a fill was given: its `plate_source` when a separation plate cleared its paint, else
+/// its paint.
+fn fill_source(f: &crate::appearance::FillLayer) -> &Paint {
+    f.plate_source.as_deref().unwrap_or(&f.paint)
+}
+
+/// The paint of `ap`'s top stroke as [`source_paint`] reads it, or no paint without a stroke.
+fn top_stroke_source(ap: &Appearance) -> Paint {
+    ap.stroke().map_or(Paint::None, |s| source_paint(s).clone())
+}
+
+/// Set `o` to the front key's stroke `y` against a back key's stroke with no paint: every step
+/// draws `y` (paint, caps, joins, dashes, arrowheads, brush and profile) at `t` of its weight.
+/// `closure` is whether `y`'s key runs on open, mixed or closed subpaths.
+fn grow_stroke(o: &mut StrokeLayer, y: &StrokeLayer, t: f64, closure: StrokeClosure) {
+    *o = y.clone();
+    o.width = y.width * t;
+    // An open key's strokes ignore their `profile_start` (see `lerp_appearance_prepared`).
+    if closure == StrokeClosure::Open {
+        o.profile_start = 0.0;
+    }
+}
+
+/// Clear the paint of a step's stroke `o` whose front key's stroke has no paint: the back key's
+/// painted stroke is not drawn on the steps.
+fn hide_stroke(o: &mut StrokeLayer) {
+    o.paint = Paint::None;
+    o.plate_source = None;
+}
+
+/// Find the key that supplies each drawn arrowhead end. When both keys supply the same end,
+/// use the nearer key because all strokes share the same contour order.
+fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> (Option<Side>, Option<Side>) {
+    let near = if tc < 0.5 { Side::A } else { Side::B };
+    let (mut start, mut end) = (None, None);
+    let mut add = |stroke: &StrokeLayer, side| {
+        if stroke.start_arrow.is_some() && (start.is_none() || side == near) {
+            start = Some(side);
+        }
+        if stroke.end_arrow.is_some() && (end.is_none() || side == near) {
+            end = Some(side);
+        }
+    };
+    if appearance_stacks_match(a, b) {
+        for ((item, x), y) in out.items.iter().zip(&a.items).zip(&b.items) {
+            if let (AppearanceItem::Stroke(stroke), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) = (item, x, y)
+                && paints(item)
+            {
+                let side = painted_against_none(source_paint(x), source_paint(y), tc);
+                add(stroke, if side == Some(Side::B) { Side::B } else { near });
+            }
+        }
+    } else {
+        let side = painted_against_none(&top_stroke_source(a), &top_stroke_source(b), tc);
+        let top = out.items.iter().rposition(|item| !item.is_fill());
+        for (i, item) in out.items.iter().enumerate() {
+            if let AppearanceItem::Stroke(stroke) = item
+                && paints(item)
+            {
+                add(stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near });
+            }
+        }
+    }
+    (start, end)
+}
+
 /// Interpolate appearance stacks: item by item when their structure matches, else the top fill
-/// and stroke only (on the structure of the nearer key).
+/// and stroke only (on the structure of the nearer key). A fill with a color or gradient against
+/// no fill is kept as it is. A front key's painted stroke against no stroke paint is kept with its
+/// weight growing from 0, and a back key's painted stroke against no paint is not drawn.
 pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
     lerp_appearance_with_closure(a, b, t, (StrokeClosure::Closed, StrokeClosure::Closed))
 }
@@ -764,11 +865,21 @@ fn lerp_appearance_prepared(
             let prep = profiles.get(idx).and_then(|p| p.as_ref());
             match (it, x, y) {
                 (AppearanceItem::Fill(o), AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => {
-                    o.paint = lerp_paint(&x.paint, &y.paint, tf);
-                    o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+                    match painted_against_none(fill_source(x), fill_source(y), t) {
+                        Some(Side::A) => *o = x.clone(),
+                        Some(Side::B) => *o = y.clone(),
+                        None => {
+                            o.paint = lerp_paint(&x.paint, &y.paint, tf);
+                            o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+                        }
+                    }
                 }
                 (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => {
-                    lerp_stroke(o, x, y, t, closure, prep);
+                    match painted_against_none(source_paint(x), source_paint(y), t) {
+                        Some(Side::B) => grow_stroke(o, y, t, closure.1),
+                        Some(Side::A) => hide_stroke(o),
+                        None => lerp_stroke(o, x, y, t, closure, prep),
+                    }
                 }
                 _ => {}
             }
@@ -776,10 +887,58 @@ fn lerp_appearance_prepared(
         return out;
     }
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
-    if !(fa.is_none() && fb.is_none()) {
-        out.set_fill(lerp_paint(&fa, &fb, tf));
+    let fa_source = a.fill().and_then(|f| f.plate_source.as_deref()).unwrap_or(&fa);
+    let fb_source = b.fill().and_then(|f| f.plate_source.as_deref()).unwrap_or(&fb);
+    match painted_against_none(fa_source, fb_source, t) {
+        Some(side) => {
+            let painted = if side == Side::A { a } else { b };
+            if let Some(src) = painted.fill().cloned() {
+                match out.fill_mut() {
+                    Some(f) => *f = src,
+                    None => {
+                        let source_index = painted.items.iter().rposition(|item| matches!(item, AppearanceItem::Fill(_)));
+                        let k = out.contents_at();
+                        out.items.insert(k, AppearanceItem::Fill(src));
+                        if source_index.is_some_and(|i| i < painted.contents_at()) {
+                            out.set_contents_at(k + 1);
+                        }
+                    }
+                }
+            }
+        }
+        None if !(fa.is_none() && fb.is_none()) => out.set_fill(lerp_paint(&fa, &fb, tf)),
+        None => {}
     }
     let (sa, sb) = (a.stroke_paint(), b.stroke_paint());
+    match painted_against_none(&top_stroke_source(a), &top_stroke_source(b), t) {
+        Some(Side::B) => {
+            if let Some(src) = b.stroke() {
+                match out.stroke_mut() {
+                    Some(s) => grow_stroke(s, src, t, closure.1),
+                    None => {
+                        let mut s = src.clone();
+                        grow_stroke(&mut s, src, t, closure.1);
+                        let source_index = b.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_)));
+                        if source_index.is_some_and(|i| i < b.contents_at()) {
+                            let k = out.contents_at();
+                            out.items.insert(k, AppearanceItem::Stroke(s));
+                            out.set_contents_at(k + 1);
+                        } else {
+                            out.items.push(AppearanceItem::Stroke(s));
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        Some(Side::A) => {
+            if let Some(s) = out.stroke_mut() {
+                hide_stroke(s);
+            }
+            return out;
+        }
+        None => {}
+    }
     if !(sa.is_none() && sb.is_none()) {
         out.set_stroke(lerp_paint(&sa, &sb, tf));
         let w = a.stroke_width() + (b.stroke_width() - a.stroke_width()) * t;
@@ -816,8 +975,12 @@ fn blend_retains_interpolated_brush_plate_paint() {
     assert_eq!(source_at(&a, &b), expected, "the top stroke blends even when the stacks differ");
     let ordinary = make(magenta, None);
     assert!(source_at(&ordinary, &ordinary).is_none());
+    // Against a key with no stroke, a front key's stroke is copied with its plate source, and a
+    // back key's stroke is not drawn.
     let unpaired = Appearance::default();
-    assert_eq!(source_at(&a, &unpaired).as_ref(), Some(&cyan));
+    assert_eq!(source_at(&unpaired, &a).as_ref(), Some(&cyan));
+    let hidden = lerp_appearance(&a, &unpaired, 0.25);
+    assert!(hidden.stroke_paint().is_none() && hidden.stroke().is_some_and(|s| s.plate_source.is_none()));
 }
 
 // =====================================================================================
@@ -1667,28 +1830,30 @@ impl PathPair {
         Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()) }
     }
 
-    /// The order, as indices into [`Self::at`]'s subpaths, in which a step lists its subpaths so
-    /// that the arrowheads of the key whose stroke it copies (`a` while `tc` is before halfway,
-    /// else `b`) stay on the subpaths of that key they were drawn on; `None` for the order they
-    /// have. `heads`: whether that stroke has a start and an end arrowhead. A stroke draws its
-    /// start head on the first subpath and its end head on the last. A key whose open subpaths
-    /// were all reversed had its heads swapped ([`reorient_strokes`]), so its subpaths are listed
-    /// in reverse order. Subpaths added for the other key's extra ones go after the key's own,
-    /// or before its last one when there is an end head; with one subpath of its own and only an
-    /// end head, they go first.
-    fn step_order(&self, tc: f64, heads: (bool, bool)) -> Option<Vec<usize>> {
-        let (start, end) = heads;
-        let (o, own) = if tc < 0.5 { (self.orient.0, self.counts.0) } else { (self.orient.1, self.counts.1) };
-        let (n, own) = (self.len(), own.min(self.len()));
-        if !(start || end) || own == 0 {
-            return None;
-        }
-        let mut order: Vec<usize> = if o.reversed && !o.closed && o.fold.is_none() { (0..own).rev().collect() } else { (0..own).collect() };
-        match order.pop() {
-            Some(last) if end && own > 1 => order.extend((own..n).chain([last])),
-            Some(only) if end && !start => order.extend((own..n).chain([only])),
-            Some(last) => order.extend([last].into_iter().chain(own..n)),
-            None => {}
+    /// Reorder the step's subpaths to put each arrowhead on its source key's contour.
+    /// When both ends need the same contour, the start takes priority.
+    fn step_order(&self, start: Option<Side>, end: Option<Side>) -> Option<Vec<usize>> {
+        let source = start.or(end)?;
+        let n = self.len();
+        let contours = |side| {
+            let (orient, count) = match side {
+                Side::A => (self.orient.0, self.counts.0),
+                Side::B => (self.orient.1, self.counts.1),
+            };
+            (count.min(n), orient.reversed && !orient.closed && orient.fold.is_none())
+        };
+        let (own, reversed) = contours(source);
+        let mut order: Vec<usize> = if reversed { (0..own).rev().collect() } else { (0..own).collect() };
+        order.extend(own..n);
+        if let Some(end) = end {
+            let (count, reversed) = contours(end);
+            if let Some(last) = count.checked_sub(1).map(|last| if reversed { 0 } else { last })
+                && let Some(index) = order.iter().position(|&i| i == last)
+                && !(start.is_some() && index == 0)
+            {
+                order.remove(index);
+                order.push(last);
+            }
         }
         order.iter().copied().ne(0..n).then_some(order)
     }
@@ -1901,9 +2066,8 @@ pub struct Lerp {
     b: Node,
     closure: (StrokeClosure, StrokeClosure),
     shape: Shape,
-    /// The key (0 = `a`, 1 = `b`) whose contours every step's arrowheads go on: the key that is not
-    /// a single point when the other one is ([`is_point_key`]); `None`: the nearer key's.
-    heads_from: Option<f64>,
+    /// Use this key's contours for both arrowhead ends when the other key is a single point.
+    heads_from: Option<Side>,
     profiles: Vec<Option<PreparedProfile>>,
 }
 
@@ -2020,9 +2184,9 @@ fn lerp_stroke_reach(x: &StrokeLayer, y: &StrokeLayer) -> f64 {
 /// paint from their paths. Stacks of the same structure interpolate row by row, so each pair of
 /// stroke rows reaches as far as [`lerp_stroke_reach`] says; a pair of rows that no step paints
 /// ([`never_paints`]) adds nothing. Other stacks keep the nearer key's rows and interpolate only
-/// the top stroke. Two top strokes can extend the reach beyond either key's painted rows. A lone
-/// top stroke keeps its style at a reduced weight on its key's half and has no paint on the other
-/// half, so its own reach is enough.
+/// the top stroke. Two top strokes can extend the reach beyond either key's painted rows. A top
+/// stroke against no stroke paint is either drawn as it is at a reduced weight or not drawn at all,
+/// so its own reach is enough.
 fn step_stroke_reach(a: &Appearance, b: &Appearance) -> f64 {
     let same = a.items.len() == b.items.len()
         && a.items.iter().zip(&b.items).all(|(x, y)| {
@@ -2317,7 +2481,7 @@ impl Lerp {
                     paint_like(&mut a.appearance, &b.appearance);
                     closure.0 = closure.1;
                     rules.0 = rules.1;
-                    Some(1.0)
+                    Some(Side::B)
                 }
                 (false, true) => {
                     if closure.1 == StrokeClosure::Open {
@@ -2326,7 +2490,7 @@ impl Lerp {
                     paint_like(&mut b.appearance, &a.appearance);
                     closure.1 = closure.0;
                     rules.1 = rules.0;
-                    Some(0.0)
+                    Some(Side::A)
                 }
                 _ => None,
             };
@@ -2345,6 +2509,7 @@ impl Lerp {
     pub fn at_eased(&self, t: f64, tc: f64) -> Node {
         let (a, b) = (&self.a, &self.b);
         let base = if t < 0.5 { a } else { b };
+        let appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles);
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let mut g =
@@ -2370,13 +2535,9 @@ impl Lerp {
             }
             Shape::Path { pair, rules, members } => {
                 let mut path = pair.at(t);
-                // The step's strokes take their arrowheads from this key's.
-                let strokes = if tc < 0.5 { a } else { b }.appearance.items.iter().filter_map(|it| match it {
-                    AppearanceItem::Stroke(s) => Some(s),
-                    _ => None,
-                });
-                let heads = strokes.fold((false, false), |(s, e), st| (s || st.start_arrow.is_some(), e || st.end_arrow.is_some()));
-                let order = pair.step_order(self.heads_from.unwrap_or(tc), heads);
+                let (start, end) = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
+                let heads = (start.is_some(), end.is_some());
+                let order = pair.step_order(start.map(|side| self.heads_from.unwrap_or(side)), end.map(|side| self.heads_from.unwrap_or(side)));
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
                 // A step of one subpath is a plain path, even between compound paths of one member.
                 match members {
@@ -2471,7 +2632,7 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
-        n.appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles).into();
+        n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;
@@ -2595,9 +2756,43 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
     for (r, u) in o.runs.iter_mut().zip(middles) {
         let (Some(rx), Some(ry)) = (run_at(x, u), run_at(y, u)) else { continue };
         let (sx, sy) = (&rx.style, &ry.style);
-        r.style.fill = lerp_paint(&sx.fill, &sy.fill, tf);
-        r.style.stroke = lerp_paint(&sx.stroke, &sy.stroke, tf);
-        r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+        // A fill or stroke against no paint follows `lerp_appearance`'s rule: the fill is kept,
+        // the front key's stroke grows from no weight, and the back key's stroke is not drawn.
+        match painted_against_none(sx.fill_plate_source.as_deref().unwrap_or(&sx.fill), sy.fill_plate_source.as_deref().unwrap_or(&sy.fill), tc) {
+            Some(side) => {
+                let from = if side == Side::A { sx } else { sy };
+                r.style.fill = from.fill.clone();
+                r.style.overprint_fill = from.overprint_fill;
+                r.style.fill_source_inks = from.fill_source_inks.clone();
+            }
+            None => r.style.fill = lerp_paint(&sx.fill, &sy.fill, tf),
+        }
+        match painted_against_none(
+            sx.stroke_plate_source.as_deref().unwrap_or(&sx.stroke),
+            sy.stroke_plate_source.as_deref().unwrap_or(&sy.stroke),
+            tc,
+        ) {
+            Some(Side::B) => {
+                r.style.stroke = sy.stroke.clone();
+                r.style.stroke_width = sy.stroke_width * t;
+                r.style.stroke_cap = sy.stroke_cap;
+                r.style.stroke_join = sy.stroke_join;
+                r.style.stroke_miter_limit = sy.stroke_miter_limit;
+                r.style.stroke_dash = sy.stroke_dash.clone();
+                r.style.stroke_align = sy.stroke_align;
+                r.style.overprint_stroke = sy.overprint_stroke;
+                r.style.stroke_source_inks = sy.stroke_source_inks.clone();
+            }
+            Some(Side::A) => {
+                r.style.stroke = Paint::None;
+                r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+                r.style.stroke_source_inks = Default::default();
+            }
+            None => {
+                r.style.stroke = lerp_paint(&sx.stroke, &sy.stroke, tf);
+                r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+            }
+        }
         let size = lerp_f64(sx.size, sy.size, t);
         resized |= size != r.style.size;
         r.style.size = size;
@@ -2623,7 +2818,8 @@ pub fn lerp_node(a: &Node, b: &Node, t: f64) -> Node {
 /// tints of the same swatch by their tints, RGB by its 0 to 255 values over 256, CMYK and gray by
 /// their percentages, and colors in different spaces (or Lab) by the difference of their RGB
 /// values over 255. A solid paint against no paint, or anything that isn't solid, differs by 0:
-/// [`lerp_paint`] switches such paints halfway rather than mixing them.
+/// the steps keep a solid paint against no paint as it is ([`lerp_appearance`]), and
+/// [`lerp_paint`] switches other such pairs halfway rather than mixing them.
 fn paint_difference(x: &Paint, y: &Paint) -> f64 {
     let (Paint::Solid { color: p, swatch: sp, tint: tp }, Paint::Solid { color: q, swatch: sq, tint: tq }) = (x, y) else {
         return 0.0;
@@ -3504,6 +3700,17 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
         if sum <= 2 * MAX_BLEND_PROFILE_POINTS {
             return 0;
         }
+        // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
+        // copied whole into every step, and a back key's stroke is hidden in the nearer key's row.
+        match painted_against_none(source_paint(x), source_paint(y), 0.5) {
+            // An open front key blended with a closed one runs its stroke out and back, doubling it.
+            Some(Side::B) => {
+                let folds = closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open;
+                return profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny });
+            }
+            Some(Side::A) => return profile_tuple_weight(nx.max(ny)),
+            None => {}
+        }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
         let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
@@ -4338,6 +4545,230 @@ mod tests {
             assert_eq!(step.path_data().unwrap().subpaths.len(), 1, "the step at {t} holds the line only");
             assert_eq!(arrowheads(&step).len(), 2, "the step at {t} draws both heads");
         }
+    }
+
+    /// A filled key blended into a stroked key in front: every step keeps the fill and draws the
+    /// front key's stroke at a weight growing from 0. With the stroke on the back key instead, the
+    /// steps keep the fill and draw no stroke. The keys themselves keep their own paint.
+    #[test]
+    fn a_fill_or_stroke_against_no_paint_keeps_its_paint() {
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let filled = Appearance::basic(red.clone(), Paint::None, 1.0);
+        let stroked = Appearance::basic(Paint::None, red.clone(), 4.0);
+        for t in [0.25, 0.75] {
+            let step = lerp_appearance(&filled, &stroked, t);
+            assert_eq!((step.fill_paint(), step.fill().map(|f| f.opacity)), (red.clone(), Some(1.0)), "fill at {t}");
+            assert_eq!(step.stroke_paint(), red, "stroke at {t}");
+            assert!((step.stroke_width() - 4.0 * t).abs() < 1e-12, "stroke weight at {t}: {}", step.stroke_width());
+            let swapped = lerp_appearance(&stroked, &filled, t);
+            assert_eq!(swapped.fill_paint(), red, "fill at {t} with the stroke behind");
+            assert!(swapped.stroke_paint().is_none(), "a back key's stroke is not drawn at {t}");
+        }
+        assert_eq!(lerp_appearance(&filled, &stroked, 0.0).stroke_paint(), Paint::None, "the back key keeps no stroke");
+        assert_eq!(lerp_appearance(&stroked, &filled, 1.0).stroke_paint(), Paint::None, "the front key keeps no stroke");
+        assert!(lerp_appearance(&stroked, &filled, 0.0).fill_paint().is_none(), "the back key keeps no fill");
+        // A pattern against no paint still switches halfway.
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let patterned = Appearance::basic(pattern.clone(), Paint::None, 1.0);
+        let empty = Appearance::basic(Paint::None, Paint::None, 1.0);
+        assert_eq!(lerp_appearance(&patterned, &empty, 0.25).fill_paint(), pattern);
+        assert!(lerp_appearance(&patterned, &empty, 0.75).fill_paint().is_none());
+    }
+
+    /// Stacks of different rows: a key with only a fill against a key in front with only a
+    /// stroke. Every step keeps the fill and copies the stroke row, caps and dashes included, at
+    /// a weight growing from 0; with the keys swapped the steps draw no stroke.
+    #[test]
+    fn a_lone_fill_and_a_lone_stroke_keep_their_rows() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let filled = Appearance { items: vec![AppearanceItem::Fill(crate::appearance::FillLayer::new(red.clone()))], ..Default::default() };
+        let mut row = StrokeLayer::new(blue.clone(), 4.0);
+        row.cap = LineCap::Round;
+        row.dash = Some(Dash { pattern: vec![6.0, 3.0], ..Default::default() });
+        let stroked = Appearance { items: vec![AppearanceItem::Stroke(row.clone())], ..Default::default() };
+        let step = lerp_appearance(&filled, &stroked, 0.25);
+        assert_eq!(step.fill_paint(), red);
+        let s = step.stroke().expect("the step has the stroke row");
+        assert_eq!((&s.paint, s.width, s.cap), (&blue, 1.0, LineCap::Round));
+        assert_eq!(s.dash, row.dash);
+        let swapped = lerp_appearance(&stroked, &filled, 0.25);
+        assert_eq!(swapped.fill_paint(), red);
+        assert!(swapped.stroke_paint().is_none(), "a back key's lone stroke is not drawn");
+        assert!(lerp_appearance(&stroked, &filled, 0.75).stroke_paint().is_none());
+    }
+
+    /// A front key's stroke copied whole against a back key's stroke with no paint is charged to
+    /// the step budget for its whole width profile, even where an interpolated pair is thinned,
+    /// twice when an open key's stroke runs out and back, and the back key's replaced profile is
+    /// not charged.
+    #[test]
+    fn a_copied_stroke_profile_is_charged_in_full() {
+        let n = 8 * MAX_BLEND_PROFILE_POINTS;
+        let points = (0..n).map(|i| (i as f64 / (n - 1) as f64, 1.0 + (i % 2) as f64, 1.0)).collect();
+        let mut front = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        front.profile = Some(WidthProfile { points });
+        front.profile_start = 0.25;
+        let a = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 2.0))], ..Default::default() };
+        let b = Appearance { items: vec![AppearanceItem::Stroke(front)], ..Default::default() };
+        let closed = (StrokeClosure::Closed, StrokeClosure::Closed);
+        assert_eq!(appearance_profile_weight(&a, &b, closed), profile_tuple_weight(n));
+        assert!(profile_tuple_weight(n) > 0);
+        // An open front key against a closed back key draws its profile out and back.
+        assert_eq!(appearance_profile_weight(&a, &b, (StrokeClosure::Closed, StrokeClosure::Open)), profile_tuple_weight(2 * n));
+        assert_eq!(
+            appearance_profile_weight(&a, &b, (StrokeClosure::Open, StrokeClosure::Closed)),
+            profile_tuple_weight(n),
+            "a closed front key does not fold"
+        );
+        // The back key's unpainted profile is replaced on every step, so it costs nothing.
+        let (AppearanceItem::Stroke(dense), AppearanceItem::Stroke(plain)) = (&b.items[0], &a.items[0]) else { panic!("strokes") };
+        let mut back = dense.clone();
+        back.paint = Paint::None;
+        let mut front = plain.clone();
+        front.paint = Paint::solid(Color::BLACK);
+        let a = Appearance { items: vec![AppearanceItem::Stroke(back)], ..Default::default() };
+        let b = Appearance { items: vec![AppearanceItem::Stroke(front)], ..Default::default() };
+        assert_eq!(appearance_profile_weight(&a, &b, closed), 0);
+    }
+
+    /// A front key's stroke below its contents, copied into a step whose back key has no stroke
+    /// row, stays below the step's contents.
+    #[test]
+    fn a_copied_front_stroke_stays_below_contents() {
+        let fill = AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::solid(Color::WHITE)));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 4.0));
+        let a = Appearance { items: vec![fill.clone()], ..Default::default() };
+        let b = Appearance { items: vec![stroke, fill], contents_index: Some(1), ..Default::default() };
+        let step = lerp_appearance(&a, &b, 0.25);
+        let stroke_index = step.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_))).expect("the step has the stroke row");
+        assert!(stroke_index < step.contents_at(), "the copied stroke paints below the contents");
+    }
+
+    /// A fill copied from either key stays below the step's contents when it paints below the
+    /// source key's contents and the nearer key has no fill row.
+    #[test]
+    fn a_copied_fill_stays_below_contents() {
+        let fill = AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0));
+        let painted = Appearance { items: vec![fill, stroke.clone()], contents_index: Some(1), ..Default::default() };
+        let unfilled = Appearance { items: vec![stroke], ..Default::default() };
+        for (a, b, t) in [(&unfilled, &painted, 0.25), (&painted, &unfilled, 0.75)] {
+            let step = lerp_appearance(a, b, t);
+            let fill_index = step.items.iter().rposition(|item| matches!(item, AppearanceItem::Fill(_))).expect("the step has the fill row");
+            assert!(fill_index < step.contents_at(), "the copied fill paints below the contents at {t}");
+        }
+    }
+
+    /// Text runs follow the same rule: a run filled red against a run in front stroked blue at
+    /// 2 pt keeps the red fill and draws the blue stroke at a weight growing from 0.
+    #[test]
+    fn text_runs_keep_a_fill_or_stroke_against_no_paint() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let text = |x: f64, style: crate::CharStyle| {
+            Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 50.0), "Hi", style))))
+        };
+        let a = text(0.0, crate::CharStyle { fill: red.clone(), stroke: Paint::None, stroke_width: 1.0, ..Default::default() });
+        let dash = Some(Dash { pattern: vec![4.0, 2.0], ..Default::default() });
+        let b = text(
+            100.0,
+            crate::CharStyle {
+                fill: Paint::None,
+                stroke: blue.clone(),
+                stroke_width: 2.0,
+                stroke_dash: dash.clone(),
+                stroke_align: crate::StrokeAlign::Outside,
+                ..Default::default()
+            },
+        );
+        let style = |n: &Node| if let NodeKind::Text(t) = &n.kind { t.runs[0].style.clone() } else { panic!("a text step") };
+        let early = style(&Lerp::new(&a, &b, (None, None)).at(0.25));
+        assert_eq!((&early.fill, &early.stroke, early.stroke_width), (&red, &blue, 0.5));
+        assert_eq!((&early.stroke_dash, early.stroke_align), (&dash, crate::StrokeAlign::Outside), "the front run's stroke style");
+        let late = style(&Lerp::new(&a, &b, (None, None)).at(0.75));
+        assert_eq!((&late.fill, &late.stroke, late.stroke_width), (&red, &blue, 1.5));
+        let swapped = style(&Lerp::new(&b, &a, (None, None)).at(0.25));
+        assert_eq!((&swapped.fill, &swapped.stroke), (&red, &Paint::None));
+    }
+
+    /// A step that draws the front key's stroke against a back key with no stroke paint puts the
+    /// front key's end arrowhead on the end of that key's last contour, even before halfway and
+    /// when the back key has more contours.
+    #[test]
+    fn a_grown_stroke_keeps_its_end_arrowhead_on_its_keys_last_contour() {
+        let a = Node::path(
+            NodeId(1),
+            PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0])), arrowed(None, Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+        assert_eq!(step.appearance.stroke().and_then(|s| s.end_arrow.as_ref()), Some(&Arrowhead::Triangle));
+        let heads = arrowheads(&step);
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!((heads[0].1.y - 20.0).abs() < 1e-9, "the head is on the contour of b's last line: {heads:?}");
+        // An arrowhead stored on a back key's row that no step draws does not change that.
+        let mut unpainted = StrokeLayer::new(Paint::None, 1.0);
+        unpainted.end_arrow = Some(Arrowhead::Triangle);
+        let mut a = a;
+        a.appearance = Appearance {
+            items: vec![AppearanceItem::Stroke(unpainted), AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0))],
+            ..Default::default()
+        }
+        .into();
+        let mut b = b;
+        let mut front = (*b.appearance).clone();
+        front.items[0] = AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0));
+        b.appearance = front.into();
+        let heads = arrowheads(&Lerp::new(&a, &b, (None, None)).at(0.25));
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!((heads[0].1.y - 20.0).abs() < 1e-9, "the head is still on the contour of b's last line: {heads:?}");
+    }
+
+    /// A grown stroke without arrowheads leaves the back key's arrowhead on the back key's last
+    /// contour before halfway, even when the front key has more contours.
+    #[test]
+    fn a_grown_stroke_without_arrowheads_keeps_the_back_keys_arrowhead_on_its_contour() {
+        let key = |plain: Paint, end: Option<Arrowhead>| {
+            let mut ap = arrowed(None, end);
+            ap.items[0] = AppearanceItem::Stroke(StrokeLayer::new(plain, 1.0));
+            ap
+        };
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), key(Paint::None, Some(Arrowhead::Triangle)));
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0, 40.0])), key(Paint::solid(Color::BLACK), None));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+        assert_eq!(step.appearance.items.len(), 2);
+        assert!(!step.appearance.items[0].paint().is_none(), "the front key's plain stroke is drawn");
+        let heads = arrowheads(&step);
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!((heads[0].1.y - 20.0).abs() < 1e-9, "the head is on the contour of a's last line: {heads:?}");
+    }
+
+    /// Before halfway, a back key's start arrowhead stays on the first contour while a stroke
+    /// grown from the front key puts its end arrowhead on the front key's last contour.
+    #[test]
+    fn a_step_places_arrowheads_on_contours_from_both_keys() {
+        let start = arrowed(Some(Arrowhead::Diamond), None).stroke().unwrap().clone();
+        let end = arrowed(None, Some(Arrowhead::Triangle)).stroke().unwrap().clone();
+        let empty = StrokeLayer::new(Paint::None, 2.0);
+        let key = |id, x, ys: &[f64], first, second| {
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(first), AppearanceItem::Stroke(second)], ..Default::default() };
+            Node::path(NodeId(id), PathData::new(lines(x, x + 10.0, ys)), appearance)
+        };
+        let a = key(1, 0.0, &[0.0, 20.0, 40.0], start, empty);
+        let b = key(2, 100.0, &[0.0, 20.0], StrokeLayer::new(Paint::solid(Color::BLACK), 2.0), end);
+        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+        let path = step.stroke_path().unwrap();
+        let [AppearanceItem::Stroke(kept), AppearanceItem::Stroke(grown)] = step.appearance.items.as_slice() else {
+            panic!("two step strokes");
+        };
+        let start_heads = crate::arrow::stroke_pieces(&path, kept).heads;
+        let end_heads = crate::arrow::stroke_pieces(&path, grown).heads;
+        assert_eq!(start_heads.len(), 1);
+        assert_eq!(end_heads.len(), 1);
+        assert_eq!(start_heads[0].kind, Arrowhead::Diamond);
+        assert_eq!(end_heads[0].kind, Arrowhead::Triangle);
+        assert!(start_heads[0].tip.y.abs() < 1e-9);
+        assert!((end_heads[0].tip.y - 20.0).abs() < 1e-9);
     }
 
     #[test]
@@ -7052,8 +7483,8 @@ mod tests {
     }
 
     /// Smooth Color reads the colors of group members paired in order and of text runs, and
-    /// counts a solid paint against no paint by distance, since such a paint switches halfway
-    /// instead of mixing.
+    /// counts a solid paint against no paint by distance, since the steps keep that paint's color
+    /// instead of mixing it.
     #[test]
     fn smooth_color_reads_the_colors_inside_groups_and_text() {
         let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));

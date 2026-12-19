@@ -21273,7 +21273,10 @@ and when a key has no bounds it is the color count alone. When the colors match,
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
+keys without bounds make 1 step. A fill with a color or gradient against a key with no fill keeps its paint at
+every step. A stroke on the front key against a back key's stroke with no paint is drawn at every step with its own
+style, its weight growing from 0 at the back key; a back key's stroke against a front key's stroke with no paint is
+not drawn on the steps, so Reverse Front to Back adds or removes it. `starts` gives, per object, the anchor the blend starts from (as the Blend
 tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
 in a group, in order; an index past the last anchor or an interior anchor on an open path is an error.
 A closed subpath starts at the chosen anchor; an open path's last anchor runs it the other way. Steps
