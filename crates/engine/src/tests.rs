@@ -70,6 +70,7 @@ mod envelope_distort;
 mod envelope_edit;
 mod escape_during_drag;
 pub(super) mod expand;
+mod expand_own_effects;
 mod expand_symbols;
 mod eyedropper;
 mod file;

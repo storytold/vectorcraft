@@ -10544,7 +10544,15 @@ outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change no
 selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
 with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
-without one). `object.repeat.release` gives the shapes and the boundary back. `object.repeat.expand` and Object ›
+without one). `object.repeat.release` gives the shapes and the boundary back. The effects of the Repeat itself go on a
+group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation, knockout and opacity mask
+go on a single released object that has none of its own, or else on a new group. A Repeat with none of these gives its
+objects back as they are, without a group. `object.repeat.expand` keeps the
+effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
+stays the same and the effects stay live; Object › Expand Appearance expands them. The Object › Expand menu item is
+dimmed for a Repeat or group with effects until then, while the `object.expand` command expands the copies and the
+effects of a Repeat in one step. Effects stay live on the group when Expand Appearance cannot expand them; a visible
+plug-in effect in Safe Mode leaves all of them live. `object.repeat.expand` and Object ›
 Expand replace the Repeater with a group that keeps its id. With Clipped Content on, the group itself clips the
 copies to its first child, the boundary. With Clipped Content off, the group holds whole copies. A Repeater with no
 copies expands to an empty group.
@@ -21385,9 +21393,12 @@ New envelopes have no margins, and no command sets them.
 
 `object.envelope.release` gives back the content and the envelope's shape (a grey gradient mesh for warp and mesh
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask
-(a group around it carries them when there are several objects). `object.envelope.expand`, and `object.expand` with
-`object` on, replace envelopes by groups of their distorted content that keep the name, transparency, knockout and
-opacity mask. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
+(a group around it carries them when there are several objects). An envelope with effects of its own gives the content
+back in a group that has the envelope's id, effects and transparency. `object.envelope.expand`, and `object.expand` with
+`object` on, replace envelopes by groups of their distorted content that keep the name, transparency, knockout,
+opacity mask and object attributes (text wrap included). `object.envelope.expand` keeps the envelope's effects live on
+the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
+group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
