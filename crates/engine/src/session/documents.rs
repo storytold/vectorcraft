@@ -493,6 +493,9 @@ impl Session {
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
         let (_, waits, selection_lost) = self.poll_fonts_inner(true);
+        if selection_lost {
+            log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
+        }
         self.font_reflow_selection_lost |= selection_lost;
         waits
     }

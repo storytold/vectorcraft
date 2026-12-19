@@ -217,9 +217,7 @@ fn automatic_font_poll_warns_when_the_selected_range_cannot_be_retained() {
     assert_eq!(session.poll_fonts_with_warning().1, None, "the warning is reported once");
 }
 
-#[test]
-fn command_side_font_poll_retains_the_lost_selection_warning() {
-    let family = "Refresh Selection Command Warning Sans";
+fn check_command_side_font_warning(family: &str, array_reply: bool) {
     let (mut session, [a, b, c], story) = missing_font_story(family);
     let middle = text(&mut session, b);
     let word = middle.split_whitespace().last().unwrap();
@@ -229,16 +227,33 @@ fn command_side_font_poll_retains_the_lost_selection_warning() {
     session.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": start + word.len()}));
     refresh(&mut Session::new(), family);
 
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    if array_reply {
+        assert_eq!(session.execute("guide.list", &json!({})).unwrap(), json!([]), "an array reply stays an array");
+        assert_eq!(session.poll_fonts_with_warning(), (false, Some(warning)), "the window can report the pending warning");
+    }
     let inspected = session.execute("document.inspect", &json!({})).unwrap();
+    if array_reply {
+        assert!(inspected["warning"].is_null());
+    } else {
+        assert_eq!(inspected["warning"], warning, "automation receives the warning in its object reply");
+    }
     assert!(session.tool_options()["editing"].is_null(), "the command-side poll ended the old range");
     assert_eq!(inspected["selection"], json!([]));
     assert!(text(&mut session, c).contains(word), "the selected word moved into the locked frame");
     assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
 
-    let (waits, warning) = session.poll_fonts_with_warning();
-    assert!(!waits);
-    assert_eq!(warning, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
     assert_eq!(session.poll_fonts_with_warning().1, None, "the warning is reported once");
+}
+
+#[test]
+fn command_side_font_poll_reports_the_lost_selection_to_automation() {
+    check_command_side_font_warning("Refresh Selection Command Warning Sans", false);
+}
+
+#[test]
+fn command_side_font_poll_retains_the_warning_after_an_array_reply() {
+    check_command_side_font_warning("Refresh Selection Array Warning Sans", true);
 }
 
 fn check_font_reflow_after_failed_batch(family: &str, locked: bool, open_group: bool) {

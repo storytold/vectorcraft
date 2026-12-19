@@ -205,10 +205,41 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
-        match r {
+        let mut r = match r {
             Err(e) if restoration => cmd::fileio::skipped_restoration(&e).ok_or(e),
             r => r,
+        };
+        // A top-level command may have noticed a change to the available fonts before the
+        // window's next poll. Report the lost range to automation too, where a reply can carry
+        // a warning. Preserve non-object replies and errors, leaving the warning for a later poll.
+        if self.depth == 0 && self.font_reflow_selection_lost && let Ok(Value::Object(fields)) = &mut r {
+            let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
+            let reported = match fields.get_mut("warning") {
+                Some(Value::String(existing)) => {
+                    if !existing.contains(warning) {
+                        if !existing.is_empty() {
+                            existing.push_str("; ");
+                        }
+                        existing.push_str(warning);
+                    }
+                    true
+                }
+                None | Some(Value::Null) => {
+                    fields.insert("warning".into(), Value::String(warning.into()));
+                    true
+                }
+                _ => false,
+            };
+            if reported {
+                if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
+                    && !details.iter().any(|detail| detail.as_str() == Some(warning))
+                {
+                    details.push(Value::String(warning.into()));
+                }
+                self.font_reflow_selection_lost = false;
+            }
         }
+        r
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
