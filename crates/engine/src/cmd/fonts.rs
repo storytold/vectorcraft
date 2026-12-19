@@ -1709,7 +1709,7 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     };
     let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
     if selection_lost {
-        report["warning"] = json!("The selected characters moved to another frame when the fonts changed. Select them again.");
+        report["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
     }
     Ok(report)
 }

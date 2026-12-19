@@ -209,6 +209,7 @@ impl Session {
             ruler_origin: None,
             port_marks: Default::default(),
             font_search: None,
+            font_reflow_selection_lost: false,
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
@@ -491,31 +492,45 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        self.poll_fonts_inner(true).1
+        let (_, waits, selection_lost) = self.poll_fonts_inner(true);
+        self.font_reflow_selection_lost |= selection_lost;
+        waits
+    }
+
+    /// Poll the font layout and report a selection that could not follow the reflowed text, so the
+    /// window's automatic polling can show the same warning as Refresh Font List.
+    pub fn poll_fonts_with_warning(&mut self) -> (bool, Option<&'static str>) {
+        let waits = self.poll_fonts();
+        let selection_lost = std::mem::take(&mut self.font_reflow_selection_lost);
+        (waits, selection_lost.then_some(cmd::FONT_REFLOW_SELECTION_WARNING))
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
     /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
-        self.poll_fonts_inner(false)
+        let (changed, waits, _) = self.poll_fonts_inner(false);
+        (changed, waits)
     }
 
-    fn poll_fonts_inner(&mut self, notify: bool) -> (bool, bool) {
+    fn poll_fonts_inner(&mut self, notify: bool) -> (bool, bool, bool) {
         let now = cmd::fonts::generation();
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
-            return (false, false);
+            return (false, false, false);
         }
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
-            return (false, true);
+            return (false, true, false);
         }
         let before = notify.then(|| cmd::font_reflow_selection(self)).flatten();
         let (active_changed, waits) = self.measure_type_in_fonts_now(true);
-        if active_changed && notify {
+        let selection_lost = if active_changed && notify {
             self.notify_text_tool("text.relayout");
-            cmd::restore_font_reflow_selection(self, before);
+            let lost = cmd::restore_font_reflow_selection(self, before);
             self.after_command(None);
-        }
-        (active_changed, waits)
+            lost
+        } else {
+            false
+        };
+        (active_changed, waits, selection_lost)
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the

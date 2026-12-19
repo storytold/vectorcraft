@@ -798,7 +798,9 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        self.session.poll_fonts();
+        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
+            self.status(warning);
+        }
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {

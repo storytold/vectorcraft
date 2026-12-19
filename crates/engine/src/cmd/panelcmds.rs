@@ -1486,7 +1486,9 @@ pub(crate) fn story_frames(s: &Session, id: NodeId) -> Vec<(NodeId, usize)> {
 /// A Type tool caret or range before font metrics change, expressed as byte positions in its story.
 /// Select All already represents the whole story. Typing and IME compositions keep their own edit.
 pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize)> {
-    if !s.tool_has_text_selection() || s.in_interaction() {
+    // Command batches hold an interaction for their steps, but the rescan lays out their current
+    // document immediately. An unrelated live preview instead keeps its own editing baseline.
+    if !s.tool_has_text_selection() || (s.in_interaction() && s.batch_stash.is_none()) {
         return None;
     }
     let options = s.tool_options();
@@ -1503,6 +1505,8 @@ pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize
     let at = |key: &str| usize::try_from(options[key].as_u64()?).ok().map(|byte| start + byte.min(len));
     Some((id, at("anchor")?, at("caret")?))
 }
+
+pub(crate) const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
 
 /// Restore the same characters after a font reflow. A partial range cannot be selected across
 /// frames, or inside a locked or hidden frame. Clear the selection in that case so the next edit

@@ -597,6 +597,8 @@ pub struct Session {
     /// The last search for the files of missing fonts (`text.findFontFiles`), until another
     /// starts; dropping it stops it.
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
+    /// A font reflow ended the Type selection before a caller could report it.
+    font_reflow_selection_lost: bool,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,

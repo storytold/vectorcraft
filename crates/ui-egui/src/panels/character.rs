@@ -1059,7 +1059,12 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
     let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
     let at_story = crate::menus::story_start(&before, text) + start;
     let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
-    if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
+    if selected {
+        Ok(())
+    } else {
+        let (_, warning) = app.session.poll_fonts_with_warning();
+        Err(warning.unwrap_or("The selected characters moved to another frame when the fonts changed. Select them again."))
+    }
 }
 
 /// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.

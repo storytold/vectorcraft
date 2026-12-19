@@ -74,7 +74,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{font_reflow_selection, restore_font_reflow_selection};
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
