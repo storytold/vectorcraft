@@ -735,7 +735,13 @@ fn compare_page_type(
                 // Its centre is that of where it drew before its glyphs had a box.
                 let at = parts[0].center();
                 let spelled = spelling(&text);
-                let holder = Holder { slot, at, direction: (a, b), words: word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect(), spelled: spelled.clone() };
+                let holder = Holder {
+                    slot,
+                    at,
+                    direction: (a, b),
+                    words: word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect(),
+                    spelled: spelled.clone(),
+                };
                 (spelled, Some(Arc::new(holder)))
             }
             _ => (String::new(), None),
@@ -748,11 +754,7 @@ fn compare_page_type(
         let two = parts[0] != parts[1];
         // Words are matched only when counting (`count`): without it none are placed or laid out.
         let mut own_takes = Takes::default();
-        let mut takes = if threaded {
-            Some(threaded_takes.entry(slot).or_default())
-        } else {
-            (two && count.is_some()).then_some(&mut own_takes)
-        };
+        let mut takes = if threaded { Some(threaded_takes.entry(slot).or_default()) } else { (two && count.is_some()).then_some(&mut own_takes) };
         for first in [true, false].into_iter().take(if two { 2 } else { 1 }) {
             for &index in &order {
                 let (rects, words, held) = &mut objects[index];
@@ -790,7 +792,14 @@ fn compare_page_type(
 }
 
 /// Match the uncovered words while preserving the path box's existing priority over glyph-only matches.
-fn compare_holder_words(takes: Option<&mut Takes>, threaded: bool, before: bool, words: &mut Placed, spelled: &str, budget: &mut usize) -> Option<()> {
+fn compare_holder_words(
+    takes: Option<&mut Takes>,
+    threaded: bool,
+    before: bool,
+    words: &mut Placed,
+    spelled: &str,
+    budget: &mut usize,
+) -> Option<()> {
     let Some(takes) = takes else {
         words.retain(|(w, _)| !spelled.contains(w.as_str()));
         return Some(());
@@ -1448,7 +1457,10 @@ fn joined_by_two(
         let Some(head) = first.words.last().filter(|h| word.len() > h.len() && word.starts_with(h.as_str())) else { continue };
         let tail = &word[head.len()..];
         let (a, b) = first.direction;
-        for second in by.iter().filter(|second| (second.at.x - first.at.x) * a + (second.at.y - first.at.y) * b > 0.0 && second.words.first().is_some_and(|w| w == tail)) {
+        for second in by
+            .iter()
+            .filter(|second| (second.at.x - first.at.x) * a + (second.at.y - first.at.y) * b > 0.0 && second.words.first().is_some_and(|w| w == tail))
+        {
             if reserved.contains(&first.slot) || reserved.contains(&second.slot) {
                 result = ThreadReservation::Unchecked;
                 continue;
@@ -2296,9 +2308,8 @@ mod tests {
         let unavailable = "X".repeat(MAX_PAIRS / 3 + 1);
         let mut content = vec![frame(1, "TWO", known), frame(2, "", far), frame(3, &unavailable, path.union(glyphs)), frame(4, "", far)];
         let boxes = [None, None, Some([path, glyphs]), None];
-        let infos: Vec<_> = (0..4)
-            .map(|i| SlotInfo { story: Some((i / 2) as u32), frame: i % 2, shown: true, art_path: None, look: None, group: None })
-            .collect();
+        let infos: Vec<_> =
+            (0..4).map(|i| SlotInfo { story: Some((i / 2) as u32), frame: i % 2, shown: true, art_path: None, look: None, group: None }).collect();
         let page = |id, x| {
             let mut piece = text(id, "TWO");
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -2323,9 +2334,8 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
         let make = || vec![frame(1, "IN", first), frame(2, "", far), frame(3, "A", second), frame(4, "", far)];
-        let infos: Vec<_> = (0..4)
-            .map(|i| SlotInfo { story: Some((i / 2) as u32), frame: i % 2, shown: true, art_path: None, look: None, group: None })
-            .collect();
+        let infos: Vec<_> =
+            (0..4).map(|i| SlotInfo { story: Some((i / 2) as u32), frame: i % 2, shown: true, art_path: None, look: None, group: None }).collect();
         let page = |id, x| {
             let mut piece = text(id, "INA");
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
