@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-09 · **Change:** `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-18 · **Change:** `text.setFormat {composer}` and paragraph styles also take `balanced` and `standardBalanced`; existing values and responses unchanged; previously: `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -1259,7 +1259,7 @@ The older names below remain listed because existing workflows use them.
 | `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step; failures set `isError`. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
 | `doc_inspect` | Optional `depth`, `childLimit`, `ids`, `kind`, `limit`, `offset`; same summary as `inspect_document` |
 | `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Artboards too large to render within the allocation bound return a tool error |
-| `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
+| `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_inspect`'s `perf` gives timings in milliseconds. `frameMs` is the last presented UI pass, with plug-in event handlers, and `renderMs` and `fps` are the canvas render time and the frame rate. The other fields describe the main window's last finished frame: `inputMs` is the work before its passes (shortcuts the frame before fired and the menu refresh), which `frameMs` leaves out; `dockMs` is the panel area in its last pass (`panel_docking::show`: the docked and floating panels and the canvas group); `canvasMs` is every document canvas drawn in its last pass, with each floating document window counted by its own last pass; `passes` counts its UI passes, `passesMs` adds up the time the UI took in each of them (input handling, layout and the plug-in event handlers after the pass), discarded passes included, and `discardReasons` lists each request the UI made in those passes to discard a pass as `file:line reason`, a request that egui's pass limit denied included. A rerun that the interface framework asks for after the UI is counted in `passes` but is not listed. `inputRuns` counts the times the work before a frame ran since the app started, and `accesskit` says whether the frame's last pass built an accessibility tree. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
 
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level
@@ -1449,7 +1449,9 @@ as a pick on the wheel is, and an alpha in the text sets the opacity that Show O
 shows. Where that row is gray (nothing selected, an object selected in a symbol instance, or a fill or stroke row on
 type characters or missing), only the color is applied. Text without an alpha keeps the opacity. Text that gives the
 color and opacity already there records no undo step, unless the color is a tint of a global swatch. When
-`color.parse` refuses the text, the field does not change the color and the status bar shows the error.
+`color.parse` refuses the text, the field does not change the color and the status bar shows the error. A color, an
+opacity or a document color that the Color Wheel panel cannot apply, as while a plug-in run holds the documents, leaves
+the paint unchanged, and the status bar shows the error.
 
 `color.parse {"text": "#33669980"}` answers `{"color": {"model": "rgb", …}, "hex": "#336699", "opacity": 50.2}`.
 The text is a [hex color](https://www.w3.org/TR/css-color-4/#hex-notation) of 3, 4, 6 or 8 digits, with or without
@@ -1517,10 +1519,10 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `draw_path` | `{points \| d, closed?, fill?, stroke?, strokeWidth?, dash?, cap?, join?, opacity?, name?, effects?}` | `points` is `[[x,y],…]` or `[{x,y,in?,out?,smooth?},…]`. `d` is SVG path data. The options are below. |
 | `draw_shape` | `{shape, …geometry, fill?, stroke?, strokeWidth?, dash?, cap?, join?, opacity?, name?, effects?}` | `rectangle`/`ellipse`: `x,y,width,height` (plus `radius` for corners; an ellipse takes `anchors`, 2–1000, default 4). `polygon`: `cx,cy,radius,sides`. `star`: `cx,cy,radius1,radius2,points`. Polygons and stars take `rotation` in degrees clockwise (0: a corner or point straight up). `line`: `x1,y1,x2,y2`. |
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
-| `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
+| `press_key` | `{key, mods?}` | Remote: a real key event. While a tool's on-canvas value box has the keys, a Paste or Paste Without Formatting shortcut types the first line of the system clipboard's text in the active value; after a Copy or Cut whose formats could not be written to the system clipboard, while the clipboard still holds the text it held then, it types that copy's text instead. A paste pressed while VectorCraft is still writing a Copy or Cut waits for the write. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). While a tool's on-canvas value box is open (the Circle tool's Diameter and Angle), a Paste or Paste Without Formatting shortcut fails instead of pasting objects, since headless has no system clipboard; type the value instead. |
 | `type_text` | `{text}` | Remote only. |
 | `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
-| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
+| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste" or "The value box took none of the pasted text"; with a non-empty `params` object, and through `run_command`, they paste objects. On Windows, a paste shortcut whose clipboard read has not finished is canceled first, and the status bar says so. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
 | `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
@@ -3427,6 +3429,8 @@ with one malformed event sends none of its events:
 → `zoom` must be a number
 ```
 
+`view.setZoom` also refuses a `zoom` of 0 or less and changes nothing. A zoom above 0 is clamped to the range the canvas allows.
+
 Saved actions aren't checked this way. When the Actions panel plays an action (Play at any speed, an action's function
 key, the Batch dialog or `ui.action.play`), a key a command no longer reads, recorded by an older version, is ignored
 and the action still plays. `Session::replay` plays a journal the same way. The command still refuses an effect
@@ -3848,6 +3852,8 @@ A byte offset must be a whole number of at least 0. `at` in `text.startList`, an
 `text.setGlyphAlternate`, and `start` and `end` in `type.step` and `addon.type.textTweaker` given an `id`,
 refuse a negative or fractional number with
 `` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
+`start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
+`` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 
 A step can use an earlier step's result, in `run` as in the `command_batch` tool. A parameter string that is exactly
 `$N` or `$N.path` takes that value from the result of step `N` (counting from 0, in the order they ran; `run --in`'s
@@ -7147,7 +7153,10 @@ Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", v
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
 `classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
 Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
-Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+Slice's. Every tool shows an icon no other tool shows: the Symbolism tools other than the Symbol Sprayer, the Graph
+tools other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
+Anchor and Shared Edge tools show their current icons instead of sharing another tool's. The tools added since 0.24
+and the 3D Box tool show their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
@@ -8254,6 +8263,9 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
+  Such a Save or Save As step fails before it writes when one of its files, named with the artboard names it has
+  when it runs, is a file that an export step pointed there wrote earlier in the batch, or that such a save step
+  wrote for another file or data set.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -10483,7 +10495,8 @@ Template (`geometry: "template"`) repeats named areas from a group. Pass the gro
 name into its bounds. A symbol instance without a name uses its symbol definition's name. The template group stays
 editable in the document. Use `object.repeater.options {templateId}` to replace a Repeater's saved template areas.
 The Repeater panel can make a Template Repeater from a selected group, matching artwork and boundary, or use a selected
-group to update an existing Repeater.
+group to update an existing Repeater. When `object.setBounds` fits a new size, it measures an unclipped Template by the
+artwork each copy draws and a clipped Template by its boundary.
 
 Recursion Tiles (`geometry: "recursion"`) compares samples of the boundary artwork. Neighboring tiles with similar
 luminance merge into larger tiles. `recursionOptions` takes `minSize` and `maxSize` in points, and `tolerance` from 0 to
@@ -11087,6 +11100,8 @@ Rename… and Delete Profile for it; Rename… opens a field over the row, and E
 but Uniform's moves it.
 The Control bar's Profile drop-down shows only the selected profile's picture and names it in the tooltip, while the
 Stroke and Properties panels show the name on the drop-down itself.
+When a document opens while the Profile list is open and was browsed with no document open, or stayed open as the
+last document closed during a preview, the list closes and the new document's stroke defaults stay as they were.
 
 ```json
 {"name":"run_command","arguments":{"command":"stroke.widthProfile.add","params":{"name":"Ribbon"}}}
@@ -12528,7 +12543,9 @@ Nonuniform resizes fit rebuilt Repeat layout and live corners in the requested f
 in document space, then measured along the requested axes. This includes flipped grid copies that rebuild nested
 Repeat layouts inside symbols.
 For either basis, a size edit is refused when measuring exact bounds exceeds the work limit. The allowance includes
-path geometry, Repeat layout and copies, and symbol effects and nine-slice placements in Preview Bounds. Position edits can
+path geometry, Repeat layout and copies, and symbol effects and nine-slice placements in Preview Bounds. A Recursion
+Tiles Repeater adds one unit for each tile it samples at its smallest tile size, before neighboring tiles merge, so a
+small `minSize` can refuse a resize even when the Repeater draws only a few copies. Position edits can
 use the approximate readout, which can miss edges of rebuilt art.
 With directly selected anchors and no copy, either basis uses the page-aligned bounds of the selected anchors
 and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying
@@ -13286,6 +13303,10 @@ them as a `holds` object (entry id to key) when there are any, and `shortcuts.im
 has none, and a `holds` value that is not a usable hold shortcut fails the import, which then changes nothing.
 `shortcuts.exportText` adds a third `Hold X` column to a row with a hold shortcut while `holdShortcuts` is on.
 
+A shortcut can't be a mouse button: `shortcuts.set` refuses one, and `shortcuts.import` and Import Shortcut Set refuse a
+set that binds one and change nothing. When the settings load, a saved set that already binds a mouse button loses that
+binding, and an entry left with no binding gets its default shortcuts back, so `shortcuts.export` does not write it.
+
 ```json
 {"name":"run_command","arguments":{"command":"shortcuts.set","params":{"id":"paint.swap","hold":"X"}}}
 ```
@@ -13564,6 +13585,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
+- `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
+  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's starting-point triangle, or pressing
+  Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from
+  the Width tool selects that path in the same undo step when it is not already covered by the selection (including via
+  an ancestor group). Unchanged or canceled actions leave the selection alone. The underlying width commands
+  (`stroke.widthPoint.set`, `stroke.widthPoint.copy`, `stroke.widthPoint.remove`, `stroke.widthProfile.set`, and
+  `stroke.widthProfile.setStart`) accept an optional `select?: bool` parameter (default `false`) to request this inside
+  the edit step.
   If a recorded segment has different endpoint indices or its subpath has a different anchor count, playback
   deselects that path, including its other anchor picks. A recorded point pick on an object that is no longer
   a path leaves that object unselected.
@@ -13585,6 +13614,24 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   that, then the topmost again. Cmd held to borrow the selection tool from another tool clicks as usual.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
   single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
+- `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
+  `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
+  outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
+  takes apart a clip group, the clipping path among its members loses its clipping-path mark, whether it was selected or
+  not. An object selected inside a selected group stays selected only when it is a direct member of a group that
+  Ungroup takes apart. Off, Ungroup takes apart every outermost selected group, clip groups included, and selects the
+  members of each. On, Ungroup takes apart the outermost selected plain groups and leaves each outermost selected clip
+  group, and each outermost selected group that is the clipping path of a clip group or a clipping layer, whole and
+  selected, in one undo step. When the outermost selected objects hold such groups and no other group, the document,
+  the selection and the undo history stay as they are (an `ids` param still selects those objects first), and
+  the reply's `warning` says how to remove the mask: Object › Clipping Mask › Release (`object.clippingMask.release`)
+  with the clip group selected, or, for the clipping path of a clipping layer, the Layers panel's Make/Release
+  Clipping Mask (`layer.clippingMask.toggle`) on that layer. The
+  Properties panel's Quick Actions then offer Ungroup only when a plain group is among the selected objects Ungroup acts
+  on. `includeClipGroups: true` takes clip groups apart whatever the preference is, and `false`
+  keeps them; a value that is not true or false is refused. The value used joins the command's journal entry; a saved
+  step without `includeClipGroups` takes clip groups apart, as it did when it was recorded. An Ungroup step that
+  `ui.action.insertMenuItem` inserts holds `includeClipGroups` as the preference sets it at insertion.
 - `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair.
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
@@ -14130,9 +14177,10 @@ and a format. `prefs.set` requires a boolean.
 
 ## Width points
 
-`stroke.widthPoint.set {id, t, left, right, index?, adjustAdjoining?}` adds a width point (side widths in points) or,
-with `index`, edits or moves one; `adjustAdjoining` changes the nearest points either side in proportion. Moving a
-point onto another one's `t` (or `stroke.widthPoint.copy {id, index, t}` landing there) makes a discontinuous point:
+`stroke.widthPoint.set {id, t, left, right, index?, adjustAdjoining?, select?}` adds a width point (side widths in points) or,
+with `index`, edits or moves one; `adjustAdjoining` changes the nearest points either side in proportion, and `select`
+(default `false`) selects an unselected edited path or compound path inside the same undo step when the stroke changes. Moving a
+point onto another one's `t` (or `stroke.widthPoint.copy {id, index, t, select?}` landing there) makes a discontinuous point:
 two points at the same `t` (the width before it, then after it), and the stroke's width steps there.
 `stroke.widthPoint.set {id, t, index, left, right, outIndex, outLeft, outRight, single?, adjustAdjoining?}` sets both
 halves of one in one undo step: `index` is the incoming half, `outIndex` the outgoing half after it, and `t` must be
@@ -14441,7 +14489,10 @@ Print category's Letter while Recent is empty. The dialog opens in Preferences �
 also when the Recent entry was made in other units. An entry made in pixels, and an entry that is a saved preset in
 the units it was saved in, keep their units. Clicking another Recent or Saved card brings back the units that card was
 made in. Units chosen in the dialog's Units menu, or set with `ui.dialog.set` (the `units` field), stay when another
-tab or preset is chosen. A Recent card whose size line is longer than 14 characters shows it with fewer decimals; Preset
+tab or preset is chosen, and the built-in cards show their sizes in them; picking the units already shown in the menu
+does not choose them. Without such a choice, a built-in preset shows and opens in its own units: pixels for the
+presets sized in pixels (Mobile, Web, Film & Video, Social and Branding's Logo), with Align New Objects to Pixel Grid
+on for Mobile and Web, and Preferences › Units › General for the others. A Recent card whose size line is longer than 14 characters shows it with fewer decimals; Preset
 Details shows the exact size. A built-in preset's card leaves the pixel size out of its name when no other preset of its
 category starts with the same name. These are VectorCraft's own rules. `file.newWithoutDialog` (Cmd/Ctrl+Alt+N) runs `file.new`
 with those settings and the next untitled name, without opening the dialog, and returns what `file.new` returns.
@@ -16389,6 +16440,28 @@ none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser s
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
 folder can't be created in. It does not check an empty value or the folder the preference already holds, and the web
 build does not check folders. The folder in the example below must exist before the call.
+
+Separately from recovery copies, the desktop app can save to the document's own file: while the
+`saveToFileAutomatically` preference is on (off by default), every `saveToFileInterval` minutes it saves the document
+in front as File › Save does, when it has unsaved changes, a file, and the native `.vectorcraft` format, and is neither
+converted from an older version, restored by Data Recovery nor a mail attachment's temporary copy. An SVG Source draft that
+has not been applied yet counts as an unsaved change, even while the panel is hidden. When it is the only change, the round
+applies it first, and when it fails or changes nothing, nothing is written and the panel keeps the draft and its error; with
+other changes the save applies it as File › Save does. A draft whose apply failed does not start another round. A round waits
+while a drag, an undo group, a dialog or file
+picker, a Close or Quit, an action recording, a script, a plug-in run or another save of the document is under way; text being typed is
+saved, as by File › Save. As with File › Save, a file another app changed since VectorCraft read or wrote it is asked
+about before it is replaced. Once that question is canceled, for an automatic save or for File › Save, the document is
+not saved automatically while the file stays the version it was asked about; a newer change to the file is asked about
+again. A location that refuses the write is reported once, without File › Save's Save As offer, and that document
+is not saved automatically to that file again until a save the user or an agent asks for; a
+save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
+of those begins, or the preference is turned off; the next round compares the file again. The web version
+makes no automatic saves, and agents save with `file.save`. A `file.save` the user or an agent asks for takes over an
+automatic save still comparing the file. A round waits while an agent's request runs, and the status bar says so once;
+automatic saves run with the window's own file access, not inside the agent folders. `run_command` with
+`file.saveToFileAutomatically` turns the preference on or off and returns whether it is now on (File › Save Changes to
+File Automatically, checked while on); on the web it fails, and Preferences hides both rows there.
 
 Each running app (each browser tab) keeps its copies in an area of its own (`<area>/<name>`): a sub-folder whose
 `.lock` file it keeps locked while it runs, or on the web an area with a heartbeat it refreshes every minute and a Web
@@ -20131,10 +20204,11 @@ The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `ta
   100000 pt); it is disabled at 256 stops or when a stop is already at that position. Delete Tab removes the selected
   stop, and Clear All Tabs leaves the style with no stops, which it then sets. OK sorts the stops by
   position; of two stops at one position it keeps the one edited last.
-- Composition: `composer` (`singleLine`, `everyLine`, `standardSingleLine` or `standardEveryLine`) and the `roman_hanging` checkbox.
+- Composition: `composer` (`singleLine`, `everyLine`, `balanced`, `standardSingleLine`, `standardEveryLine` or `standardBalanced`) and the `roman_hanging` checkbox.
 - Hyphenation: the `hyphenate` checkbox, `words_longer_than`, `after_first`, `before_last`, `hyphen_limit`,
   `hyphenation_zone` and the `hyphenate_capitalized` checkbox. The options are inactive while Hyphenation is off, and
-  Hyphenation Zone is also inactive while `composer` is `everyLine` or `standardEveryLine`. An invalid value left in an
+  Hyphenation Zone is also inactive while `composer` is `everyLine`, `standardEveryLine`, `balanced` or
+  `standardBalanced`. An invalid value left in an
   inactive option does not block OK, and the style keeps that option's stored value.
 - Justification: `word_min`, `word_desired`, `word_max`, `letter_min`, `letter_desired`, `letter_max`, `glyph_min`,
   `glyph_desired` and `glyph_max` (percent), `auto_leading` (percent) and `single_word` (`fullJustify`,
@@ -21505,21 +21579,25 @@ of the group in the Layers panel (`layer.move`).
 
 ## Paragraph composer
 
-`text.setFormat {ids?, composer: "singleLine"|"everyLine"|"standardSingleLine"|"standardEveryLine"}` sets how a text
-object's lines are broken and whether complex scripts are shaped (the Paragraph panel menu's four composers: Middle
-Eastern & South Asian Single-line and Every-line, and Standard Single-line and Every-line; stored in the paragraph
-attributes as `para.composer`, saved only when it is not Every-line, which is the default and what all type used before the
-Standard composers existed). `singleLine` and `everyLine` shape Indic, Arabic and Hebrew type with the font's layout
-tables, as all type is set; `standardSingleLine` and `standardEveryLine` break lines the same way but set such type
+`text.setFormat {ids?, composer: "singleLine"|"everyLine"|"balanced"|"standardSingleLine"|"standardEveryLine"|"standardBalanced"}`
+sets how a text object's lines are broken and whether complex scripts are shaped (the Paragraph panel menu's six
+composers: Middle Eastern & South Asian Single-line, Every-line and Balanced, and Standard Single-line, Every-line and
+Balanced; stored in the paragraph attributes as `para.composer`, saved only when it is not Every-line, which is the default
+and what all type used before the other composers existed). `singleLine`, `everyLine` and `balanced` shape Indic, Arabic and
+Hebrew type with the font's layout tables, as all type is set; the Standard ones break lines by the same rules but set such type
 glyph by glyph as the font maps its characters (no conjuncts, reordering, mark placement or joining forms), for legacy
-fonts that keep a script on Latin character codes. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
+fonts that keep a script on Latin character codes. Each composer measures the glyphs it sets, so lines in these scripts can
+break at different points under a Standard composer than under its shaping counterpart. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
 other joining scripts (Syriac, N'Ko, Mongolian, Adlam…) and Hebrew; Latin, Greek, Cyrillic, CJK, Thai and the rest keep their
-kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a Standard composer. `.ai`, EPS and PDF files carry no composer.
+kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a composer it doesn't know (a Standard or Balanced one). `.ai`, EPS and PDF files carry no composer.
 Every-line, the default, picks the breaks of the whole paragraph together in area type:
 justified text gets even word spacing, ragged text (left, centre or right aligned) an even rag, so it may move a word
 that fits to the next line to avoid a lone short word on the last line or a full line next to a short one.
-Single-line fills each line as far as it goes. Point type and type on a path have no line width, so both composers
-give the same result there. A paragraph whose characters differ in line metrics (type size, font, leading or vertical
+Balanced, VectorCraft's own, breaks area type over the whole paragraph as Every-line does, but sets the lines of ragged
+text (left, centre or right aligned), the last line too, as close to the same length as they can be; justified text fills its lines anyway and breaks as with Every-line. It is meant for headings, captions
+and other short paragraphs, where a long line over a short one shows.
+Single-line fills each line as far as it goes. Point type and type on a path have no line width, so every composer
+breaks their lines the same way there. A paragraph whose characters differ in line metrics (type size, font, leading or vertical
 scale, or an inline graphic taller than the text) is composed with Every-line in area type of any shape, rows,
 columns and text wrap included. In a frame that is not a rectangle, or with text wrap, each line it tries is measured
 where the lines above it put it, across the line's own height, so a taller line that reaches where the frame is
@@ -21536,7 +21614,7 @@ set at its own height where the room there is no narrower, with the words before
 otherwise stays where it was placed.
 The UI command `type.lineComposer` (Cmd+Alt+Shift+C, in remote mode `press_key {key: "C", mods: {cmd: true, alt: true,
 shift: true}}` or `invoke_menu`) sets the Single-line form when every paragraph of the selected type (or every paragraph the
-Type tool's selection touches) uses an Every-line one, else the Every-line form. Paragraphs that all use a Standard composer
+Type tool's selection touches) uses an Every-line or Balanced one, else the Every-line form. Paragraphs that all use a Standard composer
 keep it (`standardSingleLine` or `standardEveryLine`); any other mix takes the Middle Eastern & South Asian one (`singleLine`
 or `everyLine`). It returns the composer it set.
 
@@ -21868,7 +21946,15 @@ type and evening out horizontal scales are not there yet.
 `addon.pathtools.centerline {tolerance?: 0.5, minimumBranchLength?: 1, keepOriginal?: false, variableWidth?: false, ids?: [id…]}`
 approximates the medial skeleton of closed filled paths and compound paths. Tolerance is in points, from 0.01 to 10;
 minimum branch length is in points, from 0 to 1,000,000. The command samples a binary mask at half the tolerance,
-prunes shorter terminal branches and fits curves. Results have no fill and use the source fill as their stroke.
+prunes short terminal branches shortest first, rejoining runs as side branches are removed, then fits curves.
+Only branches that end at a line end of the skeleton are removed; a run that ends where removed branches met, or
+that takes in a branch between two junctions, is kept.
+Skeleton spurs that narrow into an outline corner are removed. A short arm that holds its width, is at least half
+as wide as its junction, and runs at least its tip radius along the skeleton can be kept, such as a crossbar end or
+the stem under a letter's bowl.
+The two junctions of an H stay separate when each joins exactly two stem runs and the bar,
+the stems run straight and roughly parallel, and the bar runs across both.
+Results have no fill and use the source fill as their stroke.
 Strokes have round caps and joins. Width is the mean sampled diameter, or sampled diameters along an open
 variable-width stroke when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless

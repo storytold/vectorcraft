@@ -568,7 +568,9 @@ pub(crate) fn held_by_a_run(prepare: impl FnOnce(&mut VectorcraftApp)) -> Vector
 /// Starts a filter run in `app`, a [`web_app`], that calls commands, so it holds the documents while it waits for its
 /// worker, the first the app starts.
 fn hold(app: &mut VectorcraftApp) {
-    let id = "test.ui.web.holds";
+    // Its own id: the plug-in registry is shared by the tests of a process, and another test installs a different
+    // module as `test.ui.web.holds`.
+    let id = "test.ui.web.holds.documents";
     let grant = json!(["doc.read", "doc.write", "commands"]);
     let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
     let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))

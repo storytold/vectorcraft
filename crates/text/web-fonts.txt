@@ -4,7 +4,7 @@
 #   background = fetched after the app starts (document fallbacks are picked up on repaint)
 #   background+interface = background-loaded and included in the interface font stack
 #   demand     = fetched only when the interface language or the interface's own text needs one of
-#                the face's scripts (Korean, Hindi, Gujarati, Lao, Hebrew)
+#                the face's scripts (Hindi, Gujarati, Lao, Hebrew, Tamil)
 # Read by build.rs (the WEB_FONTS table) and `cargo xtask web-fonts` (copies the files, a Trunk hook).
 startup | Noto Sans Arabic | Regular
 startup | Noto Sans Thai | Regular
@@ -15,3 +15,4 @@ demand | Noto Sans Devanagari | Regular
 demand | Noto Sans Gujarati | Regular
 demand | Noto Sans Lao | Regular
 demand | Noto Sans Hebrew | Regular
+demand | Noto Sans Tamil | Regular

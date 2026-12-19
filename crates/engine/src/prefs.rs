@@ -122,6 +122,11 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
+    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
+    /// clipping paths, whole and selected;
+    /// Object › Clipping Mask › Release still removes the mask.
+    pub ungroup_keeps_clipping_masks: bool,
     pub transform_pattern_tiles: bool,
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
@@ -182,6 +187,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
+    /// dialog modifies its variable-width stroke (off by default); off, the selection from before
+    /// stays.
+    pub select_width_edited_paths: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -309,6 +318,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
+    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -383,6 +394,13 @@ pub struct Prefs {
     pub autosave_interval: u32,
     pub recovery_folder: String,
     pub recovery_off_for_complex: bool,
+    /// File Handling › Save Changes to File Automatically: the desktop app saves the document in
+    /// front to its own `.vectorcraft` file every [`Prefs::save_to_file_interval`] minutes while it
+    /// has unsaved changes (off by default). Documents without a file, in another format, converted
+    /// or recovered are left for File › Save.
+    pub save_to_file_automatically: bool,
+    /// Minutes between the saves [`Prefs::save_to_file_automatically`] makes.
+    pub save_to_file_interval: u32,
     pub recent_files_count: u32,
     pub low_res_proxy_eps: bool,
     /// File Handling › Use fonts embedded in imported PDFs: type in a font a PDF embeds and this
@@ -727,6 +745,7 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
@@ -749,6 +768,7 @@ impl Default for Prefs {
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            select_width_edited_paths: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -828,6 +848,7 @@ impl Default for Prefs {
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
+            ui_contrast: s("standard"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
@@ -858,6 +879,8 @@ impl Default for Prefs {
             autosave_interval: 2,
             recovery_folder: String::new(),
             recovery_off_for_complex: false,
+            save_to_file_automatically: false,
+            save_to_file_interval: 5,
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
