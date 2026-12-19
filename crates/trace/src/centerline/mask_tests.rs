@@ -226,3 +226,136 @@ fn cancellation_during_extraction_is_reported_without_partial_output() {
     assert!(matches!(result, Err(crate::TraceError::Cancelled)));
     assert!(polls >= 5);
 }
+
+#[test]
+fn an_elbow_needs_a_pointed_outer_boundary_to_pin_a_sharp_join() {
+    // The two arms are identical. Only the outer quarter of the 90-degree bend changes.
+    for sharp in [false, true] {
+        let shape = mask(96, 96, |x, y| {
+            let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+            let arms = ((8.0..24.0).contains(&x) && (8.0..72.0).contains(&y)) || ((16.0..88.0).contains(&x) && (64.0..80.0).contains(&y));
+            let outer = (8.0..16.0).contains(&x) && (72.0..80.0).contains(&y);
+            arms || (outer && (sharp || (x - 16.0).hypot(y - 72.0) <= 8.0))
+        });
+        let lines = mask_centerlines(&shape, 96, 96, 1.0, 0.0).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].sharp_corner, sharp);
+    }
+}
+
+#[test]
+fn a_mixed_seam_can_cancel_before_creating_either_piece() {
+    let shape = mask(124, 42, |x, y| {
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        ((10.0..104.0).contains(&x) && (12.0..28.0).contains(&y)) || (x - 104.0).hypot(y - 20.0) < 8.0
+    });
+    let mut lines = mask_centerlines(&shape, 124, 42, 1.0, 0.0).unwrap();
+    assert_eq!(lines.len(), 1);
+    let line = lines.pop().unwrap();
+    assert_ne!(line.square_ends[0], line.square_ends[1]);
+    assert!(matches!(line.clone().split_mixed(|| true), Err(crate::TraceError::Cancelled)));
+    assert!(line.split_mixed(|| false).unwrap().is_some());
+}
+
+#[test]
+fn a_supported_square_end_is_not_discarded_when_the_other_end_is_unclassified() {
+    let flat = mask(160, 100, |x, y| (10..140).contains(&x) && (42..58).contains(&y));
+    let flat_lines = mask_centerlines(&flat, 160, 100, 1.0, 0.0).unwrap();
+    assert_eq!(flat_lines.len(), 1, "the constant-width control makes one branch");
+    assert_eq!(flat_lines[0].square_ends, [true; 2], "the straight square ends are supported");
+    // Keep the left end and its straight run unchanged, then converge to a point at x = 140.
+    let pointed = mask(160, 100, |x, y| {
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        (10.0..140.0).contains(&x) && (y - 50.0).abs() < (8.0_f64).min((140.0 - x) * 0.25)
+    });
+    let result = mask_centerlines(&pointed, 160, 100, 1.0, 0.0);
+    assert!(
+        matches!(&result, Err(crate::TraceError::Decode(message)) if message.contains("unclassified opposite end")),
+        "retain the supported end or refuse the unsupported combination: {result:?}"
+    );
+}
+
+#[test]
+fn a_flat_ended_taper_keeps_both_square_caps_and_a_varying_profile() {
+    let tapered = mask(160, 100, |x, y| {
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        (10.0..140.0).contains(&x) && (y - 50.0).abs() < 8.0 + (x - 80.0).max(0.0) * 0.15
+    });
+    let lines = mask_centerlines(&tapered, 160, 100, 1.0, 0.0).unwrap();
+    assert_eq!(lines.len(), 1, "uniform end styles keep the branch whole");
+    let line = &lines[0];
+    assert_eq!(line.square_ends, [true; 2]);
+    let anchors = &line.path.subpaths[0].anchors;
+    let mut ends = [(anchors.first().unwrap().p, line.widths.first().unwrap().1), (anchors.last().unwrap().p, line.widths.last().unwrap().1)];
+    ends.sort_by(|(a, _), (b, _)| a.x.total_cmp(&b.x));
+    let [(left, narrow), (right, wide)] = ends;
+    assert!(wide > narrow * 1.5, "the endpoint profile must retain the taper");
+    let (left_face, right_face) = (left.x - narrow * line.width * 0.5, right.x + wide * line.width * 0.5);
+    assert!((left_face - 10.0).abs() < 2.0 && (right_face - 140.0).abs() < 2.0, "square cap extents: {left_face}, {right_face}");
+}
+
+#[test]
+fn uniform_width_ends_reach_the_faces_of_a_steady_taper() {
+    // The narrow end moves inward by more than its pinned straight segment.
+    for flip in [false, true] {
+        let tapered = mask(160, 100, |x, y| {
+            let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+            let x = if flip { 160.0 - x } else { x };
+            (10.0..140.0).contains(&x) && (y - 50.0).abs() < 4.0 + (x - 10.0) * 0.12
+        });
+        let mut lines = mask_centerlines(&tapered, 160, 100, 1.0, 0.0).unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &mut lines[0];
+        assert_eq!(line.square_ends, [true; 2], "both flat ends are recovered");
+        let before = line.path.bounds().unwrap();
+        line.seat_ends_for_uniform_width();
+        let after = line.path.bounds().unwrap();
+        let (near, far) = if flip { (20.0, 150.0) } else { (10.0, 140.0) };
+        let faces = (after.x0 - line.width * 0.5, after.x1 + line.width * 0.5);
+        assert!((faces.0 - near).abs() < 2.0 && (faces.1 - far).abs() < 2.0, "flip={flip}, {before:?} to {after:?}, faces {faces:?}");
+        assert!(after.y0 > 48.0 && after.y1 < 52.0, "the path stays on the bar's axis: {after:?}");
+    }
+}
+
+#[test]
+fn shortening_an_end_stops_before_a_turn_and_passes_collinear_anchors() {
+    use craft_geom::{Point, SubPath};
+
+    for last in [false, true] {
+        let path = |points: [(f64, f64); 3]| {
+            let mut points = points.map(Point::from);
+            if last {
+                points.reverse();
+            }
+            SubPath::polyline(&points, false)
+        };
+        let tip = |sub: &SubPath| if last { sub.anchors.last().unwrap().p } else { sub.anchors.first().unwrap().p };
+        let mut elbow = path([(0.0, 0.0), (5.0, 0.0), (5.0, 40.0)]);
+        super::move_end(&mut elbow, last, -12.0);
+        assert_eq!(elbow.anchors.len(), 3, "the corner stays: last={last}");
+        assert!(tip(&elbow).distance(Point::new(4.0, 0.0)) < 1e-9, "the end keeps its direction: {:?}", tip(&elbow));
+        let mut straight = path([(0.0, 0.0), (5.0, 0.0), (40.0, 0.0)]);
+        super::move_end(&mut straight, last, -12.0);
+        assert_eq!(straight.anchors.len(), 2);
+        assert!(tip(&straight).distance(Point::new(12.0, 0.0)) < 1e-9, "{:?}", tip(&straight));
+        super::move_end(&mut straight, last, 20.0);
+        assert!(tip(&straight).distance(Point::new(-8.0, 0.0)) < 1e-9, "{:?}", tip(&straight));
+    }
+}
+
+#[test]
+fn round_rings_do_not_acquire_source_sharp_corners() {
+    for half_width in [3.0_f64, 4.0, 5.0, 6.0, 8.0] {
+        let shape = mask(100, 100, |x, y| {
+            let radius = (x as f64 + 0.5 - 50.0).hypot(y as f64 + 0.5 - 50.0);
+            (30.0 - half_width..30.0 + half_width).contains(&radius)
+        });
+        let lines = mask_centerlines(&shape, 100, 100, 0.5, 0.0).unwrap();
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|line| !line.sharp_corner), "a rounded source has no sharp corners: half_width={half_width}");
+        for line in &lines {
+            assert!(!line.path.subpaths.is_empty());
+            assert!(line.path.subpaths.iter().all(|sub| sub.closed), "a rounded ring keeps its closed topology");
+        }
+    }
+}
