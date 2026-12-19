@@ -545,7 +545,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     if stroke
         && e.stroke
         && let Err(e) = run_raw(s, "object.path.outlineStroke", &json!({}))
-        && super::pathops::is_outline_too_complex(&e)
+        && !super::pathops::is_no_stroked_paths(&e)
     {
         return Err(e);
     }
