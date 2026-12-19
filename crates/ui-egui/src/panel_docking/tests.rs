@@ -2309,9 +2309,8 @@ fn a_passed_recently_added_deadline_runs_the_column_once() {
     let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
     // An idle frame with nothing due asks for no pass (`Duration::MAX`). The time left only shrinks while the test runs.
     assert!(delay <= Duration::from_secs(1234), "a pass is asked for by the recheck time: {delay:?}");
-    if let Some((_, _, _, recheck)) = h.app.canvas.recently_added.as_mut() {
-        *recheck = Some(now - Duration::from_secs(1));
-    }
+    // The clock passes the same recheck time: the time is in the column's version too, so a changed one would run it.
+    crate::font_menu::ADDED_CLOCK_AHEAD.set(Duration::from_secs(1235));
     let passed = dock_runs_in(&mut h, |h| h.frames(1));
     assert!(passed[1] > 0, "the passed recheck time runs the Properties column: {passed:?}");
     assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again after that run");
