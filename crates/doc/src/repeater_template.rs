@@ -7,6 +7,7 @@ use craft_geom::{Affine, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
+use crate::repeater_path::STEP_SLACK;
 use crate::{Node, NodeKind};
 
 /// A named object overrides the name of its symbol definition.
@@ -122,8 +123,9 @@ fn ordered_template_placements(
     if matched.is_empty() {
         return Some(Vec::new());
     }
-    let columns = tile_indices(region.x0, region.x1, tile.x0, tile.width())?;
-    let rows = tile_indices(region.y0, region.y1, tile.y0, tile.height())?;
+    let narrowest = |side: fn(&Rect) -> f64| matched.iter().map(|(_, _, bounds, _)| side(bounds)).fold(f64::INFINITY, f64::min);
+    let columns = tile_indices(region.x0, region.x1, tile.x0, tile.width(), narrowest(Rect::width))?;
+    let rows = tile_indices(region.y0, region.y1, tile.y0, tile.height(), narrowest(Rect::height))?;
     let count = |range: &Range<i64>| usize::try_from(range.end.checked_sub(range.start)?).ok();
     let budget = count(&columns)?.checked_mul(count(&rows)?)?.checked_mul(matched.len())?;
     if budget > MAX_REPEATER_CELLS {
@@ -137,7 +139,7 @@ fn ordered_template_placements(
             let offset = Vec2::new(column as f64 * tile.width(), row as f64 * tile.height());
             let translation = Affine::translate(offset);
             for &(area, source, bounds, transform) in &matched {
-                if (bounds + offset).intersect(region).area() > 0.0 {
+                if overlaps(bounds + offset, region) {
                     let art_transform = translation * transform;
                     if !art_transform.is_finite() {
                         return None;
@@ -150,10 +152,19 @@ fn ordered_template_placements(
     Some(placements)
 }
 
-/// Indices of the grid tiles that overlap this half-open interval.
-fn tile_indices(min: f64, max: f64, origin: f64, step: f64) -> Option<Range<i64>> {
-    let first = ((min - origin) / step).floor();
-    let end = ((max - origin) / step).ceil();
+/// Whether an area overlaps the region by more than the rounding of their shared edge.
+fn overlaps(area: Rect, region: Rect) -> bool {
+    let common = area.intersect(region);
+    let reaches = |overlap: f64, area: f64, region: f64| overlap > area.min(region) * STEP_SLACK;
+    reaches(common.width(), area.width(), region.width()) && reaches(common.height(), area.height(), region.height())
+}
+
+/// Indices of the grid tiles that overlap this half-open interval. A tile that overlaps it by less
+/// than [`overlaps`] asks of the `narrowest` area is left out.
+fn tile_indices(min: f64, max: f64, origin: f64, step: f64, narrowest: f64) -> Option<Range<i64>> {
+    let slack = narrowest.min(max - min) / step * STEP_SLACK;
+    let first = ((min - origin) / step + slack).floor();
+    let end = ((max - origin) / step - slack).ceil().max(first + 1.0);
     // Adjacent integers must remain distinct when converted back to floating-point offsets.
     let exact = -((1_u64 << 53) as f64)..=(1_u64 << 53) as f64;
     (exact.contains(&first) && exact.contains(&end) && end > first).then_some(first as i64..end as i64)
@@ -220,11 +231,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_past_the_target_by_rounding_gets_no_copy_but_a_narrow_overlap_does() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let area = NamedTile { name: "unit", bounds: tile };
+        let count = |x0, x1| template_placements(tile, Rect::new(x0, 0.0, x1, 1.0), &[area], &[area]).unwrap().len();
+        assert_eq!(count(-1e-12, 3.0 + 1e-12), 3);
+        assert_eq!(count(1e-12, 3.0 - 1e-12), 3);
+        assert_eq!(count(-0.0005, 3.0005), 5);
+        // Far from the origin, a tile that overlaps the target by a sliver still counts.
+        assert_eq!(count(1_000_000.999_5, 1_000_001.0), 1);
+        // So does an area that is narrow next to its tile, when the target holds all of it.
+        let tile = Rect::new(0.0, 0.0, 1e5, 1.0);
+        let narrow = NamedTile { name: "narrow", bounds: Rect::new(0.0, 0.0, 1e-5, 1.0) };
+        let copies = template_placements(tile, Rect::new(0.0, 0.0, 1e5 + 5e-5, 1.0), &[narrow], &[narrow]).unwrap();
+        assert_eq!(copies.len(), 2);
+    }
+
+    #[test]
     fn a_subarea_outside_the_target_does_not_get_a_copy() {
         let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
         let area = NamedTile { name: "right", bounds: Rect::new(10.0, 0.0, 20.0, 20.0) };
-        let output = template_placements(tile, Rect::new(0.0, 0.0, 8.0, 20.0), &[area], &[area]).expect("valid layout");
-        assert!(output.is_empty());
+        // The second target reaches the area only by rounding.
+        for width in [8.0, 10.0 + 1e-12] {
+            let output = template_placements(tile, Rect::new(0.0, 0.0, width, 20.0), &[area], &[area]).expect("valid layout");
+            assert!(output.is_empty(), "a target {width} pt wide");
+        }
     }
 
     #[test]

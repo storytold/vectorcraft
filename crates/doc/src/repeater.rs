@@ -19,6 +19,7 @@ mod path_layout;
 mod radial_layout;
 mod scatter_layout;
 
+use crate::repeater_path::nearest_steps;
 use crate::repeater_recursion::{RepeaterRecursion, checked_recursion_tiles};
 use crate::repeater_shapes::RepeaterShapes;
 use crate::repeater_template::{NamedTile, RepeaterTemplate};
@@ -630,7 +631,7 @@ fn cell_index(value: f64) -> Option<i64> {
 
 fn cell_axis(fixed: bool, half: f64, extent: f64, step: f64, shift: f64, reverse: bool) -> Option<(f64, f64, i64, i64)> {
     if fixed {
-        let n = cell_index((2.0 * half / step).round().max(1.0))?;
+        let n = cell_index(nearest_steps(2.0 * half / step).max(1.0))?;
         let fitted = if half > 0.0 { 2.0 * half / n as f64 } else { step };
         Some(if reverse { (fitted, half - fitted / 2.0, 1 - n, 0) } else { (fitted, -half + fitted / 2.0, 0, n - 1) })
     } else {
@@ -1356,6 +1357,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// How many copies `grid` places in a `width` by `height` boundary, unturned and then turned about
+    /// its center by several angles.
+    fn counts_when_turned(grid: &RepeaterGrid, source: Rect, width: f64, height: f64) -> Vec<(f64, usize)> {
+        let boundary = square(Rect::new(40.0, 25.0, 40.0 + width, 25.0 + height));
+        let center = Vec2::new(40.0 + width / 2.0, 25.0 + height / 2.0);
+        [0.0_f64, 7.0, 15.0, 30.0, 33.3, 45.0, 60.0, 90.0, 123.0, 180.0, 211.0, 270.0, 315.0]
+            .into_iter()
+            .map(|degrees| {
+                let turn = Affine::translate(center) * Affine::rotate(degrees.to_radians()) * Affine::translate(-center);
+                let mut turned = grid.clone();
+                turned.transform(turn);
+                let placed = (turned.source_frame() * turn).transform_rect_bbox(source);
+                let sources = [NamedTile { name: "tile", bounds: placed }];
+                let boundary = turn * boundary.clone();
+                let copies = measured_repeater_instances_with_sources(&turned, placed, &boundary, FillRule::NonZero, &sources, None);
+                (degrees, copies.unwrap().len())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn turning_a_repeater_keeps_its_number_of_copies() {
+        use crate::repeater_shapes::ShapeGuide;
+
+        // Every size here divides evenly by the step that fills it, or ends on half a step for the
+        // fixed tile count. `expected` is the number of copies in the unturned layout.
+        let source = Rect::new(0.0, 0.0, 10.0, 2.5);
+        let mut changed = vec![];
+        let mut check = |name: &str, (width, height): (f64, f64), expected: usize, set: &dyn Fn(&mut RepeaterGrid)| {
+            let mut grid = RepeaterGrid::for_source(source);
+            set(&mut grid);
+            let counts = counts_when_turned(&grid, source, width, height);
+            if counts.iter().any(|(_, count)| *count != expected) {
+                changed.push(format!("{name}, {expected} copies: {counts:?}"));
+            }
+        };
+        check("sunflower", (100.0, 100.0), 64, &|g| g.geometry = RepeaterGeometry::Sunflower);
+        for (geometry, shape, mode, expected) in [
+            (RepeaterGeometry::OffsetPath, GuideShape::Line, PathMode::Distance, 63),
+            (RepeaterGeometry::OffsetPath, GuideShape::Line, PathMode::Nodes, 18),
+            (RepeaterGeometry::OffsetPath, GuideShape::Rectangle, PathMode::Distance, 40),
+            (RepeaterGeometry::OffsetPath, GuideShape::Ellipse, PathMode::Distance, 32),
+            (RepeaterGeometry::ZigZag, GuideShape::Line, PathMode::Distance, 96),
+            (RepeaterGeometry::ZigZag, GuideShape::Line, PathMode::Nodes, 105),
+            (RepeaterGeometry::Waves, GuideShape::Line, PathMode::Distance, 96),
+            (RepeaterGeometry::Waves, GuideShape::Line, PathMode::Nodes, 105),
+            (RepeaterGeometry::Concentric, GuideShape::Line, PathMode::Distance, 37),
+        ] {
+            check(&format!("{geometry:?} {shape:?} {mode:?}"), (80.0, 60.0), expected, &|g| {
+                g.geometry = geometry;
+                g.path_options.shape = shape;
+                g.path_options.mode = mode;
+                g.path_options.gap = 5.0;
+                g.radial_options.gap = 10.0;
+            });
+        }
+        for (guide, ring_spacing, expected) in
+            [(ShapeGuide::Circle, 12.5, 65), (ShapeGuide::Rectangle, 12.5, 80), (ShapeGuide::Rectangle, -12.5, 80), (ShapeGuide::Boundary, -12.5, 80)]
+        {
+            check(&format!("{guide:?} rings {ring_spacing} pt apart"), (100.0, 100.0), expected, &|g| {
+                g.geometry = RepeaterGeometry::Shapes;
+                g.shape_options.guide = guide;
+                g.shape_options.ring_spacing = ring_spacing;
+            });
+        }
+        check("recursion", (96.0, 64.0), 6, &|g| g.geometry = RepeaterGeometry::Recursion);
+        check("template", (100.0, 60.0), 15, &|g| {
+            let area = crate::repeater_template::TemplateArea { name: "tile".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+            g.geometry = RepeaterGeometry::Template;
+            g.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+        });
+        check("grid with a fixed tile count", (90.0, 70.0), 20, &|g| {
+            (g.extent_w, g.space_x, g.extent_h, g.space_y) = (16.0, 4.0, 16.0, 4.0);
+            g.fixed_tile_count = true;
+        });
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
     }
 
     #[test]
