@@ -160,8 +160,8 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
     }
 }
 
-/// Ctrl+X and Ctrl+V in one batch with a drawing tool's value box open: the paste reads the text the Cut published. With
-/// no box open, the paste keeps the clipboard its key saw.
+/// Ctrl+X and then Ctrl+V or Ctrl+Alt+V (Paste without Formatting) in one batch with a drawing tool's value box open: the
+/// paste reads the text the Cut published. With no box open, the paste keeps the clipboard its key saw.
 #[test]
 fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
     use std::sync::Arc;
@@ -169,13 +169,14 @@ fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
     use egui::{Event, Key, Modifiers, ViewportId};
 
     let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-    let press = |key| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: ctrl };
+    let press = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
     let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1]) };
-    for (value_box, sequence) in [(true, 11), (false, 10)] {
+    let plain = Modifiers { alt: true, ..ctrl };
+    for (value_box, modifiers, sequence) in [(true, ctrl, 11), (true, plain, 11), (false, ctrl, 10), (false, plain, 10)] {
         let ctx = egui::Context::default();
         ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.has-keys"), value_box));
         let mut route = host_services::WindowsClipboardKeys::default();
-        let mut raw = egui::RawInput { events: vec![press(Key::X), press(Key::V)], ..Default::default() };
+        let mut raw = egui::RawInput { events: vec![press(Key::X, ctrl), press(Key::V, modifiers)], ..Default::default() };
         route.route(&ctx, &mut raw, |_| false, || Some(Arc::new(stamp(10))), |_| panic!("canvas must not read text"));
         assert_eq!(raw.events, [Event::Cut]);
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
@@ -183,8 +184,8 @@ fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
 
         let mut raw = egui::RawInput::default();
         let offer = route.route(&ctx, &mut raw, |_| false, || panic!("the press was seen"), |_| panic!("canvas must not read text"));
-        assert_eq!(offer.map(|offer| offer.sequence), Some(sequence), "value box open: {value_box}");
-        assert_eq!(raw.events, [press(Key::V)]);
+        assert_eq!(offer.map(|offer| offer.sequence), Some(sequence), "value box open: {value_box}, {modifiers:?}");
+        assert_eq!(raw.events, [press(Key::V, modifiers)]);
     }
 }
 

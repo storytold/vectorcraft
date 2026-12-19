@@ -376,6 +376,8 @@ impl WindowsClipboardKeys {
             let bindings = vectorcraft_ui_egui::keymap::paste_bindings(keymap.as_deref(), craft::keymap::Platform::Windows);
             (bindings, craft::ui::runtime::env::Env::of_root(ctx))
         });
+        // A Copy or Cut in a drawing tool's open value box publishes text too, for each paste key of the box after it.
+        let value_box = vectorcraft_ui_egui::VectorcraftApp::paste_origin(ctx).value_box;
         let mut follows_copy =
             self.deferred.get(&viewport).is_some_and(|earlier| earlier.events.iter().any(|event| windows_clipboard_write(event).is_some()));
         let mut pastes: Vec<_> = raw
@@ -391,7 +393,7 @@ impl WindowsClipboardKeys {
                 (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
                     .then(|| PasteKey {
                         offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
-                        follows_copy: text_paste && follows_copy,
+                        follows_copy: (text_paste || value_box) && follows_copy,
                     })
             })
             .collect();
@@ -442,9 +444,7 @@ impl WindowsClipboardKeys {
             ctx.request_repaint_of(viewport);
         }
         let typing = typing(raw);
-        // A Copy or Cut in a drawing tool's open value box publishes text too.
-        let copies_text = typing || vectorcraft_ui_egui::VectorcraftApp::paste_origin(ctx).value_box;
-        if copies_text && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+        if (typing || value_box) && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
             self.editor_copies.insert(viewport, None);
         }
         let canvas_offer =
