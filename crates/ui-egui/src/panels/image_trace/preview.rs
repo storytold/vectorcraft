@@ -64,6 +64,8 @@ pub(crate) struct Preview {
     request: Option<Request>,
     pending: Option<Pending>,
     artwork: Option<Artwork>,
+    /// The eye button temporarily hides the preview without changing its render result.
+    pub(crate) holding_source: bool,
 }
 
 impl Preview {
@@ -72,6 +74,7 @@ impl Preview {
             pending.cancel.cancel();
         }
         self.artwork = None;
+        self.holding_source = false;
         self.request.take().is_some()
     }
 
@@ -85,10 +88,22 @@ fn repaint(ctx: &egui::Context) {
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
-pub(crate) fn picture(app: &VectorcraftApp) -> Option<(Arc<Document>, u64)> {
+fn visible_artwork(app: &VectorcraftApp) -> Option<&Artwork> {
     let artwork = app.trace_preview.artwork.as_ref()?;
-    (crate::panel_docking::visible(app, "imageTrace") && app.trace_preview.matches_source(app))
-        .then(|| (artwork.doc.clone(), app.trace_preview.generation))
+    (crate::panel_docking::visible(app, "imageTrace") && app.trace_preview.matches_source(app)).then_some(artwork)
+}
+
+/// A finished preview can be compared with its source even while the eye button hides it.
+pub(super) fn can_compare_source(app: &VectorcraftApp) -> bool {
+    visible_artwork(app).is_some()
+}
+
+pub(crate) fn picture(app: &VectorcraftApp) -> Option<(Arc<Document>, u64)> {
+    if app.trace_preview.holding_source {
+        return None;
+    }
+    let artwork = visible_artwork(app)?;
+    Some((artwork.doc.clone(), app.trace_preview.generation))
 }
 
 /// Drop stale artwork immediately when the dock hides or closes the panel. The same check in

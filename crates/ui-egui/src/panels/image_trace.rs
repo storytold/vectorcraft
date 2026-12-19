@@ -364,12 +364,15 @@ fn hold_source(app: &mut VectorcraftApp, ctx: &egui::Context, down: bool) {
         .map(|st| st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(is_trace)).collect::<Vec<_>>())
         .filter(|ids| !ids.is_empty())
         .map(std::sync::Arc::new);
-    if ids.is_some() {
+    let hold_preview = down && preview::can_compare_source(app);
+    if ids.is_some() || hold_preview {
         app.ui.trace_hold_viewport = ctx.viewport_id();
     }
-    if ids != app.ui.trace_hold_source {
+    if ids != app.ui.trace_hold_source || hold_preview != app.trace_preview.holding_source {
         app.ui.trace_hold_source = ids;
+        app.trace_preview.holding_source = hold_preview;
         ctx.request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -892,7 +895,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (mut retrace, held) = settings.inner.unwrap_or_default();
     let (preview_toggled, trace_clicked, expand_clicked) = actions;
     if !ui.is_sizing_pass() {
-        hold_source(app, ui.ctx(), t.any_trace && held);
+        hold_source(app, ui.ctx(), held);
     }
     if preview_toggled {
         run_reporting(app, "imageTrace.preview", json!({}));
@@ -1047,8 +1050,8 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
         held = IconButton::new(IconId::new("eye"))
             .label(tip)
             .tooltip(tip)
-            .selected(app.ui.trace_hold_source.is_some())
-            .enabled(t.any_trace)
+            .selected(app.ui.trace_hold_source.is_some() || app.trace_preview.holding_source)
+            .enabled(t.any_trace || preview::can_compare_source(app))
             .show(ui)
             .held;
     });

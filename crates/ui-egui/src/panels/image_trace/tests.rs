@@ -605,8 +605,8 @@ fn sketch_adjustment_sliders_retrace_on_release() {
 
 /// Holding the eye button next to View down lists the selected Image Trace object for the
 /// canvas to draw with its source image; releasing it shows the object's View again. The
-/// document, its View and the undo history stay as they were. With a plain image selected the
-/// button is disabled.
+/// document, its View and the undo history stay as they were. With a plain image selected and
+/// no preview the button is disabled.
 #[test]
 fn holding_the_eye_button_shows_the_source_image_until_released() {
     let app = traced_app();
@@ -624,11 +624,49 @@ fn holding_the_eye_button_shows_the_source_image_until_released() {
     assert_eq!(revision(&panel.app()), rev, "the document is unchanged");
     assert_eq!(selected_trace(&panel.app()).map(|t| t.1), Some(TraceView::Result), "its View is unchanged");
     panel.app().run("imageTrace.release", json!({})).unwrap();
+    panel.app().ui.image_trace_preview = false;
     assert!(matches!(first_selected(&panel.app()).unwrap().kind, NodeKind::Image(_)));
     panel.frame();
     panel.press(EYE);
-    assert_eq!(panel.app().ui.trace_hold_source, None, "a plain image has no source image to show");
+    assert_eq!(panel.app().ui.trace_hold_source, None, "no live trace is held");
+    assert!(!panel.app().trace_preview.holding_source, "there is no preview to compare");
     panel.release();
+}
+
+#[test]
+fn holding_the_eye_button_hides_a_plain_image_preview_until_released() {
+    let mut app = traced_app();
+    app.run("imageTrace.release", json!({})).unwrap();
+    open_settings(&mut app);
+    app.ui.image_trace_preview = false;
+    let image = first_selected(&app).unwrap().id;
+    let source = app.session.active().unwrap().doc.clone();
+    let steps = undo(&app);
+    let revision = app.session.active().unwrap().revision;
+    let mut panel = panel_over(app);
+    panel.click("Preview");
+    panel.frame();
+    panel.advance(0.25);
+    panel.frame();
+    let (preview_doc, generation) = preview::picture(&panel.app()).expect("the plain image has a finished preview");
+    assert!(!std::sync::Arc::ptr_eq(&source, &preview_doc));
+
+    panel.press(EYE);
+    assert!(panel.app().trace_preview.holding_source);
+    assert!(preview::picture(&panel.app()).is_none(), "the canvas uses the drawing's source image while held");
+    assert_eq!(panel.app().ui.trace_hold_source, None, "a plain preview does not change the live-trace render options");
+    panel.frame();
+    assert!(preview::picture(&panel.app()).is_none(), "the next held frame still uses the source");
+    let active = panel.app().session.active().unwrap().doc.clone();
+    assert!(std::sync::Arc::ptr_eq(&source, &active));
+    assert!(matches!(active.node(image).unwrap().kind, NodeKind::Image(_)));
+
+    panel.release();
+    let (restored, restored_generation) = preview::picture(&panel.app()).expect("the same preview returns on release");
+    assert_eq!(restored_generation, generation);
+    assert!(std::sync::Arc::ptr_eq(&restored, &preview_doc), "releasing does not retrace");
+    assert_eq!(undo(&panel.app()), steps);
+    assert_eq!(panel.app().session.active().unwrap().revision, revision);
 }
 
 /// A divider between whole percents (as a canvas drag or an agent sets it) stays as it is while
