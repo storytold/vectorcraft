@@ -4,13 +4,12 @@
 //! away to tens of pixels, and stroking the whole shape at screen tolerance would make millions of
 //! segments.
 //!
-//! The cut keeps what shows: curves near the band are flattened to a fraction of a pixel, the rest
-//! become their chords (a Bézier stays inside its control box, so a chord outside the band changes
-//! nothing in it), and the result is clipped to the band. A fill is clipped as polygons
-//! (Sutherland–Hodgman keeps the winding number of every point inside the band, so both fill rules
-//! hold); an open line is split into the pieces that cross the band. The band reaches past the view
-//! by the view's own size and the reach of the widest stroke, so the edges the clip adds lie off
-//! screen.
+//! For fills, curves near the band are flattened to a fraction of a pixel. The rest become chords
+//! (a Bézier stays inside its control box), and the resulting polygons are clipped to the band.
+//! Sutherland–Hodgman preserves winding inside the band for both fill rules. For strokes, paths
+//! are split into runs inside the band, keeping curves with control boxes wholly inside it. The
+//! fill band extends past the view by the view's own size. The stroke band adds the reach of the
+//! widest stroke so the edges the clip adds lie off screen.
 
 use craft_geom::{Affine, BezPath, Point, Rect};
 
@@ -20,8 +19,7 @@ use crate::kurbo::{CubicBez, Line, ParamCurve, PathEl};
 /// the guard band before drawing. Within it `f32` places a point to 1/16 px.
 pub(crate) const TRIGGER_PX: f64 = 1.0e6;
 
-/// Deepest subdivision of one curve while flattening (2^24 pieces at most, but only near the
-/// band, where pieces are a fraction of a pixel long well before that).
+/// Maximum subdivision depth for a curve near the band.
 const MAX_DEPTH: u32 = 24;
 
 /// Does a shape with control box `control` (document units), drawn through `view`, reach past
@@ -260,9 +258,9 @@ impl Runs {
         }
     }
 
-    /// The part of cubic `c` in the band: whole where its control box is inside the band, its
-    /// chord where it is flat to the tolerance or the subdivision is deep enough, and halved
-    /// otherwise; nothing where its control box is outside the band.
+    /// Keep a cubic whose control box is inside the band and discard one whose box is outside.
+    /// For a crossing piece, subdivide to preserve tangents at interior endpoints. Use the chord
+    /// at the depth limit, or for a flat piece with no strictly interior endpoint.
     fn cubic(&mut self, c: CubicBez, depth: u32) {
         let cb = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
         let b = self.band;
@@ -274,8 +272,11 @@ impl Runs {
             self.push(c.p0, PathEl::CurveTo(c.p1, c.p2, c.p3), c.p3);
             return;
         }
+        let strictly_inside = |p: Point| p.x > b.x0 && p.x < b.x1 && p.y > b.y0 && p.y < b.y1;
         let chord = Line::new(c.p0, c.p3);
-        if depth >= MAX_DEPTH || [c.p1, c.p2].iter().all(|p| distance_to_segment(*p, chord) <= self.tol) {
+        if depth >= MAX_DEPTH
+            || (!strictly_inside(c.p0) && !strictly_inside(c.p3) && [c.p1, c.p2].iter().all(|p| distance_to_segment(*p, chord) <= self.tol))
+        {
             self.line(c.p0, c.p3);
             return;
         }
@@ -308,9 +309,9 @@ impl Runs {
 
 /// `bp` cut to `band` for a stroke: each subpath split into the runs of its segments inside the
 /// band. Curves inside the band stay curves, so caps and joins near the view keep their
-/// directions; curves that cross the band's edge become lines to `tol` (document units) there,
-/// off screen. A closed subpath wholly inside the band stays closed, and a subpath with all its
-/// points at one point inside the band (a dot) is kept.
+/// directions. Crossing pieces are subdivided and can become lines at the band's edge, using
+/// `tol` (document units) for flatness. A closed subpath wholly inside the band stays closed, and
+/// a subpath with all its points at one point inside the band (a dot) is kept.
 pub(crate) fn clip_stroke(bp: &BezPath, band: Rect, tol: f64) -> BezPath {
     let tol = if tol.is_finite() && tol > 0.0 { tol } else { 1.0 };
     let inside = |p: Point| p.x >= band.x0 && p.x <= band.x1 && p.y >= band.y0 && p.y <= band.y1;
@@ -494,6 +495,23 @@ mod tests {
                 PathEl::ClosePath,
                 PathEl::MoveTo(Point::new(18.0, 20.0)),
             ]
+        );
+    }
+
+    /// A curve that starts inside the band and runs far past it keeps its starting direction, so
+    /// a cap or join there does not turn, even when the curve is flat to the tolerance.
+    #[test]
+    fn a_stroke_cut_keeps_the_tangent_at_an_interior_endpoint() {
+        let start = Point::ZERO;
+        let mut bp = BezPath::new();
+        bp.move_to(start);
+        // The first control point is within the flatness tolerance of the horizontal chord.
+        bp.curve_to((0.0, 1e-4), (1.0e6, 0.0), (2.0e6, 0.0));
+        let cut = clip_stroke(&bp, Rect::new(-15.0, -15.0, 15.0, 15.0), 1e-3);
+        assert!(
+            matches!(cut.elements(), [PathEl::MoveTo(p), PathEl::CurveTo(control, ..), ..]
+                if *p == start && control.x == start.x && control.y > start.y),
+            "the first segment should leave the start along the original tangent"
         );
     }
 

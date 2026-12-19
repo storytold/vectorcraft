@@ -63,10 +63,9 @@ impl Renderer {
     }
 
     /// [`Self::draw_shape`] for a shape whose control points reach past [`guard::TRIGGER_PX`]: its
-    /// fills draw its path cut to the guard band, and its strokes draw either the path cut to the
-    /// band (with the stroke caches left out, since the cut changes as the view pans) or, when the
-    /// stroke depends on the whole path ([`draws_cut_line`]), the whole path with its outlines cut
-    /// to the band.
+    /// fill path is cut to a band around the view. The stroke band also includes stroke reach.
+    /// Strokes either use a centerline cut to that band without caching its outline, or use the
+    /// whole centerline and cut its outlines to the band (see [`draws_cut_line`]).
     fn draw_cut_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         #[cfg(test)]
         SHAPES_CUT.with(|c| c.set(c.get() + 1));
@@ -74,8 +73,8 @@ impl Renderer {
         // The largest singular value of the linear part.
         let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
         let tol = if stretch.is_finite() && stretch > 0.0 { CUT_TOLERANCE / stretch } else { f.px * CUT_TOLERANCE };
-        let band = guard::band(f.visible, stroke_reach(n, f));
-        let paths = ShapePaths::new(bp, Some((band, tol)));
+        let bands = CutBands { fill: guard::band(f.visible, 0.0), stroke: guard::band(f.visible, stroke_reach(n, f)), tol };
+        let paths = ShapePaths::new(bp, Some(bands));
         if f.opts.outline {
             self.outline_paths(ctx, f, &paths, rule);
             return;
@@ -126,7 +125,7 @@ impl Renderer {
                     if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st) {
                         continue;
                     }
-                    match p.band {
+                    match p.bands {
                         None => self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds),
                         // The cut line changes as the view pans, so no stroke cache keeps its outline.
                         Some(_) if draws_cut_line(st) => {
@@ -136,8 +135,8 @@ impl Renderer {
                         }
                         // Dashes, width profiles, arrowheads and gradients along the path are laid
                         // out on the whole path; its outlines are cut instead.
-                        Some(band) => {
-                            let kept = self.band.replace(band);
+                        Some(bands) => {
+                            let kept = self.band.replace((bands.stroke, bands.tol));
                             self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds);
                             self.band = kept;
                         }
@@ -147,8 +146,8 @@ impl Renderer {
         }
     }
 
-    /// `path` cut to the guard band for filling, while a stroke of a cut shape is drawn from its
-    /// whole path ([`Self::draw_cut_shape`]); `path` itself otherwise.
+    /// `path` cut as a fill to the stroke band while drawing a cut shape's stroke from its whole
+    /// centerline ([`Self::draw_cut_shape`]); `path` itself otherwise.
     fn banded<'p>(&self, path: &'p BezPath) -> std::borrow::Cow<'p, BezPath> {
         match self.band {
             Some((band, tol)) => std::borrow::Cow::Owned(guard::clip_fill(path, band, tol)),
@@ -631,33 +630,41 @@ pub(crate) const CROP_ELEMENTS: usize = 1024;
 /// The target flattening tolerance for guard-band clipping, in device pixels along the view's greatest stretch.
 const CUT_TOLERANCE: f64 = 0.05;
 
+/// The fill and stroke guard bands and their shared flattening tolerance in document units.
+#[derive(Clone, Copy)]
+struct CutBands {
+    fill: Rect,
+    stroke: Rect,
+    tol: f64,
+}
+
 /// The paths used to paint a shape in regular and Outline views.
 struct ShapePaths<'p> {
     /// The shape's whole path: its paint bounds, brushes and the strokes laid out along it.
     whole: &'p BezPath,
-    /// The fill path cut to the guard band, computed on first use.
+    /// The fill path cut to the band without stroke reach, computed on first use.
     fill: OnceCell<BezPath>,
-    /// The stroke centerline cut to the guard band, computed on first use.
+    /// The stroke centerline cut to the band with stroke reach, computed on first use.
     line: OnceCell<BezPath>,
-    /// The guard band and its flattening tolerance, for a shape cut to it.
-    band: Option<(Rect, f64)>,
+    /// The guard bands and their tolerance, for a shape cut to them.
+    bands: Option<CutBands>,
 }
 
 impl<'p> ShapePaths<'p> {
-    fn new(whole: &'p BezPath, band: Option<(Rect, f64)>) -> Self {
-        Self { whole, fill: OnceCell::new(), line: OnceCell::new(), band }
+    fn new(whole: &'p BezPath, bands: Option<CutBands>) -> Self {
+        Self { whole, fill: OnceCell::new(), line: OnceCell::new(), bands }
     }
 
     fn fill(&self) -> &BezPath {
-        match self.band {
-            Some((band, tol)) => self.fill.get_or_init(|| guard::clip_fill(self.whole, band, tol)),
+        match self.bands {
+            Some(bands) => self.fill.get_or_init(|| guard::clip_fill(self.whole, bands.fill, bands.tol)),
             None => self.whole,
         }
     }
 
     fn line(&self) -> &BezPath {
-        match self.band {
-            Some((band, tol)) => self.line.get_or_init(|| guard::clip_stroke(self.whole, band, tol)),
+        match self.bands {
+            Some(bands) => self.line.get_or_init(|| guard::clip_stroke(self.whole, bands.stroke, bands.tol)),
             None => self.whole,
         }
     }
