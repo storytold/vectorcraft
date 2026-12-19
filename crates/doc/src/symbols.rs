@@ -40,6 +40,9 @@ type Placing = (String, [u64; 4]);
 /// Placement, measuring frame (linear parts only), and whether strokes contribute.
 type PlacementMeasure = (Placing, [u64; 4], bool);
 
+/// A placement and the bits of the art stroke scale of the instance that places the art.
+type StrokeScaledPlacing = (Placing, u64);
+
 /// Each symbol name of a document → the index of the first symbol of that name.
 pub(crate) type SymbolNames = HashMap<String, usize>;
 
@@ -59,12 +62,18 @@ pub(crate) struct ArtBox {
     has_legacy_corners: bool,
     /// The art's quick visual bounds (its strokes included), never smaller than `geometric`.
     pub(crate) visual: Rect,
-    /// The farthest any stroke in the art can paint from its path ([`crate::Appearance::outset`]).
+    /// The farthest paint in the art can reach from its path ([`crate::Appearance::outset`]).
+    /// For nested instances, the reach grows by their [`Node::art_stroke_scale`] above 1 and
+    /// keeps its full value at smaller scales.
     pub(crate) reach: f64,
+    /// Whether an instance in the art, at any depth, scales the strokes in its art
+    /// ([`crate::symbol_overrides::scales_art_strokes`]).
+    scales_art_strokes: bool,
     /// Whether the art, or the art of a symbol an instance in it shows, has a visible effect.
     pub(crate) effects: bool,
     /// The widest stroke of the objects with a visible brushed stroke in the art, or in the art
-    /// of a symbol an instance in it shows: `None` when no object there has one.
+    /// of a symbol an instance in it shows (times the instance's [`Node::art_stroke_scale`]):
+    /// `None` when no object there has one.
     pub(crate) brush: Option<f64>,
     /// Whether the art holds an instance of a symbol with 9-slice guides, or of a symbol whose art
     /// holds one at any depth.
@@ -108,7 +117,7 @@ pub struct SymbolBoxes<'a> {
     /// contains conservative bounds for a rotated or slanted nested placement.
     exact_geometry: bool,
     /// Set in boxes made by [`Self::with_brush_art`], and cleared while symbol art is measured
-    /// ([`Self::brush_pad`]).
+    /// ([`Self::scaled_brush_pad`]).
     brush_art: Cell<bool>,
     /// Cleared in boxes made by [`Self::without_art_strokes`], and set while symbol art is
     /// measured ([`Self::art_strokes`]).
@@ -137,6 +146,10 @@ pub struct SymbolBoxes<'a> {
     /// How many objects of symbol art [`Self::sliced_visual`] has placed, the art of opacity masks
     /// included.
     sliced_placed: Cell<u64>,
+    /// The boxes [`Self::stroke_scaled_visual`] has measured for instances without overrides, by
+    /// symbol name, the bits of the linear part of the transform that placed the art and the bits
+    /// of the instance's art stroke scale.
+    stroke_scaled: RefCell<HashMap<StrokeScaledPlacing, Option<Rect>>>,
     /// The most objects of symbol art [`Self::sliced_visual`] places: [`MAX_SYMBOL_NODES`].
     sliced_most: u64,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
@@ -311,6 +324,7 @@ impl Document {
             preview_work_limited: Cell::new(false),
             sliced: RefCell::default(),
             sliced_placed: Cell::new(0),
+            stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
             widths: RefCell::default(),
             consulted: RefCell::default(),
@@ -455,7 +469,8 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Makes these boxes measure every symbol instance as [`Node::reach_bounds_with`] does, by its
     /// art box alone. An instance that scales or turns stroked art then measures a little larger
-    /// than with [`Node::visual_bounds_with`], and its art is not transformed to measure it. The
+    /// than with [`Node::visual_bounds_with`], and its art is not transformed to measure it, except
+    /// for an instance that scales the strokes in its art ([`Node::art_stroke_scale`]). The
     /// visual box of an instance placed through 9-slice guides holds the art box placed by each
     /// cell's map ([`crate::NineSliceMap::placement_bounds`]). An instance whose art holds an
     /// instance of a symbol with 9-slice guides at any depth is measured as its art placed by its
@@ -473,7 +488,7 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Makes these boxes grow the visual box of each symbol instance whose art holds brushed
-    /// strokes by as far as their brush art can paint past it ([`Self::brush_pad`]). The visual
+    /// strokes by as far as their brush art can paint past it ([`Self::scaled_brush_pad`]). The visual
     /// boxes of the groups, layers and live objects that hold such an instance grow with it.
     pub fn with_brush_art(self) -> Self {
         self.brush_art.set(true);
@@ -482,8 +497,8 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Makes these boxes measure the visual box of each symbol instance without the strokes in
     /// its art: the art's geometric box placed by the instance's transform, grown by the
-    /// instance's own strokes. The strokes in the art keep their weight when the instance scales.
-    /// The visual boxes of the groups, layers and live objects that hold an instance do not include
+    /// instance's own strokes. The strokes in the art keep their weight when the instance scales,
+    /// unless the instance scales them ([`Node::art_stroke_scale`]). The visual boxes of the groups, layers and live objects that hold an instance do not include
     /// those strokes either.
     pub fn without_art_strokes(self) -> Self {
         self.art_strokes.set(false);
@@ -582,6 +597,62 @@ impl<'a> SymbolBoxes<'a> {
         // Placement measurements are cached separately and reused across translations.
         let bounds = self.measure_placement(name, xf, Affine::IDENTITY, strokes);
         Some(bounds.unwrap_or_else(|| self.placement_bounds_estimate(name, art, xf, Affine::IDENTITY, strokes)))
+    }
+
+    /// The visual box of instance `inst` of the symbol named `name`, placed by `xf`, which draws
+    /// the strokes in its art scaled by [`Node::art_stroke_scale`]: its art as the instance shows
+    /// it, placed by `xf` as the canvas places it (through its 9-slice guides when it has them) and
+    /// measured. Boxes made by [`Self::quick`] give an estimate instead: the art's box placed by
+    /// `xf` and grown by the art's reach. The reach grows by the scale above 1 and keeps its full
+    /// value at smaller scales. Quick boxes also include any bounds measured for nested 9-slice
+    /// art within the work limit, grown by the increase in reach. The art is placed once for each
+    /// linear part of `xf` and scale for instances without overrides, and each placement is charged to
+    /// the measuring work ([`MAX_SYMBOL_NODES`]), the pieces placed through 9-slice guides included.
+    /// Once that is spent, or when placing the art through its guides would make too many objects,
+    /// the estimate is given and [`Self::bounds_work_limit_hit`] is set.
+    pub(crate) fn stroke_scaled_visual(&self, inst: &Node, name: &str, xf: Affine, art: ArtBox) -> Rect {
+        let k = inst.art_stroke_scale();
+        let estimate = || self.placement_bounds_estimate(name, ArtBox { reach: art.reach * k.max(1.0), ..art }, xf, Affine::IDENTITY, true);
+        if self.quick.get() {
+            let mut bounds = estimate();
+            if art.sliced
+                && let Some(placed) = self.sliced_visual(name, xf)
+            {
+                let extra = art.reach * (k.max(1.0) - 1.0);
+                bounds = bounds.union(placed.inflate(extra, extra));
+            }
+            return bounds;
+        }
+        self.note(Reads::SharedWork);
+        let [a, b, c, d, e, f] = xf.as_coeffs();
+        let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+        let shared = inst.extras().symbol_overrides.is_empty();
+        let key = ((name.to_string(), [a, b, c, d].map(f64::to_bits)), k.to_bits());
+        let cached = if shared { self.stroke_scaled.borrow().get(&key).copied() } else { None };
+        let measured = cached.unwrap_or_else(|| {
+            let measured = self
+                .measure_art(name, |art| {
+                    self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+                    let shown = crate::symbol_overrides::dynamic_art(art, inst);
+                    // The pieces of art placed through 9-slice guides are charged too.
+                    let placed = self.doc.place_symbol_art_reserving(name, &shown, linear, |most| self.charge_geometric_work(most).is_some());
+                    let Some(placed) = placed else {
+                        self.mark_preview_work_limit();
+                        return None;
+                    };
+                    // Brush reach is added by the outer instance.
+                    let brush = self.brush_art.replace(false);
+                    let visual = placed.visual(Some(self));
+                    self.brush_art.set(brush);
+                    visual
+                })
+                .flatten();
+            if shared && !self.geometric_work_limit_hit() && self.stroke_scaled.borrow().len() < MAX_MEASURED_PLACEMENTS {
+                self.stroke_scaled.borrow_mut().insert(key, measured);
+            }
+            measured
+        });
+        measured.map_or_else(estimate, |r| r + craft_geom::Vec2::new(e, f))
     }
 
     /// Measure live artwork after placement in the document, in the requested box axes.
@@ -713,6 +784,21 @@ impl<'a> SymbolBoxes<'a> {
         )
     }
 
+    /// Whether an instance in this subtree, or in the symbol art it shows, scales the strokes in its
+    /// art ([`crate::symbol_overrides::scales_art_strokes`]).
+    pub fn scales_art_strokes(&self, node: &Node) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        node.try_walk(&mut |part| match &part.kind {
+            NodeKind::SymbolInstance { symbol, .. }
+                if crate::symbol_overrides::scales_art_strokes(part) || self.art(symbol).is_some_and(|art| art.scales_art_strokes) =>
+            {
+                Break(())
+            }
+            _ => Continue(()),
+        })
+        .is_break()
+    }
+
     /// Whether this subtree, including symbol art, has rounded rectangles whose stored unequal
     /// scales can be folded into their geometry even after a uniform resize.
     pub fn has_legacy_corners(&self, node: &Node) -> bool {
@@ -819,15 +905,16 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// How far the visual box of an instance of the symbol named `name` grows in boxes made by
-    /// [`Self::with_brush_art`]: `16 × max(w, 1) + 8` for the widest stroke `w` that
-    /// [`Self::brush_width`] finds, as far as the renderer grows the cull bounds of a brushed path
-    /// (`brush_fx::cull_bounds` in vectorcraft-render). 0 in other boxes, while symbol art is
-    /// measured, and when the art has no brushed stroke.
-    pub(crate) fn brush_pad(&self, name: &str) -> f64 {
+    /// [`Self::with_brush_art`]: `16 × max(w × k, 1) + 8` for the widest brushed stroke `w`
+    /// found by [`Self::brush_width`] and the instance's stroke scale `k` ([`Node::art_stroke_scale`]).
+    /// This matches the renderer's cull bounds padding for a brushed path (`brush_fx::cull_bounds`
+    /// in vectorcraft-render). Returns 0 in other boxes, while symbol art is measured, and when
+    /// the art has no brushed stroke.
+    pub(crate) fn scaled_brush_pad(&self, name: &str, k: f64) -> f64 {
         if !self.brush_art.get() {
             return 0.0;
         }
-        self.brush_width(name).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0)
+        self.brush_width(name).map_or(0.0, |w| 16.0 * (w * k).max(1.0) + 8.0)
     }
 
     /// How deep symbols nest in the art of the symbol named `name`: 0 when the art holds no
@@ -1026,7 +1113,7 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Runs `f` as symbol art is measured: instances measured by their art boxes alone, with the
-    /// strokes in their art, and without [`Self::brush_pad`], which the instance that shows the
+    /// strokes in their art, and without [`Self::scaled_brush_pad`], which the instance that shows the
     /// art adds once.
     fn in_art<R>(&self, f: impl FnOnce() -> R) -> R {
         let pad = self.brush_art.replace(false);
@@ -1185,6 +1272,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let mut rebuilds_when_scaled = false;
     let mut uniform_minimum: f64 = 0.0;
     let mut legacy_corners = false;
+    let mut scales_art_strokes = false;
     art.walk(&mut |n| {
         if has_rebuilt_geometry(n) {
             rebuilds_when_scaled = true;
@@ -1216,9 +1304,11 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         }
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
+            scales_art_strokes |= crate::symbol_overrides::scales_art_strokes(n);
             if let Some(nested) = symbols.art(symbol) {
+                scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
-                if let Some(w) = nested.brush {
+                if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
                     brush = Some(brush.map_or(w, |b| b.max(w)));
                 }
                 sliced |= nested.sliced;
@@ -1250,6 +1340,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         has_legacy_corners: legacy_corners,
         visual,
         reach,
+        scales_art_strokes,
         effects,
         brush,
         sliced,
@@ -1922,7 +2013,7 @@ mod tests {
         // once scaled 2 times across. Where the bar draws depends on the transform the holder's
         // instance adds to the panel's.
         let mut d = Document::new(200.0, 200.0);
-        let bar = rect(&mut d, Rect::new(10.0, 40.0, 70.0, 60.0), 0.0);
+        let bar = rect(&mut d, Rect::new(10.0, 40.0, 70.0, 60.0), 4.0);
         symbol(&mut d, "Bar", vec![bar]);
         let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
         let inner = instance(&mut d, "Bar", Affine::IDENTITY);
@@ -1932,8 +2023,8 @@ mod tests {
         symbol(&mut d, "Holder", vec![natural]);
         let wide = instance(&mut d, "Panel", Affine::scale_non_uniform(2.0, 1.0));
         symbol(&mut d, "Wide holder", vec![wide]);
-        // The holder scaled 2 times across scales the panel 2 times across: the bar draws from x
-        // −20 to 160, as in the test above.
+        // The holder scaled 2 times across scales the panel 2 times across: the bar's outline
+        // runs from x −20 to 160 before adding the stroke.
         let holder = instance(&mut d, "Holder", Affine::scale_non_uniform(2.0, 1.0));
         let quick = holder.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
         let drawn = Rect::new(-20.0, 40.0, 160.0, 60.0);
@@ -1947,6 +2038,11 @@ mod tests {
             let reach = n.reach_bounds_with(&d.symbol_boxes()).unwrap();
             assert_eq!(reach.union(exact), reach, "{reach:?} holds {exact:?}");
         }
+        let mut scaled_strokes = holder;
+        scaled_strokes.scale_art_strokes(2.0);
+        let exact = scaled_strokes.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let quick = scaled_strokes.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        assert_eq!(quick.union(exact), quick, "{quick:?} holds {exact:?} with scaled strokes");
     }
 
     #[test]
@@ -2190,6 +2286,11 @@ mod tests {
             assert_eq!(n.visual_bounds_with(&brushed), Some(b.inflate(24.0, 24.0)), "{}", n.kind_label());
         }
         assert_eq!(nib.geometric_bounds_with(&brushed), nib.geometric_bounds_with(&plain));
+        // With its art strokes scaled 2 times, the holder adds one pad for a 2 pt stroke: 16 × 2 + 8.
+        let mut scaled = holder.clone();
+        scaled.scale_art_strokes(2.0);
+        let b = scaled.visual_bounds_with(&plain).unwrap();
+        assert_eq!(scaled.visual_bounds_with(&brushed), Some(b.inflate(40.0, 40.0)));
     }
 
     #[test]

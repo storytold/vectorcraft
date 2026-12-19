@@ -1331,6 +1331,47 @@ fn square_with(s: &mut Session, fill: Value, item: Value, effects: &[(&str, Valu
     }
 }
 
+#[test]
+fn outlining_keeps_the_width_used_by_a_live_outline_on_a_fill() {
+    for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false, "fill": false, "stroke": true}))] {
+        for fill_on_top in [false, true] {
+            let mut s = session();
+            square_with(&mut s, json!({"color": "#ff0000"}), json!(0), &[("path.outlineStroke", json!({}))]);
+            s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+            s.execute("stroke.set", &json!({"weight": 20})).unwrap();
+            s.execute("appearance.setItem", &json!({"index": 1, "opacity": 50})).unwrap();
+            if fill_on_top {
+                s.execute("appearance.moveItem", &json!({"from": 0, "to": 1})).unwrap();
+            }
+            let before = render(&s);
+            let result = s.execute(command, &params).unwrap();
+            let id = NodeId(result["ids"][0].as_u64().unwrap());
+            let outlined = s.doc().unwrap().doc.node(id).unwrap();
+            assert!(!has_geometry_effects(outlined));
+            assert_eq!(differing(&before, &render(&s), 1), 0, "{command}, fill on top: {fill_on_top}");
+        }
+    }
+}
+
+#[test]
+fn expand_reports_out_of_canvas_stroke_and_rolls_back_the_object_stage() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": vectorcraft_doc::MAX_COORD - 20.0, "y": 70, "width": 10, "height": 30})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 40})).unwrap();
+    let before = s.doc().unwrap();
+    let doc = before.doc.clone();
+    let history = (before.history.undo.len(), before.history.redo.len(), before.history.step());
+    let selection = before.selection.clone();
+    let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("coordinates out of range"), "{error}");
+    let error = s.execute("object.expand", &json!({"object": true, "fill": false, "stroke": true})).unwrap_err();
+    assert!(error.to_string().contains("coordinates out of range"), "{error}");
+    let after = s.doc().unwrap();
+    assert_eq!(after.doc, doc);
+    assert_eq!((after.history.undo.len(), after.history.redo.len(), after.history.step()), history);
+    assert_eq!(after.selection, selection);
+}
+
 /// The geometry effects the tests put on the stroke or on the object.
 fn geometry_effects() -> [(&'static str, Value); 2] {
     [("path.offsetPath", json!({"offset": 10})), ("distort.zigZag", json!({"size": 6, "ridges": 3}))]

@@ -603,6 +603,43 @@ fn on_the_web_a_refusal_shown_while_a_run_holds_the_documents_clears_when_it_end
     assert_eq!(app.ui.status, "", "the refusal no longer applies");
 }
 
+/// A picture or an SVG file pasted into the page while a run holds the documents is refused, and a later Paste in
+/// another document takes what was copied in the app instead of it.
+#[test]
+fn on_the_web_a_paste_refused_while_a_run_holds_the_documents_is_not_pasted_later() {
+    use crate::tests_sysclip::{blue_png, host_paste, pasted};
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_engine::cmd::clipboard::{Flavour, PNG, SVG};
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/><circle cx="20" r="5"/></svg>"#;
+    let mut kept = vec![];
+    for (mime, data) in [(PNG, blue_png()), (SVG, svg.to_vec())] {
+        let (mut app, fake) = web_app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        hold(&mut app);
+        let before = app.session.doc().unwrap().doc.clone();
+        let ctx = app.ui_ctx.clone().unwrap();
+        host_paste(&mut app, &ctx, Flavour { mime, data }, egui::Modifiers::COMMAND);
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{mime}");
+        assert_eq!(app.session.doc().unwrap().doc, before, "{mime}: the refused paste changes nothing");
+        fake.ready(0);
+        for _ in 0..2 {
+            plugin_runs::poll(&mut app);
+            fake.serve(0);
+        }
+        plugin_runs::poll(&mut app);
+        assert!(!plugin_runs::holds_documents(&app), "{mime}: the run ended");
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        let objects = pasted(&app);
+        if !matches!(&objects[..], [rectangle] if matches!(rectangle.kind, NodeKind::Path { .. })) {
+            kept.push((mime, objects.len()));
+        }
+    }
+    assert!(kept.is_empty(), "a later Paste pasted the refused content: {kept:?}");
+}
+
 /// The frame's pump of the dialogs' answers, for a [`web_app`].
 fn pump(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap();

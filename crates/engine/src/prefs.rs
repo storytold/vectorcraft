@@ -131,6 +131,10 @@ pub struct Prefs {
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Scale Strokes in Symbol Instances (off by default): with Scale Strokes & Effects
+    /// on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance
+    /// only ([`vectorcraft_doc::Node::art_stroke_scale`]). Off, they keep their weight.
+    pub scale_symbol_art_strokes: bool,
     /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
     /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
     /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
@@ -557,6 +561,9 @@ pub struct Prefs {
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
+    /// Repeater Geometry presets available to every drawing.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
     /// Print or Done or a script: a document with no print settings of its own opens Print on it.
     /// Not a Preferences dialog field.
@@ -764,6 +771,7 @@ impl Default for Prefs {
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
             zoom_with_mouse_wheel: false,
@@ -947,6 +955,7 @@ impl Default for Prefs {
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
             print_presets: vec![],
+            repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
