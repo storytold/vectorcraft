@@ -164,6 +164,22 @@ fn shift_tab_hides_the_panels_and_keeps_the_tools() {
     }
 }
 
+/// A tool `has_options_dialog` names opens a dialog with nothing selected, so the Properties panel's Tool Options
+/// button works for it: a Liquify, a freehand and a drawing tool, and the Blend tool, whose options also have a menu
+/// command that needs a blend. A tool without options, or whose options are a panel or need a selection, is left out.
+#[test]
+fn tools_with_an_options_dialog_open_it_with_nothing_selected() {
+    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper"] {
+        assert!(has_options_dialog(tool), "{tool}");
+        let mut app = windowed(app_with(300, 200));
+        open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(tool_dialog(&app).is_some(), "{tool} opens a dialog");
+    }
+    for tool in ["pen", "gradient", "rotate", "typeOnPath", "artboard"] {
+        assert!(!has_options_dialog(tool), "{tool}");
+    }
+}
+
 /// A double-click on a tool's button opens what `open_options` opens: the artboard's, a graph's and the tools' dialogs
 /// (each with what it needs selected), the view fits for Hand and Zoom, and a tool without options refuses.
 #[test]
@@ -216,6 +232,42 @@ fn tools_open_their_options() {
     for tool in ["lineSegment", "arc", "rectangularGrid", "polarGrid", "eyedropper"] {
         open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
     }
+}
+
+/// While Home covers the document, options that act on its art, print tiling or view refuse with a reason.
+#[test]
+fn tool_options_refuse_while_home_covers_the_document() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    for tool in ["rotate", "selection", "hand", "zoom", "rotateView", "printTiling"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool}");
+    }
+    assert!(!app.any_dialog_open(), "no dialog opened under the Home screen");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    // With nothing selected, the Home screen is still the reason given, not the empty selection.
+    app.session.execute("select.none", &json!({})).unwrap();
+    for tool in ["rotate", "selection", "typeOnPath"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool} with nothing selected");
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.ui.home = None;
+    assert_eq!(open_options(&mut app, "selection").unwrap()["dialog"], "move");
+    assert!(app.any_dialog_open(), "on the document, Move opens");
+
+    let mut graph = windowed(app_with(300, 200));
+    graph.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
+    graph.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut graph, "pieGraph"), Err("the Home screen covers the document".into()));
+    assert!(!graph.any_dialog_open());
+
+    let mut text = windowed(app_with(600, 400));
+    let path = text.run("path.create", json!({"d": "M100 200 L500 200"})).unwrap()["id"].clone();
+    let placed = text.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [300, 210]})).unwrap();
+    text.run("select.set", json!({"ids": [placed["id"]]})).unwrap();
+    text.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut text, "typeOnPath"), Err("the Home screen covers the document".into()));
+    assert!(!text.any_dialog_open());
 }
 
 #[test]
@@ -297,6 +349,31 @@ fn double_clicking_the_rotate_view_button_resets_the_rotation() {
     click(&mut app, &ctx, 2.15, at, 2000.0);
     assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
     assert_eq!(state(&app), before);
+}
+
+/// Under Home, a double click on Rotate View reports why its options refuse; a double click on a tool without options
+/// leaves the status line as it was.
+#[test]
+fn double_clicking_rotate_view_under_home_reports_the_refusal() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    let rotation = app.view().unwrap().rotation;
+    click(&mut app, &ctx, 1.0, at, 2000.0);
+    assert_ne!(app.ui.status, super::UNDER_HOME, "a single click only selects the tool");
+    click(&mut app, &ctx, 1.15, at, 2000.0);
+    assert_eq!(app.ui.status, super::UNDER_HOME);
+    assert_eq!(app.view().unwrap().rotation, rotation);
+
+    let at = tool_rect(&settled(&mut app, &ctx, 3.0, 2000.0), "rectangle").center();
+    app.ui.status = "unchanged".into();
+    click(&mut app, &ctx, 4.0, at, 2000.0);
+    click(&mut app, &ctx, 4.15, at, 2000.0);
+    assert_eq!(app.ui.status, "unchanged", "a tool without options stays silent");
 }
 
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
@@ -445,6 +522,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let one = settled(&mut app, &ctx, 0.0, height);
         app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
         let two = settled(&mut app, &ctx, 10.0, height);
+        let names = crate::panels::proxy_names(&ctx);
         let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
         // Whole-point chip widths can leave a gap of up to one point per chip at the end of the row.
         let slack = 3.0;
@@ -456,12 +534,13 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
             );
         }
         let pair = named_rect(&two, "Fill and Stroke");
-        let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
+        let [default, swap] = [&names[3], &names[2]].map(|label| named_rect(&two, label));
         assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
         assert!((default.left() - pair.left()).abs() < 0.5, "{case}: {default:?} aligns with the left edge of {pair:?}");
         assert!((swap.right() - pair.right()).abs() < 0.5, "{case}: {swap:?} aligns with the right edge of {pair:?}");
         let well = |nodes: &[Node], label: &str| {
-            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
+            let name = &names[usize::from(label == "Stroke")];
+            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(name.as_str()));
             node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))
         };
         for label in ["Fill", "Stroke"] {
@@ -493,7 +572,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         );
         // Default and Swap stop at their own size while the wells grow on.
         assert!((default.size() - swap.size()).length() < 0.5, "{case}: {default:?} and {swap:?} are the same size");
-        for (label, wide) in [("Default Fill and Stroke", default), ("Swap Fill and Stroke", swap)] {
+        for (label, wide) in [(&names[3], default), (&names[2], swap)] {
             let narrow = named_rect(&one, label);
             assert!(shown(&narrow) && shown(&wide), "{case}: {label} is shown in both layouts");
             assert!(
@@ -518,7 +597,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let room = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() };
         let mut out = crate::testing::part_frame(&mut app, &ctx, room, crate::panels::proxy);
         let roomy: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
-        let own = named_rect(&roomy, "Default Fill and Stroke").size();
+        let own = named_rect(&roomy, &names[3]).size();
         assert!(
             (default.size() - own).length() < 0.5 && (swap.size() - own).length() < 0.5,
             "{case}: Default and Swap are at their own size {own:?} in two columns: {default:?}, {swap:?}"
@@ -866,6 +945,96 @@ fn an_open_toolbar_strip_closes_when_its_group_has_gone() {
 
         assert!(!open(&app), "{case}: the toolbar no longer holds the Pen group, so its strip closes");
     }
+}
+
+/// An open strip torn off the Tools panel closes when an Edit Toolbar edit leaves no group led by its first tool: the
+/// tool removed, its group removed, or the tool moved into another group. An edit that keeps the group's first tool
+/// keeps the strip.
+#[test]
+fn an_open_tools_strip_closes_when_an_edit_takes_its_group_away() {
+    let cases = [
+        ("Pen removed", json!({"tool": "pen"}), "toolbar.removeTool"),
+        ("group removed", json!({"tool": "pen", "group": true}), "toolbar.removeTool"),
+        ("Pen moved into the Selection group", json!({"tool": "pen", "slot": 0, "place": "group"}), "toolbar.addTool"),
+    ];
+    for (case, params, id) in cases {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let strip = strip_id(&Owner::Tools, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap(), json!(true));
+        app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+        assert!(open(&app), "{case}: Pen still leads its group, so its strip stays");
+
+        app.run(id, params).unwrap();
+
+        assert!(!open(&app), "{case}: no group of the toolbar starts with Pen, so its strip closes");
+        assert!(!is_floating(&app, None, "pen"), "{case}");
+    }
+}
+
+/// The status bar reports a strip that an Edit Toolbar edit closes, and an edit that closes none leaves the status as
+/// it was.
+#[test]
+fn a_toolbar_edit_announces_an_automatic_strip_closure() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.status("Previous status");
+
+    app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+    assert_eq!(app.ui.status, "Previous status");
+
+    app.run("toolbar.reset", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Closed a tool strip whose group is no longer in the toolbar.");
+}
+
+/// `toolbar.reset` on the Tools panel closes an open strip whose group the toolbar as it ships does not have, and keeps
+/// one whose group it has.
+#[test]
+fn resetting_the_tools_panel_closes_a_strip_whose_group_has_gone() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (star, pen) = (strip_id(&Owner::Tools, "star"), strip_id(&Owner::Tools, "pen"));
+    let open = |app: &VectorcraftApp, strip: &String| crate::panel_docking::layout_of(&app.ui).contains(strip);
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+    assert!(open(&app, &star) && open(&app, &pen));
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(!open(&app, &star), "the Basic toolbar as it ships has no group led by Star");
+    assert!(open(&app, &pen), "the Basic toolbar as it ships keeps the Pen group");
+}
+
+/// An Edit Toolbar command that leaves the Tools panel's toolbar as it was (a tool that isn't in it removed, a reset
+/// of the toolbar as it ships) keeps an open strip, even one whose group the toolbar does not have, as a restored
+/// workspace can leave.
+#[test]
+fn an_edit_that_changes_nothing_keeps_the_open_tools_strips() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let star = strip_id(&Owner::Tools, "star");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&star);
+    let toolbar = |slots: serde_json::Value| serde_json::from_value(json!([{"name": "Shapes", "slots": slots}])).unwrap();
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["star", "spiral"], ["ellipse"]])));
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    assert!(open(&app));
+    // The toolbar changes without a command, as switching to a workspace that floats the strip leaves it.
+    app.ui.toolbar_edits.basic = None;
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(open(&app), "the toolbar already ships as it is, so the reset keeps the Star strip");
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["ellipse"]])));
+
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+    assert!(open(&app), "Star isn't in the toolbar, so removing it keeps the Star strip");
+
+    app.run("toolbar.removeTool", json!({"tool": "ellipse"})).unwrap();
+
+    assert!(!open(&app), "removing Ellipse changes the toolbar, so the Star strip closes");
 }
 
 /// Switching the Tools panel to the Advanced toolbar, by its value or by a toggle, closes an open strip whose group
@@ -1888,6 +2057,59 @@ fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
     0.1
 }
 
+/// The Tools rail and Color panel show live shortcut hints, including after the rail has begun replaying.
+#[test]
+fn proxy_tips_follow_changed_and_removed_shortcuts() {
+    let mut app = app_with(200, 200);
+    app.run("window.panel", json!({"panel": "color"})).unwrap();
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({"double": true})).unwrap();
+    settled(&mut app, &ctx, 0.0, 1400.0);
+    let key = |id: &str| {
+        craft::ui::runtime::commands::chord(&ctx, &crate::keymap::command_of(id)).expect("the command has a key").display(crate::keymap::platform())
+    };
+    let names = |nodes: Vec<Node>| nodes.into_iter().filter_map(|n| n.label().map(str::to_owned)).collect::<Vec<_>>();
+    let initial_nodes = settled(&mut app, &ctx, 1.0, 1400.0);
+    let initial = names(initial_nodes.clone());
+    let focus = key("paint.toggleActive");
+    for well in ["Fill", "Stroke"] {
+        let label = format!("{well} ({focus}), double-click for the Color Picker");
+        assert!(initial.iter().filter(|n| **n == label).count() >= 2, "both panels name {label:?}: {initial:?}");
+    }
+    let old = format!("Swap Fill and Stroke ({})", key("paint.swap"));
+    let default = format!("Default Fill and Stroke ({})", key("paint.default"));
+    for label in [&old, &default] {
+        assert!(initial.iter().filter(|n| *n == label).count() >= 2, "both panels name {label:?}: {initial:?}");
+    }
+    let labels = [
+        format!("Fill ({focus}), double-click for the Color Picker"),
+        format!("Stroke ({focus}), double-click for the Color Picker"),
+        old.clone(),
+        default,
+    ];
+    let mut time = 4.0;
+    for label in labels {
+        for node in initial_nodes.iter().filter(|n| n.label() == Some(label.as_str())) {
+            let rect = bounds(node).expect("the named control has bounds");
+            let texts = review_8758_hovered_texts(&mut app, &ctx, time, rect.center());
+            assert!(texts.contains(&label), "hovering the control paints {label:?}: {texts:?}");
+            time += 3.0;
+        }
+    }
+    let before = control_runs();
+    app.run("shortcuts.set", json!({"id": "paint.swap", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let changed = names(settled(&mut app, &ctx, time, 1400.0));
+    let new = format!("Swap Fill and Stroke ({})", key("paint.swap"));
+    assert_ne!(new, old);
+    assert!(changed.iter().filter(|n| **n == new).count() >= 2, "both panels name {new:?}: {changed:?}");
+    assert!(!changed.contains(&old), "neither panel retains the old key");
+    assert!(control_runs().0 > before.0, "the memoized rail redraws its changed hint");
+    app.run("shortcuts.set", json!({"id": "paint.swap", "shortcut": ""})).unwrap();
+    let removed = names(settled(&mut app, &ctx, time + 1.0, 1400.0));
+    assert!(removed.iter().filter(|n| *n == "Swap Fill and Stroke").count() >= 2, "an unbound command keeps its label: {removed:?}");
+    assert!(!removed.contains(&new), "neither panel retains the removed key");
+}
+
 /// Frames that change nothing the controls under the tools show replay them, the frames of a pointer move over the
 /// canvas included, and the replayed controls still show and still take clicks.
 #[test]
@@ -1908,6 +2130,60 @@ fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
     }
     click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
+}
+
+/// With no document open the paint controls under the tools are dimmed: the Fill and Stroke proxy with its Swap and
+/// Default buttons, the Color, Gradient and None chips and the drawing modes. Change Screen Mode stays on, and a new
+/// document turns the others on.
+#[test]
+fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let nodes = settled(&mut app, &ctx, 0.0, TALL);
+    let names = crate::panels::proxy_names(&ctx);
+    let paint = [
+        names[0].as_str(),
+        names[2].as_str(),
+        names[3].as_str(),
+        "Color (, or Shift+,)",
+        "Gradient (. or Shift+.)",
+        "None (/)",
+        "Draw Normal (Shift+D)",
+        "Draw Behind (Shift+D)",
+    ];
+    let disabled =
+        |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
+    let on: Vec<&str> = paint.into_iter().filter(|label| !disabled(&nodes, label)).collect();
+    assert!(on.is_empty(), "no document: {on:?} are not dimmed");
+    assert!(!disabled(&nodes, "Change Screen Mode (F)"), "Change Screen Mode needs no document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let nodes = settled(&mut app, &ctx, 1.0, TALL);
+    for label in paint {
+        assert!(!disabled(&nodes, label), "a document: {label} takes clicks");
+    }
+    // Home over the document leaves the paint controls on, since an edit made with one shows the document. The drawing
+    // modes change no artwork, so they stay off under Home, as their menu commands are.
+    app.run("app.home", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, 2.0, TALL);
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"];
+    let off: Vec<&str> = paint.into_iter().filter(|label| !modes.contains(label) && disabled(&nodes, label)).collect();
+    assert!(off.is_empty(), "Home over a document: {off:?} are dimmed");
+    for label in modes {
+        assert!(disabled(&nodes, label), "Home over a document: {label} is dimmed");
+    }
+}
+
+/// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
+/// document; a tool without options shows nothing.
+#[test]
+fn a_double_click_shows_why_a_tools_options_do_not_open() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(app.run("tool.options", json!({ "tool": "pen" })).is_err(), "the Pen tool has no options");
+    double_click_options(&mut app, "pen");
+    assert_eq!(app.ui.status, "", "a tool without options shows nothing");
+    double_click_options(&mut app, "artboard");
+    assert_eq!(app.ui.status, "no document");
 }
 
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.

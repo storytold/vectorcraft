@@ -10,11 +10,13 @@
 pub mod addons;
 mod brush_fx;
 mod changed;
+mod contour;
 mod dither;
 pub mod encode;
 mod freeform;
 mod fx;
 mod group;
+mod guard;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
@@ -23,6 +25,7 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
+pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -46,10 +49,10 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, changed, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
+pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
@@ -67,8 +70,8 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 }
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
-/// what the art read from outside the object (`None`: nothing).
-type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);
+/// what the art read from outside the object (`None`: nothing), with any stroke lobe fallback.
+type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
 
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
@@ -76,8 +79,12 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
-/// was last drawn in.
-type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64);
+/// was last drawn in, with any stroke lobe fallback.
+type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
+
+/// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
+/// it was last used in ([`Renderer::sources_plain_in`]).
+type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -101,6 +108,29 @@ struct FlatLayerBounds {
     children: Option<Arc<[Rect]>>,
 }
 
+/// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
+/// member's entry is `None` until it has been measured; hidden members, sublayers, guides and
+/// templates stay `None`. `raster_ppi` holds the bits of the raster effects resolution
+/// ([`Document::raster_ppi`]) they were measured at, and `stamp` the frame they were last used in.
+struct WideLayerBoxes {
+    layer: Arc<Node>,
+    boxes: Arc<[Option<Option<Rect>>]>,
+    raster_ppi: u64,
+    stamp: u64,
+}
+
+/// The state of a Rasterize image drawn in bands ([`RenderOptions::rasterize_bands`]).
+#[derive(Clone, Copy)]
+enum RasterizeBand {
+    /// The bands are being drawn.
+    Drawing,
+    /// A band met an incomplete opacity mask or could not be drawn: the content draws at the frame's resolution.
+    Rejected,
+    /// A band exceeds a rendering budget. The content draws at the frame's resolution and its
+    /// raster stays out of caches for later frames.
+    WorkDenied,
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -117,7 +147,26 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    /// Objects with effects as Outline view draws and measures them, without those effects, by the
+    /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
+    /// it was last used in. The copy is kept, so `geom` and the other caches keep what they made
+    /// for it.
+    outline_plain: PtrMap<usize, (Arc<Node>, Arc<Node>, u64)>,
+    /// Live objects as Outline view evaluates them, their sources without their own effects (see
+    /// [`Self::sources_plain_in`]), or `None` for one whose sources have none, kept as
+    /// `outline_plain` keeps its copies.
+    outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
+    /// The cull bounds of the members of wide layers, by layer id and the bits of the layer mode
+    /// they were measured in ([`LayerMode`](placed_document::LayerMode); see
+    /// [`Self::wide_layer_boxes`]): a frame culls the members against them without looking up
+    /// each member in `geom`, and an edit keeps the boxes of the members it does not replace.
+    /// A layer's boxes are dropped when `geom` drops the layer's bounds for any reason other
+    /// than age.
+    wide_layers: PtrMap<(NodeId, usize), Vec<WideLayerBoxes>>,
+    /// Counts the times boxes were dropped from `wide_layers`, so that boxes measured across one
+    /// are not kept.
+    wide_layers_dropped: u64,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -129,6 +178,9 @@ pub struct Renderer {
     /// The plug-in revision ([`effects::plugin_revision`]) that `geom`, `fx_geom` and `fx_arts` were
     /// last checked against (see [`Self::check_plugins`]).
     plugin_revision: u64,
+    /// The stroke trimming key ([`effects::stroke::trim_key`]) when the caches
+    /// were last checked (see [`Self::check_trim_lobes`]).
+    trim_key: u64,
     /// The key of the brush library ([`brush_fx::BrushCache::library_key`]) when `geom`'s bounds of
     /// 3D art were measured with it (see [`Self::check_symbols`]): set by the first such measure
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
@@ -186,6 +238,10 @@ pub struct Renderer {
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
+    /// While a stroke of a shape cut to the guard band is drawn: the band without the stroke reach
+    /// and the flattening tolerance (document units) that its outlines, heads, clips and gradient
+    /// slices are cut with ([`guard`]).
+    band: Option<(Rect, f64)>,
     /// The contexts kept for the next frames, with the threads they draw on, the last used last: a
     /// frame of the size of one reuses it instead of making a context and its threads. Two are
     /// kept, so a view's frames and the parts of them drawn again ([`changed`]) each keep theirs.
@@ -292,6 +348,16 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// The status of a Rasterize band draw in progress.
+    rasterize_band: Option<RasterizeBand>,
+    /// The current band draws into a nested Rasterize image on its fixed grid.
+    rasterize_band_fixed_grid: bool,
+    /// Symbol nodes charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_symbol_nodes: u64,
+    /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_stack_work: u64,
+    /// Source pixels reserved for Rasterize band plans in this frame.
+    banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
@@ -427,6 +493,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
+pub use threads::{MAX_THREADS, automatic_default_threads, default_threads, set_default_threads, set_usable_cores, usable_threads};
 #[cfg(test)]
 mod tests;

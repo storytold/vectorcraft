@@ -8,9 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep inline graphics nest before they are left out.
-pub(super) const MAX_INLINE_DEPTH: u32 = 4;
-
 /// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
 pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
 
@@ -63,6 +60,8 @@ impl<'a> Exporter<'a> {
             knockout: doc.page_knockout,
             lab_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
+            pdf13: set.pdf13(),
+            translucent_contour: false,
             sweeps: set.standard != Standard::PdfA2b,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),

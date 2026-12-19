@@ -50,13 +50,14 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
+use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
+use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
 use crate::params::color_json;
-use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct EyedropperTool {
@@ -271,7 +272,9 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
         Some((out.0 * n.opacity, out.1 * n.opacity))
     }
     let (doc, opts) = (cx.doc, HitOptions { tol: 0.0, ..sample_options(cx) });
-    vectorcraft_doc::depth::with_deep_stack(|| {
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
+    let run = || {
         let mut s = Sampler {
             doc,
             placed: &|_, _| None,
@@ -288,7 +291,8 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
         let (l, a) = composite(&mut s, &mut levels, &mask.art, p)?;
         let value = l + if mask.clip { 0.0 } else { 1.0 - a };
         Some(if mask.invert { 1.0 - value } else { value })
-    })
+    };
+    vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
 }
 
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
@@ -302,10 +306,12 @@ fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, Nod
 
 fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
     // Reads retain their source documents for the entire sample, keeping these identities stable.
     type Lookup = (usize, bool, String, String);
     let sample = |reads: &HashMap<Lookup, Option<Arc<placed::ReadDocument>>>, work, initial_hit| {
-        vectorcraft_doc::depth::with_deep_stack(|| {
+        let run = || {
             let unread = std::cell::RefCell::new(HashMap::new());
             let placed = |file: &Document, pd: &PlacedDocument| {
                 let root = std::ptr::eq(file, doc);
@@ -329,7 +335,8 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
             });
             let left = s.work;
             (c.filter(|_| !s.exhausted), unread.into_inner(), left)
-        })
+        };
+        vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
     let mut reads = HashMap::new();
     let mut initial_hit = true;
@@ -489,7 +496,10 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
         None
     };
     let stroke_hit = stroke_geometry.as_ref().is_some_and(|(bp, rule)| {
-        n.appearance.items.iter().any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && st.hits(bp, *rule, p, 0.0)))
+        n.appearance
+            .items
+            .iter()
+            .any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && painted_stroke_hit(st, bp, *rule, p, 0.0)))
     });
     // Sample from the top so paints hidden by opaque coverage consume no work.
     // Outline hits sample the fill even outside its geometry, within hit tolerance.
@@ -500,7 +510,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
         if stroke_hit
             && let vectorcraft_doc::AppearanceItem::Stroke(st) = item
             && let Some((bp, rule)) = &stroke_geometry
-            && !st.hits(bp, *rule, p, 0.0)
+            && !painted_stroke_hit(st, bp, *rule, p, 0.0)
         {
             continue;
         }
@@ -766,8 +776,7 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
         && visible.len() > 1
         && let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }, Some(bp)) = (&n.kind, n.stroke_path())
     {
-        let reach =
-            |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if st.hits(&bp, *rule, p, 0.0));
+        let reach = |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if painted_stroke_hit(st, &bp, *rule, p, 0.0));
         if visible.iter().any(&reach) {
             visible.retain(&reach);
         }
@@ -953,7 +962,7 @@ fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sam
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
-    let [r, g, b, _] = blob.sample_object(px.x, px.y, object, raster_sample)?;
+    let [r, g, b, _] = blob.sample_object_srgb(px.x, px.y, object, raster_sample)?;
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     Some(Color::rgb(r, g, b))
 }
@@ -976,6 +985,10 @@ fn selected_mesh_points(cx: &ToolContext, p: Point) -> Option<(NodeId, Vec<usize
 impl Tool for EyedropperTool {
     fn id(&self) -> &'static str {
         "eyedropper"
+    }
+
+    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.text_selection.deactivate(cx)
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -1071,6 +1084,9 @@ impl Tool for EyedropperTool {
             }
         }
         options
+    }
+    fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        self.text_selection.replace_text_reselection(before)
     }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the
@@ -1696,6 +1712,27 @@ mod tests {
         d.node_mut(id).unwrap().set_image_corners(q).unwrap();
         let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
+    }
+
+    #[test]
+    fn clicking_an_image_samples_its_profile_converted_color() {
+        use vectorcraft_color::cms::{self, IccProfile, Intent};
+        let raw = [200u8, 60, 40];
+        let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let srgb = raw.map(|v| f32::from(v) / 255.0);
+        let converted = IccProfile::from_bytes(None, &profile).unwrap().to_srgb(&srgb, Intent::RelativeColorimetric).unwrap();
+        let converted = converted.map(|v| v.clamp(0.0, 1.0));
+        assert!(converted.iter().zip(srgb).any(|(&a, b)| (a - b).abs() > 8.0 / 255.0));
+
+        for (icc, expected) in [(Some(profile), converted), (None, srgb)] {
+            let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
+            let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+            let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
+            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
+            let actual = cms::active().rgb_to_srgb([r, g, b]);
+            assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
+        }
     }
 
     /// A linked PDF page (a placed document) gives the color its art shows under the pointer, to a
@@ -3213,6 +3250,35 @@ mod tests {
         assert_eq!((at(100.0), at(94.0)), (Some("#ff0000".to_string()), Some("#0000ff".to_string())));
     }
 
+    /// A lower stroke's projecting caps show through a removed lobe under opaque and translucent strokes.
+    #[test]
+    fn a_trimmed_stroke_lobe_reveals_the_stroke_below() {
+        use craft_geom::{BezPath, PathData};
+        use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, StrokeLayer};
+        use vectorcraft_effects::stroke::{curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment};
+
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+        let center = Point::new(200.0, 150.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut lower = StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 150.0);
+        lower.cap = LineCap::Square;
+        let upper = StrokeLayer::new(Paint::solid(Color::rgb8(255, 0, 0)), 150.0);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(lower), AppearanceItem::Stroke(upper)], ..Default::default() };
+        let mut d = Document::new(400.0, 300.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(layer), 0, Node::path(id, PathData::from_bezpath(&path), appearance)).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let sample = |d: &Document| sample_color_at(&cx(d, &s, &p), center + (14.0, -14.0)).map(|c| c.to_hex());
+        assert_eq!(with_trim_inner_lobes(false, || sample(&d)).as_deref(), Some("#ff0000"));
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
+    }
+
     /// The color of `n`'s fill (or stroke) at `p` from its measured proxy paints: the reference
     /// [`paint_sample`] is checked against.
     fn measured_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_stroke: bool, p: Point) -> Option<Color> {
@@ -3947,49 +4013,61 @@ mod tests {
         assert_eq!(sample(360.0, 325.0), Some("#00ff00".into()));
     }
 
-    /// Align to Path turns a blend's keys and steps to its spine, past the keys' bounds: a click
-    /// there hits the blend and samples what it draws.
+    /// Align to Path turns a blend's keys and steps with its spine, past the keys' bounds: a click
+    /// there hits the turned key inside the blend and samples what the blend draws.
     #[test]
     fn shift_click_samples_blend_art_turned_past_its_bounds() {
-        use craft_geom::Rect;
+        use craft_geom::{PathData, Rect, SubPath};
         use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let green = solid_rect(&mut d, Rect::new(20.0, 20.0, 280.0, 280.0), Color::rgb(0.0, 1.0, 0.0));
         d.insert(Some(l), usize::MAX, green).unwrap();
-        // 100 × 10 keys centred on (100, 100) and (200, 200): Align to Path turns them 45°, and the
-        // red one reaches (70, 66), above the keys' bounds (y 95 to 205).
+        // 100 × 10 keys centered on (100, 100) and (200, 200), on a spine that runs right and then
+        // down to the blue key: Align to Path turns the blue key a quarter turn, upright, and it
+        // reaches (200, 240), below the keys' and the spine's bounds (y 95 to 205).
         let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
         let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
-        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
-        let id = d.alloc_id();
+        let bent = |points: &[Point]| Some(PathData::single(SubPath::polyline(points, false)));
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: bent(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)]),
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
+        let (id, blue_id) = (d.alloc_id(), blue.id);
         let blend = Node::new(id, NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) });
         d.insert(Some(l), usize::MAX, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
-        let at = Point::new(70.0, 66.0);
+        let at = Point::new(200.0, 240.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(at)));
-        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(id));
-        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#ff0000".into()));
+        // The turned key is hit where it is drawn, inside the blend.
+        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| (h.leaf, h.top_object(None))), Some((blue_id, id)));
+        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
         // Where the turned key leaves the point empty, the click passes the blend by.
-        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(60.0, 90.0)).map(|c| c.to_hex()), Some("#00ff00".into()));
-        // A hidden red key does not hit there.
+        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(240.0, 200.0)).map(|c| c.to_hex()), Some("#00ff00".into()));
+        // A hidden blue key does not hit there.
         if let Some(NodeKind::Blend { children, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-            std::sync::Arc::make_mut(&mut children[0]).visible = false;
+            std::sync::Arc::make_mut(&mut children[1]).visible = false;
         }
         assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(d.layers[0].children().unwrap()[1].id));
-        // A red key clipped to its right half, centred on (125, 100): the line to the blue key's
-        // centre turns it about 53°, and its hidden left half reaches (89, 52).
-        let mut clip = solid_rect(&mut d, Rect::new(100.0, 95.0, 150.0, 105.0), Color::BLACK);
+        // A blue key clipped to its right half, centered on (225, 200), which a spine arriving from
+        // the right turns a half turn: its hidden left half reaches (270, 200), right of the keys'
+        // and the spine's bounds (x 50 to 250).
+        let mut clip = solid_rect(&mut d, Rect::new(200.0, 195.0, 250.0, 205.0), Color::BLACK);
         clip.appearance = Default::default();
         if let NodeKind::Path { clipping, .. } = &mut clip.kind {
             *clipping = true;
         }
-        let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
-        let key = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(red)], clip: true });
-        if let Some(NodeKind::Blend { children, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-            children[0] = std::sync::Arc::new(key);
+        let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
+        let key = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(blue)], clip: true });
+        if let Some(NodeKind::Blend { children, spec }) = d.node_mut(id).map(|n| &mut n.kind) {
+            children[1] = std::sync::Arc::new(key);
+            spec.spine = bent(&[Point::new(100.0, 100.0), Point::new(250.0, 100.0), Point::new(250.0, 200.0), Point::new(225.0, 200.0)]);
+            spec.key_anchors = vec![0, 3];
         }
-        let hidden = Point::new(89.0, 52.0);
+        let hidden = Point::new(270.0, 200.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(hidden)));
         assert_eq!(hit_test(&d, hidden, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(d.layers[0].children().unwrap()[1].id));
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), hidden).map(|c| c.to_hex()), Some("#00ff00".into()));

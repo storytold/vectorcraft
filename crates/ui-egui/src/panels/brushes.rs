@@ -144,7 +144,7 @@ struct BrushPictures<'a> {
 
 impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        Revision::new(thumb.key)
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key()))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {

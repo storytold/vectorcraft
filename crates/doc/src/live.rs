@@ -45,6 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
 mod expand;
 mod mesh;
 mod warp;
@@ -52,17 +53,19 @@ mod warp;
 pub use blend_spec::{BlendDefaults, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, BlendSpineMode};
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};
+pub(crate) use envelope::type_ink_inputs;
 pub use envelope::{
     EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds, envelope_content_bounds,
     envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
 };
 pub use expand::{
-    Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks,
-    expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live,
-    mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, subtree_has_live, with_generation_budget,
+    DepthOutliner, Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
+    expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_bounded, expanded_group_charged,
+    expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
+    reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
 };
-pub(crate) use expand::{max_outset, mesh_warp_image_with};
+pub(crate) use expand::{max_outset, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds};

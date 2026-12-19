@@ -213,9 +213,11 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 ### Use it from Claude Code and other agents
 
-The MCP client starts `vectorcraft-cli` itself; register it by its absolute path (`cargo install --path
-apps/vectorcraft-cli --locked` from the repository root puts it in Cargo's `bin` folder, and release packages
-ship it beside the app).
+The MCP client starts `vectorcraft-cli` itself; register it by its absolute path
+(`VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` from the repository root puts it in
+Cargo's `bin` folder with its fonts compiled in, and release packages ship it beside the app). In PowerShell, run
+`$env:VECTORCRAFT_EMBED_FONTS = '1'`, then `cargo install --path apps/vectorcraft-cli --locked`, then
+`Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
 (*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
@@ -253,7 +255,7 @@ doesn't write Affinity files. Current `.af` validation includes 33 pinned files,
 and every-board SVG/PDF/PSD export, with fixes for Affinity 3 artboards, source-backed JPEGs and text runs.
 [Scope and limits](crates/affinity/README.md); [source audit and remaining gaps](docs/affinity-validation.md).
 The interface
-speaks English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
+is available in languages such as English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
 [localization-parity.md](docs/localization-parity.md) has the details.
 The scores are self-assessed from our code against public documentation;
 [target-app-parity.md](docs/target-app-parity.md#how-this-was-measured-2026-10-10) explains how far to trust them.
@@ -286,6 +288,13 @@ signed and published. Every bundled asset is listed with its licence in [`ASSETS
 **New to VectorCraft?** Download it from the [VectorCraft page on getartcraft.com](https://getartcraft.com/apps/vectorcraft). That's the easiest way to install it.
 
 **Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/vectorcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/vectorcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask vectorcraft    # the app
+brew install vectorcraft-cli       # the command-line tool
+```
 
 ### Windows
 
@@ -322,6 +331,12 @@ registration, so register the portable copy only when the installer's copy is no
 | Fedora/RHEL/openSUSE | `vectorcraft-<ver>-linux-x86_64.rpm` | `vectorcraft-<ver>-linux-aarch64.rpm` | |
 | Arch Linux | `vectorcraft-<ver>-linux-x86_64.pkg.tar.zst` | `vectorcraft-<ver>-linux-aarch64.pkg.tar.zst` | |
 | Tarball | `vectorcraft-<ver>-linux-x86_64.tar.gz` | `vectorcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
+
+The AppImage also holds the command-line tool. Start it with a leading `--cli`, for example
+`./vectorcraft-<ver>-linux-x86_64.AppImage --cli --help`. For an MCP client, register the AppImage's
+absolute path followed by `--cli` and the `mcp` arguments from
+[Use it from Claude Code and other agents](#use-it-from-claude-code-and-other-agents). A symlink to the
+AppImage named `vectorcraft-cli` starts the command-line tool too.
 
 RISC-V (riscv64) packages are `vectorcraft-<ver>-linux-riscv64.deb`,
 `vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`.

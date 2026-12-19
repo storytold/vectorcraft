@@ -51,6 +51,15 @@ pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
 
+/// Layout against the document's current inline symbol dimensions.
+pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    (text, layout)
+}
+
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
+
 pub(crate) struct Exporter<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
@@ -84,6 +93,9 @@ pub(crate) struct Exporter<'a> {
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
+    /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
+    pdf13: bool,
+    translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
     sweeps: bool,

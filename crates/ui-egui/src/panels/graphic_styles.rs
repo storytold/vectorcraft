@@ -322,9 +322,10 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
 }
 
 /// The version of the picture of a style with look hash `hash` shown as `look`: Override Character
-/// Color changes only how type takes a style.
+/// Color changes only how type takes a style, and stroke trimming changes how strokes draw.
 fn thumb_revision(hash: u64, look: ThumbLook) -> Revision {
-    Revision::of(&(hash, look.preview, look.preview == Preview::Text && look.override_chars))
+    let trim = vectorcraft_render::effects::stroke::trim_generation();
+    Revision::of(&(hash, look.preview, look.preview == Preview::Text && look.override_chars, trim))
 }
 
 /// The styles of a document version as the panel's presets and their thumbnails: the framework asks for a picture
@@ -386,11 +387,12 @@ fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, thumbs: &Thumbnails<StyleK
 /// Style `g` on a copy of the first selected object (else on the preview shape), `px` pixels square
 /// on white; a style with no fill and no stroke shows the object outlined in black and filled with
 /// white, under a red slash, as [`render`] shows it. One texture, made again only when the
-/// document, the style's look or the size changes.
+/// document, the style's look, the size or stroke trimming changes.
 fn object_preview(app: &VectorcraftApp, ctx: &egui::Context, g: &GraphicStyle, look: u64, preview: Preview, px: u32) -> Option<TextureHandle> {
     let st = app.session.active()?;
     let slot = egui::Id::unique("gs-large");
-    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color));
+    let trim = vectorcraft_render::effects::stroke::trim_generation();
+    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color, trim));
     if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(egui::Id, TextureHandle)>(slot))
         && k == key
     {

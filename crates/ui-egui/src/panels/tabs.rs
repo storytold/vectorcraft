@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use craft::behavior::{CancelReason, EditEvent, GestureId, PointerButton};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, PointerButton};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
 use craft::text::ui::ruler::{RulerItem, RulerValues, TabAlign as RulerAlign, TabLeader, TabStop as RulerStop, TextRuler};
@@ -15,7 +15,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SmartGuides, SmartLine};
-use craft::ui::contract::{Bind, EditResponse, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
@@ -27,12 +27,12 @@ use craft::ui::text::{NumberField, TextField};
 use craft_geom::{Point, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, Selection, TabAlign, TabStop, TextKind, TextObject};
 
 use super::Live;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
-use crate::edits::apply_number_event;
+use crate::edits::{apply_number_event, removed_preview_may_commit};
 
 /// Each alignment button's symbol. The interface fonts have a glyph for every character of these.
 const ALIGNS: [(TabAlign, &str); 4] = [(TabAlign::Left, "⇥"), (TabAlign::Center, "↔"), (TabAlign::Right, "⇤"), (TabAlign::Decimal, ".⇥")];
@@ -80,8 +80,10 @@ const COMMANDS: [&str; 3] = [CLEAR_ALL, DELETE_TAB, REPEAT_TAB];
 /// was last placed above.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TabsPanel {
-    /// The picked stop, clamped to the paragraph's last stop where it is read ([`Self::stop_in`]).
+    /// The picked stop, clamped to the paragraph's last stop where it is read ([`Self::stop_for`]).
     stop: usize,
+    /// The committed X pick recovered for one paragraph.
+    recovered_pick: Option<PositionPick>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
     marker: Option<RulerItem>,
     /// The alignment the buttons show while no stop is picked, and the one a new stop takes.
@@ -123,7 +125,7 @@ enum StopTargets {
 /// What a stop edit reaches now: the Type tool's frame and range, the story after Select All, or
 /// the selected stories with the Selection tool ([`apply`]).
 fn stop_targets(app: &VectorcraftApp) -> StopTargets {
-    match super::character::text_editing(app) {
+    match super::character::text_editing_shown(app) {
         Some((id, start, end)) => super::character::text_story(app).map_or(StopTargets::Range(id, start, end), StopTargets::Frames),
         None => StopTargets::Frames(super::character::selected_stories(app)),
     }
@@ -137,9 +139,14 @@ pub(crate) fn end_removed_ruler_drag(app: &mut VectorcraftApp, removed: &[Gestur
 }
 
 impl TabsPanel {
-    /// The picked stop within a paragraph of `count` stops.
-    fn stop_in(&self, count: usize) -> usize {
-        self.stop.min(count.saturating_sub(1))
+    /// Read the recovered pick only on the paragraph and stop list that own it.
+    fn stop_for(&self, target: StopTarget, stops: &[TabStop]) -> usize {
+        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(self.stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
+    }
+
+    fn select_stop(&mut self, target: StopTarget, at: usize) {
+        self.recovered_pick.take_if(|pick| pick.target.paragraph == target.paragraph);
+        self.stop = at;
     }
 }
 
@@ -219,7 +226,7 @@ fn append_story_targets(doc: &Document, story: &[NodeId], targets: &mut Vec<Inde
 /// story is listed once, in story order ([`append_story_targets`]).
 fn indent_targets(app: &VectorcraftApp, node: &Node) -> Vec<IndentTarget> {
     let mut targets = Vec::new();
-    if let Some((_, a, b)) = super::character::text_editing(app) {
+    if let Some((_, a, b)) = super::character::text_editing_shown(app) {
         if let (Some(story), Some(st)) = (super::character::text_story(app), app.session.active()) {
             append_story_targets(&st.doc, &story, &mut targets);
         } else if let NodeKind::Text(text) = &node.kind {
@@ -384,7 +391,9 @@ fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentCha
     if entries.is_empty() {
         return;
     }
-    super::character::end_typing(app);
+    if super::character::text_editing_kept(app).is_err() {
+        return;
+    }
     let command = json!({"command": "text.setFormat", "params": {"paragraphIndents": entries}});
     if let Err(e) = app.run("command.batch", json!({"label": label, "commands": [command]})) {
         app.status(e);
@@ -397,32 +406,40 @@ fn current(app: &VectorcraftApp) -> Option<(Node, Vec<TabStop>, f64)> {
     current_para(app).map(|(n, para, span)| (n, para.tabs, span))
 }
 
-/// As [`current`], with all the attributes of the paragraph whose stops the panel shows, its left
-/// indent as laid out ([`ParaStyle::laid_out_left_indent`]: its list level's indent added), where
-/// the ruler shows it. Without the Type tool editing text, the panel shows the first paragraph of
-/// the first selected text object, also when that text is in a selected group or follows a
-/// selected object that is not text.
+/// The text object, paragraph attributes and ruler span. The left indent includes the list level's
+/// indent ([`ParaStyle::laid_out_left_indent`]). Without the Type tool editing text, the panel
+/// shows the first paragraph of the first selected text object, including text in a selected group.
 fn current_para(app: &VectorcraftApp) -> Option<(Node, ParaStyle, f64)> {
-    let editing = super::character::text_editing(app);
-    let n = match editing {
-        Some((id, _, _)) => app.session.active()?.doc.node(id)?.clone(),
-        None => super::character::first_selected_text_node(app)?.clone(),
-    };
-    let NodeKind::Text(t) = &n.kind else { return None };
-    let para = shown_paragraph(app, t);
+    let st = app.session.active()?;
+    let (node, t, para) = stop_paragraph_in(&st.doc, &st.selection, super::character::text_editing_shown(app))?;
     let span = match &t.kind {
         TextKind::Area { frame } => frame.bounds().map_or(360.0, |b| b.width()),
         _ => 360.0,
     };
     let para = t.para_at(para);
     let para = ParaStyle { left_indent: para.laid_out_left_indent(), ..para.clone() };
-    Some((n, para, span.max(72.0)))
+    Some((node.clone(), para, span.max(72.0)))
+}
+
+/// The paragraph addressed by the Type range or object selection in `doc`.
+fn stop_paragraph_in<'a>(
+    doc: &'a Document,
+    selection: &Selection,
+    editing: Option<(NodeId, usize, usize)>,
+) -> Option<(&'a Node, &'a TextObject, usize)> {
+    let node = match editing {
+        Some((id, _, _)) => doc.node(id)?,
+        None => super::character::first_selected_text_node_in(doc, selection)?,
+    };
+    let NodeKind::Text(text) = &node.kind else { return None };
+    let paragraph = editing.map_or(0, |(_, a, _)| text.paragraphs_in(a, a).start);
+    Some((node, text, paragraph))
 }
 
 /// The index of the paragraph of text `t` whose stops the panel shows: the paragraph of the Type
 /// tool's insertion point, else the first.
 fn shown_paragraph(app: &VectorcraftApp, t: &TextObject) -> usize {
-    super::character::text_editing(app).map_or(0, |(_, a, _)| t.paragraphs_in(a, a).start)
+    super::character::text_editing_shown(app).map_or(0, |(_, a, _)| t.paragraphs_in(a, a).start)
 }
 
 /// The edit target of the panel's fields for text `n`: the active document with how many times
@@ -437,7 +454,7 @@ fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
         _ => 0,
     };
     let document = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, &st.selection.objects));
-    let typed = (super::character::text_editing(app), super::character::text_story(app));
+    let typed = (super::character::text_editing_shown(app), super::character::text_story(app));
     egui::IdSalt::new((document, typed, n.id, para))
 }
 
@@ -557,18 +574,36 @@ fn stops_json(stops: &[TabStop]) -> Value {
 /// fails.
 fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let Ok(editing) = super::character::text_editing_kept(app) else { return false };
-    if let Some((id, a, b)) = editing {
-        let p = match super::character::text_story(app) {
+    let recovered = app
+        .ui
+        .tabs_panel
+        .recovered_pick
+        .as_ref()
+        .filter(|pick| pick.is_committed(app) && pick.is_shown(app))
+        .map(|pick| (pick.target.paragraph, pick.at));
+    let params = if let Some((id, a, b)) = editing {
+        match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
             Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>()}),
             None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b}),
-        };
-        app.run("text.tabs.set", p).is_ok()
+        }
     } else {
         let mut p = json!({"stops": stops_json(stops)});
         super::character::target_selected_stories(app, &mut p);
-        app.run("text.tabs.set", p).is_ok()
+        p
+    };
+    if app.run("text.tabs.set", params).is_err() {
+        return false;
     }
+    if let Some((owner, at)) = recovered
+        && let Some((target, para)) = current_para(app).map(|(node, para, _)| (shown_stop_target(app, &node), para))
+        && target.paragraph == owner
+        && !para.tabs.is_empty()
+    {
+        // Format and Repeat edits replace the list while keeping the pick on this paragraph.
+        app.ui.tabs_panel.recovered_pick = Some(PositionPick { at: at.min(para.tabs.len() - 1), target, stops: para.tabs });
+    }
+    true
 }
 
 /// `stops` with stop `i` moved to `position`, sorted by position, and the index of the first stop
@@ -761,13 +796,15 @@ fn pair_stops(old: &[TabStop], after: &[RulerStop], move_all: bool) -> Vec<Optio
 /// its leader and "align on"; a new one takes the panel's alignment. A full list takes no more
 /// stops: the edit leaves the stops as they are and the status bar shows the limit. The pick follows
 /// the moved stop, or goes to the added one.
-fn apply_ruler_stops(app: &mut VectorcraftApp, para: &ParaStyle, after: &[RulerStop], move_all: bool) {
+fn apply_ruler_stops(app: &mut VectorcraftApp, node: &Node, para: &ParaStyle, after: &[RulerStop], move_all: bool) {
     let max = TabStop::MAX_STOPS;
     if after.len() > max {
         app.status(format!("at most {max} tab stops"));
         return;
     }
     let paired = pair_stops(&para.tabs, after, move_all);
+    let target = shown_stop_target(app, node);
+    let picked = app.ui.tabs_panel.stop_for(target, &para.tabs);
     let align = app.ui.tabs_panel.align;
     let stops: Vec<TabStop> = after
         .iter()
@@ -786,9 +823,9 @@ fn apply_ruler_stops(app: &mut VectorcraftApp, para: &ParaStyle, after: &[RulerS
     let panel = &mut app.ui.tabs_panel;
     if let Some(added) = paired.iter().position(Option::is_none) {
         panel.marker = None;
-        panel.stop = added;
-    } else if let Some(moved) = paired.iter().position(|p| *p == Some(panel.stop)) {
-        panel.stop = moved;
+        panel.select_stop(target, added);
+    } else if let Some(moved) = paired.iter().position(|p| *p == Some(picked)) {
+        panel.select_stop(target, moved);
     }
 }
 
@@ -809,7 +846,7 @@ pub(crate) fn apply_ruler_edit(
         return;
     }
     if before.stops != after.stops {
-        apply_ruler_stops(app, para, &after.stops, move_all);
+        apply_ruler_stops(app, node, para, &after.stops, move_all);
     }
     let targets = indent_targets(app, node);
     if after.left_indent == before.left_indent && after.first_line_indent != before.first_line_indent {
@@ -841,8 +878,8 @@ struct PositionStart {
     aim: Value,
 }
 
-/// An edit of the X field in progress. The picked stop keeps its index in [`TabsPanel::stop`] until
-/// the edit ends, and the panel shows the stop at `at` in its place.
+/// An edit of the X field in progress. The field's target keeps the starting stop index while
+/// the panel shows the stop at `at`.
 #[derive(Clone, Debug)]
 struct PositionEdit {
     id: GestureId,
@@ -855,7 +892,88 @@ struct PositionEdit {
     target: egui::IdSalt,
     /// The component target before this gesture rolled back its own preview.
     key: egui::IdSalt,
+    /// The paragraph shown after the preview reflows the text.
+    shown_target: StopTarget,
     shown: ParaStyle,
+}
+
+/// The paragraph whose stop list owns a recovered pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopParagraph {
+    document: Option<(u64, u64)>,
+    node: NodeId,
+    index: usize,
+}
+
+/// The visible paragraph and the restore counters that guard a pick still in transit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopTarget {
+    paragraph: StopParagraph,
+    history_restores: u64,
+    rollbacks: u64,
+}
+
+fn stop_target(app: &VectorcraftApp, node: NodeId, paragraph: usize) -> StopTarget {
+    let state = app.session.active();
+    let document = state.map(|st| (st.uid, st.reverts));
+    StopTarget {
+        paragraph: StopParagraph { document, node, index: paragraph },
+        history_restores: state.map_or(0, |st| st.history_restores),
+        rollbacks: state.map_or(0, |st| st.rollbacks),
+    }
+}
+
+fn shown_stop_target(app: &VectorcraftApp, node: &Node) -> StopTarget {
+    let paragraph = match &node.kind {
+        NodeKind::Text(text) => shown_paragraph(app, text),
+        _ => 0,
+    };
+    stop_target(app, node.id, paragraph)
+}
+
+/// A moved stop's index and the visible paragraph and stop list it belongs to.
+#[derive(Clone, Debug)]
+pub(crate) struct PositionPick {
+    at: usize,
+    target: StopTarget,
+    stops: Vec<TabStop>,
+}
+
+impl PositionPick {
+    fn matches(&self, target: StopTarget, stops: &[TabStop]) -> bool {
+        self.target.paragraph == target.paragraph && self.stops == stops
+    }
+
+    fn is_shown(&self, app: &VectorcraftApp) -> bool {
+        current_para(app).is_some_and(|(node, para, _)| self.matches(shown_stop_target(app, &node), &para.tabs))
+    }
+
+    fn is_committed(&self, app: &VectorcraftApp) -> bool {
+        let owner = self.target.paragraph;
+        let Some(state) = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == owner.document) else { return false };
+        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
+        let Some(NodeKind::Text(text)) = doc.node(owner.node).map(|node| &node.kind) else { return false };
+        (owner.index == 0 || owner.index < text.paragraph_count()) && text.para_at(owner.index).tabs == self.stops
+    }
+
+    pub(crate) fn apply(self, app: &mut VectorcraftApp) {
+        app.ui.tabs_panel.select_stop(self.target, self.at);
+    }
+
+    /// A canvas press can select a different text or move the Type insertion point.
+    pub(crate) fn apply_if_shown(self, app: &mut VectorcraftApp) {
+        if current_para(app).is_some_and(|(node, para, _)| self.target == shown_stop_target(app, &node) && self.stops == para.tabs) {
+            self.apply(app);
+        }
+    }
+}
+
+/// Retire a recovered pick as soon as a committed edit changes its list, even while another
+/// paragraph is selected or the panel is closed. A preview can temporarily show other stops.
+pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
+    if app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(|pick| !pick.is_committed(app)) {
+        app.ui.tabs_panel.recovered_pick = None;
+    }
 }
 
 /// What the X field's next value moves, with the Type tool's typing kept first. `None` with no text,
@@ -867,7 +985,7 @@ fn position_start(app: &mut VectorcraftApp) -> Option<PositionStart> {
     super::character::preview_base(app)?.node(node.id)?;
     let targets = indent_targets(app, &node);
     let panel = &app.ui.tabs_panel;
-    let (stop, marker, align) = (panel.stop_in(para.tabs.len()), panel.marker, panel.align);
+    let (stop, marker, align) = (panel.stop_for(shown_stop_target(app, &node), &para.tabs), panel.marker, panel.align);
     let mut aim = json!({});
     if marker.is_some() {
         aim_at_targets(app, &targets, &mut aim).ok()?;
@@ -921,19 +1039,31 @@ fn preview_position(app: &mut VectorcraftApp, start: &PositionStart, value: f64,
     super::try_live_run(app, label, command, params, live).ok()?;
     if let Some(at) = at
         && live == Live::Released
+        && let Some((node, _, _)) = current_para(app)
     {
-        app.ui.tabs_panel.stop = at;
+        let target = shown_stop_target(app, &node);
+        app.ui.tabs_panel.select_stop(target, at);
     }
     at
 }
 
 /// Applies the X field's edits: the text shows each value of a scrub, a wheel run and typing as it
 /// comes, and the gesture is one undo step. The moved stop is picked when the edit ends.
-fn apply_position(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
-    for event in &edit.events {
-        let open = app.ui.tabs_panel.edit.take().filter(|open| event.id() == Some(open.id));
-        let cleared_own = matches!(event, EditEvent::Update { id, value: None, .. }
-            if app.edit_previews.get(id).is_some_and(|preview| crate::edits::is_open(preview, app)));
+fn apply_position(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>) {
+    settle_closed_position(app);
+    for event in events {
+        let open = match event.id() {
+            Some(id) if position_gesture(app) == Some(id) => app.ui.tabs_panel.edit.take(),
+            _ => None,
+        };
+        let owned = event.id().is_some_and(|id| removed_preview_may_commit(app, id));
+        let picked = match event {
+            EditEvent::Cancel { reason, .. } if owned && (reason.document_moved() || *reason == CancelReason::Removed) => {
+                open.as_ref().and_then(|edit| position_pick(app, edit))
+            }
+            _ => None,
+        };
+        let cleared_own = owned && matches!(event, EditEvent::Update { value: None, .. });
         let mut start = open.as_ref().map(|open| open.start.clone());
         let mut at = None;
         let mut applied = false;
@@ -949,7 +1079,8 @@ fn apply_position(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
                 if let (Some(start), Some((node, shown, _))) = (start, current_para(app)) {
                     let target = position_paragraph(app, &node);
                     let key = open.as_ref().map_or(target, |open| open.key);
-                    app.ui.tabs_panel.edit = Some(PositionEdit { id: *id, start, value: Some(*value), at, target, key, shown });
+                    let shown_target = shown_stop_target(app, &node);
+                    app.ui.tabs_panel.edit = Some(PositionEdit { id: *id, start, value: Some(*value), at, target, key, shown_target, shown });
                 }
             }
             EditEvent::Update { value: None, .. } if cleared_own => {
@@ -962,38 +1093,97 @@ fn apply_position(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
                     app.ui.tabs_panel.edit = Some(open);
                 }
             }
-            EditEvent::Cancel { reason, .. } if reason.document_moved() || *reason == CancelReason::Removed => {
-                app.ui.tabs_panel.edit = open;
-                settle_position(app);
-            }
             _ => {}
+        }
+        if let Some(pick) = picked
+            && !app.session.in_interaction()
+        {
+            pick.apply(app);
         }
     }
 }
 
-/// Ends the X field's edit in progress where its preview stays: the moved stop is picked while the
-/// panel shows it in the paragraph of the edit.
-fn settle_position(app: &mut VectorcraftApp) {
-    let Some(PositionEdit { at: Some(at), target, shown, .. }) = app.ui.tabs_panel.edit.take() else { return };
-    let Some((node, para, _)) = current_para(app) else { return };
-    let position = |para: &ParaStyle| para.tabs.get(at).map(|s| s.position);
-    if position_paragraph(app, &node) == target && position(&para).is_some() && position(&para) == position(&shown) {
-        app.ui.tabs_panel.stop = at;
+/// Finds the moved stop in the preview, using the starting Type range to verify the target.
+fn position_pick(app: &VectorcraftApp, edit: &PositionEdit) -> Option<PositionPick> {
+    let at = edit.at?;
+    let (node, para, _) = current_para(app)?;
+    let target = shown_stop_target(app, &node);
+    (position_paragraph(app, &node) == edit.target && para.tabs == edit.shown.tabs && at < para.tabs.len()).then_some(PositionPick {
+        at,
+        target,
+        stops: para.tabs,
+    })
+}
+
+/// Recovers a closed gesture's pick from the committed paragraph after reflow. A later interaction
+/// can show different text or roll back to the committed text without canceling this gesture.
+fn committed_position_pick(app: &VectorcraftApp, edit: &PositionEdit, preview: &crate::edits::OpenPreview) -> Option<PositionPick> {
+    let at = edit.at?;
+    let state = app.session.active()?;
+    if preview.was_canceled(state) {
+        return None;
+    }
+    let (doc, selection) = super::character::preview_base_with_selection(state);
+    let (node, text, paragraph) = stop_paragraph_in(doc, selection, super::character::editing_in(app, doc))?;
+    let stops = &text.para_at(paragraph).tabs;
+    let target = stop_target(app, node.id, paragraph);
+    let same_paragraph = target.paragraph == edit.shown_target.paragraph && target.history_restores == edit.shown_target.history_restores;
+    (same_paragraph && *stops == edit.shown.tabs && at < stops.len()).then(|| PositionPick { at, target, stops: stops.clone() })
+}
+
+/// Reads the stop to pick before committing a gesture's interaction.
+pub(crate) fn owned_position_pick(app: &VectorcraftApp, id: GestureId) -> Option<PositionPick> {
+    let edit = app.ui.tabs_panel.edit.as_ref().filter(|edit| edit.id == id)?;
+    position_pick(app, edit)
+}
+
+/// Ends the gesture's X edit.
+pub(crate) fn finish_position(app: &mut VectorcraftApp, id: GestureId) {
+    if position_gesture(app) == Some(id) {
+        app.ui.tabs_panel.edit = None;
     }
 }
 
-/// Ends the X field's edit when its gesture is one of `removed`, the gestures whose component went
-/// away while they ran.
+/// Clears the removed X field's edit, keeping the pick when its preview is being kept or its
+/// committed paragraph still has the same stops.
 pub(crate) fn end_removed_position(app: &mut VectorcraftApp, removed: &[GestureId]) {
-    if app.ui.tabs_panel.edit.as_ref().is_some_and(|edit| removed.contains(&edit.id)) {
-        settle_position(app);
+    if let Some(edit) = app.ui.tabs_panel.edit.as_ref().filter(|edit| removed.contains(&edit.id)) {
+        if removed_preview_may_commit(app, edit.id)
+            && let Some(pick) = position_pick(app, edit)
+        {
+            pick.apply(app);
+        } else if let Some(open) = app.edit_previews.get(&edit.id).filter(|open| !crate::edits::is_open(open, app))
+            && let Some(pick) = committed_position_pick(app, edit, open)
+        {
+            app.ui.tabs_panel.recovered_pick = Some(pick);
+        }
+        app.ui.tabs_panel.edit = None;
     }
+}
+
+/// Settles a preview ended by another command before a late field event can apply again.
+fn settle_closed_position(app: &mut VectorcraftApp) {
+    if let Some(id) = position_gesture(app).filter(|id| app.edit_previews.get(id).is_some_and(|open| !crate::edits::is_open(open, app))) {
+        crate::edits::settle_open_preview(app, id);
+    }
+}
+
+/// The active X field gesture.
+fn position_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    app.ui.tabs_panel.edit.as_ref().map(|edit| edit.id)
+}
+
+/// The X field gesture that owns the interaction and its last preview write.
+pub(crate) fn owned_position_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    position_gesture(app).filter(|&id| removed_preview_may_commit(app, id))
 }
 
 /// The Tabs panel. Every edit's value comes from a component's events, and a component reports
 /// only its own pass's input, so a second pass in a frame applies nothing again.
 /// The panel also reads the pointer release when a ruler drag is pending.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    retire_replaced_pick(app);
+    settle_closed_position(app);
     let Some((node, para, span)) = current_para(app) else {
         app.ui.tabs_panel.drag = None;
         Notice::new(Tone::Neutral, tl!("Select a text object to set its tab stops."))
@@ -1007,20 +1197,24 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let targets = indent_targets(app, &node);
     let mixed_left = targets.iter().any(|p| p.left != para.left_indent);
     let positioned = position_paragraph(app, &node);
+    let stop_target = shown_stop_target(app, &node);
     let panel = &mut app.ui.tabs_panel;
     if panel.edit.as_ref().is_some_and(|edit| edit.target == positioned && edit.shown != para) {
         panel.ended_edits += 1;
     }
-    let position_edit = panel.edit.as_ref().filter(|edit| edit.target == positioned).map(|edit| (edit.at, edit.value));
+    let active_edit = panel.edit.as_ref().filter(|edit| edit.target == positioned);
+    let position_edit = active_edit.map(|edit| (edit.at, edit.value));
     // Paragraphs with different left indents have no one left-indent marker to pick.
     if mixed_left && matches!(panel.marker, Some(RulerItem::Hanging | RulerItem::LeftBox)) {
         panel.marker = None;
     }
-    if position_edit.is_none() {
-        panel.stop = panel.stop_in(para.tabs.len());
+    let picked = active_edit.map_or_else(|| panel.stop_for(stop_target, &para.tabs), |edit| edit.start.stop);
+    let position_key = active_edit.map_or(positioned, |edit| edit.key);
+    // Clamp the ordinary pick without copying a recovered pick into the shared index.
+    if position_edit.is_none() && !app.session.in_interaction() {
+        panel.stop = panel.stop.min(para.tabs.len().saturating_sub(1));
     }
-    let (picked, marker, align) = (panel.stop, panel.marker, panel.align);
-    let position_key = panel.edit.as_ref().filter(|edit| edit.target == positioned).map_or(positioned, |edit| edit.key);
+    let (marker, align) = (panel.marker, panel.align);
     let position_target = (position_key, picked, marker, panel.ended_edits);
     let stop = position_edit.and_then(|(at, _)| at).unwrap_or(picked);
     let mut stops = para.tabs.clone();
@@ -1062,7 +1256,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
         .inner;
     if let Some(out) = field {
-        apply_position(app, &out.edit);
+        apply_position(app, &out.edit.events);
     }
 
     let on_stop = marker.is_none() && stop < stops.len();
@@ -1163,7 +1357,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     match out.picked {
         Some(RulerItem::Stop(i)) => {
-            app.ui.tabs_panel.stop = i;
+            app.ui.tabs_panel.select_stop(stop_target, i);
             app.ui.tabs_panel.marker = None;
         }
         Some(item) => app.ui.tabs_panel.marker = Some(item),
@@ -1203,7 +1397,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 fn can(app: &VectorcraftApp, id: &str) -> bool {
     let Some((_, para, _)) = current_para(app) else { return false };
     let panel = &app.ui.tabs_panel;
-    let on_stop = panel.marker.is_none() && panel.stop_in(para.tabs.len()) < para.tabs.len();
+    let on_stop = panel.marker.is_none() && !para.tabs.is_empty();
     match id {
         CLEAR_ALL => !para.tabs.is_empty() || story_has_tabs(app),
         DELETE_TAB | REPEAT_TAB => on_stop,
@@ -1225,6 +1419,12 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
     if let Some(edit) = &app.ui.tabs_panel.edit {
         crate::edits::settle_open_preview(app, edit.id);
     }
+    if let Err(e) = super::character::text_editing_kept(app) {
+        return Some(Err(e));
+    }
+    if !can(app, id) {
+        return Some(Err(format!("{id} is not available")));
+    }
     Some(match id {
         CLEAR_ALL => super::paragraph::run_on_paragraphs(app, "text.tabs.clear", json!({})),
         DELETE_TAB => delete_tab(app),
@@ -1239,15 +1439,16 @@ fn set_stops(app: &mut VectorcraftApp, stops: &[TabStop]) -> Result<Value, Strin
 
 /// Remove the picked stop; the pick moves to the new last stop when it was the last.
 fn delete_tab(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let (_, para, _) = current_para(app).ok_or("no text")?;
+    let (node, para, _) = current_para(app).ok_or("no text")?;
+    let target = shown_stop_target(app, &node);
     let mut stops = para.tabs;
-    let at = app.ui.tabs_panel.stop_in(stops.len());
+    let at = app.ui.tabs_panel.stop_for(target, &stops);
     if at >= stops.len() {
         return Err("no tab stop to delete".into());
     }
     stops.remove(at);
     let done = set_stops(app, &stops)?;
-    app.ui.tabs_panel.stop = app.ui.tabs_panel.stop_in(stops.len());
+    app.ui.tabs_panel.select_stop(target, at.min(stops.len().saturating_sub(1)));
     Ok(done)
 }
 
@@ -1255,9 +1456,9 @@ fn delete_tab(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// from the paragraph's left indent plus its list level's indent when it is the first stop. The
 /// copies stop at the 256-stop limit, which the status bar then shows.
 fn repeat_tab(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let (_, para, _) = current_para(app).ok_or("no text")?;
+    let (node, para, _) = current_para(app).ok_or("no text")?;
     let mut stops = para.tabs;
-    let at = app.ui.tabs_panel.stop_in(stops.len());
+    let at = app.ui.tabs_panel.stop_for(shown_stop_target(app, &node), &stops);
     let base = stops.get(at).cloned().ok_or("no tab stop to repeat")?;
     let previous = at.checked_sub(1).and_then(|p| stops.get(p)).map(|s| s.position);
     let step = match previous {

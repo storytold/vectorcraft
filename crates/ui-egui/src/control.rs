@@ -28,7 +28,8 @@
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
-//!   a path, or with `data: true`, as `pngBase64`)
+//!   a path, or with `data: true`, as `pngBase64`; `warnings` when an image couldn't be decoded or a
+//!   Rasterize image was made at the resolution of the drawing around it, as a PNG export says)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -52,6 +53,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::rasterfx::with_render_warnings;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -201,6 +203,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
+        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
@@ -232,7 +235,22 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "window": [r.width(), r.height()],
         "documents": app.session.documents().iter().map(|d| json!({"title": d.title(), "dirty": d.is_dirty()})).collect::<Vec<_>>(),
         "activeDocument": app.session.active_index(),
-        "perf": {"frameMs": app.perf.frame_ms, "renderMs": app.perf.render_ms, "fps": app.perf.fps},
+        // `frameMs` is the presented UI pass. The other spans describe the main window's last
+        // finished frame (`FrameSpans`): `inputMs` is the work before it, which `frameMs` leaves
+        // out, and `passesMs` adds the passes egui discarded.
+        "perf": {
+            "frameMs": app.perf.frame_ms,
+            "renderMs": app.perf.render_ms,
+            "fps": app.perf.fps,
+            "inputMs": app.spans.input_ms,
+            "inputRuns": app.spans.input_runs,
+            "dockMs": app.spans.dock_ms,
+            "canvasMs": app.spans.canvas_ms,
+            "passes": app.spans.passes,
+            "passesMs": app.spans.passes_ms,
+            "discardReasons": app.spans.discard_reasons,
+            "accesskit": app.spans.accesskit,
+        },
         "graphicsAdapter": app.graphics_adapter,
         // The menus are in the macOS menu bar rather than the window.
         "nativeMenuBar": app.services.native_menu.is_some(),
@@ -1123,12 +1141,15 @@ fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
     }
 }
 
-/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files,
-/// a library panel's file, folder preferences (saved, and in an open Preferences dialog) and the paths
-/// in recorded actions' steps, outside the read root. The UI state itself is not changed.
+/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
+/// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
+/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
+    }
+    if let Some(Value::Object(keys)) = ui.get_mut("recent_keys") {
+        keys.retain(|entry, resolved| readable(entry) && resolved.as_str().is_some_and(readable));
     }
     if let Some(Value::Array(panels)) = ui.get_mut("library_panels") {
         for panel in panels.iter_mut().filter_map(Value::as_object_mut) {
@@ -1250,6 +1271,15 @@ const DOCKING_ACTION: &str = "action";
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     app.held_set = None;
     app.held_before = Hiding::default();
+    // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
+    crate::dialogs::save_pdf::observe(app);
+    let reply = handle_observed(app, ctx, req);
+    crate::dialogs::save_pdf::observe(app);
+    reply
+}
+
+/// [`handle`] between its two looks at the open Save PDF dialog.
+fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);
@@ -1519,6 +1549,26 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// What `ui.menu.invoke` of command `id` does as its menu item does, unlike `engine.execute`; `None` when it runs the
+/// command as `engine.execute` does.
+fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Reply> {
+    // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
+    if vectorcraft_engine::cmd::plugin::is_command_id(id) {
+        if app.session.plugins_loading() {
+            app.session.finish_plugin_loads();
+        }
+        if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, params) {
+            return Some(wrap(opened.map(|()| Value::Null)));
+        }
+    }
+    // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, as
+    // the menu items do; with params, and from `engine.execute`, they paste objects.
+    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+        return None;
+    }
+    crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1530,14 +1580,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
-            // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
-            if method == "ui.menu.invoke" && vectorcraft_engine::cmd::plugin::is_command_id(id) {
-                if app.session.plugins_loading() {
-                    app.session.finish_plugin_loads();
-                }
-                if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, &params) {
-                    return wrap(opened.map(|()| Value::Null));
-                }
+            if method == "ui.menu.invoke"
+                && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
+            {
+                return reply;
             }
             wrap(app.run(id, params))
         }
@@ -1791,21 +1837,27 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
             let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
             opts.trace_views = trace_views == Some(true);
-            let img = app.canvas.renderer.render_region_with(&doc, r, scale, &opts);
+            let (img, warnings) = with_render_warnings(|| app.canvas.renderer.render_region_with(&doc, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
             };
             let data = data == Some(true);
+            let mut out = json!({"width": img.width, "height": img.height});
+            // As a PNG export says: an image that couldn't be decoded is missing from the picture, and
+            // a Rasterize image was made at the resolution of the drawing around it.
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
             match s("path") {
                 Some(path) => match app.services.write.as_mut() {
-                    Some(w) => wrap(
-                        w(path, &png)
-                            .map(|_| with_data(json!({"path": path, "width": img.width, "height": img.height}), data.then_some(png.as_slice()))),
-                    ),
+                    Some(w) => wrap(w(path, &png).map(|_| {
+                        out["path"] = json!(path);
+                        with_data(out, data.then_some(png.as_slice()))
+                    })),
                     None => err("no writer"),
                 },
-                None => ok(with_data(json!({"width": img.width, "height": img.height}), Some(&png))),
+                None => ok(with_data(out, Some(&png))),
             }
         }
         "app.open" => match p.get("importer").filter(|v| !v.is_null()) {

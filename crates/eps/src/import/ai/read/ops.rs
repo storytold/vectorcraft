@@ -425,7 +425,7 @@ impl<'a> Reader<'a> {
                     r.space = vals.iter().rev().find_map(V::text);
                 }
             }
-            // `n [… (name) /Separation] XC`: the image's samples are that ink's tints. A device
+            // `n [… (name) /Separation] XC`: the image's samples are in that ink. A device
             // space (`/DeviceGray XC` after a linked image's file name) changes nothing read here.
             "XC" => {
                 let ink = paint::separation_ink(&vals, &mut self.names);
@@ -1524,7 +1524,9 @@ fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
     for item in &appearance.items {
         let painted = match item {
             AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => path.drawn_bounds(false),
-            AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => vectorcraft_effects::stroke::outline_region(&path, rule, s).bounds(),
+            AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
+                vectorcraft_effects::stroke::outline_region_untrimmed(&path, rule, s).bounds()
+            }
             _ => None,
         };
         out = craft_geom::union_opt(out, painted);

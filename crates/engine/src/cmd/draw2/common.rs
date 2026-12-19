@@ -264,7 +264,8 @@ pub(super) fn pressure_region(spine: &PathData, size: f64, variation: f64, prof:
     let width = |t: f64| vectorcraft_tools::draw2::pressure_size(size, variation, prof.at(t)) / widest;
     let profile = WidthProfile { points: prof.points.iter().map(|&(t, _)| (t, width(t), width(t))).collect() };
     let round = StrokeLayer { cap: LineCap::Round, join: LineJoin::Round, ..StrokeLayer::new(Paint::None, widest) };
-    let outline = PathData::from_bezpath(&vectorcraft_render::width_outline(&spine.to_bezpath(), widest, &profile, &round, 0.05));
+    let outline = vectorcraft_render::effects::stroke::width_outline_untrimmed(&spine.to_bezpath(), widest, &profile, &round, 0.05);
+    let outline = PathData::from_bezpath(&outline);
     po::try_unite_all(&[(&outline, FillRule::NonZero)]).map_err(|e| EngineError::Other(e.to_string()))
 }
 

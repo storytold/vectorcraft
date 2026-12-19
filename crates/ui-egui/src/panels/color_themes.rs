@@ -1232,6 +1232,39 @@ mod tests {
         }
     }
 
+    /// The German catalog names the harmony rules of the Rule menu.
+    #[test]
+    fn german_names_the_harmony_rules() {
+        use crate::i18n::{Lang, LangExt, tr};
+
+        let de = <Lang as LangExt>::from_code("de").expect("supported interface language");
+        let rules = [
+            Harmony::Complementary,
+            Harmony::Complementary2,
+            Harmony::SplitComplementary,
+            Harmony::LeftComplement,
+            Harmony::RightComplement,
+            Harmony::Analogous,
+            Harmony::Analogous2,
+            Harmony::Monochromatic,
+            Harmony::Shades,
+            Harmony::Triad,
+            Harmony::Triad2,
+            Harmony::Triad3,
+            Harmony::Tetrad,
+            Harmony::Tetrad2,
+            Harmony::Tetrad3,
+            Harmony::Compound,
+            Harmony::Compound2,
+            Harmony::HighContrast,
+            Harmony::HighContrast2,
+            Harmony::HighContrast3,
+            Harmony::Pentagram,
+        ];
+        let untranslated: Vec<&str> = rules.into_iter().map(harmony::label).filter(|english| tr(de, english) == *english).collect();
+        assert!(untranslated.is_empty(), "de has no row for {untranslated:?}");
+    }
+
     /// A CMYK percent typed with two decimals keeps them, as the Color panel's does; the RGB numbers stay whole.
     #[test]
     fn a_cmyk_slider_takes_two_decimals_and_rgb_stays_whole() {

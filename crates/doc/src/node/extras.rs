@@ -2,8 +2,8 @@ use super::attributes::ObjectAttributes;
 use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
-use super::{Node, PathData};
-use craft_geom::Point;
+use super::{Node, NodeId, PathData};
+use craft_geom::{Affine, Point};
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
@@ -15,6 +15,15 @@ pub struct NodeExtras {
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
+    /// Export preparation kept the lobes of a stroke baked into this artwork.
+    /// Documents do not save this flag.
+    pub baked_stroke_lobes: bool,
+    /// The shared Global Edit grid token and this mesh's current linear frame.
+    /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
+    pub mesh_grid: Option<(u64, Affine)>,
+    /// The Global Edit session, its expansion model, and this expanded group's own ID.
+    /// Undo snapshots keep this identity through piece edits. Files omit it.
+    pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -23,6 +32,8 @@ pub struct NodeExtras {
     pub trace: Option<Box<serde_json::Value>>,
     /// Object → Text Wrap: area type below this object (in the same layer) flows around it.
     pub wrap: Option<crate::text::TextWrap>,
+    /// Number of an EPS-generated page layer while its name remains automatic.
+    pub auto_layer_name: Option<u64>,
     /// Graph object: the group's children are generated from this spec (Object → Graph).
     pub graph: Option<Box<crate::graph::GraphSpec>>,
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
@@ -38,6 +49,9 @@ pub struct NodeExtras {
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
     /// it draws; documents do not save it.
     pub converted_type: bool,
+    /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
+    /// the stroke row after an Envelope maps this path. Documents do not save this flag.
+    pub outlined_text_stroke: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -92,6 +106,11 @@ pub struct NodeExtras {
     /// pixels knock out what is below instead of being clear. It counts only while
     /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
     pub colorize_opaque: bool,
+    /// An opaque colorized image ([`Self::colorize_opaque`]) that Object › Flatten Transparency
+    /// made opaque to keep its overprint: with Overprint Preview off the canvas draws its white
+    /// pixels clear, as it drew them before. Printing and export keep it opaque. It counts only
+    /// while the image is opaque and overprints ([`crate::Node::colorize_clear_on_screen`]).
+    pub colorize_clear_on_screen: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -100,11 +119,23 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// As a symbol instance, a multiplier for stroke weights, dash lengths and dash offsets in
+    /// the symbol's art ([`Node::art_stroke_scale`]). Character strokes scale with the instance's
+    /// transform alone. Scaling the instance with Scale Strokes & Effects multiplies this factor
+    /// by the transform's mean scale while General › Scale Strokes in Symbol Instances is on.
+    /// `None` uses a factor of 1.
+    pub art_stroke_scale: Option<f64>,
+    /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
+    /// ordinary symbol staining so gradient paints follow direct copies too.
+    pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
+    /// print plate. Brush evaluation separates it for the sampled brush strokes.
+    pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// Source and rebased stroke geometry for brush seeds in mounted output.
     pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
@@ -160,14 +191,19 @@ pub struct NodeExtras {
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     exclude_effect_paint: false,
     mesh_ink_sources: None,
+    baked_stroke_lobes: false,
+    mesh_grid: None,
+    expanded_mesh_session: None,
     mask: None,
     trace: None,
     wrap: None,
+    auto_layer_name: None,
     graph: None,
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
     converted_type: false,
+    outlined_text_stroke: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,
@@ -186,11 +222,15 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     colorize: None,
     colorize_overprint: false,
     colorize_opaque: false,
+    colorize_clear_on_screen: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    art_stroke_scale: None,
+    repeater_color: None,
     plate_override_strokes: None,
     plate_stain: None,
+    plate_repeater_color: None,
     mounted_stroke_path: None,
     mounted_source_xf: None,
     mounted_live_source: None,
@@ -268,6 +308,30 @@ impl Node {
     pub fn with_mask(mut self, mask: Option<Box<OpacityMask>>) -> Self {
         self.extras_mut().mask = mask;
         self
+    }
+
+    /// What symbol instance `self` multiplies the stroke weights and dash lengths of its symbol's
+    /// art by ([`NodeExtras::art_stroke_scale`]): 1 for an instance without one and for every
+    /// other object.
+    pub fn art_stroke_scale(&self) -> f64 {
+        match self.kind {
+            NodeKind::SymbolInstance { .. } => self.extras().art_stroke_scale.unwrap_or(1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// Multiply [`Self::art_stroke_scale`] by `k`. A product that is 1 again (within 1e-9) clears
+    /// it. Objects other than symbol instances, and a `k` or a product that is not finite and
+    /// positive, leave it as it is.
+    pub fn scale_art_strokes(&mut self, k: f64) {
+        if !matches!(self.kind, NodeKind::SymbolInstance { .. }) {
+            return;
+        }
+        let scale = self.art_stroke_scale() * k;
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.extras_mut().art_stroke_scale = ((scale - 1.0).abs() > 1e-9).then_some(scale);
     }
 
     /// The extras, if this node has them allocated (for [`crate::mem`]'s estimate).

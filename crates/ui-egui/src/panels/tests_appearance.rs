@@ -769,6 +769,49 @@ fn editing_an_active_effect_keeps_aligned_rows_in_mixed_stacks() {
 }
 
 #[test]
+fn implicit_effect_dialog_edits_the_active_row_on_differently_painted_objects() {
+    for prompt in [false, true] {
+        let mut app = app_with_rect();
+        let back = app.session.doc().unwrap().selection.subjects()[0].0;
+        let front = app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("appearance.setItem", json!({"id": front, "index": 0, "color": "#123456"})).unwrap();
+        app.run("effect.apply", json!({"ids": [back, front], "effect": "distort.transform", "item": 0, "params": {"moveH": 12}})).unwrap();
+        if prompt {
+            app.run("effect.setParams", json!({"id": back, "item": 0, "index": 0, "params": {"copies": 2}})).unwrap();
+        }
+        let other = app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"id": other, "effect": "distort.twist", "item": 0})).unwrap();
+        app.run("select.set", json!({"ids": [front, back, other]})).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+
+        let mut p = json!({"effect": "distort.transform"});
+        if !prompt {
+            p["index"] = json!(0);
+        }
+        app.run("effect.dialog", p).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": null})).unwrap();
+        if prompt {
+            answer_prompt(&mut app, PromptChoice::Proceed);
+        }
+        assert_eq!(dialog_number(&mut app, "moveH"), 12.0);
+        set_dialog(&mut app, "moveH", json!(35));
+        app_frame(&mut app);
+        confirm_dialog(&mut app);
+
+        let doc = &app.session.doc().unwrap().doc;
+        let params = |id| &doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects_at(Some(0)).unwrap()[0].params;
+        for id in [back, front] {
+            let params = params(id);
+            assert_eq!(params["moveH"], 35, "object {id}");
+            if prompt && id == back {
+                assert_eq!(params["copies"], 2);
+            }
+        }
+        assert!(params(other).get("moveH").is_none());
+    }
+}
+
+#[test]
 fn editing_an_effect_keeps_its_original_item_when_the_active_row_changes() {
     for prompt in [false, true] {
         let mut app = app_with_rect();

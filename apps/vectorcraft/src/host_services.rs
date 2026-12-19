@@ -261,11 +261,10 @@ impl egui::plugin::Plugin for WindowsClipboardRouting {
                 },
             )
         });
+        vectorcraft_ui_egui::VectorcraftApp::remember_routed_value_input(ctx, raw);
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
-            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
-                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
-            });
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_| clipboard::prepare_shortcut_paste(Arc::clone(&offer), true));
         }
     }
 }
@@ -537,10 +536,9 @@ fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap:
     let platform = Platform::Windows;
     matches!(event, egui::Event::Key { pressed: true, .. })
         && KeyInput::from_egui(event, platform).is_some_and(|input| {
-            bindings.iter().any(|binding| {
-                let chord = &binding.trigger.chord;
-                layout.matches(chord, &input, platform)
-                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            bindings.iter().filter_map(|binding| binding.trigger.chord()).any(|chord| {
+                layout.matches(&chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(&chord, &input.with_shift_needed(false), platform))
             })
         })
 }
@@ -818,15 +816,23 @@ fn read_file_refuses_what_is_not_a_regular_file() {
     assert!(read_file("/dev/zero").is_err());
 }
 
+fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
+    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    Ok(Box::new(file))
+}
+
 /// Read the first `max` bytes of a file (all of it when it is shorter), and nothing past them. Only
 /// a regular file is read.
 fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("{path}: not a file"));
-    }
     let mut out = vec![];
-    std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| e.to_string())?;
+    open_reader(path)?.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -847,17 +853,28 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 
+/// Create an unapproved export destination without replacing a file that appeared meanwhile.
+fn write_new_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
+    use std::io::Write;
+    match fileio::write_new_file_with(path, |f| f.write_all(bytes)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// The host's services. File dialogs, the clipboard, URLs, the pen and the screen color picker are
 /// the framework's.
 pub(crate) fn services(window: Parent) -> Services {
     let probe_window = window.clone();
+    let print = printing::SystemPrint::new(&window);
     Services {
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
-        #[cfg(windows)]
-        clipboard_written_sequence: Some(clipboard::written_sequence),
+        #[cfg(target_os = "macos")]
+        clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
         // owner that never answers holds a text read for up to 4 s for each format it tries, and
         // quitting waits up to `craft::platform::clipboard::PROBE_STOP_WAIT` for that thread. Windows
@@ -866,12 +883,14 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_probe: cfg!(target_os = "linux")
             .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
+        open_reader: Some(Box::new(open_reader)),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
         write: Some(Box::new(write_file)),
         exists: Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists())),
         // Background Save and Export write from a worker thread.
         write_shared: Some(std::sync::Arc::new(write_file)),
+        write_new: Some(std::sync::Arc::new(write_new_file)),
         save_write: Some(std::sync::Arc::new(fileio::write_save_file)),
         save_stream: Some(std::sync::Arc::new(fileio::write_save_file_with)),
         // Native saves stream into the file as they are encoded.
@@ -888,7 +907,7 @@ pub(crate) fn services(window: Parent) -> Services {
         check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),
         open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
-        print: Some(Box::new(printing::SystemPrint::default())),
+        print: Some(Box::new(print)),
         // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
         // only while the active tool uses the wheel.
         #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1588,4 +1607,34 @@ mod editor_paste_tests {
         }
         ctx.set_text_cut_publisher(None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_export_writes_preserve_existing_files_and_report_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.svg");
+    let name = path.to_string_lossy();
+    assert!(write_new_file(&name, b"new export").unwrap());
+    assert!(!write_new_file(&name, b"replacement").unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new export");
+    let missing = dir.path().join("missing").join("export.svg");
+    assert!(write_new_file(&missing.to_string_lossy(), b"new export").is_err());
+    assert!(!missing.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_export_writer_obeys_automation_write_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let roots = AutomationRoots::new(&[], &[&root]).unwrap();
+    confine(roots.as_ref(), || {
+        assert!(write_new_file(&root.join("export.svg").to_string_lossy(), b"new").unwrap());
+        let outside = dir.path().join("outside.svg");
+        assert!(write_new_file(&outside.to_string_lossy(), b"refused").is_err());
+        assert!(!outside.exists());
+    });
 }

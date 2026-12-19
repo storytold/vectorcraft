@@ -1,0 +1,1 @@
+Desktop builds read Source Sans 3 Regular from the program and the other bundled and craft-fonts faces from the `fonts` folder installed beside it; a font file that is missing, of another size or not a readable font is skipped with a font folder warning, and text uses the other fonts.
