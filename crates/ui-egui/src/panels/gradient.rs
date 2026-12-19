@@ -209,7 +209,7 @@ fn select_ramp_stop(app: &mut VectorcraftApp, selected: Option<StopRef>) {
         && match selected {
             Some(StopRef::Color(_)) => true,
             Some(StopRef::Midpoint(_, i)) => i != location.index && midpoint_selectable(app),
-            None => false,
+            _ => false,
         }
     {
         settle_midpoint_location(app);
