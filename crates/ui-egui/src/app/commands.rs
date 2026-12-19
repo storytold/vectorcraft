@@ -551,6 +551,8 @@ impl VectorcraftApp {
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
         let mut r = self.execute_engine_command(id, &params, for_download);
+        // Also when the command failed: a batch's earlier step may have saved.
+        io::save::engine_saves(self);
         let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);

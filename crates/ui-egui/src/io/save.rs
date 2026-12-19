@@ -504,6 +504,8 @@ fn finish(
     out: &Result<Value, String>,
     (id, wrote): (Option<WriteId>, Option<Wrote>),
 ) {
+    // An engine save not taken in yet is older than the version recorded here.
+    engine_saves(app);
     let stamp = wrote.map(|(stamp, _)| stamp);
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -551,11 +553,37 @@ fn finish(
     }
 }
 
+/// Takes in the saves the engine wrote itself (`document.save`, on its own or as a step of a batch, an
+/// action or a script), which do not run through [`write_plan`]. The next save of each document
+/// compares its file with the version the engine wrote, so a change another app made since is asked
+/// about, and an automatic save that was pending or refused is the timer's to start again. A save
+/// panel or question open for the document stays.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn engine_saves(app: &mut VectorcraftApp) {
+    for saved in app.session.take_saved_files() {
+        // Moved to another file since: that file's version is recorded by what moved it.
+        if !app.session.documents().iter().any(|d| d.uid == saved.uid && d.path.as_deref() == Some(saved.path.as_str())) {
+            continue;
+        }
+        crate::autosave::hand_over(app, saved.uid);
+        let (key, path, stamp) = (save_key(saved.uid), Path::new(&saved.path), Some(FileStamp::of(&saved.metadata)));
+        if may_read(ScopeHandle::capture(), path) {
+            app.saves.watch.known_as_digest(key, path, stamp, saved.digest);
+        } else {
+            app.saves.watch.known_stamp_only_as(key, path, stamp);
+        }
+    }
+}
+
+/// The web has no automatic saves and no file comparisons.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn engine_saves(_: &mut VectorcraftApp) {}
+
 /// Whether `a` and `b` name the same file: equal paths, or paths with the same file name that
 /// resolve to the same file (a relative path, `..` or a link). Paths whose file names differ in more
 /// than letter case are not resolved, so a copy saved under another name does not query either folder.
 #[cfg(not(target_arch = "wasm32"))]
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     a == b || name(a) == name(b) && matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
@@ -2324,6 +2352,7 @@ fn write_plan(
             prepend_save_note(&mut r, note);
         }
         let path = r["path"].as_str().unwrap_or_default().to_string();
+        crate::autosave::save_written(app, uid, &path);
         if retargets {
             asked_scope.run(|| note_recent(app, &path));
             // The files written beside the document's file, which its next save replaces.

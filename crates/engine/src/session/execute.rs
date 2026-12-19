@@ -599,6 +599,26 @@ impl Session {
         std::mem::take(&mut self.shape_drawn)
     }
 
+    /// The files the engine's own save commands (on their own or as steps of a batch, an action or a
+    /// script) wrote since the last call as their documents' own, the last one for each document. A
+    /// frontend that watches its documents' files asks this. A save the frontend writes itself
+    /// ([`cmd::fileio::SaveJob`]) is not listed.
+    pub fn take_saved_files(&mut self) -> Vec<cmd::fileio::SavedFile> {
+        std::mem::take(&mut self.saved_files)
+    }
+
+    /// Keeps `saved` for [`Session::take_saved_files`], under the document's own path, when it is its
+    /// document's own file (also reached through `..` or a link). A copy written to another file
+    /// leaves what is kept as it is.
+    pub(crate) fn note_saved_file(&mut self, mut saved: cmd::fileio::SavedFile) {
+        let docs = &self.docs;
+        let own = docs.iter().find(|d| d.uid == saved.uid).and_then(|d| d.path.as_ref());
+        let Some(own) = own.filter(|own| **own == saved.path || cmd::fileio::same_file(own, &saved.path)) else { return };
+        saved.path.clone_from(own);
+        self.saved_files.retain(|f| f.uid != saved.uid && docs.iter().any(|d| d.uid == f.uid));
+        self.saved_files.push(saved);
+    }
+
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
     /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
