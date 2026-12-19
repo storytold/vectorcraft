@@ -107,14 +107,15 @@ impl RepeaterRadial {
             && (0.125..=8.0).contains(&self.density)
     }
 
-    /// The Sunflower selection: `accept` is called once for each candidate placement, and the
-    /// values it returned for the selected ones come back in the selection's order.
+    /// The Sunflower selection: `accept` is called once for each candidate placement, with its index
+    /// in its round of candidates, and the values it returned for the selected ones come back in the
+    /// selection's order.
     pub(super) fn sunflower_select<T>(
         &self,
         area: Rect,
         path: &RepeaterPath,
         source_height: f64,
-        mut accept: impl FnMut(PathPlacement) -> Option<T>,
+        mut accept: impl FnMut(usize, PathPlacement) -> Option<T>,
     ) -> Vec<T> {
         let extent = radial_extent(area, self.inner_radius);
         let step = path.spacing + if self.absolute_spacing { 0.0 } else { source_height * path.scaling / 100.0 };
@@ -123,7 +124,7 @@ impl RepeaterRadial {
             let direction = at - extent.center;
             PathPlacement { at, angle: direction.y.atan2(direction.x) + std::f64::consts::FRAC_PI_2 }
         };
-        sunflower_select(extent, count, self.density, |at| accept(placement(at)))
+        sunflower_select(extent, count, self.density, |index, at| accept(index, placement(at)))
     }
 
     pub(super) fn visit<'w>(
@@ -265,7 +266,7 @@ mod tests {
         let area = Rect::new(-50.0, -50.0, 50.0, 50.0);
         // Accept the right half, so the selection needs more than one round of candidates.
         let mut tested = vec![];
-        let kept = radial.sunflower_select(area, &path, 1.0, |place| {
+        let kept = radial.sunflower_select(area, &path, 1.0, |_, place| {
             tested.push(place.at);
             (place.at.x > 0.0).then_some(tested.len() - 1)
         });

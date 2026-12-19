@@ -54,6 +54,8 @@ struct Host {
     windows: HashMap<ViewportId, Window>,
     /// The window with the keyboard.
     focus: ViewportId,
+    /// A control that takes the focus at the start of its native window's next frame.
+    focus_control: Option<(ViewportId, egui::Id)>,
     time: f64,
 }
 
@@ -140,7 +142,13 @@ impl Host {
                 ..Default::default()
             }
         };
-        let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        let control = host.borrow_mut().focus_control.take_if(|(window, _)| *window == id);
+        let mut full = ctx.run_ui(input, |ui| {
+            if let Some((_, control)) = control {
+                ui.memory_mut(|m| m.request_focus(control));
+            }
+            (viewport.viewport_ui_cb)(ui);
+        });
         full.textures_delta.clear();
         let shown: Vec<(String, Rect)> = crate::tests_labels::text_shapes(&full)
             .into_iter()
@@ -177,7 +185,7 @@ impl Harness {
     }
 
     fn with_app(app: VectorcraftApp) -> Self {
-        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
+        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, focus_control: None, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let ctx = crate::testing::ui_context();
@@ -221,6 +229,37 @@ impl Harness {
         assert!(self.host.borrow().windows.get(&viewport).is_some_and(|w| w.frames > 0), "{panel} opened an OS window");
         self.host.borrow_mut().focus = viewport;
         viewport
+    }
+
+    /// Float the current document into a native window and give that window the keyboard.
+    pub(crate) fn float_document(&mut self) -> ViewportId {
+        let before: Vec<ViewportId> = self.host.borrow().windows.keys().copied().collect();
+        self.app.run("window.arrange.floatInWindow", json!({})).unwrap();
+        self.frames(3);
+        let opened = self.host.borrow().windows.keys().copied().find(|id| !before.contains(id));
+        let viewport = opened.expect("the document opened an OS window");
+        self.host.borrow_mut().focus = viewport;
+        viewport
+    }
+
+    /// The app's context, outside its frames.
+    pub(crate) fn ctx(&self) -> egui::Context {
+        self.ctx.clone()
+    }
+
+    /// One frame with `events` sent to the native window `viewport`.
+    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) {
+        frame_in(self, viewport, events);
+    }
+
+    /// One frame with the focus on `control` in the window `viewport`.
+    pub(crate) fn focus_in(&mut self, viewport: ViewportId, control: egui::Id) {
+        if viewport == ViewportId::ROOT {
+            self.ctx.memory_mut(|m| m.request_focus(control));
+        } else {
+            self.host.borrow_mut().focus_control = Some((viewport, control));
+        }
+        self.frame(vec![]);
     }
 
     /// Press and release `key` in the window `viewport`, with the text a letter types, then let
@@ -1677,4 +1716,61 @@ fn a_native_window_the_os_moves_while_its_panel_shows_the_next_library_stays_put
     let window = layout_of(&h.app.ui).floating.iter().find(|w| w.contains(&shown)).expect("the next library's window floats");
     let recorded = window.native.as_ref().and_then(|place| place.position());
     assert_eq!(recorded, Some(moved.min.into()), "the workspace records where the OS moved it");
+}
+
+/// A palette closed by the OS in the pass that the OS also reports it moved keeps the moved
+/// placement as the place it reopens at.
+#[test]
+fn a_palette_closed_as_it_moves_remembers_the_move() {
+    let mut h = Harness::new();
+    let panel = "swatches";
+    let viewport = h.float(panel);
+    h.frames(3);
+    let start = h.host.borrow().windows[&viewport].rect;
+    let before = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(before, Some(start.min.into()), "the open palette's record holds where it is");
+    let moved = start.translate(start.size());
+    {
+        let mut host = h.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).unwrap();
+        window.rect = moved;
+        window.close_requested = true;
+    }
+    h.frame(vec![]);
+
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "the platform close takes the palette off the desktop");
+    let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(saved, Some(moved.min.into()), "the record holds the place the OS reported in the closing pass");
+}
+
+/// Discover's Escape request saves the native placement reported in the same pass.
+#[test]
+fn a_palette_that_requests_close_as_it_moves_remembers_the_move() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let panel = crate::panels::discover::ID;
+    let viewport = h.float(panel);
+    let search = h.host.borrow().windows[&viewport]
+        .nodes
+        .iter()
+        .find(|(name, _)| name == "Search")
+        .map(|(_, rect)| rect.center())
+        .expect("Discover has a search field");
+    for events in [vec![Event::PointerMoved(search)], vec![button(search, true)], vec![button(search, false)]] {
+        frame_in(&mut h, viewport, events);
+    }
+    h.key_in(viewport, Key::P);
+    assert_eq!(h.app.ui.discover.query, "p", "typing in the native search field updates Discover's query");
+    let start = h.host.borrow().windows[&viewport].rect;
+    let before = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(before, Some(start.min.into()), "the open palette's record holds its starting position");
+
+    let moved = start.translate(start.size());
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect = moved;
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame_in(&mut h, viewport, vec![escape]);
+
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "Escape in Discover's search field closes the palette in the same frame");
+    let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(saved, Some(moved.min.into()), "the record holds the position the OS reported in the closing pass");
 }

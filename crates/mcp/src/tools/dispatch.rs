@@ -450,5 +450,9 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     .map_err(|e| format!("encode preview: {e}"))?;
     let out = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
         .map_err(|e| format!("encode preview: {e}"))?;
-    Ok(image_result(&out, json!({"width":img.width(),"height":img.height()})))
+    let mut info = json!({"width":img.width(),"height":img.height()});
+    if let Some(warnings) = r.get("warnings") {
+        info["warnings"] = warnings.clone();
+    }
+    Ok(image_result(&out, info))
 }

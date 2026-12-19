@@ -483,7 +483,7 @@ impl Node {
                 None => r.bounds(None),
                 Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) if r.template_layout() => r.template_bounds(symbols, Affine::IDENTITY, 0.0),
-                Some(symbols) => r.copies_bounds(union(r.repeated())?, symbols),
+                Some(symbols) => r.copies_bounds(|| union(r.repeated()), symbols),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
             // The members drawn over the others are drawn where they are.
