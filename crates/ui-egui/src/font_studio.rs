@@ -2307,6 +2307,33 @@ mod tests {
         Ok(studio)
     }
 
+    #[test]
+    fn create_font_preflight_picks_a_binary_and_preserves_draft_and_drawing() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        studio.family = "Draft Poster".into();
+        let binary = app.run("document.exportFont", serde_json::json!({"format":"ttf", "family":studio.family}))?;
+        let bytes = vectorcraft_format::base64_decode(binary["dataBase64"].as_str().ok_or("missing binary")?).ok_or("invalid binary")?;
+        let original = app.session.active().ok_or("missing drawing")?.doc.clone();
+        studio.perform_action(&mut app, "preflight");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        picker.answer_contents(&[("Draft-Poster.ttf", &bytes)]);
+        file_asks::poll(&mut app);
+        let dialogs = crate::tests::picks::open_dialogs(&app);
+        let report = dialogs
+            .iter()
+            .find(|dialog| dialog.key.as_deref() == Some("alert"))
+            .and_then(|dialog| dialog.fields.as_ref())
+            .ok_or("missing preflight report")?;
+        assert!(report["message"].as_str().is_some_and(|message| message.contains("Matches the drawing's checked font properties")));
+        assert_eq!(app.session.active().ok_or("missing drawing")?.doc, original);
+        assert_eq!(studio.family, "Draft Poster");
+        assert!(picker.written().is_empty());
+        Ok(())
+    }
+
     /// The face count of a TTC or OTC file, or `None` when a face's table directory or one of its
     /// tables lies outside the file.
     fn face_count(data: &[u8]) -> Option<u32> {
