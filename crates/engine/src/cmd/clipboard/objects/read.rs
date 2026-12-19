@@ -432,8 +432,8 @@ fn rooted(path: &std::path::Path) -> bool {
 
 /// The path of `file:` followed by `rest` when the shared reader refused it, `refused`, as another
 /// computer's file or a device path: `//server/share/f`, `////server/share/f`, or a Windows verbatim
-/// path written as a URI (`////%3F/UNC/server/share/f`, `////%3F/C:/f`). The server is the segment
-/// before the first separator, decoded on its own; the rest is decoded and split at either
+/// path in a URI with an empty authority (`////%3F/UNC/server/share/f`, `////%3F/C:/f`). The server
+/// is the segment before the first separator, decoded on its own; the rest is decoded and split at either
 /// separator. A network path resolves as a link in a document on its share, and a verbatim path in
 /// its plain form. `None` when a path refused as a device is not verbatim, when the server or share
 /// is empty, holds a separator, a `?` or a `:`, or the server is `localhost`, and for a verbatim
@@ -446,7 +446,7 @@ fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path
     let first = decoded(raw_first)?;
     let remainder = decoded(raw_remainder)?;
     let mut segments = remainder.split(['/', '\\']);
-    let server = if first == "?" {
+    let server = if first == "?" && rest.starts_with("////") {
         let prefix = segments.next()?;
         if segments.clone().any(|segment| segment.ends_with(['.', ' '])) || segments.clone().rev().skip(1).any(str::is_empty) {
             return None;

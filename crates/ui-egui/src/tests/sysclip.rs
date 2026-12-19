@@ -590,8 +590,7 @@ fn a_craft_objects_paste_names_what_it_dropped_in_the_status_bar() {
     assert!(app.ui.status.starts_with("Pasted without 1 feature: "), "{}", app.ui.status);
 }
 
-/// The status bar names a table another Craft app copied, which pastes as separate objects or as
-/// its fallback, in words rather than with the payload's wire name.
+/// When a paste report drops tables, the status bar names them with the human-readable label "Tables".
 #[test]
 fn a_craft_objects_paste_names_a_table_in_words() {
     use vectorcraft_engine::cmd::clipboard::{Feature, Report};

@@ -607,6 +607,7 @@ fn a_file_link_keeps_a_windows_path_on_every_platform() {
         assert_eq!(file_path(&file_uri(path)).as_deref(), Some(path));
     }
     assert_eq!(file_path(&file_uri(r"\\?\C:\a\b.png")).as_deref(), Some(r"C:\a\b.png"));
+    assert_eq!(file_path("file:////%3F/C:/").as_deref(), Some(r"C:\"));
     assert_eq!(file_path(&file_uri(r"\\?\UNC\server\share\b.png")).as_deref(), Some(r"\\server\share\b.png"));
 }
 
@@ -649,6 +650,7 @@ fn a_file_link_with_an_invalid_share_path_is_refused() {
 #[test]
 fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
     use super::read::file_path;
+    assert_eq!(file_path("file://%3F/C:/photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:/a/photo.png."), None);
     assert_eq!(file_path("file:////%3F/UNC/server/share/photo.png%20"), None);
     assert_eq!(file_path("file:////%3F/C:/a/./photo.png"), None);

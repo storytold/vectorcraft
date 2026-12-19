@@ -26,49 +26,93 @@ use write::needs;
 /// A clipboard requirement that the core objects format represents through a fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Requirement {
+    /// Visible effects on an object or paint item.
     Effects,
+    /// An enabled opacity mask.
     OpacityMask,
+    /// A fill or stroke's blend mode.
     PaintBlend,
+    /// Fills stacked after strokes.
     PaintOrder,
+    /// Paint applied to a layer, group, image, or text object.
     ContainerPaint,
+    /// A pattern used as paint.
     Pattern,
+    /// A freeform gradient used as paint.
     FreeformGradient,
+    /// A gradient following the object's outline.
     ContourGradient,
+    /// A gradient sweeping around a center.
     ConicGradient,
+    /// A gradient with diamond-shaped bands.
     DiamondGradient,
+    /// How a gradient extends beyond its stops.
     GradientSpread,
+    /// How a gradient interpolates colors.
     GradientMethod,
+    /// How a gradient follows or crosses a stroke.
     StrokeGradient,
+    /// A brush applied to a stroke.
     Brush,
+    /// A stroke's variable width profile.
     WidthProfile,
+    /// Dash alignment at path corners.
     DashCorners,
+    /// A stroke's arrowhead shape.
     ArrowheadShape,
+    /// Arrowhead tip alignment at a path endpoint.
     ArrowheadTip,
+    /// An editable blend, envelope, mesh, repeat, placed document, or intertwine.
     LiveObject,
+    /// Text that could not be outlined.
     Text,
+    /// Vertically set text.
     VerticalText,
+    /// Rotation of individual characters.
     CharRotation,
+    /// East Asian character and paragraph settings.
     EastAsianType,
+    /// Middle Eastern character and paragraph settings.
     MiddleEasternType,
+    /// Ruby annotations on text.
     Ruby,
+    /// Character, paragraph, and frame layout settings.
     TextLayout,
+    /// List formatting on paragraphs.
     Lists,
+    /// Artwork embedded in a text run.
     InlineArt,
+    /// An alternate glyph chosen for a character.
     GlyphAlternate,
+    /// The reference used to measure font height.
     FontHeight,
+    /// Fonts carried by the text object's source file.
     FileFonts,
+    /// Stroke styling on characters.
     CharStrokeStyle,
+    /// Area text fitting, rows, and baseline settings.
     AreaTypeOptions,
+    /// Text placement and layout along a path.
     PathTypeOptions,
+    /// Objects that text wraps around.
     TextWrap,
+    /// Paint on a text object's underlying path.
     TypePathPaint,
+    /// An image's pixel data.
     ImagePixels,
+    /// Color applied to an image.
     ImageColorize,
+    /// A color mask on an image.
     ImageColorMask,
+    /// An image's distortion quadrilateral.
     ImageDistort,
+    /// An image's pixelated rendering setting.
     ImagePixelated,
+    /// Paint on a clipping path.
     ClipPaint,
+    /// Clipping to the overlap of paths.
     ClipOverlap,
+    /// Perspective projection on text.
     Perspective,
 }
 
