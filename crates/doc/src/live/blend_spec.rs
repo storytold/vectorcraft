@@ -181,7 +181,7 @@ impl BlendSpec {
 }
 
 impl Node {
-    /// Resolve stored blend matches against the current keys before their IDs are normalized.
+    /// Resolve stored blend matches in key order before imports or generated copies normalize IDs.
     pub fn resolve_blend_matches(&mut self) {
         if let crate::NodeKind::Blend { children, spec } = &mut self.kind
             && !spec.matches.is_empty()

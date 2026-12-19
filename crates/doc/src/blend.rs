@@ -2907,9 +2907,7 @@ impl Lerp {
                     *live = None;
                 }
                 // A copy's members are new objects too.
-                for c in n.children_mut().into_iter().flatten() {
-                    zero_ids(Arc::make_mut(c));
-                }
+                zero_ids(&mut n);
                 n
             }
         };
@@ -2930,6 +2928,7 @@ impl Lerp {
 
 /// `n` and its descendants with id 0 (generated objects).
 fn zero_ids(n: &mut Node) {
+    n.resolve_blend_matches();
     n.id = NodeId(0);
     for c in n.children_mut().into_iter().flatten() {
         zero_ids(Arc::make_mut(c));
@@ -5875,6 +5874,147 @@ mod tests {
         let copy = &copies[0].children().unwrap()[0];
         let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
         assert_eq!(member_step(children, spec), before);
+    }
+
+    fn assert_repeated_blend_steps(keys: Vec<Arc<Node>>, spec: BlendSpec) {
+        let blend = Node::new(NodeId(99), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let repeat = crate::pattern::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0);
+        let copies = repeat.expand(None);
+        let transforms = repeat.transforms(None);
+        assert_eq!(copies.len(), transforms.len());
+        assert!(copies.len() > 1);
+        for (copy, transform) in copies.iter().zip(transforms) {
+            let mut placed = blend.clone();
+            crate::pattern::place_art(&mut placed, transform, false);
+            let NodeKind::Blend { children, spec } = &placed.kind else { panic!("expected a blend") };
+            let expected = blend_expand(children, spec);
+            let NodeKind::Blend { children, spec } = &copy.children().unwrap()[0].kind else { panic!("expected a copied blend") };
+            let actual = blend_expand(children, spec);
+            assert_eq!(actual.len(), expected.len());
+            for i in (1..expected.len()).step_by(2) {
+                assert_eq!(actual[i], expected[i]);
+            }
+        }
+    }
+
+    fn blend_with_out_of_order_matches(id_offset: u64) -> (Vec<Arc<Node>>, BlendSpec) {
+        let mut keys = triangle_blend_keys();
+        for key in &mut keys {
+            Arc::make_mut(key).id.0 += id_offset;
+        }
+        let mut third = (*keys[0]).clone();
+        third.id = NodeId(3 + id_offset);
+        third.transform(Affine::translate((30.0, 0.0)), false);
+        keys.push(Arc::new(third));
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(&keys, &plain);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..plain.clone() };
+        let first = (fresh[0].contours[0].start + 1) % 3;
+        let second = (0..3).find(|&start| start != first && start != fresh[1].contours[0].start).unwrap();
+        spec.matches[0].contours[0].start = first;
+        spec.matches[1].contours[0].start = second;
+        let ordered = blend_expand(&keys, &spec);
+        let best = blend_expand(&keys, &plain);
+        assert_ne!(ordered[1], best[1]);
+        assert_ne!(ordered[3], best[3]);
+        spec.matches.reverse();
+        assert_eq!(blend_expand(&keys, &spec), ordered);
+        (keys, spec)
+    }
+
+    #[test]
+    fn repeating_a_blend_with_out_of_order_matches_keeps_each_pairs_start() {
+        let (keys, spec) = blend_with_out_of_order_matches(0);
+        assert_repeated_blend_steps(keys, spec);
+    }
+
+    #[test]
+    fn raising_a_blend_with_out_of_order_matches_keeps_each_pairs_start() {
+        let (keys, spec) = blend_with_out_of_order_matches(0);
+        let mut blend = Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0))));
+        let steps = |n: &Node| {
+            let NodeKind::Blend { children, spec } = &n.kind else { panic!("expected a blend") };
+            blend_expand(children, spec).iter().map(|step| step.path_data().cloned()).collect::<Vec<_>>()
+        };
+        let drawn = crate::intertwine::expand(&[Arc::new(blend)]);
+        let raised = &drawn[1].children().unwrap()[1];
+        assert_eq!(raised.id, NodeId(0));
+        assert_eq!(steps(raised), steps(&drawn[0]));
+    }
+
+    #[test]
+    fn blending_blends_with_out_of_order_matches_keeps_each_pairs_start() {
+        let (a, sa) = blend_with_out_of_order_matches(0);
+        let (b, sb) = blend_with_out_of_order_matches(4);
+        let starts = |matches: &[BlendPairMatches]| matches.iter().map(|pair| pair.contours[0].start).collect::<Vec<_>>();
+        // At the midpoint the fallback copies the second key. Its stored starts differ by pair.
+        let expected = starts(&blend_matches(&b, &sb));
+        assert_ne!(starts(&sb.matches), expected);
+        let first = Node::new(NodeId(4), NodeKind::Blend { children: a, spec: Box::new(sa) });
+        let mut second = Node::new(NodeId(8), NodeKind::Blend { children: b, spec: Box::new(sb) });
+        second.transform(Affine::translate((100.0, 0.0)), false);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let steps = blend_expand(&[Arc::new(first), Arc::new(second)], &spec);
+        assert_eq!(steps.len(), 3);
+        let NodeKind::Blend { children, spec } = &steps[1].kind else { panic!("expected a copied blend") };
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(0); 3]);
+        assert_eq!(starts(&spec.matches), expected);
+    }
+
+    #[test]
+    fn repeating_a_blend_with_stale_group_member_order_rematches_the_pair() {
+        let paths = triangle_blend_keys();
+        let group = |side: usize| {
+            let children = (0..3)
+                .map(|i| {
+                    let mut path = (*paths[side]).clone();
+                    path.id = NodeId(10 * (side as u64 + 1) + i);
+                    path.transform(Affine::translate((i as f64 * 20.0, 0.0)), false);
+                    Arc::new(path)
+                })
+                .collect();
+            Arc::new(Node::group(paths[side].id, children))
+        };
+        let mut keys = vec![group(0), group(1)];
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        Arc::make_mut(&mut keys[1]).children_mut().unwrap().swap(0, 1);
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        for (old, best) in spec.matches[0].contours.iter_mut().zip(&fresh[0].contours) {
+            old.start = (best.start + 1) % 3;
+        }
+        assert_eq!(blend_expand(&keys, &spec), blend_expand(&keys, &plain));
+        assert_repeated_blend_steps(keys, spec);
+    }
+
+    #[test]
+    fn repeating_a_blend_with_a_swapped_incompatible_member_rematches_the_pair() {
+        let paths = triangle_blend_keys();
+        let mut extra = (*paths[0]).clone();
+        extra.id = NodeId(3);
+        extra.transform(Affine::translate((20.0, 0.0)), false);
+        let text = crate::TextObject::point(Point::new(5.0, 5.0), "Hi", crate::CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(4), NodeKind::Text(Box::new(text))));
+        let mut keys = vec![
+            Arc::new(Node::group(NodeId(5), vec![paths[0].clone(), Arc::new(extra)])),
+            Arc::new(Node::group(NodeId(6), vec![paths[1].clone(), text])),
+        ];
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        // The text/path pair is skipped, so swapping the text changes the matched path
+        // without reversing the order of any recorded members or changing the contour counts.
+        Arc::make_mut(&mut keys[1]).children_mut().unwrap().swap(0, 1);
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        assert_ne!(spec.matches[0].members, fresh[0].members);
+        assert_ne!(spec.matches[0].contours[0].start, fresh[0].contours[0].start);
+        assert_eq!(blend_expand(&keys, &spec), blend_expand(&keys, &plain));
+        assert_repeated_blend_steps(keys, spec);
     }
 
     #[test]

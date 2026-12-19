@@ -531,6 +531,7 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
 }
 
 fn zero_ids(n: &mut Node) {
+    n.resolve_blend_matches();
     n.id = NodeId(0);
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
