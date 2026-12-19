@@ -329,6 +329,7 @@ impl VectorcraftApp {
             char_style_preview: Default::default(),
             para_style_preview: Default::default(),
             justification: None,
+            warichu: None,
             bullets_preview: Default::default(),
             pending_paste: None,
             link_asks: None,

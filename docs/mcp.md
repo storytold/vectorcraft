@@ -14219,6 +14219,10 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   leaves the object on its anchor. Reset Panel keeps the text in place when it sets the alignment; the other
   formatting it takes off, such as the direction, indents, a list marker or tab stops, moves the text as it does with
   the preference off.
+- `warichuPreview` (off by default): Preferences › Type › Preview Warichu Settings as Values Change. On, Warichu
+  Settings (`ui.warichuSettings`) opens with its Preview box on. The dialog writes its Preview box back to this
+  preference when it closes, by OK or Cancel. The row is dimmed while `showEastAsianOptions` is off. It is
+  VectorCraft's own option.
 - `typeSelectionByPathOnly` (off by default): on, the Selection tools (`pointer_gesture` with `selection`, and the
   mouse) pick type on its type path only — the baseline of each of its lines (a vertical column's centre line), area
   type's frame, type on a path's path — within `selectionTolerance`; a click among the glyphs, between the lines or
@@ -19137,7 +19141,13 @@ icons for the alignments it shares; the dialog opens with none pressed when the 
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
 was. OK with a field that is not a number returns `Lines must be a number`,
-`Line Gap must be a number` or `Scale must be a number` and keeps the dialog open.
+`Line Gap must be a number` or `Scale must be a number` and keeps the dialog open. The dialog's `preview` field is its
+Preview box, which starts as the `warichuPreview` preference sets it (off by default). With Preview on, the text the
+dialog opened on shows the changed values as they are edited, and OK keeps them as one undo step; turning Preview off
+or Cancel puts the text back. The dialog writes its Preview box back to `warichuPreview` when it closes or is opened
+again. When the characters of the story a Type tool range is in change while the dialog is open (typing, or an earlier
+threaded frame resized), or a frame is threaded onto a selected object's story or the story the Type tool selects all
+of, the preview goes back and OK with changed values returns `The text changed. Reopen this dialog to continue.`
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":2,"end":8,"warichu":true,"warichuLines":2,"warichuScale":50,"warichuAlign":"auto"}}}

@@ -136,6 +136,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Shows the options for Japanese and other East Asian type in the Character, Paragraph, OpenType and Glyphs panels, and Type › Composite Fonts.",
     ),
     (
+        "warichuPreview",
+        "Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.",
+    ),
+    (
         "showIndicOptions",
         "Shows the options for Arabic, Hebrew and Indic type in the Character and Paragraph panels, such as paragraph direction, kashidas and digits.",
     ),
