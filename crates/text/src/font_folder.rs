@@ -497,6 +497,22 @@ mod tests {
     }
 
     #[test]
+    fn candidates_find_the_same_build_folder_in_a_relocated_test_archive() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let runtime_build = if dir.file_name().is_some_and(|name| name == "deps") {
+            dir.parent().unwrap().join("build")
+        } else {
+            dir.ancestors().find(|p| p.file_name().is_some_and(|name| name == "build")).unwrap().to_path_buf()
+        };
+        let suffix = Path::new("vectorcraft-text").join("0123456789abcdef").join("out").join(list::BUILD_DIR);
+        let baked = std::env::temp_dir().join("original-cargo-build").join("target").join("debug").join("build").join(&suffix);
+        let relocated = runtime_build.join(suffix);
+        assert!(candidates(None, Some(&baked)).contains(&relocated));
+        assert!(!candidates(None, None).contains(&relocated), "packaged lookup does not search a build directory");
+        assert_eq!(candidates(Some(PathBuf::from("chosen-fonts")), Some(&baked)), vec![PathBuf::from("chosen-fonts")]);
+    }
+    #[test]
     fn candidates_append_only_a_supplied_build_folder() {
         let build_folder = PathBuf::from(list::BUILD_DIR);
         let exe = std::env::current_exe().unwrap();
