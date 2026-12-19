@@ -1,4 +1,4 @@
-use super::super::frames::object_path;
+use super::super::frames::object_frame;
 use super::containers::close;
 use super::document::TEXT_SLOT;
 use super::raster::{self, Limits, Shape};
@@ -123,9 +123,9 @@ impl<'a> Reader<'a> {
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
         if story.is_some()
-            && let Some(path) = object_path(self.lex.slice(start, self.lex.offset()))
+            && let Some(frame) = object_frame(self.lex.slice(start, self.lex.offset()))
         {
-            self.slot_frames.insert(n.id, path);
+            self.slot_frames.insert(n.id, frame);
         }
         // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
         // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first

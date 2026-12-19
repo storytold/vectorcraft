@@ -2084,10 +2084,17 @@ impl Story {
         let bounds = |segments: &[[f64; 8]]| path_of(segments, template, to_doc).bounds();
         let r = match self.frames.first()? {
             FrameKind::Area(s, ..) => bounds(s)?,
-            FrameKind::OnPath { segments, .. } => bounds(segments)?.inflate(size * 1.5, size * 1.5),
+            kind @ FrameKind::OnPath { segments, .. } => {
+                let size = size * frame_turn(kind, false).map_or(1.0, |(scale, _)| scale);
+                bounds(segments)?.inflate(size * 1.5, size * 1.5)
+            }
             FrameKind::Point(m) => {
+                // The frame's matrix scales the type along its lines and across them.
+                let (run, rise) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+                let (run, rise) = if self.vertical { (rise, run) } else { (run, rise) };
                 let longest = self.text.split(['\r', '\x03']).map(|l| l.chars().count()).max().unwrap_or(0) as f64;
-                let reach = longest * size + size;
+                let reach = (longest * size + size) * run;
+                let size = size * rise;
                 let points: Vec<Point> = self.line_starts(template).into_iter().map(|(_, (x, y))| to_doc * Point::new(x, y)).collect();
                 let first = points.first().copied().unwrap_or_else(|| {
                     let (x, y) = self.place(template);
@@ -3047,6 +3054,27 @@ mod tests {
         s.vertical = true;
         let (w, h) = size(&s);
         assert!(h > 3.0 * w, "vertical: {w} × {h}");
+        // The frame's matrix scales it along its lines and across them, down the page here.
+        let sized = |s: &Story, (w, h): (f64, f64), what: &str| {
+            let got = size(s);
+            assert!((got.0 - w).abs() < 1e-6 && (got.1 - h).abs() < 1e-6, "{what}: {got:?}, not {w} × {h}");
+        };
+        s.frames = vec![FrameKind::Point([2.0, 0.0, 0.0, 10.0, 0.0, 0.0])];
+        sized(&s, (2.0 * w, 10.0 * h), "vertical, scaled");
+        s.vertical = false;
+        sized(&s, (2.0 * h, 10.0 * w), "level, scaled");
+        // Type on a path reaches as far from it as its size at the frame's scale.
+        let on_path = |scale: f64| FrameKind::OnPath {
+            segments: vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]],
+            start: 0.0,
+            end: 1.0,
+            options: PathFrame::default(),
+            matrix: [scale, 0.0, 0.0, scale, 0.0, 0.0],
+        };
+        s.frames = vec![on_path(1.0)];
+        let (w, h) = size(&s);
+        s.frames = vec![on_path(10.0)];
+        sized(&s, (w + 9.0 * h, 10.0 * h), "on a path, scaled");
     }
 
     /// A vertical layout's lines run down the canvas from the anchor, each next one further left:

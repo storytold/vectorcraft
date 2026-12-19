@@ -3,14 +3,14 @@
 //! file's text document makes of its story, placed in the symbol's space. Instances of the symbol
 //! then draw the type wherever they are, as the page draws it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use kurbo::BezPath;
 use vectorcraft_doc::TextObject;
 
 use super::build::SlotFonts;
 use super::plan::{Made, StoryReads, blank_frame, make_slots};
-use super::slots::{Content, MAX_PAIRS, MAX_TEXT, SlotInfo, collect_slots, fill_slots, private_use, words};
+use super::slots::{Content, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, collect_slots, drawn_box, extent, fill_slots, private_use, words};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
@@ -39,7 +39,7 @@ const SYMBOL_TYPE_PLACES: &str = "its symbols' type is placed too many times, or
 pub(super) const SYMBOL_TYPE_SHARED_PAGE: &str = "its symbols' type and its layers' type that isn't made share its page";
 
 /// The text objects' own frames and paths, by their slot's id ([`ai::Structure::slot_frames`]).
-type Frames = HashMap<NodeId, BezPath>;
+type Frames = HashMap<NodeId, Option<BezPath>>;
 
 /// The regions of the type in each symbol's space, by the symbol's name.
 type Regions = HashMap<String, Vec<Region>>;
@@ -54,12 +54,12 @@ pub(super) struct Region {
     spelling: Arc<Spelling>,
 }
 
-/// The lowercased words, runs of non-ASCII characters, and characters with whitespace removed.
-/// Private-use characters split words and non-ASCII runs.
+/// The lowercased words and runs of non-ASCII characters, each with how often it is there, and the
+/// characters with whitespace removed. Private-use characters split words and non-ASCII runs.
 #[derive(Default)]
 struct Spelling {
-    words: BTreeSet<String>,
-    non_ascii_runs: BTreeSet<String>,
+    words: BTreeMap<String, usize>,
+    non_ascii_runs: BTreeMap<String, usize>,
     characters: String,
     has_private_use: bool,
 }
@@ -67,40 +67,133 @@ struct Spelling {
 impl Spelling {
     fn add(&mut self, text: &str) {
         let text = text.to_lowercase();
-        self.words.extend(words(&text));
-        self.non_ascii_runs
-            .extend(text.split(|c: char| c.is_ascii() || c.is_whitespace() || private_use(c)).filter(|run| !run.is_empty()).map(str::to_owned));
+        for word in words(&text) {
+            *self.words.entry(word).or_default() += 1;
+        }
+        for run in text.split(|c: char| c.is_ascii() || c.is_whitespace() || private_use(c)).filter(|run| !run.is_empty()) {
+            *self.non_ascii_runs.entry(run.to_owned()).or_default() += 1;
+        }
         self.characters.extend(text.chars().filter(|c| !c.is_whitespace()));
         self.has_private_use |= text.chars().any(private_use);
     }
 
-    /// Checks whether this spelling holds the page's type, spending one search per substring check.
-    fn matches(&self, page: &Self, searches: &mut usize) -> Result<bool, &'static str> {
-        let mut search = |text: &str, piece: &str| -> Result<bool, &'static str> {
-            *searches = searches.checked_sub(1).ok_or(SYMBOL_TYPE_PLACES)?;
-            Ok(text.contains(piece))
-        };
-        if page.words.is_empty() {
-            return search(&self.characters, &page.characters);
-        }
-        if page.has_private_use {
-            'pieces: for piece in &page.words {
-                for word in &self.words {
-                    if search(word, piece)? {
-                        continue 'pieces;
+    /// The spelling of `text`.
+    fn of(text: &str) -> Self {
+        let mut spelling = Self::default();
+        spelling.add(text);
+        spelling
+    }
+
+    /// The pieces of type that a region must hold to hold this: the words and the runs of non-ASCII
+    /// characters, each with how often it is there, or without ASCII words all the characters.
+    fn pieces(&self) -> impl Iterator<Item = (Piece<'_>, usize)> {
+        let wordless = self.words.is_empty();
+        let words = self.words.iter().map(|(w, times)| (Piece::Word(w, self.has_private_use), *times));
+        let runs = self.non_ascii_runs.iter().filter(move |_| !wordless).map(|(r, times)| (Piece::Run(r), *times));
+        words.chain(runs).chain(wordless.then_some((Piece::Characters(&self.characters), 1)))
+    }
+
+    /// Checks whether this spelling holds `piece`, spending one search per substring check.
+    fn holds(&self, piece: Piece<'_>, checks: &mut Checks) -> Result<bool, &'static str> {
+        match piece {
+            Piece::Word(word, false) => Ok(self.words.contains_key(word)),
+            Piece::Word(word, true) => {
+                for own in self.words.keys() {
+                    checks.search()?;
+                    if own.contains(word) {
+                        return Ok(true);
                     }
                 }
-                return Ok(false);
+                Ok(false)
             }
-        } else if !page.words.is_subset(&self.words) {
-            return Ok(false);
+            Piece::Run(run) | Piece::Characters(run) => {
+                checks.search()?;
+                Ok(self.characters.contains(run))
+            }
         }
-        for run in &page.non_ascii_runs {
-            if !search(&self.characters, run)? {
+    }
+
+    /// How often this spelling holds `piece`, spending one search per substring search.
+    fn count(&self, piece: Piece<'_>, checks: &mut Checks) -> Result<usize, &'static str> {
+        match piece {
+            Piece::Word(word, false) => Ok(self.words.get(word).copied().unwrap_or(0)),
+            Piece::Word(word, true) => {
+                let mut count = 0usize;
+                for (own, times) in &self.words {
+                    checks.search()?;
+                    count = count.saturating_add(own.matches(word).count().saturating_mul(*times));
+                }
+                Ok(count)
+            }
+            Piece::Run(run) | Piece::Characters(run) => {
+                checks.search()?;
+                Ok(self.characters.matches(run).count())
+            }
+        }
+    }
+
+    /// Checks whether this spelling holds the page's type, however often the page has each piece:
+    /// it can draw type twice, as a fill and a stroke.
+    fn matches(&self, page: &Self, checks: &mut Checks) -> Result<bool, &'static str> {
+        for (piece, _) in page.pieces() {
+            if !self.holds(piece, checks)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// What this spelling adds where the page draws the type of regions next to each other as one
+    /// `piece`, without a space between them: one of its words or runs, or all of its type.
+    fn parts(&self, piece: Piece<'_>) -> BTreeSet<&str> {
+        let own = if matches!(piece, Piece::Word(..)) { &self.words } else { &self.non_ascii_runs };
+        let all = (!self.characters.is_empty()).then_some(self.characters.as_str());
+        own.keys().map(String::as_str).chain(all).collect()
+    }
+}
+
+/// A piece of the page's type ([`Spelling::pieces`]).
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    /// A word, and whether it can match inside a word of a region's type.
+    Word(&'a str, bool),
+    /// A run of non-ASCII characters.
+    Run(&'a str),
+    /// All the characters of type without ASCII words.
+    Characters(&'a str),
+}
+
+impl<'a> Piece<'a> {
+    fn text(self) -> &'a str {
+        match self {
+            Piece::Word(text, _) | Piece::Run(text) | Piece::Characters(text) => text,
+        }
+    }
+}
+
+/// What is left of the limits on comparing page type with regions: [`MAX_PAIRS`] searches, and
+/// [`MAX_PAIRS`] comparisons of places past the first text of each page object, whose comparisons
+/// the limit on page objects and regions counts.
+struct Checks {
+    searches: usize,
+    places: usize,
+}
+
+impl Checks {
+    fn new() -> Self {
+        Self { searches: MAX_PAIRS, places: MAX_PAIRS }
+    }
+
+    /// Spends one search.
+    fn search(&mut self) -> Result<(), &'static str> {
+        self.searches = self.searches.checked_sub(1).ok_or(SYMBOL_TYPE_PLACES)?;
+        Ok(())
+    }
+
+    /// Spends `count` comparisons of places.
+    fn compare(&mut self, count: usize) -> Result<(), &'static str> {
+        self.places = self.places.checked_sub(count).ok_or(SYMBOL_TYPE_PLACES)?;
+        Ok(())
     }
 }
 
@@ -157,7 +250,7 @@ pub(super) fn symbol_text_objects(doc: &Document) -> HashMap<NodeId, &TextObject
 /// its story in the symbol's space, an empty frame for a blank story in an area frame or on a path,
 /// and nothing for a blank story of point type. `frames` has the text objects' own frames, in the
 /// symbol's space as the file writes them, and `bind` sets type in the fonts the file's PDF part
-/// carries for it. With the slots' regions in the symbol's space. Each slot's story size
+/// carries for it. With whether each slot shows in the symbol. Each slot's story size
 /// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
 /// decoded and any frame path or type is made. An error when the text document doesn't make one of
 /// the stories, when a story flows through more than one frame, or when the slots would take more
@@ -170,7 +263,7 @@ fn symbol_content(
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
     notes: &mut Vec<String>,
-) -> Result<(Vec<Content>, Vec<Region>), &'static str> {
+) -> Result<(Vec<Content>, Vec<bool>), &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
     if infos.iter().any(|i| i.look.is_some() || i.story.is_none() || i.frame > 0) {
@@ -179,7 +272,7 @@ fn symbol_content(
     let mut length = 0usize;
     for info in &infos {
         let (_, size) = read.size(info).filter(|(frames, _)| *frames == 1).ok_or(SYMBOL_TYPE_UNREAD)?;
-        let frame_len = frames.get(&info.id).map_or(0, |p| p.elements().len());
+        let frame_len = frames.get(&info.id).and_then(Option::as_ref).map_or(0, |p| p.elements().len());
         length = length.saturating_add(size).saturating_add(frame_len);
     }
     *budget = budget.checked_sub(length).ok_or(SYMBOL_TYPE_TOO_LONG)?;
@@ -188,29 +281,35 @@ fn symbol_content(
         return Err(SYMBOL_TYPE_UNREAD);
     }
     for info in &mut infos {
-        info.art_path = frames.get(&info.id).map(PathData::from_bezpath);
+        info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);
     let made = make_slots(&infos, &stories, Some(template), to, notes, bind);
-    let mut regions = vec![];
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let story = story.as_ref().ok_or(SYMBOL_TYPE_UNREAD)?;
         let made = made.or_else(|| story.is_blank().then(|| blank_frame(info, story, template, to)).flatten());
         match made {
-            Some((node, region)) => {
-                if let Some(rect) = region {
-                    let mut spelling = Spelling::default();
-                    node_spelling(&node, &mut spelling, 0);
-                    regions.push(Region { rect, visible: info.shown, spelling: Arc::new(spelling) });
-                }
-                content.push(Content::Made(node, region, true));
-            }
+            Some((node, region)) => content.push(Content::Made(node, region, true)),
             None if story.blank_point(info.frame) => content.push(Content::Empty),
             None => return Err(SYMBOL_TYPE_UNREAD),
         }
     }
-    Ok((content, regions))
+    Ok((content, infos.iter().map(|i| i.shown).collect()))
+}
+
+/// The regions of the type in `content` (a symbol's, [`symbol_content`], with whether each slot is
+/// `shown`) in the symbol's space: where each story lies, and where its type draws as it is laid out
+/// here ([`drawn_box`]), which its scale, tracking or baseline shift can put outside of that.
+fn type_regions(content: &[Content], shown: &[bool]) -> Vec<Region> {
+    let region = |(content, visible): (&Content, &bool)| {
+        let Content::Made(node, Some(story), _) = content else { return None };
+        let mut spelling = Spelling::default();
+        node_spelling(node, &mut spelling, 0);
+        let drawn = drawn_box(node).filter(|b| b.is_finite() && !b.is_zero_area());
+        Some(Region { rect: drawn.map_or(*story, |b| story.union(b)), visible: *visible, spelling: Arc::new(spelling) })
+    };
+    content.iter().zip(shown).filter_map(region).collect()
 }
 
 /// Gives the total story sizes and frame path elements the symbols' slots take, as
@@ -227,8 +326,9 @@ pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames
 /// Fills the text slots in the art of `doc`'s symbols with the type that the text document makes of
 /// their stories, taken from `read` (see [`symbol_content`]), with the text objects' own `frames`
 /// and the center `template` of the file's template box, set in the fonts `fonts` has for it. Gives
-/// the regions of the type in each symbol's space, by the symbol's name, the total story sizes
-/// and frame path elements its slots take, and the text objects made. An error when a symbol holds
+/// the regions of the type in each symbol's space, by the symbol's name (none unless `place`: they
+/// are for comparing with the page's type), the total story sizes and frame path elements its slots
+/// take, and the text objects made. An error when a symbol holds
 /// type that isn't made, or when the slots take more than [`MAX_TEXT`] in all: the file then isn't
 /// read from its layers.
 fn fill_symbol_type(
@@ -236,6 +336,7 @@ fn fill_symbol_type(
     read: &mut StoryReads<'_>,
     (frames, template): (&Frames, Option<(f64, f64)>),
     names: &HashMap<NodeId, String>,
+    place: bool,
     fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
 ) -> Result<(Regions, usize, MadeText), String> {
@@ -244,7 +345,8 @@ fn fill_symbol_type(
     for i in 0..doc.symbols.len() {
         let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
         let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (content, boxes) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
+        let (content, shown) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
+        let boxes = if place { type_regions(&content, &shown) } else { vec![] };
         let mut nodes = vec![art];
         let (mut empty, mut filled) = (0, HashMap::new());
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;
@@ -322,7 +424,8 @@ pub(super) fn take_symbol_type(
     if !symbols_hold_type(doc) {
         return Ok(SymbolType::default());
     }
-    let (regions, size, made) = fill_symbol_type(doc, read, frames, names, fonts, notes)?;
+    let place = !shown.is_empty() || !hidden.is_empty();
+    let (regions, size, made) = fill_symbol_type(doc, read, frames, names, place, fonts, notes)?;
     let (instances, removed) = take_page_type(doc, &regions, [shown, hidden], [filter_shown, filter_hidden])?;
     Ok(SymbolType { size, instances, removed, made })
 }
@@ -359,16 +462,16 @@ pub(super) fn shows_instance_type(objects: &[Vec<Arc<Node>>], boxes: &[Region]) 
     page_shares_instance_type(objects, boxes, true)
 }
 
-/// Checks whether a page list contains type drawn by instances, allowing at most `MAX_PAIRS`
-/// object and region pairs and `MAX_PAIRS` substring searches.
-fn page_shares_instance_type(objects: &[Vec<Arc<Node>>], boxes: &[Region], visible_only: bool) -> Result<bool, &'static str> {
+/// Checks whether a page list, of `shown` or hidden type, contains type drawn by instances that show
+/// or don't, allowing at most `MAX_PAIRS` object and region pairs and [`Checks`] more.
+fn page_shares_instance_type(objects: &[Vec<Arc<Node>>], boxes: &[Region], shown: bool) -> Result<bool, &'static str> {
     if objects.len().saturating_mul(boxes.len()) > MAX_PAIRS {
         return Err(SYMBOL_TYPE_PLACES);
     }
     if !boxes.is_empty() {
-        let mut searches = MAX_PAIRS;
+        let mut checks = Checks::new();
         for object in objects {
-            if in_instance_type(object, boxes, visible_only, &mut searches)? {
+            if instance_type_in(object, boxes, shown, &mut checks)?.contains(&true) {
                 return Ok(true);
             }
         }
@@ -376,9 +479,26 @@ fn page_shares_instance_type(objects: &[Vec<Arc<Node>>], boxes: &[Region], visib
     Ok(false)
 }
 
-/// Removes page text matching symbol instances at `boxes` from each supplied list and returns the
-/// objects removed from the shown list. Returns an error before filtering either list if the
-/// object and region pairs or the substring searches across both lists exceed `MAX_PAIRS`.
+/// Takes what `taken` marks of each of `objects` out of them, as the objects it was in. The rest of
+/// an object stays.
+fn take_marked(objects: &mut TextObjects, taken: Vec<Vec<bool>>) -> TextObjects {
+    let mut removed = vec![];
+    for (object, marks) in std::mem::take(objects).into_iter().zip(taken) {
+        let mut marks = marks.into_iter();
+        let (gone, kept): (Vec<_>, Vec<_>) = object.into_iter().partition(|_| marks.next() == Some(true));
+        if gone.is_empty() || !kept.is_empty() {
+            objects.push(kept);
+        }
+        if !gone.is_empty() {
+            removed.push(gone);
+        }
+    }
+    removed
+}
+
+/// Removes page text matching symbol instances at `boxes` from each supplied list and returns what
+/// was removed from the shown list. Returns an error before filtering either list if the object and
+/// region pairs exceed `MAX_PAIRS`, or the comparisons across both lists exceed [`Checks`].
 fn take_instance_type(boxes: &[Region], page: PageType<'_>) -> Result<TextObjects, &'static str> {
     if boxes.is_empty() {
         return Ok(vec![]);
@@ -388,17 +508,15 @@ fn take_instance_type(boxes: &[Region], page: PageType<'_>) -> Result<TextObject
         return Err(SYMBOL_TYPE_PLACES);
     }
     let [shown, hidden] = page;
-    let mut searches = MAX_PAIRS;
-    let mut matches = |list: &Option<&mut TextObjects>, visible_only| {
-        list.iter().flat_map(|objects| objects.iter()).map(|o| in_instance_type(o, boxes, visible_only, &mut searches)).collect::<Result<Vec<_>, _>>()
+    let mut checks = Checks::new();
+    let mut matches = |list: &Option<&mut TextObjects>, shown| {
+        list.iter().flat_map(|objects| objects.iter()).map(|o| instance_type_in(o, boxes, shown, &mut checks)).collect::<Result<Vec<_>, _>>()
     };
-    let mut shown_matches = matches(&shown, true)?.into_iter();
-    let mut hidden_matches = matches(&hidden, false)?.into_iter();
-    let removed = shown.map_or_else(Vec::new, |objects| objects.extract_if(.., |_| shown_matches.next() == Some(true)).collect());
+    let (shown_matches, hidden_matches) = (matches(&shown, true)?, matches(&hidden, false)?);
     if let Some(objects) = hidden {
-        objects.retain(|_| hidden_matches.next() != Some(true));
+        take_marked(objects, hidden_matches);
     }
-    Ok(removed)
+    Ok(shown.map_or_else(Vec::new, |objects| take_marked(objects, shown_matches)))
 }
 
 /// Where the type of `doc`'s symbols draws on the document: `regions` (each symbol's type's
@@ -510,36 +628,204 @@ impl Placing<'_> {
     }
 }
 
-/// Is `object` (the page's text object, with the strokes round it) the type of a symbol's
-/// instance? At least half of it lies in the region, which contains all its words and runs of
-/// non-ASCII characters. When page type has a private-use character, each word piece can match
-/// inside a word of the region's type.
-/// For type without ASCII words, the region's type must hold its non-whitespace characters as
-/// one run. Shown page type matches only regions that show. Among regions that pass these
-/// visibility and overlap checks, each shared spelling is compared at most once per page object.
-/// Returns an error if a substring search is needed after the search budget runs out.
-fn in_instance_type(object: &[Arc<Node>], boxes: &[Region], visible_only: bool, searches: &mut usize) -> Result<bool, &'static str> {
-    let Some(r) = super::slots::extent(object) else { return Ok(false) };
-    let mut page = Spelling::default();
-    for n in object {
-        if let NodeKind::Text(t) = &n.kind {
-            page.add(&t.plain_text());
+/// Which parts of `object` (the page's text object, with the strokes round it) are the type of
+/// symbols' instances. Page type that is `shown` matches only regions that show, and hidden page type
+/// only those that don't.
+///
+/// All of the object is when one region has it ([`has_type`]), its texts read apart or as one, as
+/// the page can split a word. Otherwise each of its texts is compared on its own, as the page groups
+/// type next to other type on a line: it is when one region has it, or several regions have it
+/// together ([`have_type_together`]). A stroke goes with the text it overlaps the most, and stays
+/// with text that isn't an instance's where that is as near.
+///
+/// Returns an error when `checks` runs out.
+fn instance_type_in(object: &[Arc<Node>], boxes: &[Region], shown: bool, checks: &mut Checks) -> Result<Vec<bool>, &'static str> {
+    let mut taken = vec![false; object.len()];
+    let Some(r) = extent(object) else { return Ok(taken) };
+    let near: Vec<&Region> = boxes.iter().filter(|b| b.visible == shown && b.rect.intersect(r).area() > 0.0).collect();
+    if near.is_empty() {
+        return Ok(taken);
+    }
+    let texts: Vec<(usize, Rect, String)> = object
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| if let NodeKind::Text(t) = &n.kind { Some((i, n.visual_bounds()?, t.plain_text())) } else { None })
+        .filter(|(.., text)| !text.trim().is_empty())
+        .collect();
+    let mut apart = Spelling::default();
+    texts.iter().for_each(|(.., text)| apart.add(text));
+    if apart.characters.is_empty() {
+        return Ok(taken);
+    }
+    let several = texts.len() > 1;
+    let joined = || Spelling::of(&texts.iter().map(|(.., text)| text.as_str()).collect::<String>());
+    if has_type(&near, r, &apart, checks)? || (several && has_type(&near, r, &joined(), checks)?) {
+        return Ok(vec![true; object.len()]);
+    }
+    for (k, (i, at, text)) in texts.iter().enumerate() {
+        if k > 0 {
+            checks.compare(near.len())?;
+        }
+        let page = Spelling::of(text);
+        if let Some(mark) = taken.get_mut(*i) {
+            *mark = (several && has_type(&near, *at, &page, checks)?) || have_type_together(&near, *at, &page, checks)?;
         }
     }
-    if page.characters.is_empty() {
-        return Ok(false);
+    let of_text = |i: usize| texts.iter().any(|(t, ..)| *t == i);
+    let marked: Vec<(Rect, bool)> = texts.iter().map(|(i, at, _)| (*at, taken.get(*i) == Some(&true))).collect();
+    if marked.iter().any(|(_, theirs)| *theirs) {
+        for (i, n) in object.iter().enumerate() {
+            checks.compare(texts.len())?;
+            if of_text(i) {
+                continue;
+            }
+            let reach = n.visual_bounds().unwrap_or_default().inflate(OUTLINE_REACH, OUTLINE_REACH);
+            let nearest =
+                marked.iter().map(|(at, theirs)| (reach.intersect(*at).area(), !theirs)).max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            if let Some(mark) = taken.get_mut(i) {
+                *mark = nearest.is_some_and(|(_, kept)| !kept);
+            }
+        }
     }
-    let mut checked_spellings = HashSet::new();
-    for b in boxes {
-        if (!visible_only || b.visible)
-            && b.rect.intersect(r).area().max(0.0) >= 0.5 * r.area().max(1e-9)
-            && checked_spellings.insert(Arc::as_ptr(&b.spelling))
-            && b.spelling.matches(&page, searches)?
-        {
+    Ok(taken)
+}
+
+/// Does one of the regions `near` have the `page`'s type at `r`? At least half of `r` lies in the
+/// region, which contains all the type's words and runs of non-ASCII characters. When page type has
+/// a private-use character, each word piece can match inside a word of the region's type. For type
+/// without ASCII words, the region's type must hold its non-whitespace characters as one run. Each
+/// shared spelling is compared at most once.
+fn has_type(near: &[&Region], r: Rect, page: &Spelling, checks: &mut Checks) -> Result<bool, &'static str> {
+    let mut checked = HashSet::new();
+    for b in near {
+        if b.rect.intersect(r).area() >= 0.5 * r.area().max(1e-9) && checked.insert(Arc::as_ptr(&b.spelling)) && b.spelling.matches(page, checks)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// A region that lies where a text of the page does, the part of it inside the text's box, and
+/// whether it has a piece of the text.
+struct Holder<'a> {
+    region: &'a Region,
+    inside: Rect,
+    has_piece: bool,
+}
+
+/// Do several of the regions `near` have the `page`'s type at `r` together? The page can draw the
+/// type of text objects next to each other on a line as one text, with a space between them or none.
+/// Each piece of the type ([`Spelling::pieces`]) is in the regions as often as in the text, or is
+/// there once and made up of words or runs of several end to end ([`made_of_parts`]), and the regions
+/// with those hold at least as many characters and cover at least half of `r` in all.
+fn have_type_together(near: &[&Region], r: Rect, page: &Spelling, checks: &mut Checks) -> Result<bool, &'static str> {
+    let mut holders: Vec<Holder<'_>> = near
+        .iter()
+        .map(|region| Holder { region, inside: region.rect.intersect(r), has_piece: false })
+        .filter(|h| h.inside.area() > 0.0)
+        .collect();
+    if holders.len() < 2 {
+        return Ok(false);
+    }
+    // In order along the line. A region can reach as far to either side of where its type starts.
+    let place = |h: &Holder<'_>| if r.width() >= r.height() { h.region.rect.center().x } else { h.region.rect.center().y };
+    holders.sort_by(|a, b| place(a).total_cmp(&place(b)));
+    for (piece, times) in page.pieces() {
+        let mut found = 0usize;
+        let mut counts: HashMap<*const Spelling, usize> = HashMap::new();
+        for h in &mut holders {
+            checks.search()?;
+            let spelling = &h.region.spelling;
+            let count = match counts.get(&Arc::as_ptr(spelling)) {
+                Some(count) => *count,
+                None => spelling.count(piece, checks)?,
+            };
+            counts.insert(Arc::as_ptr(spelling), count);
+            h.has_piece |= count > 0;
+            found = found.saturating_add(count);
+        }
+        let in_parts = found == 0 && times == 1;
+        if found < times && !(in_parts && made_of_parts(piece, &mut holders, checks)?) {
+            return Ok(false);
+        }
+    }
+    holders.retain(|h| h.has_piece);
+    // Each region gives its type once, so the text has no more characters than they have in all.
+    let characters = holders.iter().fold(0usize, |sum, h| sum.saturating_add(h.region.spelling.characters.len()));
+    if page.characters.len() > characters {
+        return Ok(false);
+    }
+    let inside = holders.into_iter().map(|h| h.inside).collect();
+    Ok(covered_area(inside, checks)? >= 0.5 * r.area().max(1e-9))
+}
+
+/// Is `piece` made up of parts of `holders` ([`Spelling::parts`]) end to end, at most one of each, in
+/// the order they lie in or the other way round? Marks the holders with a part in a way to make it.
+fn made_of_parts(piece: Piece<'_>, holders: &mut [Holder<'_>], checks: &mut Checks) -> Result<bool, &'static str> {
+    let text = piece.text();
+    let forward: Vec<usize> = (0..holders.len()).collect();
+    let backward: Vec<usize> = forward.iter().rev().copied().collect();
+    let mut made = false;
+    for order in [forward, backward] {
+        // How far into the piece the parts of the holders so far reach end to end, and each part
+        // that takes it further: its holder, and where in the piece it starts and ends.
+        let mut ends = BTreeSet::from([0]);
+        let mut steps: Vec<(usize, usize, usize)> = vec![];
+        for k in order {
+            let Some(h) = holders.get(k) else { continue };
+            let parts = h.region.spelling.parts(piece);
+            let before = steps.len();
+            for start in &ends {
+                let Some(rest) = text.get(*start..).filter(|rest| !rest.is_empty()) else { continue };
+                for part in &parts {
+                    checks.search()?;
+                    if rest.starts_with(part) {
+                        steps.push((k, *start, start + part.len()));
+                    }
+                }
+            }
+            ends.extend(steps.iter().skip(before).map(|(.., end)| *end));
+        }
+        if !ends.contains(&text.len()) {
+            continue;
+        }
+        // Back from the piece's end: the parts that later holders' parts finish.
+        let mut finished = BTreeSet::from([text.len()]);
+        for of_holder in steps.chunk_by(|a, b| a.0 == b.0).rev() {
+            let starts: Vec<usize> = of_holder.iter().filter(|(.., end)| finished.contains(end)).map(|(_, start, _)| *start).collect();
+            if !starts.is_empty()
+                && let Some(h) = of_holder.first().and_then(|(k, ..)| holders.get_mut(*k))
+            {
+                h.has_piece = true;
+            }
+            finished.extend(starts);
+        }
+        made = true;
+    }
+    Ok(made)
+}
+
+/// The area that `rects` cover together.
+fn covered_area(mut rects: Vec<Rect>, checks: &mut Checks) -> Result<f64, &'static str> {
+    let order = |a: &Rect, b: &Rect| {
+        a.y0.total_cmp(&b.y0).then_with(|| a.x0.total_cmp(&b.x0)).then_with(|| a.y1.total_cmp(&b.y1)).then_with(|| a.x1.total_cmp(&b.x1))
+    };
+    rects.sort_by(order);
+    rects.dedup();
+    let mut edges: Vec<f64> = rects.iter().flat_map(|r| [r.x0, r.x1]).collect();
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+    let mut area = 0.0;
+    for (x0, x1) in edges.iter().zip(edges.iter().skip(1)) {
+        checks.compare(rects.len())?;
+        let (mut height, mut below) = (0.0, f64::NEG_INFINITY);
+        for r in rects.iter().filter(|r| r.x0 <= *x0 && r.x1 >= *x1) {
+            height += (r.y1 - r.y0.max(below)).max(0.0);
+            below = below.max(r.y1);
+        }
+        area += height * (x1 - x0);
+    }
+    Ok(area)
 }
 
 #[cfg(test)]
@@ -566,14 +852,118 @@ mod tests {
     }
 
     fn region(rect: Rect, text: &str) -> Region {
-        let mut spelling = Spelling::default();
-        spelling.add(text);
-        Region { rect, visible: true, spelling: Arc::new(spelling) }
+        Region { rect, visible: true, spelling: Arc::new(Spelling::of(text)) }
     }
 
-    fn matches_instance_type(object: &[Arc<Node>], boxes: &[Region], visible_only: bool) -> bool {
-        let mut searches = MAX_PAIRS;
-        in_instance_type(object, boxes, visible_only, &mut searches).unwrap()
+    fn matches_instance_type(object: &[Arc<Node>], boxes: &[Region], shown: bool) -> bool {
+        let taken = instance_type_in(object, boxes, shown, &mut Checks::new()).unwrap();
+        assert!(taken.iter().all(|t| *t == taken[0]), "the whole object or none of it: {taken:?}");
+        taken[0]
+    }
+
+    /// The page's text `text` in a frame of `r`, which is its box.
+    fn framed_text(doc: &mut Document, r: Rect, text: &str) -> Arc<Node> {
+        let mut t = vectorcraft_doc::TextObject::point(r.origin(), text, Default::default());
+        (t.xf, t.kind) = (Affine::IDENTITY, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) });
+        Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))))
+    }
+
+    /// Texts next to each other on a line are compared one by one when no region has them all, each
+    /// stroke goes with the text it is round, and the rest of the object stays.
+    #[test]
+    fn instance_type_is_taken_out_of_an_object_with_other_type() {
+        let mut doc = Document::new(200.0, 100.0);
+        let at = |k: f64| Rect::new(40.0 * k, 10.0, 40.0 * k + 38.0, 20.0);
+        let mut object = vec![];
+        for (k, text) in [(0.0, "Sale"), (1.0, "Notes"), (2.0, "Today")] {
+            object.push(framed_text(&mut doc, at(k), text));
+            object.extend(page_object(&mut doc, at(k)));
+        }
+        let boxes = [region(at(0.0), "Sale"), region(at(2.0), "Today")];
+        let mut shown = vec![object.clone()];
+        let removed = take_instance_type(&boxes, [Some(&mut shown), None]).unwrap();
+        let ids = |objects: &TextObjects| objects.iter().map(|o| o.iter().map(|n| n.id).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let of = |k: &[usize]| vec![k.iter().map(|k| object[*k].id).collect::<Vec<_>>()];
+        assert_eq!((ids(&removed), ids(&shown)), (of(&[0, 1, 4, 5]), of(&[2, 3])));
+        // A stroke as near to type that stays as to type that goes stays.
+        let between = page_object(&mut doc, Rect::new(38.0, 10.0, 40.0, 20.0)).remove(0);
+        let object = [framed_text(&mut doc, at(0.0), "Sale"), between, framed_text(&mut doc, at(1.0), "Notes")];
+        assert_eq!(instance_type_in(&object, &boxes, true, &mut Checks::new()), Ok(vec![true, false, false]));
+    }
+
+    /// The page can split a word into texts next to each other, as kerning does: they are the type of
+    /// the region with that word, and one of them without the others isn't.
+    #[test]
+    fn a_word_the_page_splits_is_the_regions_word() {
+        let mut doc = Document::new(100.0, 100.0);
+        let boxes = [region(Rect::new(0.0, 0.0, 100.0, 50.0), "Point")];
+        let mut at = |x0: f64, x1: f64, text: &str| framed_text(&mut doc, Rect::new(x0, 10.0, x1, 20.0), text);
+        let (start, end, other) = (at(5.0, 25.0, "Po"), at(25.0, 55.0, "int"), at(25.0, 55.0, "ker"));
+        assert!(matches_instance_type(&[start.clone(), end], &boxes, true));
+        assert!(!matches_instance_type(&[start.clone(), other], &boxes, true));
+        assert!(!matches_instance_type(&[start], &boxes, true));
+    }
+
+    /// One text of the page can be the type of several regions that cover at least half of it, its
+    /// words apart or run together.
+    #[test]
+    fn one_text_can_be_the_type_of_several_regions() {
+        let mut doc = Document::new(200.0, 100.0);
+        let part = |k: f64, text: &str| region(Rect::new(40.0 * k, 0.0, 40.0 * k + 30.0, 30.0), text);
+        let mut is = |text: &str, boxes: &[Region]| {
+            let object = [framed_text(&mut doc, Rect::new(0.0, 10.0, 110.0, 20.0), text)];
+            matches_instance_type(&object, boxes, true)
+        };
+        let three = [part(0.0, "Sale"), part(1.0, "To"), part(2.0, "Day")];
+        for text in ["Sale To Day", "SaleToDay", "Sale ToDay", "SaleTo Day"] {
+            assert!(is(text, &three), "{text}");
+        }
+        for text in ["Sale To Night", "SaleToNight", "SaleXDay", "Sale 東京"] {
+            assert!(!is(text, &three), "{text}");
+        }
+        let scripts = [part(0.0, "東京"), part(1.0, "大阪"), part(2.0, "Sale")];
+        for text in ["東京大阪", "東京 大阪", "東京大阪 Sale"] {
+            assert!(is(text, &scripts), "{text}");
+        }
+        assert!(!is("東京名古屋", &scripts));
+        // Regions over less than half of it, or over the same part of it, aren't enough.
+        assert!(!is("Sale Today", &[part(0.0, "Sale"), part(0.0, "Today")]));
+        // Those that hold none of it don't count.
+        assert!(!is("Sale Today", &[part(0.0, "Sale"), part(0.0, "Today"), part(1.0, "Other"), part(2.0, "More")]));
+        // Regions together hold a word as often as the text does.
+        assert!(!is("Sale Sale To", &three));
+        assert!(is("Sale Sale To", &[part(0.0, "Sale"), part(1.0, "Sale"), part(2.0, "To")]));
+        assert!(!is("東京 東京 大阪", &scripts));
+        // The words run together are each a region's of their own, in the order the regions lie in.
+        let wide = |text: &str| region(Rect::new(0.0, 0.0, 70.0, 30.0), text);
+        assert!(!is("SaleSale", &[wide("Sale"), part(2.0, "Other")]));
+        assert!(is("SaleSale", &[wide("Sale"), part(2.0, "Sale")]));
+        assert!(is("SaleToday", &[wide("Today"), part(2.0, "Sale")]), "right to left");
+        assert!(!is("SaleDayTo", &three));
+        // A region gives its type once, as a word of its own or as part of one.
+        assert!(!is("Sale SaleToday", &[wide("Sale"), part(2.0, "Today")]));
+        assert!(is("SaleToDay", &[wide("Sale To"), part(2.0, "Day")]));
+        // A region with the start of a word that others have all of doesn't count.
+        let narrow = |x: f64, text: &str| region(Rect::new(x, 0.0, x + 15.0, 30.0), text);
+        assert!(!is("TodayOnly", &[wide("Tod"), narrow(75.0, "Today"), narrow(92.0, "Only")]));
+        // Regions that make the word either way round count.
+        let right = region(Rect::new(40.0, 0.0, 110.0, 30.0), "Sale");
+        assert!(is("SaleToday", &[narrow(0.0, "Sale"), narrow(20.0, "Today"), right]));
+    }
+
+    /// A text compared with several regions spends the same limits, and past them the import is told.
+    #[test]
+    fn comparing_texts_with_several_regions_is_limited() {
+        let mut doc = Document::new(200.0, 100.0);
+        let half = |k: f64| Rect::new(50.0 * k, 10.0, 50.0 * k + 50.0, 20.0);
+        let boxes = [region(half(0.0), "Sale"), region(half(1.0), "Today")];
+        let one = vec![framed_text(&mut doc, Rect::new(0.0, 10.0, 100.0, 20.0), "Sale Today")];
+        let two = vec![framed_text(&mut doc, half(0.0), "Sale"), framed_text(&mut doc, half(1.0), "Today")];
+        for object in [&one, &two] {
+            assert_eq!(instance_type_in(object, &boxes, true, &mut Checks::new()), Ok(vec![true; object.len()]));
+            let mut none = Checks { searches: 0, places: 0 };
+            assert_eq!(instance_type_in(object, &boxes, true, &mut none), Err(SYMBOL_TYPE_PLACES));
+        }
     }
 
     /// The type of a symbol draws where each instance puts it: one on a layer, and one inside
@@ -614,7 +1004,8 @@ mod tests {
         assert!(instance_type_boxes(&doc, &HashMap::from([("Tag".to_string(), vec![])])).0.is_empty());
     }
 
-    /// A hidden instance's type matches hidden page type at its place.
+    /// A hidden instance's type matches hidden page type at its place, and one that shows matches
+    /// shown page type only.
     #[test]
     fn hidden_instance_takes_hidden_page_type() {
         let mut doc = Document::new(100.0, 100.0);
@@ -627,6 +1018,9 @@ mod tests {
         let object = page_text(&mut doc, Rect::new(5.0, 5.0, 95.0, 45.0), (10.0, 25.0), "Sale");
         assert!(!matches_instance_type(&object, &boxes, true));
         assert!(matches_instance_type(&object, &boxes, false));
+        let showing = [region(Rect::new(0.0, 0.0, 100.0, 50.0), "Sale")];
+        assert!(matches_instance_type(&object, &showing, true));
+        assert!(!matches_instance_type(&object, &showing, false));
     }
 
     /// The characters of page type without ASCII words are compared at the instance's place.
@@ -671,8 +1065,8 @@ mod tests {
         let rect = Rect::new(5.0, 5.0, 95.0, 45.0);
         for text in ["Qual\u{E028}y", "東京", "Quality 東京"] {
             let object = page_text(&mut doc, rect, (10.0, 25.0), text);
-            let mut searches = 0;
-            assert_eq!(in_instance_type(&object, &boxes, true, &mut searches), Err(SYMBOL_TYPE_PLACES));
+            let mut checks = Checks { searches: 0, places: MAX_PAIRS };
+            assert_eq!(instance_type_in(&object, &boxes, true, &mut checks), Err(SYMBOL_TYPE_PLACES));
         }
     }
 

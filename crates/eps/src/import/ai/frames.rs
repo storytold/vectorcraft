@@ -68,6 +68,13 @@ pub(super) fn object_path(object: &[u8]) -> Option<BezPath> {
     object.get(art + ART.len()..end).and_then(path)
 }
 
+/// The frame a text object's slot keeps, from what [`object_path`] takes as its `object`: `None` for
+/// an object without an `/Art`, else its path, if that can be read.
+pub(super) fn object_frame(object: &[u8]) -> Option<Option<BezPath>> {
+    let path = object_path(object);
+    (path.is_some() || find(object, ART).is_some()).then_some(path)
+}
+
 /// The words of `text`, without the `%_` that leads lines inside dictionaries.
 fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split(|b| b.is_ascii_whitespace()).map(|w| w.strip_prefix(b"%_").unwrap_or(w)).filter(|w| !w.is_empty())

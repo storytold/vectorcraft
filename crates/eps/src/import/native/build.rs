@@ -260,16 +260,20 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
 }
 
 /// Gives each of `infos` the frame or path of its text object, which `to_doc` takes to the document:
-/// the object's own, by its slot's id ([`Structure::slot_frames`]), or without one, the first that
-/// `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file can share both.
+/// the object's own, by its slot's id ([`Structure::slot_frames`]), or for an object that carries none,
+/// the first that `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file
+/// can share both, so one whose own path can't be read gets none: it keeps its story's frame.
 fn place_frames(
     infos: &mut [SlotInfo],
-    own: &std::collections::HashMap<NodeId, kurbo::BezPath>,
+    own: &std::collections::HashMap<NodeId, Option<kurbo::BezPath>>,
     scanned: &std::collections::HashMap<(u32, usize), kurbo::BezPath>,
     to_doc: Affine,
 ) {
     for info in infos {
-        let path = own.get(&info.id).or_else(|| scanned.get(&(info.story?, info.frame)));
+        let path = match own.get(&info.id) {
+            Some(own) => own.as_ref(),
+            None => info.story.and_then(|story| scanned.get(&(story, info.frame))),
+        };
         info.art_path = path.map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
     }
 }
