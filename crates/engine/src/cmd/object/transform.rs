@@ -251,20 +251,24 @@ fn apply_transform_moving_guides(
     // A move of direct-selected anchors may re-map the handles beside them (`interpolate`).
     let mut interpolate = None;
     let mut snapped = false;
+    let edited;
     let ids = if anchors && objects && !copy && !s.doc()?.selection.anchors.is_empty() {
         if c[..4] == [1.0, 0.0, 0.0, 1.0] {
             interpolate = Some(crate::cmd::path::interpolates_handles(s, p, label)?);
         }
         let mut ids = ids;
-        if xf != Affine::IDENTITY {
+        edited = xf != Affine::IDENTITY;
+        if edited {
             let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?;
             ids.extend(guides);
             snapped = aligned;
         }
         ids
     } else if none || (!copy && xf == Affine::IDENTITY) {
+        edited = false;
         if copy { vec![] } else { ids }
     } else {
+        edited = true;
         let kept = if copy { preview_copies(s, &ids, with_guides, below)? } else { None };
         // A move of whole objects, not of copies (which `reindex` covers): the document before it,
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
@@ -363,8 +367,7 @@ fn apply_transform_moving_guides(
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);
         }
-        st.last_transform = Some(LastTransform::Matrix(xf, options));
-        st.last_perspective = None;
+        crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     if warn_on_snap && snapped {

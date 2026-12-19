@@ -144,6 +144,21 @@ pub struct SymbolBoxes<'a> {
     /// While [`Self::consulted`] runs: the symbols whose art boxes [`Self::art`] has given outside
     /// the measuring of symbol art.
     consulted: RefCell<Option<HashSet<String>>>,
+    /// The most any measure has read from these boxes since [`Self::reading`] started.
+    reads: Cell<Reads>,
+}
+
+/// What a measure reads from [`SymbolBoxes`], each kind including those before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Reads {
+    /// Nothing: the box depends on the measured object alone.
+    #[default]
+    Object,
+    /// The document's symbols.
+    Symbols,
+    /// A box made within the work the boxes share ([`SymbolBoxes::measure_placement`],
+    /// [`SymbolBoxes::sliced_visual`]): what is measured before it can leave too little.
+    SharedWork,
 }
 
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
@@ -153,7 +168,7 @@ pub struct SymbolBoxes<'a> {
 /// art is held by a weak pointer. While a weak pointer to an art's allocation is held, nothing else
 /// can be at that address, and the art can't be changed in place (`Arc::make_mut` moves it), so art
 /// changed in any way no longer matches, as in the cache of `Document::inline_cycles`.
-struct KeptKey {
+pub(crate) struct KeptKey {
     symbols: Vec<(String, std::sync::Weak<Node>)>,
     guides: Option<serde_json::Value>,
     inputs: (u64, bool),
@@ -163,7 +178,7 @@ impl KeptKey {
     /// The key of the document's 9-slice guides.
     const GUIDES: &str = crate::symbol_nine_slice::SYMBOL_NINE_SLICE;
 
-    fn of(doc: &Document, inputs: (u64, bool)) -> Self {
+    pub(crate) fn of(doc: &Document, inputs: (u64, bool)) -> Self {
         KeptKey {
             symbols: doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect(),
             guides: doc.unknown.get(Self::GUIDES).cloned(),
@@ -172,7 +187,7 @@ impl KeptKey {
     }
 
     /// Does this describe `doc`'s symbols as they are now, with inputs `inputs`?
-    fn is_of(&self, doc: &Document, inputs: (u64, bool)) -> bool {
+    pub(crate) fn is_of(&self, doc: &Document, inputs: (u64, bool)) -> bool {
         self.inputs == inputs
             && self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)) && *name == s.name)
@@ -299,6 +314,7 @@ impl Document {
             sliced_most: MAX_SYMBOL_NODES,
             widths: RefCell::default(),
             consulted: RefCell::default(),
+            reads: Cell::default(),
         }
     }
 
@@ -384,7 +400,21 @@ pub fn symbols_read() -> usize {
 impl<'a> SymbolBoxes<'a> {
     /// The document whose symbols these are.
     pub fn document(&self) -> &'a Document {
+        self.note(Reads::Symbols);
         self.doc
+    }
+
+    /// Runs `measure`, and returns with its result the most it read from these boxes.
+    pub(crate) fn reading<R>(&self, measure: impl FnOnce() -> R) -> (R, Reads) {
+        let was = self.reads.take();
+        let r = measure();
+        let reads = self.reads.replace(was);
+        self.note(reads);
+        (r, reads)
+    }
+
+    fn note(&self, reads: Reads) {
+        self.reads.set(self.reads.get().max(reads));
     }
 
     /// New boxes for the same document, none measured yet and with none of the options set, that
@@ -407,6 +437,7 @@ impl<'a> SymbolBoxes<'a> {
     /// The first symbol of the document named `name`, found in time independent of the number of
     /// symbols after the first lookup.
     pub fn symbol(&self, name: &str) -> Option<&'a Symbol> {
+        self.note(Reads::Symbols);
         let doc: &'a Document = self.doc;
         let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
         let i = *names.get(name)?;
@@ -477,6 +508,8 @@ impl<'a> SymbolBoxes<'a> {
             self.measured.borrow_mut().insert(name.to_string(), b);
             b
         });
+        // Art that shows symbols with 9-slice guides is measured by `sliced_visual`.
+        self.note(if b.is_some_and(|b| b.sliced) { Reads::SharedWork } else { Reads::Symbols });
         if b.is_some()
             && let Some(seen) = self.consulted.borrow_mut().as_mut()
             && !seen.contains(name)
@@ -579,6 +612,7 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     fn measure_placement(&self, name: &str, xf: Affine, frame: Affine, visual: bool) -> Option<Rect> {
+        self.note(Reads::SharedWork);
         let [a, b, c, d, e, f] = xf.as_coeffs();
         let [p, q, r, s, ..] = frame.as_coeffs();
         let key = ((name.to_string(), [a, b, c, d].map(f64::to_bits)), [p, q, r, s].map(f64::to_bits), visual);
@@ -803,6 +837,7 @@ impl<'a> SymbolBoxes<'a> {
     /// [`MAX_DEPTH`] deep: instances of the symbol are then measured by [`SYMBOL_SQUARE`]. The
     /// answer depends only on the document's symbols.
     fn depth(&self, name: &str) -> Option<usize> {
+        self.note(Reads::Symbols);
         if let Some(d) = self.depths.borrow().get(name) {
             return *d;
         }
@@ -922,6 +957,7 @@ impl<'a> SymbolBoxes<'a> {
     /// [`Document::symbol_slice_map`] with the guides cutting the art box these boxes measure for
     /// the symbol (its geometric part, which does not depend on the mode of the boxes).
     pub fn slice_map(&self, name: &str, xf: Affine) -> Option<NineSliceMap> {
+        self.note(Reads::Symbols);
         let guides = self.doc.symbol_nine_slice(name)?;
         let art = self.art_bounds(name).or_else(|| self.symbol_art(name)?.geometric_bounds())?;
         NineSliceMap::new(guides, art, self.doc.symbol_natural_xf(name), xf)
@@ -1024,6 +1060,22 @@ impl<'a> SymbolBoxes<'a> {
 /// separately on their cache misses. Exact Repeat measurement charges layout where its placements are made.
 pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
     placement_work(node, measure_copies, true, true)
+}
+
+/// [`geometric_measurement_cost`] for a placed copy of `node`, which also transforms the art of
+/// its unlinked opacity masks ([`crate::pattern::place_art`]).
+pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
+    geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node))
+}
+
+/// The geometry of the unlinked masks of `node` and its descendants, masks inside mask art included.
+fn unlinked_mask_work(node: &Node) -> u64 {
+    let mask = node.extras().mask.as_ref().map_or(0, |m| {
+        // The mask's art moves as authored: its Repeats are not expanded.
+        let own = if m.linked { 0 } else { placement_work(&m.art, true, true, true) };
+        own.saturating_add(unlinked_mask_work(&m.art))
+    });
+    node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child)))
 }
 
 // Sliced placements reserve their expanded node count, including masks, before placing art.

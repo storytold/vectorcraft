@@ -694,6 +694,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         &set,
         &s.prefs.flattener_presets,
         s.prefs.black_output == "rich",
+        postscript,
         &mut bitmap_notes,
         &mut prepared_losses,
     )?;

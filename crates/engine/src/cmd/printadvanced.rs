@@ -44,19 +44,21 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, &mut vec![], &mut vec![])
+    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut vec![], &mut vec![])
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
 /// added to `notes`, and the note on an image that couldn't be decoded and is missing from an
 /// image Print as Bitmap or the flattener makes where it shows on the printed sheets added to
-/// `losses`. When the sheets can't be laid out, a decode failure anywhere counts.
+/// `losses`. When the sheets can't be laid out, a decode failure anywhere counts. `postscript`:
+/// the job prints PostScript, which prints the document's colors without the printer profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
+    postscript: bool,
     notes: &mut Vec<String>,
     losses: &mut Vec<String>,
 ) -> Result<Option<Document>> {
@@ -90,6 +92,8 @@ pub(crate) fn prepare_noting(
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript);
+    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));

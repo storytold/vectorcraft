@@ -61,6 +61,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
+        "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
@@ -251,9 +252,7 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
         let ctx = ctx.filter(|_| window.is_some())?;
         match &pending {
             None => commands::chord(ctx, command),
-            Some(keymap) => {
-                keymap.bindings(command).into_iter().find(|b| b.trigger.press == craft::keymap::PressKind::Single).map(|b| b.trigger.chord)
-            }
+            Some(keymap) => keymap.bindings(command).into_iter().find_map(|b| b.trigger.single_chord()),
         }
     }
 }
@@ -280,7 +279,12 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some() && app.ui.home.is_none()
+    shown_document(app).is_some()
+}
+
+/// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
+pub(crate) fn shown_document(app: &VectorcraftApp) -> Option<u64> {
+    app.session.active().filter(|_| app.ui.home.is_none()).map(|d| d.uid)
 }
 
 /// Whether command `id` requires the active document to be shown, so that the Home screen holds it back while it
@@ -594,6 +598,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb" => app.session.active().is_some(),
         // A browser preview opens a file, and the web build has none to open.
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
+        // The web saves by downloading: it makes no automatic saves.
+        "file.saveToFileAutomatically" => !crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

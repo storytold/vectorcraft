@@ -89,7 +89,7 @@ fn row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
 /// keeps two selects of one name apart.
 fn choose(ui: &mut Ui, name: &str, salt: &'static str, current: usize, labels: &[&'static str], enabled: bool) -> Option<usize> {
     let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, *l)).collect();
-    let pick = Select::new(name.to_owned(), Bind::given(current), &entries).id_salt(salt).enabled(enabled).show(ui);
+    let pick = Select::new(name.to_owned(), Bind::given(current), &entries).id_salt(salt).keeps_name(true).enabled(enabled).show(ui);
     pick.events.committed().copied()
 }
 
@@ -183,10 +183,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         }
         row(ui, tl!("Overlap:"), |ui, label| {
+            let caption = crate::i18n::colon(label);
             Row::new().show(ui, |ui, _| {
-                let h = choose(ui, label, "po-oh", usize::from(def.overlap.right_in_front), &["Left in Front", "Right in Front"], true);
+                let h = choose(
+                    ui,
+                    &format!("{caption} {}", tl!("Horizontal")),
+                    "po-oh",
+                    usize::from(def.overlap.right_in_front),
+                    &["Left in Front", "Right in Front"],
+                    true,
+                );
                 edits.extend(h.map(|i| json!({ "overlap": { "h": if i == 1 { "right" } else { "left" } } })));
-                let v = choose(ui, label, "po-ov", usize::from(def.overlap.bottom_in_front), &["Top in Front", "Bottom in Front"], true);
+                let v = choose(
+                    ui,
+                    &format!("{caption} {}", tl!("Vertical")),
+                    "po-ov",
+                    usize::from(def.overlap.bottom_in_front),
+                    &["Top in Front", "Bottom in Front"],
+                    true,
+                );
                 edits.extend(v.map(|i| json!({ "overlap": { "v": if i == 1 { "bottom" } else { "top" } } })));
             });
         });
@@ -310,6 +325,51 @@ mod tests {
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
         Panel::new(app, show)
+    }
+
+    fn check_overlap_names_for_accessible_keyboard_edits(code: &str) {
+        use crate::i18n::{Lang, LangExt};
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        let previous = crate::i18n::current();
+        {
+            let mut panel = editing_panel();
+            panel.app().session.prefs.interface_language = code.into();
+            crate::i18n::set_current(Lang::from_code(code).unwrap());
+            panel.frame();
+            let caption_stem = side_name(tl!("Overlap:"));
+            let caption = crate::i18n::colon(&caption_stem);
+            let horizontal = format!("{caption} {}", tl!("Horizontal"));
+            let vertical = format!("{caption} {}", tl!("Vertical"));
+            for name in [&horizontal, &vertical] {
+                assert!(panel.shows_role(name, Role::COMBO_BOX), "the overlap axis has its own accessible name: {name}");
+            }
+            // The side label paints its colon in a separate text run.
+            assert_eq!(panel.painted(&caption_stem).len(), 1, "the two controls keep one visible caption");
+            let before = editing(&panel.app()).unwrap().0.overlap;
+            for (name, was_front) in [(&horizontal, before.right_in_front), (&vertical, before.bottom_in_front)] {
+                panel.focus(name);
+                assert!(panel.focused_role(name, Role::COMBO_BOX), "accessible focus reaches {name}");
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.key(if was_front { Key::Home } else { Key::End }, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                let after = editing(&panel.app()).unwrap().0.overlap;
+                assert_eq!(after.right_in_front, !before.right_in_front, "the horizontal choice changes only on its own edit");
+                assert_eq!(after.bottom_in_front, if name == &horizontal { before.bottom_in_front } else { !before.bottom_in_front });
+            }
+        }
+        crate::i18n::set_current(previous);
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_english() {
+        check_overlap_names_for_accessible_keyboard_edits("en");
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_german() {
+        check_overlap_names_for_accessible_keyboard_edits("de");
     }
 
     #[test]

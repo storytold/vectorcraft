@@ -6734,6 +6734,52 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
 }
 
+/// A frame that retries its paired ink passes counts an undecodable image as often as a frame
+/// drawn once: the failures of the discarded passes are not kept.
+#[test]
+fn ink_retry_counts_undecodable_images_once() {
+    use crate::ink::Ink;
+    use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind};
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = ColorMode::Cmyk;
+    d.images.insert("cut".into(), ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec()));
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "cut".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((285.0, 160.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, image).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    r.render(&d, 640, 400, view, &opts);
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == Ink::K).unwrap().1;
+    let (crop, copy, rel) = e.shown.take().unwrap();
+    e.image = copy;
+    e.k = 1.0;
+    e.rel = rel;
+    e.view = Some(crop);
+    e.pan = None;
+    let view = Affine::translate((0.5, 0.5)) * view;
+    let (retries, failed) = (crate::renderer::ink_retries(), crate::paint::decode_failures());
+    r.render(&d, 640, 400, view, &opts);
+    let (retried, counted) = (crate::renderer::ink_retries() - retries, crate::paint::decode_failures() - failed);
+    let failed = crate::paint::decode_failures();
+    Renderer::new().render(&d, 640, 400, view, &opts);
+    let fresh = crate::paint::decode_failures() - failed;
+    assert_eq!(retried, 1, "asymmetric trimming retries the planes");
+    assert!(fresh > 0, "the image is counted as undecodable");
+    assert_eq!(counted, fresh, "the retried frame counts the image as often as a frame drawn once");
+}
+
 #[test]
 fn separation_shadow_cache_follows_black_simulation() {
     let doc =

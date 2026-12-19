@@ -29,8 +29,13 @@ struct RecordedEdit {
     targets: BTreeMap<NodeId, u64>,
     patches: Vec<SourcePatch>,
     #[serde(default)]
-    peer_paths: BTreeMap<NodeId, String>,
+    peer_paths: PeerPaths,
+    #[serde(default)]
+    global_edit: bool,
 }
+
+/// Paths that Global Edit changed, with their SVG Source path data, or `None` for a removed path.
+type PeerPaths = BTreeMap<NodeId, Option<String>>;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -40,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, or if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -65,12 +70,14 @@ fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":draft_identity(st),"source":source}))
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":st.svg_source_draft_identity(),"source":source}))
 }
 
-/// Any of these snapshot replacements can give a numeric ID to a different object.
-fn draft_identity(st: &crate::DocState) -> String {
-    format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), st.uid, st.reverts, st.history_restores, st.rollbacks)
+impl crate::DocState {
+    /// Identity of an SVG Source draft's node IDs across document replacements and rollbacks.
+    pub fn svg_source_draft_identity(&self) -> String {
+        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), self.uid, self.reverts, self.history_restores, self.rollbacks)
+    }
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -86,7 +93,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stale = || bad(EDIT, "The document changed. Refresh SVG Source before editing.");
     let revision = p.get("revision").and_then(Value::as_u64).filter(|r| *r <= st.revision).ok_or_else(stale)?;
     let rebasing = revision != st.revision;
-    if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("identity").and_then(Value::as_str) != Some(draft_identity(st).as_str()) {
+    if p.get("uid").and_then(Value::as_u64) != Some(st.uid)
+        || p.get("identity").and_then(Value::as_str) != Some(st.svg_source_draft_identity().as_str())
+    {
         return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
@@ -96,6 +105,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let changes = changes_with_ids(&old.source, source).map_err(|e| bad(EDIT, e))?;
     let SourceChanges { edits, ids, mut patches } = changes;
+    let global_edit = st.global_edit.is_some();
     let (changed, peer_paths) = apply_changes(s, &old, edits, ids, &patches, None)?;
     if changed == 0 {
         return Ok(json!({"changed":0}));
@@ -118,7 +128,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let recorded = json!({
         "scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts,
-        "targets": targets, "patches": patches, "peer_paths": peer_paths
+        "targets": targets, "patches": patches, "peer_paths": peer_paths, "global_edit": global_edit
     });
     s.note_journal("recorded", recorded);
     Ok(json!({"changed":changed}))
@@ -139,17 +149,48 @@ fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
     let old = encode(st, EDIT)?;
     let changes = replay_changes(&old.source, &recorded.patches).map_err(|e| bad(EDIT, e))?;
     // Keep path validation for patches that replay did not need to write into the draft.
-    let (changed, _) = apply_changes(s, &old, changes.edits, changes.ids, &recorded.patches, Some(&recorded.peer_paths))?;
+    let recorded_peers = RecordedPeers { paths: &recorded.peer_paths, global_edit: recorded.global_edit };
+    let (changed, _) = apply_changes(s, &old, changes.edits, changes.ids, &recorded.patches, Some(recorded_peers))?;
     Ok(json!({"changed":changed}))
 }
 
-fn check_recorded_paths(doc: &Document, patches: &[SourcePatch], peer_paths: &BTreeMap<NodeId, String>) -> Result<()> {
-    if patches.iter().any(|patch| !patch.matches_committed_path(doc))
-        || peer_paths.iter().any(|(&id, expected)| doc.node(id).and_then(Node::path_data).is_none_or(|path| source_path_data(path) != *expected))
-    {
-        return Err(bad(EDIT, "Replaying SVG Source would produce a different path from the recording"));
+/// What a recorded edit expects of Global Edit on replay.
+#[derive(Clone, Copy)]
+struct RecordedPeers<'a> {
+    /// The paths Global Edit changed in the recording.
+    paths: &'a PeerPaths,
+    /// Whether Global Edit was on in the recording. Only then must replay change no other path.
+    global_edit: bool,
+}
+
+fn check_recorded_paths(doc: &Document, patches: &[SourcePatch], peer_paths: &PeerPaths) -> Result<()> {
+    if patches.iter().any(|patch| !patch.matches_committed_path(doc)) {
+        return Err(recorded_path_mismatch());
+    }
+    if peer_paths.is_empty() {
+        return Ok(());
+    }
+    let paths = paths_by_id(doc, |id| peer_paths.contains_key(&id));
+    if peer_paths.iter().any(|(id, expected)| paths.get(id).copied().flatten().map(source_path_data) != *expected) {
+        return Err(recorded_path_mismatch());
     }
     Ok(())
+}
+
+/// The path data of the `wanted` nodes, from one walk of the drawing. [`Document::node`] walks the
+/// whole drawing for every ID that is no longer there. As there, the first node with an ID counts.
+fn paths_by_id(doc: &Document, wanted: impl Fn(NodeId) -> bool) -> HashMap<NodeId, Option<&PathData>> {
+    let mut paths = HashMap::new();
+    doc.walk(|node| {
+        if wanted(node.id) {
+            paths.entry(node.id).or_insert_with(|| node.path_data());
+        }
+    });
+    paths
+}
+
+fn recorded_path_mismatch() -> crate::EngineError {
+    bad(EDIT, "Replaying SVG Source would produce a different path from the recording")
 }
 
 fn same_outline(a: Option<&PathData>, b: Option<&PathData>) -> bool {
@@ -205,11 +246,11 @@ fn apply_changes(
     edits: Vec<SourceEdit>,
     ids: Option<HashMap<NodeId, Option<String>>>,
     patches: &[SourcePatch],
-    recorded_peers: Option<&BTreeMap<NodeId, String>>,
-) -> Result<(usize, BTreeMap<NodeId, String>)> {
+    recorded_peers: Option<RecordedPeers<'_>>,
+) -> Result<(usize, PeerPaths)> {
     if edits.is_empty() {
-        if let Some(peer_paths) = recorded_peers {
-            check_recorded_paths(&s.doc()?.doc, patches, peer_paths)?;
+        if let Some(recorded) = recorded_peers {
+            check_recorded_paths(&s.doc()?.doc, patches, recorded.paths)?;
         }
         return Ok((0, BTreeMap::new()));
     }
@@ -224,7 +265,8 @@ fn apply_changes(
             return Err(bad(EDIT, "Path data can be edited only on ordinary paths that show their native geometry"));
         }
     }
-    let explicit_paths = if st.global_edit.is_some() { patches.iter().filter_map(SourcePatch::path_target).collect() } else { HashSet::new() };
+    let global_edit = st.global_edit.is_some();
+    let explicit_paths = if global_edit { patches.iter().filter_map(SourcePatch::path_target).collect() } else { HashSet::new() };
     let explicit_edit = OnceCell::new();
     let count = edits.len();
     let changed = Cell::new(0);
@@ -264,9 +306,12 @@ fn apply_changes(
                 check_global_edit_outline(peer, replacement, &explicit_paths)
             }
             EditValidation::GlobalEditOutline { .. } => Ok(()),
-            EditValidation::BeforeCommit { before, doc, global_edit_peers, refresh_explicit, commit } => {
-                if let Some((explicit_doc, selection)) = explicit_edit.get() {
-                    let expected = refresh_explicit(explicit_doc.clone(), selection.clone())?;
+            EditValidation::BeforeCommit { before, doc, refresh_explicit, commit } => {
+                let expected = match explicit_edit.get() {
+                    Some((explicit_doc, selection)) => Some(refresh_explicit(explicit_doc.clone(), selection.clone())?),
+                    None => None,
+                };
+                if let Some(expected) = &expected {
                     for &id in &explicit_paths {
                         let expected_path = expected.node(id).and_then(Node::path_data);
                         let actual_path = doc.node(id).and_then(Node::path_data);
@@ -276,14 +321,25 @@ fn apply_changes(
                     }
                 }
                 checked_projection(doc, EDIT)?;
-                if let Some(peer_paths) = recorded_peers {
-                    check_recorded_paths(doc, patches, peer_paths)?;
+                let changed_by_global_edit = || {
+                    if global_edit {
+                        global_edit_paths(before, expected.as_deref().unwrap_or(before), doc, &explicit_paths)
+                    } else {
+                        PeerPaths::new()
+                    }
+                };
+                if let Some(recorded) = recorded_peers {
+                    check_recorded_paths(doc, patches, recorded.paths)?;
+                    // Global Edit can now reach paths that it left unchanged in the recording.
+                    if recorded.global_edit && changed_by_global_edit().keys().any(|id| !recorded.paths.contains_key(id)) {
+                        return Err(recorded_path_mismatch());
+                    }
                 }
                 *commit = doc != before;
                 if *commit {
                     changed.set(count);
                     if recorded_peers.is_none() {
-                        let _ = peer_paths.set(changed_peer_paths(before, doc, global_edit_peers, &explicit_paths));
+                        let _ = peer_paths.set(changed_by_global_edit());
                     }
                 }
                 Ok(())
@@ -293,18 +349,22 @@ fn apply_changes(
     Ok((changed.get(), peer_paths.into_inner().unwrap_or_default()))
 }
 
-fn changed_peer_paths(before: &Document, doc: &Document, peers: &[NodeId], explicit_paths: &HashSet<NodeId>) -> BTreeMap<NodeId, String> {
+/// The paths that existed before the edit and that Global Edit changed or removed: those that differ
+/// from `expected`, the document with only the explicit edits. This includes paths that follow a
+/// matching object, such as connector routes. Paths the edit creates have new IDs on each replay and
+/// are not listed.
+fn global_edit_paths(before: &Document, expected: &Document, doc: &Document, explicit_paths: &HashSet<NodeId>) -> PeerPaths {
     let mut paths = BTreeMap::new();
-    for peer in peers.iter().filter_map(|&id| doc.node(id)) {
-        peer.walk(&mut |node| {
-            if let Some(path) = node.path_data()
-                && !explicit_paths.contains(&node.id)
-                && before.node(node.id).and_then(Node::path_data) != Some(path)
-            {
-                paths.insert(node.id, source_path_data(path));
+    let wanted = |id| !explicit_paths.contains(&id);
+    let (expected, actual) = (paths_by_id(expected, wanted), paths_by_id(doc, wanted));
+    before.walk(|node| {
+        if node.path_data().is_some() && !explicit_paths.contains(&node.id) {
+            let actual = actual.get(&node.id).copied().flatten();
+            if expected.get(&node.id).copied().flatten() != actual {
+                paths.insert(node.id, actual.map(source_path_data));
             }
-        });
-    }
+        }
+    });
     paths
 }
 
@@ -1100,6 +1160,212 @@ mod tests {
         assert!(err.to_string().contains("Global Edit would overwrite an explicit SVG Source path edit"), "{err}");
         assert_eq!(session.execute(QUERY, &json!({})).unwrap(), base);
         assert_eq!(session.doc().unwrap().history.undo.len(), history);
+    }
+
+    /// Starts Global Edit on `model`, stopping it first if it is still on.
+    fn restart_global_edit(session: &mut Session, model: &Value) -> Value {
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        let started = session.execute("select.globalEdit", &json!({})).unwrap();
+        if started["active"] == true {
+            return started["count"].clone();
+        }
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        session.execute("select.globalEdit", &json!({})).unwrap()["count"].clone()
+    }
+
+    #[test]
+    fn recorded_svg_edit_rejects_a_global_edit_peer_the_recording_left_unchanged() {
+        let mut session = editing_session();
+        session.execute("path.create", &json!({"d":"M10 30 L50 30"})).unwrap();
+        let model = session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        assert_eq!(session.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = base["source"].as_str().unwrap().replace("M10 10 L50 10", "M10 10 L60 10");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        assert!(session.execute(QUERY, &json!({})).unwrap()["source"].as_str().unwrap().contains("M10 30 L60 30"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+
+        // A third matching path joins Global Edit after the recording.
+        let extra = session.execute("path.create", &json!({"d":"M10 50 L50 50"})).unwrap();
+        assert_eq!(restart_global_edit(&mut session, &model), 3);
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let history = &session.doc().unwrap().history;
+        let (undo, redo) = (history.undo.len(), history.redo.len());
+        let err = session.execute(command, params).unwrap_err();
+        assert!(err.to_string().contains("Replaying SVG Source would produce a different path from the recording"), "{err}");
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+        let history = &session.doc().unwrap().history;
+        assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+
+        // Without the extra path, the same peers change and the replay applies.
+        session.execute("edit.clear", &json!({"ids":[extra["id"]]})).unwrap();
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        let source = session.execute(QUERY, &json!({})).unwrap();
+        let source = source["source"].as_str().unwrap();
+        assert!(source.contains("M10 10 L60 10") && source.contains("M10 30 L60 30"), "{source}");
+    }
+
+    #[test]
+    fn recorded_svg_edit_rejects_a_connector_that_global_edit_reroutes_after_the_recording() {
+        let mut session = editing_session();
+        let peer = session.execute("path.create", &json!({"d":"M10 30 L30 30 L30 50 L10 50 Z"})).unwrap();
+        let model = session.execute("path.create", &json!({"d":"M10 0 L30 0 L30 20 L10 20 Z"})).unwrap();
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = base["source"].as_str().unwrap().replace("M10 0 L30 0 L30 20 L10 20 Z", "M10 0 L40 0 L40 20 L10 20 Z");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        let committed = session.execute(QUERY, &json!({})).unwrap();
+        assert!(committed["source"].as_str().unwrap().contains("M10 30 L40 30 L40 50 L10 50 Z"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+        session.execute("edit.undo", &json!({})).unwrap();
+
+        // A connector bound to the matching object follows it when Global Edit resizes it.
+        session.execute("connector.create", &json!({"start":{"object":peer["id"],"port":"right"},"end":[100,40],"route":"straight"})).unwrap();
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let history = &session.doc().unwrap().history;
+        let (undo, redo) = (history.undo.len(), history.redo.len());
+        let err = session.execute(command, params).unwrap_err();
+        assert!(err.to_string().contains("Replaying SVG Source would produce a different path from the recording"), "{err}");
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+        let history = &session.doc().unwrap().history;
+        assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+    }
+
+    #[test]
+    fn recorded_svg_edit_rejects_a_replay_after_a_matching_group_loses_a_path() {
+        rejects_a_replay_after_a_matching_group_loses_a_path(false);
+    }
+
+    #[test]
+    fn recorded_svg_edit_rejects_a_replay_after_a_matching_group_loses_its_first_path() {
+        rejects_a_replay_after_a_matching_group_loses_a_path(true);
+    }
+
+    /// `line_first` draws each group's line before its frame, which puts the line on the other side
+    /// of the frame in the group's children.
+    fn rejects_a_replay_after_a_matching_group_loses_a_path(line_first: bool) {
+        let mut session = editing_session();
+        // Each group holds a frame and a line inside it, so removing the line keeps the group's bounds.
+        let mut add_group = |y: i32| {
+            let (bottom, middle) = (y + 20, y + 10);
+            let line_d = format!("M20 {middle} L30 {middle}");
+            let earlier = if line_first { Some(session.execute("path.create", &json!({"d":line_d})).unwrap()) } else { None };
+            let frame = session.execute("path.create", &json!({"d":format!("M10 {y} L50 {y} L50 {bottom} L10 {bottom} Z")})).unwrap();
+            let line = match earlier {
+                Some(line) => line,
+                None => session.execute("path.create", &json!({"d":line_d})).unwrap(),
+            };
+            session.execute("select.set", &json!({"ids":[frame["id"], line["id"]]})).unwrap();
+            (session.execute("object.group", &json!({})).unwrap(), line)
+        };
+        add_group(50);
+        let (model, line) = add_group(10);
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = base["source"].as_str().unwrap().replace("M10 10 L50 10 L50 30 L10 30 Z", "M10 10 L60 10 L60 30 L10 30 Z");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        let committed = session.execute(QUERY, &json!({})).unwrap();
+        let committed = committed["source"].as_str().unwrap();
+        assert!(committed.contains("M10 50 L60 50 L60 70 L10 70 Z") && committed.contains("M20 60 L30 60"), "{committed}");
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+
+        // The model group loses its line while Global Edit stays on and nothing is selected, so the
+        // matching group keeps its line. With the model group selected again, Global Edit replaces
+        // the matching group's contents with the model's on replay, which would delete that line.
+        session.execute("select.none", &json!({})).unwrap();
+        session.execute("edit.clear", &json!({"ids":[line["id"]]})).unwrap();
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        assert!(session.doc().unwrap().global_edit.is_some());
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        assert!(before["source"].as_str().unwrap().contains("M20 60 L30 60") && !before["source"].as_str().unwrap().contains("M20 20 L30 20"));
+        let history = &session.doc().unwrap().history;
+        let (undo, redo) = (history.undo.len(), history.redo.len());
+        let err = session.execute(command, params).unwrap_err();
+        assert!(err.to_string().contains("Replaying SVG Source would produce a different path from the recording"), "{err}");
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+        let history = &session.doc().unwrap().history;
+        assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+
+        // A recording in which Global Edit removes the line replays with the same removal.
+        let draft = before["source"].as_str().unwrap().replace("M10 10 L50 10 L50 30 L10 30 Z", "M10 10 L60 10 L60 30 L10 30 Z");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &before, draft)["changed"], 1);
+        let committed = session.execute(QUERY, &json!({})).unwrap();
+        let source = committed["source"].as_str().unwrap();
+        assert!(source.contains("M10 50 L60 50 L60 70 L10 70 Z") && !source.contains("M20 60 L30 60"), "{source}");
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], before["source"]);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+    }
+
+    /// Records and replays an edit in which Global Edit removes `removed` paths from a matching group.
+    /// Returns how many times lookups by ID walked the drawing while recording and while replaying.
+    fn tree_walks_for_removed_peer_paths(removed: usize) -> (u64, u64) {
+        let mut session = editing_session();
+        let mut add_group = |y: i32| {
+            let frame = session.execute("path.create", &json!({"d":format!("M10 {y} L50 {y} L50 {} L10 {} Z", y + 20, y + 20)})).unwrap();
+            let middle = y + 10;
+            let lines: Vec<_> = (0..removed)
+                .map(|_| session.execute("path.create", &json!({"d":format!("M20 {middle} L30 {middle}")})).unwrap()["id"].clone())
+                .collect();
+            let ids: Vec<_> = std::iter::once(frame["id"].clone()).chain(lines.iter().cloned()).collect();
+            session.execute("select.set", &json!({"ids":ids})).unwrap();
+            (session.execute("object.group", &json!({})).unwrap(), lines)
+        };
+        add_group(50);
+        let (model, lines) = add_group(10);
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        // The matching group keeps its lines until the model group is edited while selected.
+        session.execute("select.none", &json!({})).unwrap();
+        session.execute("edit.clear", &json!({"ids":lines})).unwrap();
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let source = before["source"].as_str().unwrap();
+        assert_eq!(source.matches("M20 60 L30 60").count(), removed);
+        let draft = source.replace("M10 10 L50 10 L50 30 L10 30 Z", "M10 10 L60 10 L60 30 L10 30 Z");
+
+        let start = session.journal.len();
+        let walks = vectorcraft_doc::tree_walks();
+        assert_eq!(apply_source(&mut session, &before, draft)["changed"], 1);
+        let recording = vectorcraft_doc::tree_walks() - walks;
+        let committed = session.execute(QUERY, &json!({})).unwrap();
+        assert!(!committed["source"].as_str().unwrap().contains("M20 60 L30 60"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        let recorded = params["recorded"]["peer_paths"].as_object().unwrap();
+        assert_eq!(recorded.values().filter(|path| path.is_null()).count(), removed);
+
+        session.execute("edit.undo", &json!({})).unwrap();
+        let walks = vectorcraft_doc::tree_walks();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        let replay = vectorcraft_doc::tree_walks() - walks;
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+        (recording, replay)
+    }
+
+    #[test]
+    fn svg_source_checks_many_removed_peer_paths_without_a_tree_walk_for_each() {
+        // The lookup cache may be built again now and then, whatever the number of removed paths.
+        let (recording, replay) = tree_walks_for_removed_peer_paths(60);
+        assert!(recording <= 3, "recording 60 removed paths walked the drawing {recording} times");
+        assert!(replay <= 3, "replaying 60 removed paths walked the drawing {replay} times");
     }
 
     fn svg_source_agreeing_global_edit_with_rounding(grouped: bool) {
