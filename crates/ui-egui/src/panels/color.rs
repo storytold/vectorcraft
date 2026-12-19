@@ -30,7 +30,7 @@ use craft::ui::runtime::commands::CommandStates;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 
 use super::{Live, active_paint, color_json, proxy_events, try_live_run};
 use crate::VectorcraftApp;
@@ -234,7 +234,7 @@ pub(crate) fn cmyk_document(app: &VectorcraftApp) -> bool {
 /// when it is in gamut or not an RGB colour. This is display only: the colour stored in the document
 /// keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
 pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
-    if !cmyk_document(app) || !matches!(c, Color::Rgb { .. }) {
+    if !cmyk_document(app) || !matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
         return c;
     }
     let display = srgba(&c);
@@ -245,11 +245,28 @@ pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
     Color::lab(lab.l, lab.a, lab.b)
 }
 
+/// A gradient shown in a CMYK document's colour indicators: each stop and freeform point shows
+/// the nearest CMYK reproduction, while the stored gradient keeps its colours.
+pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint) -> GradientPaint {
+    let mut gradient = gradient.clone();
+    for stop in &mut gradient.gradient.stops {
+        stop.color = indicator_color(app, stop.color);
+    }
+    if let Some(freeform) = &mut gradient.freeform {
+        for point in &mut freeform.points {
+            point.color = indicator_color(app, point.color);
+        }
+    }
+    gradient
+}
+
 /// The paint a Fill/Stroke colour indicator shows in `app`'s document: a solid RGB colour in a
-/// CMYK document shows its nearest CMYK reproduction, while the stored paint stays as it is.
+/// CMYK document shows its nearest CMYK reproduction, gradients map each stop or point, and the
+/// stored paint stays as it is.
 pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
     match paint {
         Paint::Solid { color, .. } => Paint::solid(indicator_color(app, *color)),
+        Paint::Gradient(gradient) => Paint::Gradient(Box::new(indicator_gradient(app, gradient))),
         _ => paint.clone(),
     }
 }

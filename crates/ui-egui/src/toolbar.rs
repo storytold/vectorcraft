@@ -1215,7 +1215,7 @@ impl<'a> ColorChips<'a> {
             // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
             // command still applies the unmodified last solid colour.
             last_solid: crate::panels::color::indicator_color(app, last_solid),
-            last_gradient: app.session.last_gradient.clone(),
+            last_gradient: crate::panels::color::indicator_gradient(app, &app.session.last_gradient),
             color: crate::panels::color_key(),
             enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
             lang: crate::i18n::current(),

@@ -411,6 +411,42 @@ fn color_indicators_show_the_nearest_cmyk_color_in_a_cmyk_document() {
     }
 }
 
+/// A CMYK document's gradient indicators show the nearest printable colour for each RGB or Lab
+/// stop while the stored gradient keeps its own colours.
+#[test]
+fn gradient_stops_show_the_nearest_cmyk_color_in_a_cmyk_document() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    let blue_lab = cms::lab::srgb_to_lab([0.0, 0.0, 1.0]);
+    let stops = json!([{"offset": 0.0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1.0, "color": {"c": 1, "m": 1, "y": 0, "k": 0}}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, Color::rgb8(0, 0, 255), Live::Released, false);
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, Color::lab(blue_lab.l, blue_lab.a, blue_lab.b), Live::Released, false);
+    let stored = crate::panels::current_paints(&app).0;
+    let Paint::Gradient(gradient) = &stored else { panic!("a gradient fill") };
+    assert!(matches!(gradient.gradient.stops[0].color, Color::Rgb { .. }), "the first stop keeps its RGB model");
+    assert!(matches!(gradient.gradient.stops[1].color, Color::Lab { .. }), "the second stop keeps its Lab model");
+    for stop in &gradient.gradient.stops {
+        assert!(gamut(&app).nearest(srgba(&stop.color)).is_some(), "the stop colour {:?} is outside the CMYK gamut", stop.color);
+    }
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert_eq!(shown.gradient.stops.len(), gradient.gradient.stops.len(), "every stop stays in the indicator");
+    for (shown_stop, stored_stop) in shown.gradient.stops.iter().zip(&gradient.gradient.stops) {
+        assert_ne!(shown_stop.color, stored_stop.color, "the indicator maps the stop colour");
+        assert!(gamut(&app).nearest(srgba(&shown_stop.color)).is_none(), "the mapped stop is inside the CMYK gamut");
+    }
+    let lab = gradient.gradient.stops[1].color;
+    let shown_lab = indicator_color(&app, lab);
+    assert_ne!(shown_lab, lab, "a Lab color is mapped too");
+    assert!(gamut(&app).nearest(srgba(&shown_lab)).is_none(), "the mapped Lab colour is inside the CMYK gamut");
+    assert_eq!(crate::panels::current_paints(&app).0, stored, "the stored gradient is unchanged");
+}
+
 /// #1675: the mode picked last is kept with the UI state, which the app saves with its
 /// preferences. The old four-key `ui` table still reads, and a saved value that isn't a menu mode
 /// reads as none, with the rest of the state still loading.
