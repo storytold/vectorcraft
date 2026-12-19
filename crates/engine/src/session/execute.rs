@@ -273,19 +273,25 @@ impl Session {
         // before Undo) reports its warning in the command's result.
         let targeted = params.get("ids").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
         // Restore the caller's suppression before an outside command resumes the preview.
+        let outer_suppression = self.suppress_step_subject;
         let execute = |s: &mut Session| {
-            let outer_suppression = s.suppress_step_subject;
             s.suppress_step_subject |= targeted;
             let r = s.execute_spec(spec, id, params, run_spec, preview);
             s.suppress_step_subject = outer_suppression;
             r
         };
-        let r = if self.depth == 0 {
-            self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
-        } else {
-            execute(self)
-        };
+        // A panic in a command that a plug-in calls passes through here to the guard around that
+        // call, after which the session runs on: both flags are put back before it carries on.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.depth == 0 {
+                self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
+            } else {
+                execute(self)
+            }
+        }));
+        self.suppress_step_subject = outer_suppression;
         self.reading = outer;
+        let r = r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
         }

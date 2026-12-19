@@ -208,6 +208,26 @@ fn a_step_on_objects_given_by_id_names_none() {
     assert_eq!(last(&s).1, "Clear Rectangle");
 }
 
+/// When a command that a plug-in calls panics, later steps still name their objects.
+#[test]
+fn a_panicking_nested_command_leaves_later_steps_their_names() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    select(&mut s, &[a]);
+    for (id, p) in [("object.transform", json!({"ids": [a.0], "matrix": [1, 0, 0, 1, 5, 0]})), ("document.inspect", json!({"ids": [a.0]}))] {
+        // As `Session::plugin_call` does: nested, with the panic caught around the command.
+        let depth = s.depth;
+        s.depth += 1;
+        let r = crate::guard::catch_panic(|| s.execute_with(id, &p, |_, _, _| panic!("boom")));
+        s.depth = depth;
+        assert!(matches!(&r, Err(msg) if msg == "boom"), "{id}: {r:?}");
+        assert!(!s.suppress_step_subject, "{id}");
+        assert!(!s.reading, "{id}");
+    }
+    run(&mut s, "object.nudge", json!({"dx": 1, "dy": 0}));
+    assert_eq!(last(&s).1, "Move Rectangle");
+}
+
 /// A kept preview that acted on objects given by id names none.
 #[test]
 fn a_preview_on_objects_given_by_id_keeps_a_plain_label_when_committed() {
