@@ -785,6 +785,39 @@ fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
     app.services.read.as_ref().ok_or("no file reader")?(path)
 }
 
+/// Use the engine's content-first decision before reading past the FreeHand limit.
+/// The desktop keeps the same file open so a replacement cannot bypass the probe.
+fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
+}
+
+fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<vectorcraft_plugins::import::Mode>) -> Result<Vec<u8>, String> {
+    if let Some(open) = &app.services.open_reader {
+        return fileio::read_document_stream_for(path, open(path)?, limit, mode).map_err(|e| e.to_string());
+    }
+    let Some(head) = &app.services.read_head else {
+        return read(app, path);
+    };
+    let bytes = head(path, limit + 1)?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+    let cap = fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
+    drop(bytes);
+    if let Some(max) = cap {
+        let bytes = head(path, max + 1)?;
+        if bytes.len() > max {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
+        // A head-only service may have reopened a replaced file.
+        if bytes.len() > limit {
+            fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
+        }
+        return Ok(bytes);
+    }
+    read(app, path)
+}
+
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
 pub fn open_path(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
     open_file(app, path, false)
@@ -870,7 +903,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
-    let bytes = read(app, path)?;
+    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if background && opens_as(path).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
         if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
@@ -894,6 +927,67 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         note_recent(app, path);
     }
     Ok(r)
+}
+
+#[test]
+fn desktop_open_uses_content_to_decide_whether_to_continue_reading() {
+    use std::io::{Cursor, Read};
+    struct UnreadableTail;
+    impl Read for UnreadableTail {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read past the probe"))
+        }
+    }
+    let pdf = b"%PDF-1.7\nmore than the test limit";
+    let services = crate::Services {
+        read: Some(Box::new(|_| panic!("the file must not be reopened"))),
+        open_reader: Some(Box::new(move |path| {
+            if path == "renamed.fh11" {
+                return Ok(Box::new(Cursor::new(pdf)));
+            }
+            // The first byte past the limit proves overflow. Any further read fails.
+            let prefix = Cursor::new(b"AGD6.....");
+            if path == "exact.bin" {
+                return Ok(Box::new(prefix));
+            }
+            Ok(Box::new(prefix.chain(UnreadableTail)))
+        })),
+        ..Default::default()
+    };
+    let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    assert_eq!(read_for_open(&app, "renamed.fh11", 8).unwrap(), pdf);
+    assert_eq!(read_for_open(&app, "drawing.bin", 8).unwrap_err(), "the FreeHand file is larger than can be read");
+    assert_eq!(read_for_open(&app, "exact.bin", 9).unwrap(), b"AGD6.....");
+}
+
+#[test]
+fn oversized_freehand_keeps_the_unsaved_drawing() {
+    let limit = fileio::freehand_input_limit();
+    let services = crate::Services {
+        read: Some(Box::new(|_| panic!("unexpected whole-file read"))),
+        read_head: Some(Box::new(move |path, max| {
+            assert_eq!(max, limit + 1);
+            let mut bytes = vec![0; max];
+            if path == "renamed.bin" {
+                bytes[..4].copy_from_slice(b"AGD6");
+            }
+            Ok(bytes)
+        })),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    for (name, background) in [("large.FH11", true), ("large.ft11", false), ("renamed.bin", true)] {
+        assert_eq!(open_file(&mut app, name, background).unwrap_err(), "the FreeHand file is larger than can be read");
+        assert!(app.opening.pending.is_empty());
+        let current = app.session.doc().unwrap();
+        assert!(current.is_dirty());
+        assert_eq!(current.doc, before);
+    }
+    assert_eq!(new_from_path(&mut app, "renamed.bin".into()).unwrap_err(), "the FreeHand file is larger than can be read");
+    assert_eq!(app.session.doc().unwrap().doc, before);
 }
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
@@ -922,7 +1016,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`.
 fn new_from_path(app: &mut VectorcraftApp, path: String) -> Result<Value, String> {
-    let bytes = read(app, &path)?;
+    let bytes = read_document(app, &path, fileio::freehand_input_limit(), None)?;
     open_template(app, &path, &bytes, Some(&path))
 }
 

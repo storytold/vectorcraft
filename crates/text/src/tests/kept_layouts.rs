@@ -266,7 +266,7 @@ fn the_budget_counts_frames_paths_and_markers() {
     );
     area.kind = TextKind::Area { frame: PathData::from_bezpath(&wide) };
     let mut wrapped = t.clone();
-    wrapped.wrap = vec![WrapShape { path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
+    wrapped.wrap = vec![WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
     let mut paragraphs = t.clone();
     paragraphs.paras = vec![paragraphs.para.clone(); 100];
     let mut styled = t.clone();
@@ -305,7 +305,7 @@ fn the_budget_counts_frames_paths_and_markers() {
 
 fn wrap_shape(x: f64) -> WrapShape {
     let path = PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(x, 10.0, x + 20.0, 30.0), 0.1));
-    WrapShape { path, wrap: TextWrap::default() }
+    WrapShape { path, member_ends: Vec::new(), wrap: TextWrap::default() }
 }
 
 /// Area type around a wrap shape, shared at `stamp(1, true, 1)`.

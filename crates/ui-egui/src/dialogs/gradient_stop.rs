@@ -36,6 +36,7 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::text::NumberField;
 use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
@@ -495,6 +496,12 @@ impl StackDialog for GradientStopPopover {
         dialog_id(KIND)
     }
 
+    /// A popover rather than a window: opening it leaves open the popover it was opened from (a Fill or Stroke chip's
+    /// popover, or an Appearance row's Gradient popover).
+    fn modeless(&self) -> bool {
+        true
+    }
+
     fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<PopoverAnswer>> {
         let Self { feed: Some(feed), tab, panel, filed, at, view_size, .. } = self else { return None };
         let mut open = true;
@@ -862,6 +869,18 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(dialogs) = app.dialogs() else { return };
+    // Panel controls report local points, while the dialog host draws in the main window's points.
+    let host = WindowHost::of(&ctx);
+    let source = host.current();
+    let anchor = if let Anchor::Opener(rect) = anchor
+        && source != egui::ViewportId::ROOT
+        && let Some(source) = host.facts(source)
+        && let Some(root) = host.facts(egui::ViewportId::ROOT)
+    {
+        Anchor::Opener(rect.translate(source.inner.min - root.inner.min))
+    } else {
+        anchor
+    };
     if let Paint::Gradient(g) = active_paint(app)
         && !edits_points(app, &g)
         && app.session.selected_stop() != Some(index)
@@ -1128,6 +1147,110 @@ mod tests {
     fn open_popover(app: &mut VectorcraftApp) {
         open_at(app, 1, opener());
         assert!(is_open(app), "the popover opened");
+    }
+
+    /// The window system reports desktop rectangles, while each pass draws in its own local points.
+    /// Click the actual Gradient panel chip, then measure the popover rendered by the main dialog host.
+    fn panel_chip_popup(floating: bool, freeform: bool) -> (egui::Rect, egui::Rect) {
+        use craft::ui::runtime::windows::WindowHost;
+        use egui::{Event, PointerButton, ViewportId, ViewportInfo};
+
+        let mut app = app();
+        if freeform {
+            app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+            app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+            app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        }
+        let ctx = ctx(&app);
+        ctx.set_embed_viewports(false);
+        let host = WindowHost::of(&ctx);
+        host.keep_access_tree();
+        let root = ViewportId::ROOT;
+        let panel = ViewportId::from_hash_of("floating Gradient panel");
+        let source = if floating { panel } else { root };
+        let main = egui::Rect::from_min_size(egui::pos2(120.0, 80.0), vec2(1800.0, 1200.0));
+        let palette = egui::Rect::from_min_size(egui::pos2(760.0, 280.0), vec2(400.0, 700.0));
+        let input = |viewport, events| {
+            let info = |rect, focused, parent| ViewportInfo {
+                inner_rect: Some(rect),
+                outer_rect: Some(rect),
+                native_pixels_per_point: Some(1.0),
+                focused: Some(focused),
+                parent,
+                ..Default::default()
+            };
+            let mut raw = egui::RawInput {
+                viewport_id: viewport,
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, if viewport == root { main.size() } else { palette.size() })),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            raw.viewports.insert(root, info(main, viewport == root, None));
+            if floating {
+                raw.viewports.insert(panel, info(palette, viewport == panel, Some(root)));
+            }
+            raw
+        };
+        let named_rect = |viewport, name: &str| {
+            let tree = host.access_tree_view(viewport).expect("the window's access tree");
+            tree.keys()
+                .into_iter()
+                .find_map(|key| (tree.name_of(key) == Some(name)).then(|| tree.bounds_of(key)).flatten())
+                .unwrap_or_else(|| panic!("no {name:?} in viewport {viewport:?}"))
+        };
+        let draw_panel = |app: &mut VectorcraftApp, ui: &mut egui::Ui| {
+            assert_eq!(WindowHost::of(ui.ctx()).current(), source);
+            ui.allocate_ui_with_layout(vec2(320.0, 650.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_max_width(320.0);
+                crate::panels::gradient::show(app, ui);
+            });
+        };
+        // The main host has already drawn a frame when the floating panel opens.
+        crate::testing::part_frame(&mut app, &ctx, input(root, vec![]), |_, _| {});
+        for _ in 0..2 {
+            crate::testing::part_frame(&mut app, &ctx, input(source, vec![]), draw_panel);
+        }
+        assert_eq!(host.facts(root).unwrap().inner, main);
+        let origin = if floating { palette.min } else { main.min };
+        assert_eq!(host.facts(source).unwrap().inner.min, origin);
+        let chip = named_rect(source, if freeform { "Edit the point" } else { "Edit the stop" });
+        let source_room = egui::Rect::from_min_size(Pos2::ZERO, if floating { palette.size() } else { main.size() });
+        assert!(source_room.contains_rect(chip), "the opener {chip:?} is in the source window");
+        let at = chip.center();
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        ] {
+            crate::testing::part_frame(&mut app, &ctx, input(source, events), draw_panel);
+        }
+        assert!(is_open(&app), "the panel chip opened the gradient stop popover");
+        for _ in 0..4 {
+            crate::testing::part_frame(&mut app, &ctx, input(root, vec![]), |app, ui| {
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                host::pump(app, ui.ctx());
+            });
+        }
+        let popup = named_rect(root, "Gradient stop");
+        // Both measured rectangles are now expressed in desktop points for the assertion.
+        (chip.translate(origin.to_vec2()), popup.translate(main.min.to_vec2()))
+    }
+
+    #[test]
+    fn a_floating_gradient_stop_chip_anchors_the_main_popup() {
+        let (root_chip, root_popup) = panel_chip_popup(false, false);
+        assert!(root_popup.expand(24.0).intersects(root_chip), "root popup {root_popup:?} beside {root_chip:?}");
+        let (floating_chip, floating_popup) = panel_chip_popup(true, false);
+        assert!(floating_popup.expand(24.0).intersects(floating_chip), "floating popup {floating_popup:?} should be beside {floating_chip:?}");
+    }
+
+    #[test]
+    fn a_floating_freeform_point_chip_anchors_the_main_popup() {
+        let (root_chip, root_popup) = panel_chip_popup(false, true);
+        assert!(root_popup.expand(24.0).intersects(root_chip), "root popup {root_popup:?} beside {root_chip:?}");
+        let (floating_chip, floating_popup) = panel_chip_popup(true, true);
+        assert!(floating_popup.expand(24.0).intersects(floating_chip), "floating popup {floating_popup:?} should be beside {floating_chip:?}");
     }
 
     fn is_open(app: &VectorcraftApp) -> bool {

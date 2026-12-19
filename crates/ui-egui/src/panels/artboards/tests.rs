@@ -231,6 +231,19 @@ fn a_batchs_fit_to_artwork_bounds_step_fits_each_selected_artboard() {
     assert_eq!(boards(&app), [rect(10.0, 10.0, 30.0, 40.0), was[1], rect(250.0, 10.0, 270.0, 50.0)]);
 }
 
+/// The window does not give a batch with `discard: true` the active artboard, which that batch refuses,
+/// so the commands a canceled panel preview dropped replay in the window as they do headless.
+#[test]
+fn a_discarding_batch_runs_in_the_window() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.session.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 2})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let batch = json!({"discard": true, "preview": {"command": "object.move", "params": {"dx": 5}}, "commands": [{"command": "edit.copy"}]});
+    app.run("command.batch", batch).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, doc, "the preview is canceled");
+}
+
 /// With the Artboard tool, a range of rows (Shift-click) selects those artboards and makes the last one
 /// active, Ctrl/Cmd-click adds an artboard to the tool's selection or takes it out (#1139), a plain
 /// click selects one alone; with another tool, a range or a toggle chooses the Artboard tool first (#5698).
