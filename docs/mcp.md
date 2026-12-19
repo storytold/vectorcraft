@@ -10683,7 +10683,9 @@ Template continues to place the source that matches each area's name.
 `object.repeater.geometry.save`, `.list`, and `.apply` with `scope` set to `style` for the drawing
 or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
-clipboard or the named style or preset. Apply accepts `data` in place of a name.
+clipboard or the named style or preset. Apply accepts `data` in place of a name. Paste, Apply,
+`object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
+the changed one without a source to place.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
