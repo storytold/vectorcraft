@@ -1377,6 +1377,54 @@ fn the_edit_menu_s_paste_types_in_the_open_box() {
     assert_eq!(objects(&app), before);
 }
 
+/// Picking Edit Paste delivers the command before the menu's popup has left the previous pass.
+#[test]
+fn paste_fired_while_the_edit_menu_is_open_reaches_the_value_box() {
+    for command in ["edit.paste", "edit.pasteWithoutFormatting"] {
+        let (mut app, ctx) = with_clipboard("50 mm\n7");
+        place_first_point(&mut app, &ctx);
+        let before = objects(&app);
+        click_edit_menu(&mut app, &ctx);
+        assert!(craft::ui::menu::bar::is_open(&ctx), "the Edit menu is open");
+        assert!(keys_on_canvas(&app, &ctx), "the menu was opened from the canvas");
+        assert!(app.dialog_has_keys(), "the menu's popup still has the keys");
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+        assert_eq!(objects(&app), before, "{command} must not paste artwork");
+        assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "50mm", "{command}");
+        click_edit_menu(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Enter, ""));
+        let r = circle(&app).expect("Enter draws the circle");
+        assert!((r.width() - Unit::Millimeters.to_pt(50.0)).abs() < 1e-6, "{command}: {r:?}");
+        assert_eq!(objects(&app), before + 1);
+    }
+}
+
+/// A real dialog or another popup must still keep menu Paste out of the value box.
+#[test]
+fn paste_fired_with_an_unrelated_layer_open_leaves_the_value_box_alone() {
+    for layer in ["preferences", "context menu"] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        if layer == "preferences" {
+            app.run("edit.preferences", json!({})).unwrap();
+        } else {
+            let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            step(&mut app, &ctx, vec![Event::PointerMoved(at), button(true)]);
+            step(&mut app, &ctx, vec![button(false)]);
+        }
+        step(&mut app, &ctx, vec![]);
+        step(&mut app, &ctx, vec![]);
+        assert!(app.dialog_has_keys(), "{layer} is open");
+        assert!(!craft::ui::menu::bar::is_open(&ctx), "{layer} is not the menu bar");
+        assert!(app.session.tool_value_box_open(), "{layer} leaves the box open");
+        let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+        assert!(!paste_command(&mut app, &ctx, &fired), "{layer} owns the keys");
+        assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3", "{layer}");
+    }
+}
 /// An automation client's `ui.menu.invoke` of Paste and Paste Without Formatting with no params types in the open box
 /// as the menu items do; with params, and from `engine.execute`, they paste objects.
 #[test]
