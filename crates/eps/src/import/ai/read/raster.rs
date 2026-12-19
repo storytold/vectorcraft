@@ -226,17 +226,20 @@ pub(super) fn end_hex(out: &mut Vec<u8>, half: Option<u8>, max: usize) {
 mod tests {
     use super::*;
 
-    /// A CMYK image is reduced to the size a CMYK TIFF holds, whatever the target.
+    /// A CMYK image is reduced to the size a CMYK TIFF holds, whatever the target. Within it and
+    /// within the target, a CMYK image of more than 2²⁶ pixels is not reduced, as an RGB one is not.
     #[test]
     fn cmyk_images_come_in_at_most_as_large_as_a_cmyk_tiff() {
-        let shape = |channels| Shape { w: 9000, h: 9000, channels, bits: 8, alpha: false };
-        let (rgb, cmyk) = with_image_limits(1 << 28, MAX_PIXELS, MAX_BYTES * 4, || {
-            (shape(3).step(&Limits::for_channels(3)), shape(4).step(&Limits::for_channels(4)))
-        });
+        let steps = |side, target| {
+            let shape = |channels| Shape { w: side, h: side, channels, bits: 8, alpha: false };
+            with_image_limits(target, MAX_PIXELS, u64::MAX, || (shape(3).step(&Limits::for_channels(3)), shape(4).step(&Limits::for_channels(4))))
+        };
+        assert_eq!(steps(9000, 1 << 28), (Some(1), Some(1)));
+        let (rgb, cmyk) = steps(1 << 15, MAX_PIXELS);
         assert_eq!(rgb, Some(1));
         let k = cmyk.unwrap();
-        assert_eq!(k, 2);
-        assert!(9000u64.div_ceil(k).pow(2) <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS);
+        let reduced = |k: u64| (1u64 << 15).div_ceil(k).pow(2);
+        assert!(k > 1 && reduced(k) <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS && reduced(k - 1) > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS);
     }
 
     /// The step keeps each side within 65,535 pixels, and sizes past the limits or overflowing

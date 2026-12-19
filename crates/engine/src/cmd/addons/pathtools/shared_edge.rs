@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{PathData, Point, Vec2};
+use craft_pathops::addons::pathtools as pt;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{AnchorRef, Document, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools as pt;
 use vectorcraft_tools::addons::shared_edge::{DIAMETER, DIAMETER_RANGE, ID};
 
 use super::super::super::{CommandSpec, always, bad, checked_id, cmd, finite_numbers, has_doc, number_or, switch_or, text_param};
@@ -33,7 +33,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Keep Shared Points Together",
             [],
             None,
-            "{enabled?: bool (default: the opposite of now)} Keep Shared Points Together: whether anchors coincident (within the Shared Edge Merge Tool's `tolerance`) with one that Slide Anchor Along Path, Extend Path or Set Anchor moves move with it, on any editable path (the `together` option of tool `sharedEdge`, kept with the preferences; off by default) → {enabled}",
+            "{enabled?: bool (default: the opposite of now)} Keep Shared Points Together: whether anchors coincident (within the Shared Edge Merge Tool's `tolerance`) with one that Slide Anchor Along Path, Extend Path or Set Anchor moves move with it, on any editable path, in isolation mode any in the isolated object (the `together` option of tool `sharedEdge`, kept with the preferences; off by default) → {enabled}",
             always,
             move_points_together
         ),
@@ -73,14 +73,37 @@ fn merge_edge(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => pt::Follow::parse(f).ok_or_else(|| bad(C, "`follow` must be \"average\", \"a\" or \"b\""))?,
     };
     let ends = switch_or(p, "ends", false, C)?;
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let (pa, pb) = (merge_path(d, a, C)?, merge_path(d, b, C)?);
     let radius = diameter / 2.0;
     let edge = if ends { None } else { pt::stretches_at(pa, pb, at, radius, tolerance) };
     let plan = edge.or_else(|| pt::ends_at(pa, pb, at, radius)).ok_or_else(|| bad(C, "the paths have nothing to merge there"))?;
     let (na, nb) = pt::apply_merge(pa, pb, &plan, follow).ok_or_else(|| bad(C, "the paths have nothing to merge there"))?;
-    let changed: Vec<(NodeId, PathData)> =
-        [(a, pa, na), (b, pb, nb)].into_iter().filter(|(_, old, new)| *old != new).map(|(id, _, new)| (id, new)).collect();
+    let changed: Vec<(NodeId, PathData, Option<AnchorRef>)> = [(a, pa, na), (b, pb, nb)]
+        .into_iter()
+        .filter(|(_, old, new)| *old != new)
+        .map(|(id, old, new)| {
+            let key = st.selection.key_anchor.filter(|(k, _)| *k == id).and_then(|(_, (si, ai))| match plan {
+                pt::MergePlan::Edge { a: sa, b: sb } => {
+                    let stretch = if id == a { sa } else { sb };
+                    if si != stretch.subpath {
+                        Some((si, ai))
+                    } else {
+                        pt::merged_anchor(old.subpaths.get(si)?, new.subpaths.get(si)?, stretch, ai).map(|i| (si, i))
+                    }
+                }
+                pt::MergePlan::Ends { a: ea, b: eb } => match if id == a { ea } else { eb } {
+                    pt::EndSide::Anchor { .. } => Some((si, ai)),
+                    pt::EndSide::Insert { subpath, segment, .. } => {
+                        let added = new.subpaths.get(subpath)?.anchors.len().saturating_sub(old.subpaths.get(subpath)?.anchors.len());
+                        Some((si, ai + if si == subpath && ai > segment { added } else { 0 }))
+                    }
+                },
+            });
+            (id, new, key)
+        })
+        .collect();
     let made = match plan {
         _ if changed.is_empty() => "nothing",
         pt::MergePlan::Edge { .. } => "edge",
@@ -101,8 +124,8 @@ fn move_points_together(s: &mut Session, p: &Value) -> Result<Value> {
 /// Anchors to move along with others: each with how far.
 pub(super) type SharedPoints = Vec<(NodeId, AnchorRef, Vec2)>;
 
-/// With Keep Shared Points Together on, the anchors of editable paths coincident with an anchor
-/// that `changed` (paths in their new form) moves, and not moving themselves. Subpaths whose
+/// With Keep Shared Points Together on, the anchors of editable paths (in isolation mode, those in
+/// the isolated object) coincident with an anchor that `changed` (paths in their new form) moves, and not moving themselves. Subpaths whose
 /// anchors `changed` adds or removes move none: their anchors stay put.
 pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (NodeId, &'a PathData)>) -> Result<SharedPoints> {
     let options = s.tool_options_of(ID);
@@ -110,7 +133,8 @@ pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (
         return Ok(vec![]);
     }
     let tol = options["tolerance"].as_f64().unwrap_or(pt::COINCIDENCE);
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let mut moved: BTreeSet<(NodeId, AnchorRef)> = BTreeSet::new();
     let mut from: Vec<(Point, Vec2)> = vec![];
     for (id, new) in changed {
@@ -127,7 +151,7 @@ pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (
         return Ok(out);
     }
     from.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
-    let editable = d.editable();
+    let editable = st.editable_in_isolation();
     d.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
         if !editable(n.id) {

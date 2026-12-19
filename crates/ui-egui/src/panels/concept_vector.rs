@@ -613,7 +613,7 @@ fn style_name(label: &str) -> &str {
 /// its style.
 fn draw_preview(ui: &mut Ui, p: &Preview) {
     let image = || p.image.clone();
-    Picture::new(style_name(&p.label).to_string(), p.key, &image)
+    Picture::new(style_name(&p.label).to_string(), p.key, image)
         .aspect(ThumbAspect::from_ratio(p.aspect))
         .extent(PictureSize::Thumb(ThumbSize::Large))
         .show(ui);

@@ -1093,23 +1093,41 @@ fn block_pattern_hatches_ignore_the_inserts_linetype() {
 }
 
 #[test]
-fn hatch_declaring_many_absent_source_handles_parses_quickly() {
+fn hatch_declaring_many_absent_source_handles_reads_only_those_present() {
     let base = hatch("1");
     let at = |code: i32, from: usize| from + base[from..].iter().position(|p| p.0 == code).unwrap();
     let first = at(92, 0);
     let end = at(97, first) + 1;
-    let mut boundary = base[first..end].to_vec();
-    *boundary.last_mut().unwrap() = (97, "10000000");
-    let n = 300;
-    let mut e: Vec<(i32, &'static str)> = base[..first].to_vec();
-    e[at(91, 0)] = (91, "300");
-    for _ in 0..n {
-        e.extend_from_slice(&boundary);
-    }
-    e.extend_from_slice(&base[end..]);
-    let start = std::time::Instant::now();
-    let r = open(&entities(&e), &points());
-    assert!(start.elapsed() < std::time::Duration::from_millis(400), "took {:?}", start.elapsed());
+    // A hatch of `loops` copies of its first loop, each declaring 4,294,967,295 source handles
+    // (the largest count a 32-bit 97 group holds) and carrying `present` of them.
+    let declaring = |loops: &'static str, present: &[&'static str]| {
+        let mut boundary = base[first..end].to_vec();
+        *boundary.last_mut().unwrap() = (97, "4294967295");
+        boundary.extend(present.iter().map(|h| (330, *h)));
+        let mut e: Vec<(i32, &'static str)> = base[..first].to_vec();
+        e[at(91, 0)] = (91, loops);
+        for _ in 0..loops.parse::<usize>().unwrap() {
+            e.extend_from_slice(&boundary);
+        }
+        e.extend_from_slice(&base[end..]);
+        entities(&e)
+    };
+    let read = |loops: &'static str, present: &[&'static str]| {
+        let tags = craft_dxf::parse(&declaring(loops, present)).unwrap();
+        let doc = craft_dxf::model::Document::read(&tags);
+        let craft_dxf::model::EntityKind::Hatch(h) = craft_dxf::model::Entity::read(&doc.entities[0]).kind else { panic!("a hatch") };
+        h
+    };
+    // The handles that are there are read.
+    assert_eq!(read("1", &["2A", "2B"]).loops[0].sources, [0x2A, 0x2B]);
+    // Reading a loop's handles stops at the first one missing. A reader that stepped through the
+    // declared count would take 20,000 × 4,294,967,295 steps here, and a list sized for one loop's
+    // count would need 32 GiB, so this read does not return unless reading stops.
+    let h = read("20000", &[]);
+    assert_eq!(h.loops.len(), 20_000);
+    assert!(h.loops.iter().all(|l| l.sources.is_empty()));
+    // The import reads such a hatch too.
+    let r = open(&declaring("300", &[]), &points());
     assert_eq!(r.document.layers[0].children().unwrap().len(), 1, "{:?}", r.warnings);
 }
 

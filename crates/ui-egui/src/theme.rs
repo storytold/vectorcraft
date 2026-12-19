@@ -67,7 +67,7 @@ impl Accent {
         Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s))
     }
     /// The accent's seed colour (`0xRRGGBB`) on dark panels and on light ones.
-    fn seed_hex(self, dark: bool) -> u32 {
+    pub(crate) fn seed_hex(self, dark: bool) -> u32 {
         match (self, dark) {
             (Accent::Coral, true) => 0xf06a52,
             (Accent::Coral, false) => 0xd9472f,
@@ -85,13 +85,13 @@ impl Accent {
     }
 }
 
-/// User Interface › Color Scheme: Modern (the default: slate greys and the chosen accent) or
-/// Classic (the neutral greys and blue accent of earlier versions). Both keep the same layout,
-/// cards and corners; only the colours differ.
+/// User Interface › Color Scheme: Modern (slate greys and the chosen accent) or Classic (the
+/// default: neutral greys and a blue accent). Both keep the same layout, cards and corners; only
+/// the colours differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scheme {
-    #[default]
     Modern,
+    #[default]
     Classic,
 }
 
@@ -150,12 +150,15 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
 /// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
 /// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
-/// gaps between its title, actions, sections, headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
-/// takes the reference app's metrics:
-/// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 5 between rows, 16-point glyphs in
+/// gaps between its title, actions, sections, headings and links use the framework's page tokens. The compact page
+/// gaps for actions, headings and links are set explicitly because otherwise they follow the larger stack gap.
+/// Its outer margin gives two points back to the content so the wider template grid inset fits the default view.
+/// Both densities use the framework's comfortable inline and stack gaps. The compact set also uses the comfortable
+/// row gap and takes the reference app's other metrics:
+/// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
-/// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
-/// edge with 28-point buttons at least 72 points wide.
+/// columns with 14-point column bars and 38-point icon columns, and dialogs 22 points inside their edge with 28-point
+/// buttons at least 72 points wide. Compact menu rows use the framework's row height independently of field height.
 /// Tool rail and icon column glyphs (`size.icon.lg`) are 20 points in the compact set and 22 in the comfortable set, in
 /// the framework's rail buttons (28-point tool buttons and 30-point icon cells in the compact set).
 /// Its type is the size the reference app draws: it set Inter at 92% of its nominal 13-point body, 12.5-point labels
@@ -169,12 +172,18 @@ const SIZES: &[u8] = br#"{
         "size.page.action": 36,
         "size.page.button": 28,
         "size.page.button_side": 16,
-        "size.page.link": 24
+        "size.page.link": 24,
+        "space.gap.inline": 6,
+        "space.gap.stack": 8
     },
     "comfortable": {
         "size.icon.lg": 22
     },
     "compact": {
+        "size.page.gap.actions": 6,
+        "size.page.gap.heading": 6,
+        "size.page.gap.link": 6,
+        "size.page.margin": 38,
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
@@ -186,13 +195,13 @@ const SIZES: &[u8] = br#"{
         "size.bar.tab": 35,
         "size.bar.tab_large": 44,
         "space.pad.regular": 10,
-        "space.gap.row": 5,
+        "space.gap.row": 6,
         "radius.control": 5,
         "radius.surface": 8,
         "radius.window": 10,
         "size.dialog.button": 72,
         "size.dialog.button_height": 28,
-        "size.row.menu": 29,
+        "size.row.menu": 24,
         "space.pad.dialog": 22,
         "typography.body.size": 12,
         "typography.body.line_height": 17,
@@ -209,7 +218,41 @@ const SIZES: &[u8] = br#"{
 /// new value each frame would resolve the tokens again each frame.
 pub fn app_sizes() -> Arc<AppSizes> {
     static SHARED: LazyLock<Arc<AppSizes>> = LazyLock::new(|| Arc::new(AppSizes::parse_or_default(SIZES)));
+    #[cfg(test)]
+    if let Some(sizes) = SIZES_IN_TEST.with(|sizes| sizes.borrow().clone()) {
+        return sizes;
+    }
     Arc::clone(&SHARED)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sizes [`app_sizes`] gives on this thread while [`with_comfortable_gaps`] runs.
+    static SIZES_IN_TEST: std::cell::RefCell<Option<Arc<AppSizes>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `test` with [`app_sizes`] giving the app's sizes with the compact set's gaps between items on a line
+/// (`space.gap.inline`) and between stacked rows (`space.gap.stack`) at the framework's comfortable values, so a
+/// layout test checks that a dialog or a panel still shows its labels whole and its controls in reach with the wider
+/// gaps. The sizes in force before the call come back when `test` returns or panics.
+#[cfg(test)]
+pub(crate) fn with_comfortable_gaps<R>(test: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<AppSizes>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SIZES_IN_TEST.with(|sizes| *sizes.borrow_mut() = before);
+        }
+    }
+    let comfortable = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap;
+    let mut sizes: serde_json::Value = serde_json::from_slice(SIZES).unwrap_or_default();
+    if let Some(compact) = sizes.get_mut("compact").and_then(serde_json::Value::as_object_mut) {
+        compact.insert("space.gap.inline".into(), serde_json::json!(comfortable.inline));
+        compact.insert("space.gap.stack".into(), serde_json::json!(comfortable.stack));
+    }
+    let sizes = Arc::new(AppSizes::parse_or_default(&serde_json::to_vec(&sizes).unwrap_or_default()));
+    let _restore = Restore(SIZES_IN_TEST.with(|cell| cell.borrow_mut().replace(sizes)));
+    test()
 }
 
 pub fn semibold(size: f32) -> FontId {
@@ -310,16 +353,90 @@ mod tests {
         assert!((line - framework_line).abs() < 0.05, "a {}-point line for a {}-point title", display.line_height, display.size);
     }
 
-    /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow
-    /// the framework's spacing scale.
+    /// Two field rows in a compact panel body stand at least as far apart as the framework's comfortable rows.
     #[test]
-    fn home_spacing_follows_the_framework_tokens() {
-        let sets: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(SIZES).unwrap();
-        for (set, sizes) in &sets {
-            let keys = sizes.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default();
-            for key in keys {
-                assert!(!key.starts_with("size.page.gap.") && key != "size.page.margin", "{set} sets {key}");
-            }
+    fn compact_form_rows_have_room() {
+        use craft::theme::Size;
+        use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+        use craft::ui::layout_components::Stack;
+        use craft::ui::runtime::env::RootEnv;
+        use craft::ui::testing::Fixture;
+        use craft::ui::text::NumberField;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        // The gap between two stacked field rows in `density` with `sizes`, and the two rows.
+        let gap = |sizes: Arc<AppSizes>, density: Size| {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                Stack::new().show(ui, |ui, _| {
+                    let width = NumberField::new("Width", Bind::given(Some(12.0))).id_salt("w").show(ui).response.rect;
+                    let height = NumberField::new("Height", Bind::given(Some(34.0))).id_salt("h").show(ui).response.rect;
+                    seen_in.set(Some((height.min.y - width.max.y, width, height)));
+                });
+            });
+            let mut root = RootEnv::new().density(density);
+            root.sizes = sizes;
+            fixture.root(root);
+            fixture.frame(vec![]).frame(vec![]);
+            seen.get().expect("the fixture drew the fields")
+        };
+        let (row, width, height) = gap(app_sizes(), Size::Compact);
+        let (comfortable, ..) = gap(Arc::new(AppSizes::default()), Size::Comfortable);
+        assert!(comfortable > 0.0, "the comfortable rows stand apart: {comfortable}");
+        assert!(row >= comfortable - 0.01, "compact rows {row} apart, the framework's comfortable rows {comfortable}: {width:?} {height:?}");
+    }
+
+    /// While a test runs in [`with_comfortable_gaps`], the compact set's inline and stack gaps are the framework's
+    /// comfortable ones and its other sizes stay the app's. The sizes in force before the call come back afterwards,
+    /// after a nested call and after a panic too.
+    #[test]
+    fn comfortable_gaps_widen_only_the_compact_gaps_while_the_test_runs() {
+        use craft::theme::{Size, SizeValue};
+        let comfortable = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap;
+        let own = app_sizes();
+        let (wide, after_nested) = with_comfortable_gaps(|| {
+            let wide = app_sizes();
+            with_comfortable_gaps(|| ());
+            (wide, app_sizes())
+        });
+        assert_eq!(wide.compact.get("space.gap.inline"), Some(&SizeValue::Number(comfortable.inline)));
+        assert_eq!(wide.compact.get("space.gap.stack"), Some(&SizeValue::Number(comfortable.stack)));
+        let mut rest = wide.compact.clone();
+        rest.remove("space.gap.inline");
+        rest.remove("space.gap.stack");
+        assert_eq!(rest, own.compact, "the other compact sizes stay the app's");
+        assert_eq!((&wide.all, &wide.comfortable), (&own.all, &own.comfortable), "the other sets stay the app's");
+        assert!(Arc::ptr_eq(&after_nested, &wide), "a nested call gives back the outer call's sizes");
+        assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after the test");
+        let panicked = std::panic::catch_unwind(|| with_comfortable_gaps(|| panic!("a failing layout test")));
+        assert!(panicked.is_err());
+        assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
+    }
+
+    /// Home keeps the framework's page gaps for each density even as the app widens the general gaps. Compact
+    /// Home's margin gives its content two more points to fit the template grid's wider inset.
+    #[test]
+    fn home_keeps_its_page_gaps_with_the_larger_form_gaps() {
+        use craft::theme::Size;
+        use craft::ui::runtime::env::{Env, RootEnv};
+        use craft::ui::testing::Fixture;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        for density in [Size::Compact, Size::Comfortable] {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| seen_in.set(Some(Env::of(ui).tokens.size.page)));
+            let mut root = RootEnv::new().density(density);
+            root.sizes = app_sizes();
+            fixture.root(root);
+            fixture.frame(vec![]);
+            let page = seen.get().expect("the fixture drew a frame");
+            let framework = &craft::theme::sizes::builtin(density).base;
+            assert_eq!(page.gap, framework.size.page.gap, "{density:?} page gaps");
+            let wider_inset = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap.inline - framework.space.gap.inline;
+            let margin = framework.size.page.margin - wider_inset;
+            assert_eq!(page.margin, margin, "{density:?} page margin");
         }
     }
 }
