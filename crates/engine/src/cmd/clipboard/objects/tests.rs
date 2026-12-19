@@ -654,4 +654,5 @@ fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
     assert_eq!(file_path("file:////%3F/C:/a/./photo.png"), None);
     assert_eq!(file_path("file:////%3F/UNC/server/share/a/../photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:/art//photo.png"), None);
+    assert_eq!(file_path("file:////%3F/C:"), None);
 }

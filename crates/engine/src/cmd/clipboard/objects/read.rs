@@ -438,7 +438,7 @@ fn rooted(path: &std::path::Path) -> bool {
 /// its plain form. `None` when a path refused as a device is not verbatim, when the server or share
 /// is empty, holds a separator, a `?` or a `:`, or the server is `localhost`, and for a verbatim
 /// path whose plain form would name another file: a name that ends in a dot or a space, or an empty
-/// name before the last.
+/// name before the last, or a drive prefix with no following separator.
 fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path::PathBuf> {
     let tail = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
     let raw = tail.split(['?', '#']).next()?;
@@ -452,6 +452,7 @@ fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path
             return None;
         }
         if matches!(prefix.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            segments.clone().next()?;
             let path = segments.collect::<Vec<_>>().join(r"\");
             return craft_docpath::resolve(&format!(r"{prefix}\{path}"), None).ok();
         }
