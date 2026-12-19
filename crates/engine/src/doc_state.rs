@@ -21,11 +21,14 @@ pub struct LastSelectionCommand {
     pub params: Value,
     pub objects: Vec<NodeId>,
     pub target: Option<NodeId>,
+    /// Undo or Redo can restore this layer target.
+    pub(crate) undone_target: Option<NodeId>,
     pub type_paths: bool,
     /// The object a Select Same command took its reference from, when it had one.
     pub reference: Option<NodeId>,
-    /// The active Appearance row's index and the row itself.
-    pub appearance_item: Option<(usize, vectorcraft_doc::AppearanceItem)>,
+    /// The active Appearance row's index, the object whose stack it indexes, and that whole stack (a
+    /// selected type path's own stack while type paths are selected).
+    pub appearance_item: Option<(usize, NodeId, Vec<vectorcraft_doc::AppearanceItem>)>,
 }
 
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
@@ -150,9 +153,14 @@ pub struct DocState {
     /// pasted bitmap) is dropped when this has changed by the time it finishes; edits do not
     /// change it, and a batch that fails puts it back with the document.
     pub reverts: u64,
+    /// Ordering of prepared and successfully remembered screen exports, scoped to this document.
+    pub(crate) exports_started: u64,
+    pub(crate) exports_remembered: u64,
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// Identity stamps for recorded SVG Source targets, kept through ordinary deletion for Undo.
+    pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
     /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document
     /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
@@ -273,6 +281,11 @@ pub struct DocState {
     /// The last move of the selected objects that changed nothing else they show ([`Moved`]).
     /// Not saved.
     pub moved: Option<Moved>,
+    /// The object Draw Inside drew into when another document became current, with
+    /// [`crate::Session::draw_mode_picks`] at that moment: Draw Inside comes back on it when this
+    /// document is current again and no drawing mode was picked meanwhile
+    /// ([`crate::Session::resume_draw_inside`]). Not saved.
+    pub(crate) draw_inside_left: Option<(NodeId, u64)>,
 }
 
 /// Objects that hold no face or edge of a Live Paint group that counts with its group
@@ -388,6 +401,7 @@ struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
     outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -566,6 +580,20 @@ impl SameContent {
 }
 
 impl DocState {
+    pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
+        self.history_restores += 1;
+        self.take_freed_svg_source_targets(previous_next_id);
+    }
+
+    /// Take stamps for ordinary IDs freed by restoring an earlier document.
+    pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
+        let next_id = self.doc.peek_next_id();
+        if next_id >= previous_next_id {
+            return Vec::new();
+        }
+        self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
+    }
+
     /// Cached missing links still present and visible in the current art. Geometry-only edits
     /// keep their markers moving with the objects; relinking or embedding drops them immediately.
     pub fn marked_missing_links(&self) -> Vec<NodeId> {
@@ -634,7 +662,10 @@ impl DocState {
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,
+            exports_started: 0,
+            exports_remembered: 0,
             history_restores: 0,
+            svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
             rollbacks: 0,
             opened_as_tab: true,
@@ -672,6 +703,7 @@ impl DocState {
             selection_record: None,
             outside_live_paint: Default::default(),
             moved: None,
+            draw_inside_left: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
@@ -784,9 +816,8 @@ impl DocState {
     /// menu asks on every frame it is open, and measuring builds the solids of 3D effects, so the
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
-    /// document changes: the installed plug-ins, whose effects draw art; the installed fonts and the
-    /// hyphenation exceptions, which set the bounds of all type; and the placed files read or let
-    /// go, whose art a Pathfinder effect draws.
+    /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
+    /// exceptions, the placed files read or let go, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
         self.any_art_to_fit_with(
             indices,
@@ -797,6 +828,7 @@ impl DocState {
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
     /// ([`vectorcraft_doc::placed_document::reads_revision`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
@@ -807,6 +839,7 @@ impl DocState {
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
             && k.indices == indices
             && k.outside == outside
+            && k.trim == trim
         {
             return k.any;
         }
@@ -815,7 +848,7 @@ impl DocState {
         // One renderer measures every artboard: each object once.
         let mut r = vectorcraft_render::Renderer::new();
         let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
-        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, any });
+        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
         any
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
@@ -881,7 +914,7 @@ impl DocState {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
-                Some(l) if l.selection == it.selection => l.selection.clone(),
+                Some(l) if l.selection == it.selection && l.selection.pen_endpoint.0 == it.selection.pen_endpoint.0 => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
@@ -962,6 +995,12 @@ impl DocState {
             &mut group.redo
         });
         self.history.clear_redo(group_redo);
+        if let Some(last) = &mut self.last_selection_cmd
+            && let Some(target) = last.undone_target.take()
+            && let Some(group) = &mut self.undo_group
+        {
+            group.undone_target = Some(target);
+        }
         self.history.trim();
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
@@ -996,7 +1035,9 @@ impl DocState {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }
+            let previous_next_id = self.doc.peek_next_id();
             self.doc = it.doc;
+            self.take_freed_svg_source_targets(previous_next_id);
             self.selection = Arc::unwrap_or_clone(it.selection);
             self.sync_new_art();
             cmd::globaledit::follow_history(self);
@@ -1163,6 +1204,28 @@ impl DocState {
             self.doc.new_art.set(self.selection.new_art.clone());
         }
     }
+
+    /// A saved selection can hold new art on a locked artboard. Apply that exemption before
+    /// checking editability. A layer target survives the loss of its selected art.
+    pub(crate) fn filter_restored_selection(&mut self) {
+        self.sync_new_art();
+        let target = self.selection.target.filter(|&id| self.doc.is_editable(id));
+        self.selection.deselect_uneditable(&self.doc);
+        self.selection.target = target.filter(|&id| self.selection.target == Some(id) || self.doc.node(id).is_some_and(|n| n.is_layer()));
+        self.sync_new_art();
+    }
+
+    /// A change in object picks makes the last object's layer current.
+    pub(crate) fn follow_selection_layer(&mut self, before: &[NodeId]) {
+        if self.selection.objects != before
+            && let Some(layer) = self.selection.objects.last().and_then(|id| self.doc.layer_containing(*id)).filter(|l| self.doc.is_editable(*l))
+            && self.active_layer != Some(layer)
+        {
+            self.active_layer = Some(layer);
+            self.layer_rows.clear();
+        }
+    }
+
     pub fn title(&self) -> String {
         let name = self
             .path

@@ -28,6 +28,7 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
@@ -163,6 +164,8 @@ pub struct VectorcraftApp {
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,
     pub perf: Perf,
+    /// The parts of the main window's last finished frame, which `ui.inspect` reports.
+    pub(crate) spans: caches::FrameSpans,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
     /// macOS: the room the app bar keeps at its left for the window buttons over it, in points
@@ -276,6 +279,8 @@ pub struct VectorcraftApp {
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// Save Changes to File Automatically's timer ([`autosave`]).
+    pub autosave: autosave::Timer,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
@@ -399,6 +404,9 @@ pub struct VectorcraftApp {
     pub(crate) pen_end: stylus::PenEnd,
     /// The window pass whose [`Self::tick`] ran last: work started in that pass, before its end, waits for the next.
     pub(crate) ticked_pass: Option<u64>,
+    /// The number of font folder warnings reported in this window.
+    #[cfg(not(target_arch = "wasm32"))]
+    font_folder_warnings_shown: usize,
     /// A test's clock for [`Self::tick`] and the progress window's delay, replacing the monotonic
     /// clock so idle scheduling can be driven one simulated frame at a time (production always
     /// leaves this `None`).

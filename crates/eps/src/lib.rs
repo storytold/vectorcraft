@@ -251,6 +251,18 @@ pub fn preview_rect(region: Rect, origin: Point) -> Rect {
 /// [`EpsOptions::preview`] asks for one, and `thumbnail` a small image of it to embed. Live
 /// geometry effects are applied first; template layers, guides and hidden objects are left out.
 pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| export_inner(doc, opts, preview, thumbnail));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake the live effects and write the EPS and its previews.
+fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
     let r = opts.region;
     if ![r.x0, r.y0, r.x1, r.y1, opts.origin.x, opts.origin.y].iter().all(|v| v.is_finite()) {
         return Err("the export region is not finite".into());

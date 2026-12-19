@@ -2034,6 +2034,26 @@ fn a_separations_preview_preserves_character_overprints() {
     }
 }
 
+#[test]
+fn a_simulated_composite_preview_darkens_character_overprints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [rect], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [rect], "none": true})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 10, "y": 85, "text": "H", "size": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [text], "color": {"c": 0, "m": 0, "y": 100, "k": 0}})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [text], "fill": true, "stroke": false})).unwrap();
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let layers = vectorcraft_pdf::PrintSettings::default().print_layers;
+    let doc = &s.active().unwrap().doc;
+    let knockout = super::print::art_image(doc, layers, area, None, false);
+    let glyph = knockout.pixels.iter().position(|p| p.r() > 200 && p.g() > 200 && p.b() < 100).expect("the yellow glyph knocks out cyan");
+    let simulated = super::print::art_image(doc, layers, area, None, true);
+    let p = simulated.pixels[glyph];
+    assert!(p.r() < 100 && p.g() > p.b() + 40, "yellow overprinting cyan previews as green, as it prints: {p:?}");
+}
+
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether
 /// the Resolution field takes input (`None` without the field), and whether the note on the raster
 /// effects resolution shows.

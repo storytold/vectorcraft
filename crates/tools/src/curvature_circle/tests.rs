@@ -30,11 +30,10 @@ fn click(t: &mut CurvatureCircleTool, cx: &ToolContext, p: (f64, f64), mods: Mod
     acts
 }
 
-/// The one command `acts` runs, followed by the tool's notice that it drew: the command's params.
+/// The parameters of the drawing command.
 fn params(acts: &[Action]) -> serde_json::Value {
-    let [Action::Exec(c, v), Action::Notify(what)] = acts else { panic!("one command: {acts:?}") };
+    let [Action::Exec(c, v)] = acts else { panic!("one command: {acts:?}") };
     assert_eq!(c, "shape.curvatureCircle");
-    assert_eq!(what, "created");
     v.clone()
 }
 
@@ -134,14 +133,14 @@ fn the_pointer_reaches_a_path_within_5_screen_points() {
     assert_eq!(click(&mut t, &cx, (200.0, 200.0), Mods::default()), vec![]);
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(click(&mut t, &cx, (306.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()).len(), 1);
     let zoomed = ToolContext { zoom: 2.0, ..cx };
     assert_eq!(click(&mut t, &zoomed, (303.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &zoomed, (302.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &zoomed, (302.0, 200.0), Mods::default()).len(), 1);
     // A larger snapping tolerance reaches farther, with Smart Guides off or on.
     for smart_guides in [false, true] {
         let wide = ToolContext { snapping_tolerance: 10.0, smart_guides, ..cx };
-        assert_eq!(click(&mut t, &wide, (309.0, 200.0), Mods::default()).len(), 2, "{smart_guides}");
+        assert_eq!(click(&mut t, &wide, (309.0, 200.0), Mods::default()).len(), 1, "{smart_guides}");
         assert_eq!(click(&mut t, &wide, (311.0, 200.0), Mods::default()), vec![], "{smart_guides}");
     }
 }
@@ -190,7 +189,7 @@ fn the_next_click_passes_over_the_circle_just_drawn() {
     let p = paint();
     let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
     let mut t = CurvatureCircleTool::default();
-    t.notify(&cx, "created");
+    t.drew(&cx, drawn);
     t.pointer(&cx, &ev(PointerKind::Move, (302.0, 200.0), Mods::default()));
     assert_eq!(t.hover.map(|(h, _)| h.id), Some(under));
     assert_eq!(params(&click(&mut t, &cx, (302.0, 200.0), Mods::default()))["id"], json!(under.0));
@@ -213,7 +212,7 @@ fn a_selection_without_the_drawn_circles_makes_them_reachable() {
     let picked = Selection { objects: vec![other], ..Selection::default() };
     for (after, want) in [(&holding, under), (&both, under), (&none, drawn), (&picked, drawn)] {
         let mut t = CurvatureCircleTool::default();
-        t.notify(&ToolContext { smart_guides: false, ..cx(&d, &holding, &p) }, "created");
+        t.drew(&ToolContext { smart_guides: false, ..cx(&d, &holding, &p) }, drawn);
         let cx = ToolContext { smart_guides: false, ..cx(&d, after, &p) };
         assert_eq!(params(&click(&mut t, &cx, (302.0, 200.0), Mods::default()))["id"], json!(want.0), "{:?}", after.objects);
     }
@@ -289,7 +288,7 @@ fn a_drag_draws_nothing() {
     t.pointer(&cx, &ev(PointerKind::Up, (250.0, 200.0), Mods::default()));
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(press(&mut t, (300.0, 202.0)), vec![]);
-    assert_eq!(press(&mut t, (300.0, 201.0)).len(), 2);
+    assert_eq!(press(&mut t, (300.0, 201.0)).len(), 1);
     // A release that far away with no drag before it is not a click either.
     t.pointer(&cx, &ev(PointerKind::Down, (300.0, 200.0), Mods::default()));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, (300.0, 230.0), Mods::default())), vec![]);
@@ -317,15 +316,15 @@ fn the_snap_options_set_how_far_the_pointer_reaches() {
     let mut t = CurvatureCircleTool::default();
     assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()), vec![]);
     t.set_option("snapTolerance", &json!(10));
-    assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()).len(), 1);
     t.set_option("snapTolerance", &json!(5));
     t.set_option("snapWithoutGuides", &json!(false));
     assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &cx, (301.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (301.0, 200.0), Mods::default()).len(), 1);
     let guides = ToolContext { smart_guides: true, ..cx };
-    assert_eq!(click(&mut t, &guides, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &guides, (304.0, 200.0), Mods::default()).len(), 1);
     let wide = ToolContext { selection_tolerance: 8.0, ..cx };
-    assert_eq!(click(&mut t, &wide, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &wide, (304.0, 200.0), Mods::default()).len(), 1);
     assert_eq!(click(&mut t, &wide, (307.0, 200.0), Mods::default()), vec![]);
 }
 

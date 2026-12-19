@@ -611,9 +611,9 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         // Not an error to report: a tool the command refuses stays unselected.
         app.run("tool.select", json!({ "tool": tool })).ok();
     }
+    // A refusal, such as the one while the Home screen covers the document, is shown in the status bar.
     if let Some(tool) = &out.double_clicked {
-        // Tools without options answer with an error; a double click on one does nothing more.
-        app.run("tool.options", json!({ "tool": tool })).ok();
+        double_click_options(app, tool);
     }
     // A measuring pass of the rail reports the same click as the pass that shows it, and the command toggles the drawer.
     if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) && !craft::ui::runtime::measure::active(ui.ctx()) {
@@ -650,6 +650,15 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     rect.height()
 }
 
+/// The reason a tool's options give while the Home screen covers the document ([`not_under_home`]).
+pub(crate) const UNDER_HOME: &str = "the Home screen covers the document";
+
+/// An error when the Home screen covers the document and holds command `id` back ([`crate::menus::hidden_by_home`]),
+/// so the tool's options refuse before acting on the document.
+fn not_under_home(app: &VectorcraftApp, id: &str) -> Result<(), String> {
+    if crate::menus::hidden_by_home(app, id) { Err(UNDER_HOME.into()) } else { Ok(()) }
+}
+
 /// Open a tool's options (`tool.options`, a double-click on its button): the Gradient tool's are
 /// the Gradient panel, the Eyedropper's the Eyedropper Options dialog, a Liquify tool's its Tool
 /// Options dialog, the Blend tool's Blend
@@ -667,13 +676,19 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
     match tool {
         "dimension" => crate::dialogs::dimension::open(app),
-        "hand" => app.run("view.fitArtboard", json!({})),
-        "zoom" => app.run("view.actualSize", json!({})),
-        // As a double click on the canvas with the Rotate View tool does.
-        "rotateView" => app.run("view.rotateReset", json!({})),
+        "hand" | "zoom" | "rotateView" => {
+            let id = match tool {
+                "hand" => "view.fitArtboard",
+                "zoom" => "view.actualSize",
+                _ => "view.rotateReset",
+            };
+            not_under_home(app, id)?;
+            app.run(id, json!({}))
+        }
         "rotate" | "scale" | "reflect" | "shear" | "selection" | "directSelection" | "groupSelection" => {
             let dialog = if vectorcraft_tools::catalog::is_selection_tool(tool) { "move" } else { tool };
             let id = format!("object.{dialog}");
+            not_under_home(app, &id)?;
             if let Some(c) = vectorcraft_engine::find_command(&id) {
                 (c.enabled)(&app.session)?;
             }
@@ -689,6 +704,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             Ok(json!({ "dialog": crate::dialogs::eyedropper::KIND }))
         }
         "blend" => {
+            if crate::menus::home_covers_document(app) && !app.session.selected_blend_ids().is_empty() {
+                return Err(UNDER_HOME.into());
+            }
             crate::dialogs::blend_options::open(app)?;
             Ok(json!({ "dialog": crate::dialogs::blend_options::KIND }))
         }
@@ -713,9 +731,17 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         vectorcraft_tools::three_point_arc::ID => Ok(crate::dialogs::three_point_arc_options::open(app)),
         // The Flare tool: its options, which draw the next flare (OK draws none); with flares
         // selected, the first one's settings, and OK draws the selected flares again.
-        "flare" => Ok(crate::dialogs::flare_options::open(app, None)),
+        "flare" => {
+            if crate::menus::home_covers_document(app) && crate::dialogs::flare_options::selected_flares(app).is_some() {
+                not_under_home(app, "shape.editFlare")?;
+            }
+            Ok(crate::dialogs::flare_options::open(app, None))
+        }
         // A double click on the Print Tiling tool puts the pages back where the placement puts them.
-        "printTiling" => app.run("print.tiling.set", json!({ "reset": true })),
+        "printTiling" => {
+            not_under_home(app, "print.tiling.set")?;
+            app.run("print.tiling.set", json!({ "reset": true }))
+        }
         // The Liquify tools: their Tool Options (the Global Brush Dimensions and the tool's own).
         _ if vectorcraft_tools::settings::LIQUIFY.contains(&tool) => crate::dialogs::liquify::open(app, tool),
         // The freehand tools: their Tool Options (Fidelity, fill, the tolerances, the brush size).
@@ -725,13 +751,22 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         // The Live Paint Bucket: its options (what a click paints, the highlight).
         "livePaintBucket" => crate::dialogs::live_paint_bucket::open(app),
         // The Symbolism tools: the brush they share.
-        _ if vectorcraft_tools::settings::SYMBOLISM.contains(&tool) => Ok(crate::dialogs::symbolism_options::open(app, tool)),
+        _ if vectorcraft_tools::settings::SYMBOLISM.contains(&tool) => {
+            if crate::menus::home_covers_document(app) && !crate::dialogs::symbolism_options::selected_sets(app).is_empty() {
+                not_under_home(app, "symbol.setDensity")?;
+            }
+            Ok(crate::dialogs::symbolism_options::open(app, tool))
+        }
         // The graph tools: Graph Type for the selected graph.
-        _ if vectorcraft_tools::extra::is_graph_tool(tool) => crate::menus::graph_dialog(app, "graph.setType"),
+        _ if vectorcraft_tools::extra::is_graph_tool(tool) => {
+            not_under_home(app, "graph.setType")?;
+            crate::menus::graph_dialog(app, "graph.setType")
+        }
         // The Type on a Path tools: Type on a Path Options for the selected type on a path, as
         // Type › Type on a Path › Type on a Path Options… opens it.
         "typeOnPath" | "verticalTypeOnPath" => {
             let id = "type.pathOptions";
+            not_under_home(app, id)?;
             if let Some(c) = vectorcraft_engine::find_command(id) {
                 (c.enabled)(&app.session)?;
             }
@@ -750,7 +785,22 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
         vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
-        _ => Err(format!("the {tool} tool has no options")),
+        _ => Err(no_options(tool)),
+    }
+}
+
+/// The error [`open_options`] gives for a tool without options.
+fn no_options(tool: &str) -> String {
+    format!("the {tool} tool has no options")
+}
+
+/// A double click on `tool`'s button: opens its options ([`open_options`]). A tool without options does nothing more;
+/// any other error, such as the Artboard tool's with no document open, goes to the status line.
+pub(crate) fn double_click_options(app: &mut VectorcraftApp, tool: &str) {
+    if let Err(e) = app.run("tool.options", json!({ "tool": tool }))
+        && e != no_options(tool)
+    {
+        app.status(e);
     }
 }
 
@@ -1011,7 +1061,8 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 /// tools: in two columns the proxy's wells grow to the rail's width and the three drawing modes
 /// show, in one only the current mode, which cycles them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
 /// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
-/// in a short rail.
+/// in a short rail. With no document open the paint chips and the drawing mode buttons are dimmed, and an error a
+/// click gets goes to the status line.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let show = app.ui.toolbar_show;
     let lang = crate::i18n::current();
@@ -1029,6 +1080,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
             last_solid: app.session.last_solid,
             last_gradient: app.session.last_gradient.clone(),
             color: crate::panels::color_key(),
+            enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
             lang,
             picked: Outbox::new(&mut clicked),
         };
@@ -1036,21 +1088,29 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         match clicked.pop() {
             // Cmd/Ctrl-click on Gradient resets the gradient to White, Black.
             Some(("paint.lastGradient", true)) => crate::panels::gradient::reset_to_linear_white_black(app),
-            Some((cmd, _)) => {
-                app.run(cmd, json!({})).ok();
-            }
+            Some((cmd, _)) => crate::panels::run_or_report(app, cmd, json!({})),
             None => {}
         }
     }
     let mut run = Vec::new();
     let current = DRAW_MODES.iter().position(|m| m.0 == app.session.draw_mode);
-    let modes =
-        DrawModes { two: footer.columns > 1, current, draw_mode: show.draw_mode, screen_mode: show.screen_mode, lang, picked: Outbox::new(&mut run) };
+    let modes = DrawModes {
+        two: footer.columns > 1,
+        current,
+        draw_mode: show.draw_mode,
+        draw_mode_enabled: crate::menus::enabled(app, "view.drawMode"),
+        screen_mode: show.screen_mode,
+        lang,
+        picked: Outbox::new(&mut run),
+    };
     let _ = MemoView::new("rail-draw-modes", modes, show_draw_modes).shown_out_of_view().show(ui);
     if let Some((cmd, params)) = run.pop() {
-        app.run(cmd, params).ok();
+        crate::panels::run_or_report(app, cmd, params);
     }
 }
+
+/// The commands of the rail's Color, Gradient and None chips, in the order they show.
+const CHIP_COMMANDS: [&str; 3] = ["paint.lastColor", "paint.lastGradient", "paint.none"];
 
 /// What the rail's Color, Gradient and None chips show: the last solid color and the last gradient.
 #[derive(MemoProps)]
@@ -1063,6 +1123,8 @@ struct ColorChips<'a> {
     last_gradient: vectorcraft_color::GradientPaint,
     /// The color settings the chips convert the paints with (`panels::color_key`).
     color: u64,
+    /// Whether each chip's command ([`CHIP_COMMANDS`]) can run: with no document open, the chips are dimmed.
+    enabled: [bool; 3],
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// The command of the chip clicked in the pass, and whether Cmd/Ctrl was held.
@@ -1073,17 +1135,23 @@ struct ColorChips<'a> {
 fn show_color_chips(p: &mut ColorChips<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::CHIP_RUNS.with(|n| n.set(n.get() + 1));
+    let [color, gradient, none] = CHIP_COMMANDS;
     let chips = [
-        (tl!("Color (, or Shift+,)"), "paint.lastColor", Paint::solid(p.last_solid)),
-        (tl!("Gradient (. or Shift+.)"), "paint.lastGradient", Paint::Gradient(Box::new(p.last_gradient.clone()))),
-        (tl!("None (/)"), "paint.none", Paint::None),
+        (tl!("Color (, or Shift+,)"), color, Paint::solid(p.last_solid)),
+        (tl!("Gradient (. or Shift+.)"), gradient, Paint::Gradient(Box::new(p.last_gradient.clone()))),
+        (tl!("None (/)"), none, Paint::None),
     ];
     let fallback = crate::panels::srgba(&p.last_solid);
     // A tight gap apart, as the drawing modes, so the three share one line in a one-column rail.
     Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
-        for (label, cmd, paint) in &chips {
+        for ((label, cmd, paint), enabled) in chips.iter().zip(p.enabled) {
             let shown = Mixed::Same(well_paint(paint, &|_| None));
-            let out = PaintChip::new(*label, Bind::given(shown), fallback).popover(false).chip_size(PaintChipSize::Swatch).tooltip(*label).show(ui);
+            let out = PaintChip::new(*label, Bind::given(shown), fallback)
+                .popover(false)
+                .chip_size(PaintChipSize::Swatch)
+                .tooltip(*label)
+                .enabled(enabled)
+                .show(ui);
             if let Some(mods) = out.clicked {
                 p.picked.send((*cmd, mods.cmd));
             }
@@ -1107,6 +1175,8 @@ struct DrawModes<'a> {
     current: Option<usize>,
     /// The All Tools drawer shows the drawing modes.
     draw_mode: bool,
+    /// `view.drawMode` can run: with no document open, the drawing mode buttons are dimmed.
+    draw_mode_enabled: bool,
     /// The All Tools drawer shows Change Screen Mode.
     screen_mode: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -1120,9 +1190,10 @@ fn show_draw_modes(p: &mut DrawModes<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::MODE_RUNS.with(|n| n.set(n.get() + 1));
     // `on` is the pressed state of one of the three two-column buttons; the single one-column button has none.
+    let enabled = p.draw_mode_enabled;
     let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: Option<bool>| {
         let tip = format!("{} (Shift+D)", tl!(name));
-        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).tooltip(tip);
+        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).tooltip(tip).enabled(enabled);
         let button = match on {
             Some(on) => button.selected(on),
             None => button,

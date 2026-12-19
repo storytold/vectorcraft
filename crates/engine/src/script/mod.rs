@@ -198,7 +198,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "edit.clearHistory",
     ];
     let saved_preset = (id.contains("resets.") || id.contains(".preset.")) && !id.ends_with(".list") && !id.ends_with(".apply");
-    id != "script.check" && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
+    id != "script.check" && id != "stroke.widthProfile.setStart" && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
 }
 
 /// The error for a script's command that [`refused_to_scripts`] names.
@@ -492,6 +492,7 @@ struct World {
     fill_active: bool,
     draw_mode: DrawMode,
     draw_inside: Option<NodeId>,
+    draw_mode_picks: u64,
     clipboard: Clipboard,
     clipboard_copied: bool,
     untitled_counter: u32,
@@ -552,6 +553,9 @@ impl Choices {
     }
 
     fn put(self, s: &mut Session) {
+        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+        }
         s.prefs = self.prefs;
         s.caps_lock = self.caps_lock;
         s.caps_lock_set = self.caps_lock_set;
@@ -635,6 +639,7 @@ impl World {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
             clipboard_copied: s.clipboard_copied,
             untitled_counter: s.untitled_counter,
@@ -662,6 +667,7 @@ impl World {
         swap(&mut self.fill_active, &mut s.fill_active);
         swap(&mut self.draw_mode, &mut s.draw_mode);
         swap(&mut self.draw_inside, &mut s.draw_inside);
+        swap(&mut self.draw_mode_picks, &mut s.draw_mode_picks);
         swap(&mut self.clipboard, &mut s.clipboard);
         swap(&mut self.clipboard_copied, &mut s.clipboard_copied);
         swap(&mut self.untitled_counter, &mut s.untitled_counter);
@@ -705,6 +711,7 @@ pub(crate) struct Savepoint {
     fill_active: bool,
     draw_mode: DrawMode,
     draw_inside: Option<NodeId>,
+    draw_mode_picks: u64,
     /// The clipboard, [`Session::clipboard_copied`] and [`Session::copies`].
     clipboard: Option<(Clipboard, bool, u64)>,
     untitled_counter: u32,
@@ -744,6 +751,7 @@ impl Savepoint {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: CAN_FAIL_AFTER_COPYING.contains(&id).then(|| (s.clipboard.clone(), s.clipboard_copied, s.copies)),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
@@ -797,6 +805,7 @@ impl Savepoint {
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
         s.draw_inside = self.draw_inside;
+        s.draw_mode_picks = self.draw_mode_picks;
         if let Some((clipboard, copied, copies)) = self.clipboard {
             s.clipboard = clipboard;
             s.clipboard_copied = copied;

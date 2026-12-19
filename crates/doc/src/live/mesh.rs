@@ -1447,32 +1447,36 @@ impl GradientMesh {
         let n = self.subdivision(n);
         let mut out = Vec::with_capacity(self.patches() * n * n);
         let mut grid = vec![Point::ZERO; (n + 1) * (n + 1)];
-        let mut colors = vec![(Color::default(), 0.0f32); (n + 1) * (n + 1)];
+        let mut colors = vec![(Color::default(), 0.0f32); grid.len()];
         for r in 0..self.rows as usize {
             for c in 0..self.cols as usize {
-                for j in 0..=n {
-                    for i in 0..=n {
-                        let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
-                        grid[j * (n + 1) + i] = self.eval(r, c, u, v);
-                        colors[j * (n + 1) + i] = self.color_at(r, c, u, v);
-                    }
-                }
-                for j in 0..n {
-                    for i in 0..n {
-                        let (color, opacity) = self.color_at(r, c, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
-                        let g = |a: usize, b: usize| grid[b * (n + 1) + a];
-                        let k = |a: usize, b: usize| colors[b * (n + 1) + a];
-                        out.push(MeshQuad {
-                            pts: [g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1)],
-                            color,
-                            opacity,
-                            corners: [k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)],
-                        });
-                    }
-                }
+                self.patch_quads((r, c), n, &mut grid, &mut colors, &mut out);
             }
         }
         out
+    }
+
+    fn patch_quads(&self, (r, c): (usize, usize), n: usize, grid: &mut [Point], colors: &mut [(Color, f32)], out: &mut Vec<MeshQuad>) {
+        for j in 0..=n {
+            for i in 0..=n {
+                let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                grid[j * (n + 1) + i] = self.eval(r, c, u, v);
+                colors[j * (n + 1) + i] = self.color_at(r, c, u, v);
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let (color, opacity) = self.color_at(r, c, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
+                let g = |a: usize, b: usize| grid[b * (n + 1) + a];
+                let k = |a: usize, b: usize| colors[b * (n + 1) + a];
+                out.push(MeshQuad {
+                    pts: [g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1)],
+                    color,
+                    opacity,
+                    corners: [k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)],
+                });
+            }
+        }
     }
 
     /// Flat-colored pieces covering the mesh, for outputs that can't shade a mesh smoothly (SVG):
@@ -1503,46 +1507,86 @@ impl GradientMesh {
         let mut out = Vec::with_capacity(quads.len());
         for (k, patch) in quads.chunks_exact(n * n).enumerate() {
             let (r, c) = (k / cols, k % cols);
-            let side = self.block_side(r, c, n, patch);
             // Quad coordinates are relative to this patch and can reach into its neighbors.
             let quad = |i: usize, j: usize| &quads[(k + j / n * cols + i / n) * n * n + j % n * n + i % n];
-            let corner_quad = |i: usize| if i <= n { i.min(n - 1) } else { i - 1 };
-            let at = |i: usize, j: usize| {
-                // At a patch border either patch supplies the same point. Use the current
-                // patch's corner where possible and cross only when the outline goes beyond it.
-                let (qi, qj) = (corner_quad(i), corner_quad(j));
-                quad(qi, qj).pts[match (i > qi, j > qj) {
-                    (false, false) => 0,
-                    (true, false) => 1,
-                    (true, true) => 2,
-                    (false, true) => 3,
-                }]
-            };
-            for j0 in (0..n).step_by(side) {
-                for i0 in (0..n).step_by(side) {
-                    let (i1, j1) = (i0 + side, j0 + side);
-                    let right = i1 + usize::from(overlap && (i1 < n || c + 1 < cols));
-                    let bottom = j1 + usize::from(overlap && (j1 < n || r + 1 < self.rows as usize));
-                    // Across a fold the longer outline would not enclose the block and the quads
-                    // it reaches over, so the block keeps its own.
-                    let turn = quad_turn(quad(i0, j0));
-                    let mut all = (i0..right).flat_map(|i| (j0..bottom).map(move |j| (i, j)));
-                    let (right, bottom) = if all.all(|(i, j)| quad_follows(quad(i, j), turn)) { (right, bottom) } else { (i1, j1) };
-                    // Around the block, in the quads' order: along its top, down its right side,
-                    // back along its bottom and up its left side.
-                    let pts = (i0..right)
-                        .map(|i| at(i, j0))
-                        .chain((j0..bottom).map(|j| at(right, j)))
-                        .chain((i0 + 1..=right).rev().map(|i| at(i, bottom)))
-                        .chain((j0 + 1..=bottom).rev().map(|j| at(i0, j)))
-                        .collect();
-                    let half = side as f64 / 2.0;
-                    let (paint, opacity) = self.paint_at(r, c, (i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
-                    out.push(MeshPiece { patch: (r, c), pts, paint, opacity });
-                }
-            }
+            self.cut_patch_pieces((r, c), n, patch, quad, overlap, &mut out);
         }
         out
+    }
+
+    /// Stream nonoverlapping pieces a patch at a time. Stop before tessellating the next patch
+    /// if the caller cancels or cannot retain the current output.
+    pub(super) fn try_piece_patches(&self, n: usize, reserve: &dyn Fn(usize) -> bool, mut emit: impl FnMut(Vec<MeshPiece>)) -> bool {
+        if !self.is_valid() {
+            return true;
+        }
+        let n = self.subdivision(n);
+        let mut grid = vec![Point::ZERO; (n + 1) * (n + 1)];
+        let mut colors = vec![(Color::default(), 0.0f32); grid.len()];
+        let mut quads = Vec::with_capacity(n * n);
+        for r in 0..self.rows as usize {
+            for c in 0..self.cols as usize {
+                if !reserve(0) {
+                    return false;
+                }
+                quads.clear();
+                self.patch_quads((r, c), n, &mut grid, &mut colors, &mut quads);
+                let mut pieces = Vec::new();
+                self.cut_patch_pieces((r, c), n, &quads, |i, j| &quads[j * n + i], false, &mut pieces);
+                if !reserve(pieces.len()) {
+                    return false;
+                }
+                emit(pieces);
+            }
+        }
+        true
+    }
+
+    fn cut_patch_pieces<'a>(
+        &self,
+        (r, c): (usize, usize),
+        n: usize,
+        patch: &[MeshQuad],
+        quad: impl Fn(usize, usize) -> &'a MeshQuad,
+        overlap: bool,
+        out: &mut Vec<MeshPiece>,
+    ) {
+        let side = self.block_side(r, c, n, patch);
+        let corner_quad = |i: usize| if i <= n { i.min(n - 1) } else { i - 1 };
+        let at = |i: usize, j: usize| {
+            // At a patch border either patch supplies the same point. Use the current
+            // patch's corner where possible and cross only when the outline goes beyond it.
+            let (qi, qj) = (corner_quad(i), corner_quad(j));
+            quad(qi, qj).pts[match (i > qi, j > qj) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            }]
+        };
+        for j0 in (0..n).step_by(side) {
+            for i0 in (0..n).step_by(side) {
+                let (i1, j1) = (i0 + side, j0 + side);
+                let right = i1 + usize::from(overlap && (i1 < n || c + 1 < self.cols as usize));
+                let bottom = j1 + usize::from(overlap && (j1 < n || r + 1 < self.rows as usize));
+                // Across a fold the longer outline would not enclose the block and the quads
+                // it reaches over, so the block keeps its own.
+                let turn = quad_turn(quad(i0, j0));
+                let mut all = (i0..right).flat_map(|i| (j0..bottom).map(move |j| (i, j)));
+                let (right, bottom) = if all.all(|(i, j)| quad_follows(quad(i, j), turn)) { (right, bottom) } else { (i1, j1) };
+                // Around the block, in the quads' order: along its top, down its right side,
+                // back along its bottom and up its left side.
+                let pts = (i0..right)
+                    .map(|i| at(i, j0))
+                    .chain((j0..bottom).map(|j| at(right, j)))
+                    .chain((i0 + 1..=right).rev().map(|i| at(i, bottom)))
+                    .chain((j0 + 1..=bottom).rev().map(|j| at(i0, j)))
+                    .collect();
+                let half = side as f64 / 2.0;
+                let (paint, opacity) = self.paint_at(r, c, (i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
+                out.push(MeshPiece { patch: (r, c), pts, paint, opacity });
+            }
+        }
     }
 
     /// The side, in quads, of the blocks [`Self::pieces`] joins patch (r, c) into, cut into

@@ -1,7 +1,8 @@
 //! The Properties panel's Quick Actions as the user arranges them, for each kind of selection: commands added from
 //! the More Quick Actions menu (`ui.quickActions.add`), buttons removed (`ui.quickActions.remove`) and moved
 //! (`ui.quickActions.move`) from a button's context menu, and the default ones shown again with Reset Quick Actions
-//! in the panel menu (`ui.quickActions.reset`). `ui.quickActions.list` lists them.
+//! in the panel menu (`ui.quickActions.reset`). `ui.quickActions.list` lists them. A tool added from the Tools submenu
+//! of Add to Quick Actions is a button that chooses the tool.
 //!
 //! A kind the user has not changed shows the default Quick Actions offered by [`super::default_actions`]. Once
 //! changed, the preferences keep the kind's whole list in the user's order, including retained defaults and added
@@ -41,6 +42,9 @@ pub const LIST: &str = "ui.quickActions.list";
 /// `ui.quickActions.*` commands give them.
 pub(crate) const KINDS: [&str; 8] = ["multiple", "path", "group", "type", "image", "blend", "symbol", "other"];
 
+/// The start of a tool button's id: `tool:` and the tool's id, as the Command Palette lists the tool.
+const TOOL: &str = "tool:";
+
 /// The most commands one kind's Quick Actions keep.
 const MAX_ACTIONS: usize = 64;
 
@@ -50,8 +54,8 @@ const NOTHING_SELECTED: &str = "select an object first: Quick Actions are kept f
 /// A Quick Actions button as the panel shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
-    /// Its id in the preferences and in `ui.quickActions.*`: a default Quick Action's command, or a menu bar item's id
-    /// as a toolbar made with New Toolbar holds it ([`items::MenuBarItem::id`]).
+    /// Its id in the preferences and in `ui.quickActions.*`: a default Quick Action's command, a menu bar item's id
+    /// as a toolbar made with New Toolbar holds it ([`items::MenuBarItem::id`]), or [`TOOL`] and a tool's id.
     pub id: String,
     /// Its label in the interface language.
     pub label: String,
@@ -92,11 +96,10 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Vec<Shown> {
     arranged
         .iter()
         .filter_map(|id| {
-            let current = items::current_id(id);
-            let id = action_id(&current);
+            let id = button_id(id);
             match defaults.iter().find(|(action, _)| action.command == id) {
                 Some((action, on)) => on.then(|| default_shown(action)),
-                None => added(app, id, lang).filter(|s| trace.as_ref().is_none_or(|key| *key != s.run.key())),
+                None => added(app, &id, lang).filter(|s| trace.as_ref().is_none_or(|key| *key != s.run.key())),
             }
         })
         .filter(|s| seen.insert(s.id.clone()))
@@ -109,10 +112,14 @@ fn default_shown(action: &super::QuickAction) -> Shown {
 }
 
 /// The added command `id`, a menu bar item that does something, by the item's own id (a saved menu path finds it);
-/// none for an id that is not one, such as an item a later version took out.
+/// none for an id that is not one, such as an item a later version took out. An id that starts with [`TOOL`] is an
+/// added tool ([`tool_shown`]).
 /// `Shown.enabled` reflects whether the selection meets the command's [`SELECTION_TARGETS`] requirements,
 /// and the button is enabled when both `Shown.enabled` and the menu's own enabled state for the command are true.
 fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
+    if id.starts_with(TOOL) {
+        return tool_shown(id, lang);
+    }
     let items = items::menu_bar_items();
     let item = items.find(id).filter(|item| item.built())?;
     let enabled = selection_target(&item.command.id).is_none_or(|(without, has_target)| {
@@ -128,6 +135,41 @@ fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Show
         _ => label,
     };
     Some(Shown { id: item.id.clone(), label, run: item.run(), enabled })
+}
+
+/// The added tool `id` ([`TOOL`] and a tool's id), whose button chooses the tool; none for an id that names no tool.
+fn tool_shown(id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
+    let tool = vectorcraft_tools::catalog::tool_info(id.strip_prefix(TOOL)?)?;
+    let run = CommandRef::with_params("tool.select", json!({ "tool": tool.id }));
+    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tr(lang, tool.label).to_string(), run, enabled: true })
+}
+
+/// The tools the Tools submenu of Add to Quick Actions lists, under the headings of the Add Tool… menu of a toolbar
+/// made with New Toolbar ([`crate::edit_toolbar::sections`]), each with whether
+/// Add to Quick Actions can add it: not while the Quick Actions show it or the kind holds [`MAX_ACTIONS`].
+fn tool_rows(app: &VectorcraftApp, shown: &[Shown]) -> Vec<(&'static str, Vec<(Shown, Offer)>)> {
+    let full = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).is_some_and(|list| list.len() >= MAX_ACTIONS);
+    let lang = crate::i18n::current();
+    crate::edit_toolbar::sections()
+        .iter()
+        .map(|(heading, tools)| {
+            let rows = tools
+                .iter()
+                .filter_map(|tool| tool_shown(&format!("{TOOL}{}", tool.id), lang))
+                .map(|entry| {
+                    let offer = if shown.iter().any(|s| s.id == entry.id) {
+                        Offer::Shown
+                    } else if full {
+                        Offer::Full
+                    } else {
+                        Offer::Addable
+                    };
+                    (entry, offer)
+                })
+                .collect();
+            (*heading, rows)
+        })
+        .collect()
 }
 
 /// The item's label in the interface language, with the menu's state-dependent title when it changes.
@@ -152,9 +194,20 @@ fn action_id(id: &str) -> &str {
     }
 }
 
+/// The button that a saved or given id names: the id of the menu bar item a menu path or a command with params finds
+/// ([`items::current_id`]), the default Quick Action that a menu item runs ([`action_id`]), and for `tool.select` with
+/// a `tool` param the tool's button, [`TOOL`] and the tool's id.
+fn button_id(id: &str) -> String {
+    let current = items::current_id(id);
+    let tool = CommandRef::parse_key(&current)
+        .filter(|c| c.id == "tool.select")
+        .and_then(|c| c.params.get("tool").and_then(Value::as_str).map(|tool| format!("{TOOL}{tool}")));
+    tool.unwrap_or_else(|| action_id(&current).to_string())
+}
+
 /// Whether the saved id `kept` identifies the same action as the button `id`.
 fn same_button(kept: &str, id: &str) -> bool {
-    action_id(kept) == id || items::menu_bar_items().find(kept).is_some_and(|item| action_id(&item.id) == id)
+    action_id(kept) == id || button_id(kept) == id || items::menu_bar_items().find(kept).is_some_and(|item| action_id(&item.id) == id)
 }
 
 /// What the Image Trace button runs, which the Quick Actions section shows before the Quick Actions for one selected
@@ -518,22 +571,34 @@ fn probe_acting<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<
 }
 
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
-/// from Quick Actions.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
+/// from Quick Actions. Unite is the Pathfinder panel's Shape Mode, which the caller runs: it returns whether Alt was
+/// held when Unite was clicked, and `None` for any other button or no click.
+pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) -> Option<bool> {
     let mut response = None;
+    let mut unite = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
     // on the button opens it while the command is off.
     let row = Row::new()
         .show(ui, |ui, _| {
-            response = Some(Button::command(action.run.clone()).label(action.label.clone()).enabled(action.enabled).show(ui).response);
+            if action.id == UNITE {
+                let out = Button::new(action.label.clone()).enabled(action.enabled).show(ui);
+                unite = out.clicked().then_some(out.mods.alt);
+                response = Some(out.response);
+            } else {
+                response = Some(Button::command(action.run.clone()).label(action.label.clone()).enabled(action.enabled).show(ui).response);
+            }
         })
         .output;
     if craft::ui::runtime::measure::active(ui.ctx()) {
-        return;
+        return None;
     }
-    let Some(response) = response else { return };
+    let response = response?;
     Menu::context(action.label.clone(), &row).opened_by(&response, Trigger::Context).show(ui, |ui, _| edit_items(ui, action, place, rtl));
+    unite
 }
+
+/// The Unite Quick Action's command.
+pub(super) const UNITE: &str = "object.pathfinder.unite";
 
 /// Move Left, Move Right and Remove from Quick Actions for the Quick Action `action`, the `place.0`th of `place.1`.
 fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
@@ -550,19 +615,35 @@ fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
 
 /// The More Quick Actions button after the Quick Actions, and its menu: the rows of [`more_rows`], where a click on
 /// a command runs it, then Add to Quick Actions with the same rows, where a click adds the command (dimmed: it can't
-/// be added), and Edit Quick Actions, with a submenu for each Quick Action that holds the items of its context menu,
-/// so the keyboard reaches them also for a dimmed button.
-pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]) {
+/// be added), and its Tools submenu with every tool under the headings of a toolbar's Add Tool… menu ([`tool_rows`]),
+/// where a click adds a button that chooses the tool, and Edit Quick Actions, with a submenu for each Quick Action
+/// that holds the items of its context menu, so the keyboard reaches them also for a dimmed button. As [`button`], it
+/// returns whether Alt was held when the menu's Unite was clicked, which the caller runs.
+pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]) -> Option<bool> {
     let rtl = app.ui_direction().is_rtl();
     let opener = IconButton::new(IconId::new("ellipsis")).label(tl!("More Quick Actions")).popup(PopupKind::Menu).show(ui).response;
     if craft::ui::runtime::measure::active(ui.ctx()) {
-        return;
+        return None;
     }
+    let mut unite = None;
     Menu::new(tl!("More Quick Actions")).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
         let rows = more_rows(app, shown);
-        more_menu_rows(ui, &rows, false);
+        more_menu_rows(ui, &rows, false, &mut unite);
         Divider::horizontal().show(ui);
-        Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| more_menu_rows(ui, &rows, true));
+        let tools = tool_rows(app, shown);
+        Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| {
+            more_menu_rows(ui, &rows, true, &mut unite);
+            Divider::horizontal().show(ui);
+            Menu::submenu_row(ui, tl!("Tools"), |ui, _| {
+                for (heading, rows) in &tools {
+                    MenuItem::heading(crate::i18n::colon(tl!(heading))).show(ui);
+                    for (entry, offer) in rows {
+                        let add = CommandRef::with_params(ADD, json!({ "command": entry.id }));
+                        MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
+                    }
+                }
+            });
+        });
         if !shown.is_empty() {
             Menu::submenu_row(ui, tl!("Edit Quick Actions"), |ui, _| {
                 for (i, action) in shown.iter().enumerate() {
@@ -571,25 +652,55 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
             });
         }
     });
+    unite
 }
 
 /// Draws `rows` of the More Quick Actions menu: a click on a command runs it, or with `adding` adds it to the Quick
-/// Actions.
-fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool) {
+/// Actions. A click on Unite sets `unite` to whether Alt was held at the click ([`activation_alt`]), for the caller to
+/// run.
+fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Option<bool>) {
     for row in rows {
         match row {
             MoreRow::Menu(title, inner) => {
-                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding));
+                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite));
             }
             MoreRow::Item(entry, offer) if adding => {
                 let add = CommandRef::with_params(ADD, json!({ "command": entry.id }));
                 MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
+            }
+            MoreRow::Item(entry, _) if entry.id == UNITE => {
+                let out = MenuItem::new(entry.label.clone()).show(ui);
+                if out.ran {
+                    *unite = Some(activation_alt(ui, &out.response));
+                }
             }
             MoreRow::Item(entry, _) => {
                 MenuItem::command(entry.run.clone()).label(entry.label.clone()).show(ui);
             }
         }
     }
+}
+
+/// Whether Alt was held at the activation that ran the menu row `row` this pass, so an Alt released later in the same
+/// pass still counts. A click reads the modifiers of the pass's last primary release over the row. Without one, Enter
+/// or Space reads those of the pass's last press of either key, and a pass with neither reads the pass's modifiers.
+fn activation_alt(ui: &Ui, row: &egui::Response) -> bool {
+    let rect = ui.ctx().layer_transform_to_global(row.layer_id).map_or(row.interact_rect, |to_global| to_global * row.interact_rect);
+    ui.input(|i| {
+        let click = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } if rect.contains(*pos) => {
+                Some(modifiers.alt)
+            }
+            _ => None,
+        });
+        let key = || {
+            i.events.iter().rev().find_map(|event| match event {
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, modifiers, .. } => Some(modifiers.alt),
+                _ => None,
+            })
+        };
+        click.or_else(key).unwrap_or(i.modifiers.alt)
+    })
 }
 
 /// The Properties panel menu's rows: Reset Quick Actions.
@@ -625,10 +736,11 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
     })
 }
 
-/// The `command` param: the Quick Action's id, which also accepts a menu path or a command with params.
+/// The `command` param: the Quick Action's id, which also accepts a menu path or a command with params
+/// ([`button_id`]).
 fn command_param(p: &Value) -> Result<String, String> {
     match p.get("command") {
-        Some(Value::String(id)) if !id.is_empty() => Ok(action_id(&items::current_id(id)).to_string()),
+        Some(Value::String(id)) if !id.is_empty() => Ok(button_id(id)),
         Some(v) => Err(format!("command must be a command's id (got {v})")),
         None => Err("command (a command's id) is required".into()),
     }
@@ -681,6 +793,9 @@ fn add(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     match default {
         Some((_, false)) => return Err(format!("this selection does not offer `{id}` as a Quick Action")),
         Some(_) => {}
+        None if id.starts_with(TOOL) && tool_shown(id, crate::i18n::current()).is_none() => {
+            return Err(format!("`{id}` names no tool"));
+        }
         None if added(app, id, crate::i18n::current()).is_none() => {
             return Err(format!("`{id}` is not a Quick Action or a menu bar item that a Quick Action can run"));
         }
@@ -744,7 +859,7 @@ fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({ "kind": kind, "reset": was }))
 }
 
-/// The selection's Quick Actions and the commands the More Quick Actions menu lists.
+/// The selection's Quick Actions, the commands the More Quick Actions menu lists and the tools its Tools submenu lists.
 fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
     let kind = selected_kind(app)?;
     let mut out = shown_result(app, kind);
@@ -758,6 +873,14 @@ fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
         })
         .collect();
     out["more"] = json!(more);
+    let tools: Vec<Value> = tool_rows(app, &shown)
+        .into_iter()
+        .flat_map(|(_, rows)| rows)
+        .map(
+            |(entry, offer)| json!({ "command": entry.id, "label": entry.label, "shown": offer == Offer::Shown, "addable": offer == Offer::Addable }),
+        )
+        .collect();
+    out["tools"] = json!(tools);
     Ok(out)
 }
 

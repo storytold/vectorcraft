@@ -479,12 +479,13 @@ pub(crate) fn draws_mixed_inks(r: &RasterImage<'_>) -> bool {
 /// Bound dimensions, channels, and the aggregate work buffers before examining the tint stream.
 pub(crate) fn mixed_ink_pixels(r: &RasterImage<'_>, channels: usize) -> Option<usize> {
     let (w, h) = (r.width(), r.height());
-    if channels != 2 || !Separated::fits(w, h, channels) || r.stream().dict().obj_id().is_none() || r.default_color_space().is_some() {
+    if channels < 2 || !Separated::fits(w, h, channels) || r.stream().dict().obj_id().is_none() || r.default_color_space().is_some() {
         return None;
     }
     let pixels = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
-    // Budget the raw/interleaved data, two planes, composite, alpha, and TIFF/PNG buffers.
-    (pixels.checked_mul(32)? <= 128 * 1024 * 1024).then_some(pixels)
+    // Budget the raw/interleaved data, a plane per ink, composite, alpha, and TIFF/PNG buffers:
+    // 32 bytes a pixel for two inks, 8 more for each further ink.
+    (pixels.checked_mul(channels.checked_mul(8)?.checked_add(16)?)? <= 128 * 1024 * 1024).then_some(pixels)
 }
 
 /// Read ordinary 8-bit DeviceN samples and an optional same-size gray soft mask. The caller

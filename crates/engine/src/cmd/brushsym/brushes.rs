@@ -999,6 +999,11 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
 }
 
 pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
+    super::super::pathops::with_trim_param(s, p, "object.expandBrush", |s| expand_brush_art(s, p))
+}
+
+/// Replace the target brush strokes with their brush art.
+fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(brush::has_brush)).collect();
     if ids.is_empty() {

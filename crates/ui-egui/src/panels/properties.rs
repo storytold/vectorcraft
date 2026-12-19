@@ -14,6 +14,7 @@ use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
 use super::{first_selected, section};
 use crate::VectorcraftApp;
+use crate::i18n::LangExt as _;
 
 /// Run-only state of the Properties panel.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +40,18 @@ pub struct PropertiesUi {
     stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+}
+
+impl PropertiesUi {
+    /// Focus, edits and nested controls need a real body pass while they are active.
+    pub(crate) fn memo_pending(&self) -> bool {
+        self.focus_selection.is_some() || self.tool_draft.is_some() || self.global_edit_open || self.more_options_open || self.stroke_popover_open
+    }
+
+    /// The panel remeasures the edited sections when the interaction ends.
+    pub(crate) fn memo_measure_pending(&self) -> bool {
+        self.measure_pending
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -272,20 +285,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         });
     });
     if n_sel > 1 {
-        section(tl!("Pathfinder")).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
-                for (icon, op) in [
-                    ("squares-unite", "unite"),
-                    ("squares-subtract", "minusFront"),
-                    ("squares-intersect", "intersect"),
-                    ("squares-exclude", "exclude"),
-                ] {
-                    let name = super::pathfinder::operation_name(op).unwrap_or(op);
-                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(name).show(ui);
-                }
-                more_options(ui, "pathfinder", tl!("More Pathfinder options"));
-            });
-        });
+        pathfinder_section(app, ui);
     }
     if anchors != crate::chrome::AnchorControls::None {
         section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
@@ -299,11 +299,24 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     });
 }
 
+/// The Pathfinder section, shown for two or more selected objects. Its Shape Mode buttons are the
+/// Pathfinder panel's: Alt read from the click, the Compound Shapes setting and selected
+/// compound-shape members work here too, and the buttons show the selected members' mode (#6333).
+pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    section(tl!("Pathfinder")).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            more_options(ui, "pathfinder", tl!("More Pathfinder options"));
+        });
+    });
+}
+
 fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
     let rtl = app.ui_direction().is_rtl();
+    let mut unite = None;
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
             for action in images.shown(app) {
@@ -313,23 +326,61 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            quick_actions::button(ui, action, (i, actions.len()), rtl);
+            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl));
         }
-        quick_actions::more_button(app, ui, &actions);
+        unite = unite.or(quick_actions::more_button(app, ui, &actions));
     });
+    // Unite is the Pathfinder panel's Shape Mode: Alt, read from the click, and the Compound Shapes setting make a
+    // compound shape, and selected compound-shape members take the mode (#6333).
+    if let Some(alt) = unite {
+        let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+        super::pathfinder::shape_mode(app, "unite", vectorcraft_doc::ShapeMode::Add, members, alt);
+    }
 }
 
-/// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
-/// moves with every command run, the document and its revision, the tool, whether a text is being edited, isolation
-/// mode and the Quick Actions the user arranged.
+/// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    crate::menus::model::state_key(app, None).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     app.session.tool_wants_text().hash(&mut h);
-    app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
-    app.ui.quick_actions.hash(&mut h);
+    app.session.tool_composing().hash(&mut h);
+    app.session.active().map(|st| (st.uid, st.reverts, st.revision, st.isolation)).hash(&mut h);
+    if let Some(ctx) = &app.ui_ctx {
+        crate::dock::inputs::selection(app, ctx).hash(&mut h);
+    }
+    crate::i18n::current().code().hash(&mut h);
+    vectorcraft_text::layout_inputs().hash(&mut h);
+    app.any_dialog_open().hash(&mut h);
+    if app.ui.quick_actions.is_empty() {
+        // These checks can change whether a default is listed. Their published values
+        // avoid reclassifying the selected artwork after unrelated shell commands.
+        for id in [
+            "object.repeat.options",
+            "type.createOutlines",
+            "ui.retype",
+            "type.retype",
+            "object.lock",
+            "object.isolate",
+            "object.clippingMask.make",
+            "object.path.offsetPath",
+            "object.path.simplify",
+            "object.arrange.bringToFront",
+            "object.group",
+            "object.ungroup",
+        ] {
+            app.menus.states.get(&CommandRef::new(id)).map(|state| state.is_enabled()).hash(&mut h);
+        }
+    } else {
+        // Arranged menu items may have dynamic labels and additional selection requirements.
+        crate::menus::model::state_key(app, None).hash(&mut h);
+        if let Some(ctx) = &app.ui_ctx {
+            crate::dock::inputs::text_context(app, ctx).hash(&mut h);
+        } else {
+            super::character::text_editing(app).hash(&mut h);
+        }
+        app.ui.quick_actions.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -341,17 +392,36 @@ thread_local! {
     pub(crate) static SECTION_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Refresh the derived action list before the dock decides whether it can replay.
+pub(crate) fn prepare_memo(app: &mut VectorcraftApp) {
+    if app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty()) {
+        refresh_quick_actions(app);
+    }
+}
+
+/// The displayed definitions and command states. The cache's refresh key is internal to Properties.
+pub(crate) fn memo_quick_actions(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| {
+        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.as_slice()).unwrap_or_default();
+        let state = |run: &CommandRef| app.menus.states.get(run).cloned();
+        (actions.iter().map(|action| (action.clone(), state(&action.run))).collect::<Vec<_>>(), state(&CommandRef::new("select.globalEdit")))
+    })
+}
+
 /// [`quick_actions::shown`], listed again only when [`quick_actions_key`] changed.
 fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<quick_actions::Shown> {
+    refresh_quick_actions(app);
+    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.clone()).unwrap_or_default()
+}
+
+fn refresh_quick_actions(app: &mut VectorcraftApp) {
     let key = quick_actions_key(app);
-    if let Some((kept, actions)) = &app.ui.properties_panel.quick_actions
-        && *kept == key
-    {
-        return actions.clone();
+    if app.ui.properties_panel.quick_actions.as_ref().is_some_and(|(kept, _)| *kept == key) {
+        return;
     }
     let actions = quick_actions::shown(app);
-    app.ui.properties_panel.quick_actions = Some((key, actions.clone()));
-    actions
+    app.ui.properties_panel.quick_actions = Some((key, actions));
 }
 
 /// The ellipsis button that shows the panel `panel` for the section's further options.
@@ -393,7 +463,7 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     let mut add = |on: bool, label: &'static str, command: &'static str| actions.push((QuickAction { label, command }, on));
     add(n_sel > 1, tl!("Group"), "object.group");
     add(n_sel > 1, tl!("Make Clipping Mask"), "object.clippingMask.make");
-    add(n_sel > 1 && all_vector, tl!("Unite"), "object.pathfinder.unite");
+    add(n_sel > 1 && all_vector, tl!("Unite"), quick_actions::UNITE);
     add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
@@ -493,6 +563,9 @@ mod type_sections;
 
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
+pub use tool_section::install_tool_draft_input;
+#[cfg(test)]
+pub(crate) use tool_section::note_routed_text_input;
 pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub use type_sections::type_sections;

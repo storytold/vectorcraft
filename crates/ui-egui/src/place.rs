@@ -830,8 +830,10 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
 }
 
 /// The cursor's thumbnails and its files' sizes from `file.place.queue`'s reply `r` once the cursor
-/// is loaded; `asks`: its files ask for their import options when placed.
+/// is loaded; `asks`: its files ask for their import options when placed. The cursor places into the active document,
+/// so a Home screen that covers it closes.
 pub(crate) fn show_thumbnails(app: &mut VectorcraftApp, r: &Value, asks: bool) {
+    app.ui.home = None;
     app.place.queue_load = app.session.place_queue_loads();
     app.place.queue_asks = asks;
     app.place.asked = None;
@@ -897,7 +899,7 @@ fn show_cursor(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) -> Optio
         Some((key, image)) => {
             let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
             let [w, h] = image.size;
-            Picture::new(name.to_string(), key as u64, &|| image.clone())
+            Picture::new(name.to_string(), key as u64, || image.clone())
                 .revision(revision)
                 .aspect(ThumbAspect::new(side(w), side(h)))
                 .extent(PictureSize::Thumb(ThumbSize::Medium))
@@ -1133,9 +1135,8 @@ pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile
             }
             DropTarget::Open => match path.as_deref() {
                 Some(path) if app.services.read.is_some() => io::open_path(app, path).map(|_| ()),
-                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|r| {
-                    // A document that asks a question first goes on the recent files once it opens.
-                    if let Some(path) = path.as_ref().filter(|_| !io::asks_first(&r)) {
+                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|_| {
+                    if let Some(path) = path.as_ref().filter(|_| io::caller_notes_recent(&name)) {
                         io::note_recent(app, path);
                     }
                 }),
@@ -1404,10 +1405,12 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             if (!document || can_replace) && MenuItem::new(tl!("Replace…").to_string()).enabled(can_replace).show(ui).ran {
                 crate::panels::links::replace(app, vec![id]);
             }
-            if MenuItem::new(tl!("Go To Link").to_string()).show(ui).ran {
+            // While the Home screen covers the document, its selection and view are not shown.
+            let shown = !crate::menus::home_covers_document(app);
+            if MenuItem::new(tl!("Go To Link").to_string()).enabled(shown).show(ui).ran {
                 crate::panels::links::go_to(app, id);
             }
-            if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(linked).show(ui).ran {
+            if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(linked && shown).show(ui).ran {
                 LinkAction::EditOriginal.run(app, id, &name);
             }
             if MenuItem::new(tl!("Update Link").to_string()).enabled(linked).show(ui).ran {

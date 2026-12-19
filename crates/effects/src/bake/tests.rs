@@ -47,6 +47,33 @@ fn plain_documents_are_not_copied() {
 }
 
 #[test]
+fn baked_stroke_fallback_stays_with_its_baked_member() {
+    use crate::stroke::{note_lobe_fallback, with_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    path.appearance.effects.push(fx("path.outlineStroke", json!({"width": 2})));
+    let parent = d.alloc_id();
+    let (baked, unscoped) = with_lobe_fallback(|| {
+        with_raster_lobe_fallbacks(|| {
+            baked_with_lobes(|| {
+                let baked = baked_with_lobes(|| {
+                    note_lobe_fallback();
+                    bake_node_inner(&mut d, &path)
+                })?;
+                Some(Node::group(parent, vec![Arc::new(baked)]))
+            })
+        })
+    });
+    let baked = baked.unwrap();
+    assert!(!unscoped);
+    assert!(!baked.extras().baked_stroke_lobes);
+    assert!(baked.children().unwrap()[0].extras().baked_stroke_lobes);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&baked).unwrap()).unwrap();
+    assert!(!reopened.children().unwrap()[0].extras().baked_stroke_lobes);
+}
+
+#[test]
 fn object_effects_become_geometry_and_raster_effects_stay() {
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10.0})));
@@ -666,6 +693,45 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
     assert_eq!(w.len(), 2, "{w:?}");
     assert!((w[1] - 102.0).abs() < 0.5 && (w[0] - 204.0).abs() < 0.5, "the original on top: {w:?}");
     assert!(baked_paths(&m).iter().all(|p| p.appearance.stroke().is_none()), "the strokes are outlined");
+}
+
+#[test]
+fn review_envelope_reserves_transform_copies_before_baking() {
+    use vectorcraft_doc::live::Hooks;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+    let render = |budget| {
+        let art = transformed(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0, json!({"moveH": 10, "copies": 8, "strokes": true}));
+        let envelope = Node::new(
+            NodeId(51),
+            NodeKind::Envelope {
+                content: vec![Arc::new(art)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                fidelity: 0.0,
+                editing: false,
+            },
+        );
+        let copies = std::cell::Cell::new(0);
+        let appearance = |n: &Node| {
+            let output = bake_appearance(None, n);
+            if n.id == NodeId(50) && crate::has_transform_art(n) {
+                copies.set(output.as_ref().map_or(0, |node| baked_paths(node).len()));
+            }
+            output
+        };
+        let mut left = budget;
+        let group =
+            vectorcraft_doc::live::expanded_group_charged(&envelope, Hooks { appearance: Some(&appearance), ..Default::default() }, &mut left);
+        (group, left, copies.get())
+    };
+    let (refused, left, copies) = render(8);
+    assert!(refused.is_none());
+    assert_eq!(copies, 0, "the hook must stop before returning unbudgeted transform copies");
+    assert!(left < 8, "work already performed is charged even when the hook refuses");
+    let (placed, _, copies) = render(100);
+    assert!(placed.is_some() && copies > 8, "the full transform appearance fits with enough capacity");
 }
 
 #[test]
@@ -1659,4 +1725,31 @@ fn nested_reshape_counts_successful_descendants_once() {
     assert!(short.as_ref().is_none_or(|m| !baked(find(m, 802))), "with one object less, not both are baked");
     assert!(spent > max, "the art baked and dropped counts: {spent}");
     assert!(spent <= max - total + 1 + 2 * total, "at most the outer and the inner art are dropped: {spent}");
+}
+
+/// Copies that get new IDs for the sampled symbols in their masks keep the IDs of the other mask
+/// art, which seed its random Transform effects.
+#[test]
+fn fresh_ids_renumber_only_listed_mask_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut random = Node::path(NodeId(9020), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    random.appearance.effects.push(fx("distort.transform", json!({ "random": true, "moveH": 4.0 })));
+    let sampled = std::collections::HashSet::from([NodeId(9040)]);
+    let mut seen = std::collections::HashSet::new();
+    let mut renamed = vec![];
+    let mut copies = vec![];
+    for _ in 0..2 {
+        for (id, art) in [(9010, random.clone()), (9030, instance(9040, "S", Affine::IDENTITY))] {
+            let mut copy = masked_square(id, art, false);
+            fresh_ids_with(&mut d, &mut copy, &mut seen, Some(&sampled), &mut |old, new| renamed.push((old, new)));
+            copies.push(copy);
+        }
+    }
+    let mask_id = |n: &Node| n.extras().mask.as_ref().map(|m| m.art.id);
+    assert_eq!(mask_id(&copies[2]), Some(NodeId(9020)), "the random mask art keeps the ID that seeds it");
+    assert_ne!(copies[2].id, NodeId(9010), "the repeated masked object gets a new ID");
+    let instance_id = mask_id(&copies[3]).unwrap_or_else(|| panic!("the copy keeps its mask"));
+    assert_ne!(instance_id, NodeId(9040), "the repeated sampled symbol in a mask gets a new ID");
+    assert!(renamed.contains(&(NodeId(9040), instance_id)), "{renamed:?}");
+    assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
 }

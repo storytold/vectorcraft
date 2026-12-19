@@ -610,6 +610,93 @@ fn pencil_samples_spanning_two_strokes_decide_again_after_the_press() {
     assert!(drawn(&batched) == drawn(&individual), "document, selection and new-art paints match");
 }
 
+/// Presses on the first of two selected rectangles with `tool` and optionally holds Cmd through the release.
+/// Feeds eight drags in one [`Session::pointer_samples`] call or one at a time, with the two opening drags optionally
+/// included. Returns the preview count, whether the open move counts as the selection tool's, the interaction label,
+/// and what [`drawn`] gives after the release.
+fn move_two_rects(tool: &str, cmd: bool, by_frame: bool, include_opening: bool) -> (usize, bool, Option<String>, Drawn) {
+    let mut s = session();
+    let v = view();
+    let a = rect(&mut s, 50.0, 50.0, 40.0, 40.0);
+    let b = rect(&mut s, 110.0, 50.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.select_tool(tool, v).unwrap();
+    let event = |kind, x, y| {
+        let mut ev = PointerEvent::new(kind, x, y);
+        ev.mods.cmd = cmd;
+        ev
+    };
+    s.pointer(&event(PointerKind::Down, 70.0, 70.0), v).unwrap();
+    let opening = [event(PointerKind::Drag, 80.0, 75.0), event(PointerKind::Drag, 90.0, 75.0)];
+    let mut drags = vec![];
+    if include_opening {
+        assert!(!s.tool_moves_selection(), "the move has yet to open");
+        drags.extend(opening);
+    } else {
+        for ev in &opening {
+            s.pointer(ev, v).unwrap();
+        }
+    }
+    drags.extend((1..=8).map(|i| event(PointerKind::Drag, 90.0 + 10.0 * f64::from(i), 75.0 + 7.0 * f64::from(i % 3))));
+    let before = crate::session::previews_run();
+    if by_frame {
+        let (fed, r) = s.pointer_samples(&drags, v);
+        r.unwrap();
+        assert_eq!(fed, drags.len(), "every drag fed");
+    } else {
+        for ev in &drags {
+            s.pointer(ev, v).unwrap();
+        }
+    }
+    let previews = crate::session::previews_run() - before;
+    let label = s.doc().unwrap().interaction.as_ref().map(|it| it.label.clone());
+    let moves = s.tool_moves_selection();
+    s.pointer(&event(PointerKind::Up, 170.0, 77.0), v).unwrap();
+    (previews, moves, label, drawn(&s))
+}
+
+/// The drags of one frame of the selection tool's move of two selected objects run one preview, the last drag's, and
+/// leave the document and selection as handing them over one at a time does. Cmd can lend the selection tool, and a
+/// batch that opens the move can also preview its opening drag. Direct Selection and Group Selection preview every drag.
+#[test]
+fn selection_tool_move_of_several_objects_runs_one_preview_per_frame() {
+    let (one_by_one, moves, label, separate) = move_two_rects("selection", false, false, false);
+    assert!(moves, "the selection tool's open move counts");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(one_by_one, 8, "each drag handed over alone runs its preview");
+    let (batched, _, _, grouped) = move_two_rects("selection", false, true, false);
+    assert_eq!(batched, 1, "the frame's drags run one preview");
+    assert!(grouped == separate, "document and selection match");
+
+    let (one_by_one, moves, label, separate) = move_two_rects("directSelection", false, false, false);
+    assert!(!moves, "a Direct Selection move is not the selection tool's");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(one_by_one, 8, "each Direct Selection drag handed over alone runs its preview");
+    let (batched, _, _, grouped) = move_two_rects("directSelection", false, true, false);
+    assert_eq!(batched, one_by_one, "each Direct Selection drag runs its preview");
+    assert!(grouped == separate, "document and selection match");
+
+    let (one_by_one, moves, label, separate) = move_two_rects("groupSelection", false, false, false);
+    assert!(!moves, "a Group Selection move is not the selection tool's");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(one_by_one, 8, "each Group Selection drag handed over alone runs its preview");
+    let (batched, _, _, grouped) = move_two_rects("groupSelection", false, true, false);
+    assert_eq!(batched, one_by_one, "each Group Selection drag runs its preview");
+    assert!(grouped == separate, "document and selection match");
+
+    let (batched, moves, label, _) = move_two_rects("rectangle", true, true, false);
+    assert!(moves, "the selection tool's open move counts when lent by Cmd");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(batched, 1, "the lent tool's batched drags run one preview");
+
+    let (_, _, _, separate) = move_two_rects("selection", false, false, true);
+    let (batched, moves, label, grouped) = move_two_rects("selection", false, true, true);
+    assert!(moves, "the batch opens the selection tool's move");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert!(batched <= 2, "the opening and last drags account for at most two previews, got {batched}");
+    assert!(grouped == separate, "document and selection match when the batch opens the move");
+}
+
 /// Connect two paths: with two open paths selected, a Pencil stroke from an end of one to an end
 /// of the other joins them into one path, the first one's, in one undo step. A path that is not
 /// selected is not joined.
@@ -1053,6 +1140,30 @@ fn blob_brush_size_follows_the_pen_pressure() {
     s.pointer(&ev(PointerKind::Up, 20), v).unwrap();
     let (drawn, _) = paths(&s).into_iter().find(|(_, p)| p.control_bounds().is_some_and(|b| b.y0 > 650.0)).unwrap();
     assert!(inside(&s, drawn, 290.0, 707.0) && !inside(&s, drawn, 110.0, 703.0), "the tool's stroke follows the pen");
+}
+
+/// The pressure-sized Blob Brush keeps the swept tip of a tight gesture regardless of stroke trimming.
+#[test]
+fn blob_brush_pressure_fill_ignores_stroke_trimming() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let points: Vec<_> = (0..=36)
+        .map(|i| {
+            let angle = f64::from(i) * std::f64::consts::PI / 24.0;
+            let pressure = 1.0 - ((f64::from(i) - 18.0) / 18.0).abs();
+            json!([200.0 + 30.0 * angle.cos(), 200.0 + 30.0 * angle.sin(), pressure])
+        })
+        .collect();
+    let params = json!({"points": points, "size": 75, "sizeMode": "pressure", "sizeVariation": 70, "fidelity": 0.05, "merge": false});
+    let mut s = session();
+    let mut draw = |trim| {
+        let result = with_trim_inner_lobes(trim, || s.execute("path.blob", &params)).unwrap();
+        path(&s, NodeId(result["id"].as_u64().unwrap()))
+    };
+    let swept = draw(false);
+    let lobe = Point::new(214.0, 186.0);
+    assert!(craft_geom::hit::fill_contains(&swept.to_bezpath(), FillRule::NonZero, lobe), "the swept tip paints past the center of the turn");
+    assert_eq!(draw(true), swept);
 }
 
 /// Blob Brush Tool Options' Size set to Stylus Wheel: the brush is Size − Variation wide where an
@@ -7012,6 +7123,42 @@ fn the_marks_follow_this_frames_pointer_with_cmd_held() {
     assert_eq!(s.hover_tool_at(None, &cmd, v), "directSelection", "off the canvas");
     assert_eq!(s.hover_tool_id(&cmd), "directSelection", "kept while the view moves");
     assert_eq!(s.hover_tool_at(None, &Mods::default(), v), "selection", "without Cmd");
+}
+
+/// A saved hover lend decision expires when stroke trimming removes its selected hit.
+#[test]
+fn a_hovers_lend_decision_expires_when_stroke_trimming_changes() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session();
+    let v = ViewInfo { show_bbox: false, ..view() };
+    rect(&mut s, 175.0, 125.0, 70.0, 55.0);
+    let k = 30.0 * 0.552_284_749_8;
+    let arc = s
+        .execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 230, "y": 150, "out": [230, 150.0 + k]},
+                {"x": 200, "y": 180, "in": [200.0 + k, 180], "out": [200.0 - k, 180]},
+                {"x": 170, "y": 150, "in": [170, 150.0 + k], "out": [170, 150.0 - k]},
+                {"x": 200, "y": 120, "in": [200.0 - k, 120]}
+            ]}),
+        )
+        .unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 150, "cap": "butt"})).unwrap();
+    arm_select_behind(&mut s, v);
+    s.execute("select.set", &json!({"ids": [arc["id"]]})).unwrap();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let lobe = Point::new(214.0, 136.0);
+    with_trim_inner_lobes(false, || {
+        assert_eq!(s.hover_tool_at(Some(lobe), &cmd, v), "selection");
+        assert_eq!(s.hover_tool_id(&cmd), "selection");
+    });
+    with_trim_inner_lobes(true, || {
+        assert_eq!(s.hover_tool_id(&cmd), "directSelection");
+        assert_eq!(s.hover_tool_at(Some(lobe), &cmd, v), "directSelection");
+    });
 }
 
 #[test]

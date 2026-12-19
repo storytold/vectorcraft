@@ -25,6 +25,7 @@ mod arrange;
 mod bounds;
 mod commands;
 mod compound;
+mod optical_center;
 mod pixelgrid;
 mod props;
 mod shape;

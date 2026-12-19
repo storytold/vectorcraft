@@ -65,6 +65,10 @@ pub const ID: &str = "assetExport";
 /// The id prefix of the panel menu's commands.
 const PREFIX: &str = "ui.assetExport.";
 
+/// The command that writes the picture assets, and the one that writes the 3D assets.
+const EXPORT: &str = "assets.export";
+const EXPORT_3D: &str = "assets.export3D";
+
 /// The Asset Export panel's own state, kept while the app runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AssetExportPanel {
@@ -117,16 +121,20 @@ type Look = Vec<usize>;
 /// A document (uid) at one revision.
 type Revision = (u64, u64);
 
+/// The key of an asset thumbnail: its objects' look, the size, a CMYK document, the color settings
+/// and the stroke trimming generation.
+type ThumbKey = (Look, u32, bool, u64, u64);
+
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
 /// per size and look of its objects (an edited object is a new allocation, so its address is a free change
 /// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
-/// are drawn through ink planes), and the active color settings and profile generation.
+/// are drawn through ink planes), the active color settings and profile generation, and stroke trimming.
 pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
     thread_local! {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
         /// The addresses of each asset's objects in one document revision (no tree walks per frame).
         static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
-        static CACHE: crate::graphics::TexCache<HashMap<(Look, u32, bool, u64), egui::TextureHandle>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<HashMap<ThumbKey, egui::TextureHandle>> = crate::graphics::TexCache::default();
     }
     painter.rect_filled(r, 0.0, Color32::WHITE);
     if !painter.clip_rect().intersects(r) {
@@ -141,7 +149,7 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
         k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
-    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key());
+    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
@@ -347,18 +355,53 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
         meshes["folder"] = p["folder"].clone();
         meshes["openLocation"] = p["openLocation"].clone();
     }
-    // The meshes are written at once, before the pictures start on the background thread. When
-    // they fail, the pictures are not exported and the status bar shows the error.
-    if !three_d.is_empty()
-        && let Err(e) = io::export_files(app, "assets.export3D", meshes)
-    {
-        return app.status(e);
-    }
-    if !ids.is_empty()
-        && let Err(e) = io::export_files(app, "assets.export", p)
-    {
+    if let Err(e) = write_assets(app, (!three_d.is_empty()).then_some(meshes), (!ids.is_empty()).then_some(p)) {
         app.status(e);
     }
+}
+
+/// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
+/// files there that either would replace are asked about at once, before the first is written.
+fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+    if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
+        // The files of the exports and saves started before are there by then.
+        crate::background::wait_all(app);
+        let asking = io::ReplaceAsk::new(app, "");
+        let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
+        staged.validate_destinations()?;
+        let files = staged.replaced(&asking);
+        if !files.is_empty() {
+            return staged.ask(app, asking, files);
+        }
+        return staged.write(app, asking);
+    }
+    write_both(app, meshes, pictures, &[])
+}
+
+/// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
+/// replace the files in `allowed`. The pictures wait through mesh confirmation and do not run
+/// when the mesh export fails or is canceled.
+fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>, allowed: &[String]) -> Result<(), String> {
+    if let Some(meshes) = meshes {
+        let allowed = allowed.to_vec();
+        io::save::allow_replacing(app, &allowed);
+        let (again_meshes, again_pictures) = (meshes.clone(), pictures.clone());
+        let retry: Option<crate::dialogs::confirm::Then> = pictures.as_ref().map(|_| {
+            Box::new(move |app: &mut VectorcraftApp| write_assets(app, Some(again_meshes), again_pictures).map(|()| Value::Null))
+                as crate::dialogs::confirm::Then
+        });
+        io::export_files_then(
+            app,
+            EXPORT_3D,
+            meshes,
+            Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))),
+            retry,
+        )?;
+    } else if let Some(pictures) = pictures {
+        io::save::allow_replacing(app, allowed);
+        io::export_files(app, EXPORT, pictures)?;
+    }
+    Ok(())
 }
 
 /// Create Sub-folders for the remembered settings `saved`, as Export for Screens opens on it: off

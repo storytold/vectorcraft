@@ -31,6 +31,32 @@ fn only_generated_names_are_translated() {
     assert_eq!(painted, format!("<{}>", crate::i18n::tr(zh, inner)));
 }
 
+#[test]
+fn only_automatic_eps_page_names_are_localized() {
+    let fr = crate::i18n::Lang::from_code("fr").unwrap();
+    let mut doc = Document::new(100.0, 100.0);
+    let page = doc.alloc_id();
+    let authored = doc.alloc_id();
+    let mut generated = Node::layer(page, "Layer 1", vectorcraft_doc::LayerColor::Preset(0));
+    generated.extras_mut().auto_layer_name = Some(1);
+    doc.layers = vec![Arc::new(Node::layer(authored, "Layer 1", vectorcraft_doc::LayerColor::Preset(0))), Arc::new(generated)];
+    let bytes = vectorcraft_format::save_file(&doc);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    crate::io::open_bytes(&mut app, "layers.vectorcraft", &bytes, None).unwrap();
+    let shown = |app: &VectorcraftApp, id| {
+        let node = app.session.active().unwrap().doc.node(id).unwrap();
+        model::painted_name(node, &node.display_name(), fr)
+    };
+    assert_eq!(shown(&app, page), "Calque 1");
+    assert_eq!(shown(&app, authored), "Layer 1");
+    app.run("layer.setProps", json!({"ids": [page.0], "visible": false, "preview": false})).unwrap();
+    assert_eq!(shown(&app, page), "Calque 1");
+    app.run("layer.setProps", json!({"ids": [page.0], "name": "Layer 1"})).unwrap();
+    assert_eq!(shown(&app, page), "Layer 1");
+    assert_eq!(shown(&app, authored), "Layer 1");
+    assert!(app.session.active().unwrap().doc.node(page).unwrap().extras().auto_layer_name.is_none());
+}
+
 /// The key of a layer row.
 // PLAN: assumed `RowId::Node(NodeId)` (document-panels-w7 model.rs).
 fn layer_key(id: NodeId) -> LayerRowKey<RowId> {
@@ -258,6 +284,81 @@ fn delete_selection_refusals_and_a_document_change() {
     assert!(app.ui.status.contains("nothing was deleted"), "{}", app.ui.status);
     let first = &app.session.documents()[0].doc;
     assert!(first.node(NodeId(art)).is_some(), "the first document keeps the layer");
+}
+
+/// Delete in the rows on the panel's selection: what [`LayerTree::selection`] lists, as the rows
+/// report it, answered OK when the panel asks.
+fn delete_the_selected_rows(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let rows = DocLayers::new(app, app.session.active().unwrap()).selection().layers;
+    feed(app, vec![LayersEvent::Delete(rows.into_iter().map(LayerRowKey::Layer).collect())]);
+    answer(app, ctx, true);
+}
+
+/// A plain click on a ruler guide's row, after an object row in another layer made that layer
+/// current, highlights only the guide's row, and Delete, the trash and the menu's Delete
+/// Selection each delete the guide and keep both layers and the art (#10599).
+#[test]
+fn delete_after_a_guide_row_click_deletes_the_guide_not_the_current_layer() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let first = app.session.active().unwrap().doc.layers[0].id;
+    run(&mut app, "guide.add", json!({"vertical": false, "pos": 50, "layer": first.0}));
+    let second = NodeId(run(&mut app, "layer.new", json!({"top": true}))["id"].as_u64().unwrap());
+    let rect = NodeId(run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    run(&mut app, "select.none", json!({}));
+    let click_the_guide = |app: &mut VectorcraftApp| {
+        select_with(app, rect, Mods::NONE);
+        assert_eq!(app.session.active().unwrap().current_layer(), Some(second), "the object's row makes Layer 2 current");
+        feed(app, vec![LayersEvent::Select(LayerSelect::new(SelectionChange::Set(vec![RowId::Guide(0)]), None))]);
+        let st = app.session.active().unwrap();
+        assert_eq!(vectorcraft_engine::cmd::guide_indexes(&st.doc, &st.selection.guides), [0], "the guide is selected");
+        assert_eq!(DocLayers::new(app, st).selection().layers, [RowId::Guide(0)], "only the guide's row is highlighted");
+    };
+    let kept = |app: &VectorcraftApp, how: &str| {
+        let st = app.session.active().unwrap();
+        assert!(st.doc.ruler_guides().is_empty(), "{how} deletes the guide");
+        assert!([first, second, rect].iter().all(|id| st.doc.node(*id).is_some()), "{how} keeps both layers and the art");
+        assert!(!app.any_dialog_open(), "{how} asks nothing");
+    };
+
+    click_the_guide(&mut app);
+    delete_the_selected_rows(&mut app, &ctx);
+    kept(&app, "Delete");
+
+    for how in ["The trash", "Delete Selection"] {
+        run(&mut app, "edit.undo", json!({}));
+        click_the_guide(&mut app);
+        let (id, params) = match how {
+            "The trash" => controls::footer_pick(&DocLayers::new(&app, app.session.active().unwrap()), controls::DELETE, Mods::NONE).unwrap(),
+            _ => ("ui.layerDelete".to_string(), json!({})),
+        };
+        app.run(&id, params).unwrap();
+        answer(&mut app, &ctx, true);
+        kept(&app, how);
+    }
+}
+
+/// With a blend selected and no row highlighted, Delete in the rows deletes the blend its spine's
+/// row stands for, not the current layer, and that row alone is highlighted.
+#[test]
+fn delete_on_a_spine_row_deletes_the_blend_not_the_current_layer() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    let st = app.session.active().unwrap();
+    assert!(st.highlighted_rows().is_empty() && st.current_layer() == Some(layer));
+    assert_eq!(DocLayers::new(&app, st).selection().layers, [RowId::Spine(blend)], "only the spine's row is highlighted");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.node(layer).is_some(), "Delete keeps the current layer");
 }
 
 /// Mask editing lists only the mask's layer, and ending it lists the rows again.
@@ -1990,6 +2091,121 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     assert_ne!(closed, left, "closing a row moves it");
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
+}
+
+/// With a blend and a ruler guide both selected, Delete in the rows deletes both, not only the
+/// blend, and keeps the layer.
+#[test]
+fn delete_with_a_blend_and_a_guide_selected_deletes_both() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.ruler_guides().is_empty(), "Delete deletes the guide too");
+    assert!(doc.node(layer).is_some(), "Delete keeps the layer");
+}
+
+/// With a blend, a ruler guide and other art selected, and no row highlighted, Delete in the rows
+/// deletes the blend and the guide the rows show, and leaves the other art.
+#[test]
+fn delete_with_a_blend_and_a_guide_selected_keeps_other_selected_art() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    let rect = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.add", json!({"ids": [blend.0]})).unwrap();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    assert!(!rows.contains(&RowId::Node(rect)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.ruler_guides().is_empty(), "Delete deletes the guide");
+    assert!(doc.node(rect).is_some(), "the rectangle the rows don't show stays");
+}
+
+/// In isolation mode, Delete Selection with a ruler guide selected and no row highlighted deletes
+/// nothing outside the isolated art: the guide and the art stay.
+#[test]
+fn delete_selection_in_isolation_mode_keeps_a_selected_guide_outside_it() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    let _ = app.run("ui.layerDelete", json!({}));
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.ruler_guides().len(), 1, "the guide outside the isolated group stays");
+    assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
+}
+
+/// In isolation mode, Delete in the rows with a blend in the isolated group and a ruler guide
+/// selected deletes the blend and keeps the guide.
+#[test]
+fn delete_in_isolation_mode_keeps_a_selected_guide_and_deletes_the_blend() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend in the isolated group");
+    assert_eq!(doc.ruler_guides().len(), 1, "Delete keeps the guide in isolation mode");
+}
+
+/// In isolation mode, Delete in the rows with only a ruler guide selected keeps the guide, as
+/// Delete Selection does there.
+#[test]
+fn delete_in_isolation_mode_keeps_a_selected_guide() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert_eq!(DocLayers::new(&app, app.session.active().unwrap()).selection().layers, [RowId::Guide(0)]);
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.ruler_guides().len(), 1, "the guide stays in isolation mode");
+    assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
 }
 
 /// The Layers panel beside the Swatches panel, for comparing their footer icons.

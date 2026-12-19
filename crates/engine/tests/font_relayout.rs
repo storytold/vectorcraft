@@ -445,6 +445,364 @@ fn a_batch_step_after_refresh_font_list_reads_the_type_measured() {
     assert!(read > fallback + 1.0, "the step read {read}, the fallback's width {fallback}");
 }
 
+#[test]
+fn refreshing_fonts_resamples_a_repeaters_pattern_backdrop() {
+    use vectorcraft_doc::{RepeatKind, repeater::BackdropSample};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Backdrop Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let rectangle = |s: &mut Session| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":70})).unwrap());
+    let tile = rectangle(&mut s);
+    let title = point_type(&mut s, 35.0, FAMILY);
+    let caption = s
+        .edit("Place the tile caption as a symbol", |doc, _| {
+            let art = doc.remove(NodeId(title))?;
+            let name = String::from("Caption");
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.clone(), art, dynamic: false });
+            let node = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: craft_geom::Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?.0)
+        })
+        .unwrap();
+    s.execute("object.pattern.make", &json!({"ids":[tile,caption],"name":"Font Tile","edit":false})).unwrap();
+    let boundary = rectangle(&mut s);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Font Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary],"none":true})).unwrap();
+    let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":12,"height":12})).unwrap());
+    let id = NodeId(id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    ));
+    let sample = |s: &Session| -> Arc<BackdropSample> {
+        let node = s.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::Repeat(repeat) = &node.kind else { panic!("the sampled Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("the sampled Repeater") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let fallback = sample(&s);
+    s.doc_mut().unwrap().mark_saved();
+    let undo = s.doc().unwrap().history.undo.len();
+    install(&mut s, FAMILY);
+    assert!(*sample(&s) != *fallback, "painting in the installed font changes the saved backdrop");
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // A saved sample may be stale even when the current type metrics are already correct.
+    let installed = sample(&s);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Repeat(repeat) = &mut doc.node_mut(id).unwrap().kind else { panic!("the sampled Repeater") };
+    let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("the sampled Repeater") };
+    grid.backdrop.sample = Some(fallback);
+    s.doc_mut().unwrap().mark_saved();
+    install(&mut s, "Relayout Backdrop Unrelated Sans");
+    assert!(*sample(&s) == *installed, "resampling also works when no type measurements change");
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn refreshing_fonts_propagates_a_rebuilt_sample_in_a_text_free_pattern() {
+    use vectorcraft_doc::{Node, RepeatKind, repeater::RepeaterGrid};
+
+    fn grid(node: &mut Node) -> &mut RepeaterGrid {
+        let NodeKind::Repeat(repeat) = &mut node.kind else { panic!("the sampled Repeater") };
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("the sampled Repeater") };
+        grid
+    }
+
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let rectangle = |s: &mut Session, side: u32| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":side,"height":side})).unwrap());
+    let repeater = |s: &mut Session, piece, boundary| {
+        NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap()))
+    };
+    let piece = rectangle(&mut s, 12);
+    let boundary = rectangle(&mut s, 30);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"color":"#ff0000"})).unwrap();
+    let inner = repeater(&mut s, piece, boundary);
+    s.execute("object.pattern.make", &json!({"ids":[inner.0],"name":"Repeater Tile","edit":false})).unwrap();
+
+    let piece = rectangle(&mut s, 10);
+    let boundary = rectangle(&mut s, 55);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Repeater Tile"})).unwrap();
+    let outer = repeater(&mut s, piece, boundary);
+    let tile = rectangle(&mut s, 22);
+    s.execute("paint.setFill", &json!({"ids":[tile],"color":"#ffffff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[tile],"none":true})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids":[tile],"name":"Plain Tile","edit":false})).unwrap();
+    let piece = rectangle(&mut s, 10);
+    let boundary = rectangle(&mut s, 55);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Plain Tile"})).unwrap();
+    let unaffected = repeater(&mut s, piece, boundary);
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stale = grid(doc.node_mut(inner).unwrap()).backdrop.sample.clone().unwrap();
+    let expected = grid(doc.node_mut(outer).unwrap()).backdrop.sample.replace(stale.clone()).unwrap();
+    assert_ne!(expected, stale, "the two backdrops must have different samples");
+    grid(doc.node_mut(unaffected).unwrap()).backdrop.sample = Some(stale.clone());
+    let tile = doc.patterns.iter_mut().find(|tile| tile.name == "Repeater Tile").unwrap();
+    grid(Arc::make_mut(&mut tile.art[0])).backdrop.sample = None;
+
+    install(&mut s, "Relayout Stored Repeater Sans");
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let tile = doc.patterns.iter_mut().find(|tile| tile.name == "Repeater Tile").unwrap();
+    assert!(grid(Arc::make_mut(&mut tile.art[0])).backdrop.sample.is_some());
+    assert!(
+        grid(doc.node_mut(outer).unwrap()).backdrop.sample.as_ref() == Some(&expected),
+        "the outer Repeater must resample after its tile changes"
+    );
+    assert!(
+        grid(doc.node_mut(unaffected).unwrap()).backdrop.sample.as_ref() == Some(&stale),
+        "the text-free backdrop that references an unchanged tile should keep its sample"
+    );
+}
+
+#[test]
+fn refreshing_fonts_resamples_a_pattern_painted_by_a_live_effect() {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::{Effect, RepeatKind, color::Paint};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Painted Backdrop Sans";
+    const PLUGIN: &str = "test.engine.fonts.painted-backdrop";
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 70.0));
+    let paint = Paint::Pattern { pattern: "Effect Tile".into(), xf: Affine::IDENTITY };
+    let output = json!({"objects":[{"path":path,"fills":[paint]}]}).to_string();
+    let manifest = format!(r#"{{"id":"{PLUGIN}","name":"Backdrop Paint","version":"1","kind":"effect","api":3,"paintOutput":true,"params":{{}}}}"#);
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let rect = |s: &mut Session, width, height| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":width,"height":height})).unwrap());
+    let tile = rect(&mut s, 100, 70);
+    let title = point_type(&mut s, 35.0, FAMILY);
+    s.execute("object.pattern.make", &json!({"ids":[tile,title],"name":"Effect Tile","edit":false})).unwrap();
+    let boundary = rect(&mut s, 100, 70);
+    let piece = rect(&mut s, 12, 12);
+    s.edit("Add the paint-producing effect", |doc, _| {
+        let node = doc.node_mut(NodeId(boundary)).unwrap();
+        let fill = node.appearance.fill_mut().unwrap();
+        assert!(!matches!(fill.paint, Paint::Pattern { .. }));
+        fill.effects.push(Effect { id: format!("plugin.{PLUGIN}"), params: json!({}), visible: true });
+        Ok(())
+    })
+    .unwrap();
+    let id = NodeId(id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    ));
+    let sample = |s: &Session| {
+        let NodeKind::Repeat(repeat) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("sampled Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let fallback = sample(&s);
+    install(&mut s, FAMILY);
+    let updated = sample(&s);
+    vectorcraft_plugins::registry::remove(PLUGIN);
+    assert!(*updated != *fallback, "the effect's pattern must be repainted in the installed font");
+}
+
+#[test]
+fn refreshing_fonts_resamples_a_repeaters_mapped_3d_text() {
+    use vectorcraft_doc::{Effect, RepeatKind, Symbol};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Mapped Backdrop Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let rect = |s: &mut Session, width, height| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":width,"height":height})).unwrap());
+    let title = point_type(&mut s, 35.0, FAMILY);
+    let boundary = rect(&mut s, 100, 70);
+    let piece = rect(&mut s, 12, 12);
+    s.edit("Map text onto the Repeater boundary", |doc, _| {
+        let name = String::from("3D caption");
+        let art = doc.remove(NodeId(title))?;
+        doc.symbols.push(Symbol { name: name.clone(), art, dynamic: false });
+        let node = doc.node_mut(NodeId(boundary)).unwrap();
+        node.appearance.effects.push(Effect {
+            id: "threeD.rotate".into(),
+            params: json!({"rotationX":0,"rotationY":0,"rotationZ":0,"graphics":[{"symbol":name}]}),
+            visible: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let id = NodeId(id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    ));
+    let sample = |s: &Session| {
+        let NodeKind::Repeat(repeat) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("sampled Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let fallback = sample(&s);
+    install(&mut s, FAMILY);
+    assert!(*sample(&s) != *fallback, "mapped 3D text repaints with the installed font");
+}
+
+#[test]
+fn refreshing_fonts_resamples_a_repeaters_placed_pattern_backdrop() {
+    use vectorcraft_doc::{RepeatKind, repeater::BackdropSample};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Placed Backdrop Sans";
+    let dir = vectorcraft_testkit::TempDir::new("placed-backdrop");
+    let path = dir.join("placed.vectorcraft");
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width":100,"height":70})).unwrap();
+    point_type(&mut source, 35.0, FAMILY);
+    std::fs::write(&path, vectorcraft_format::save(&source.doc().unwrap().doc, false)).unwrap();
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let placed = s.execute("file.place", &json!({"path":path,"link":true,"at":[50,35]})).unwrap()["ids"][0].as_u64().unwrap();
+    s.edit("Unlock placed tile", |doc, _| {
+        doc.node_mut(NodeId(placed)).unwrap().locked = false;
+        Ok(())
+    })
+    .unwrap();
+    let boundary = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":70})).unwrap());
+    s.execute("object.pattern.make", &json!({"ids":[placed],"name":"Placed Tile","edit":false})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.pattern("Placed Tile").unwrap().art[0].kind, NodeKind::PlacedDocument(_)));
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Placed Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary],"none":true})).unwrap();
+    let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":12,"height":12})).unwrap());
+    let id = NodeId(id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    ));
+    let sample = |s: &Session| -> Arc<BackdropSample> {
+        let NodeKind::Repeat(repeat) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("sampled Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let fallback = sample(&s);
+    s.doc_mut().unwrap().mark_saved();
+    let undo = s.doc().unwrap().history.undo.len();
+    install(&mut s, FAMILY);
+    assert!(*sample(&s) != *fallback, "font refresh must repaint text from the linked document");
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn font_driven_sample_refresh_reflows_wrap_before_publishing() {
+    use vectorcraft_doc::RepeatKind;
+    use vectorcraft_doc::repeater::BackdropSample;
+
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let tile = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":60,"height":60})).unwrap());
+    let title = point_type(&mut s, 35.0, "Relayout Wrap Tile Sans");
+    s.execute("paint.setFill", &json!({"ids":[tile],"color":"#ffffff"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids":[tile,title],"name":"Light Tile","edit":false})).unwrap();
+    let frame = id_of(&s.execute("text.create", &json!({"x":0,"y":0,"text":"word ".repeat(70),"area":{"width":150,"height":100}})).unwrap());
+    let boundary = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":60,"height":60})).unwrap());
+    let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":30,"height":30})).unwrap());
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Light Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[piece,boundary],"none":true})).unwrap();
+    let repeater = NodeId(id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[piece,boundary],"boundary":boundary,"scaling":"backdropContent","scaleMin":20,"scaleMax":200,
+                "fixedTileCount":true,"extentW":60,"extentH":60,"spaceX":0,"spaceY":0,"clipped":false
+            }),
+        )
+        .unwrap(),
+    ));
+    s.execute("object.textWrap.make", &json!({"ids":[repeater.0],"offset":0})).unwrap();
+    let expected = text(&s, frame).wrap;
+    assert_eq!(expected.len(), 1);
+
+    // Simulate an older saved sample and its matching wrap. Font metrics are
+    // already current, but the next scan must replace both derived records.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let before = doc.clone();
+    let NodeKind::Repeat(spec) = &mut doc.node_mut(repeater).unwrap().kind else { panic!("Repeater") };
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("Repeater grid") };
+    grid.backdrop.sample = BackdropSample::new(1, 1, craft_geom::Affine::scale(100.0), vec![[0, 0, 0]]).map(Arc::new);
+    vectorcraft_doc::text::resolve_wrap(Some(&before), doc);
+    assert_ne!(text(&s, frame).wrap, expected);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.doc_mut().unwrap().mark_saved();
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+    assert_eq!(text(&s, frame).wrap, expected);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(!s.doc().unwrap().is_dirty());
+}
+
+#[test]
+fn font_refresh_resamples_a_compound_boundary_after_its_connector_moves() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{Node, RepeatKind, Symbol, repeater::BackdropSample};
+
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let rect = |s: &mut Session, x, y, w, h| id_of(&s.execute("shape.rectangle", &json!({"x":x,"y":y,"width":w,"height":h})).unwrap());
+    let tile = rect(&mut s, 0, 0, 60, 60);
+    let title = point_type(&mut s, 35.0, "Relayout Routed Boundary Sans");
+    s.execute("paint.setFill", &json!({"ids":[tile],"color":"#000000"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids":[tile,title],"name":"Dark Tile","edit":false})).unwrap();
+    let boundary = rect(&mut s, 0, 0, 60, 60);
+    let source = rect(&mut s, 0, 0, 30, 30);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Dark Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[source,boundary],"none":true})).unwrap();
+    let inner = NodeId(id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[source,boundary],"boundary":boundary,"scaling":"backdropContent","scaleMin":20,"scaleMax":200,
+                "fixedTileCount":true,"extentW":60,"extentH":60,"spaceX":0,"spaceY":0,"clipped":false
+            }),
+        )
+        .unwrap(),
+    ));
+    let instance = s
+        .edit("Place sampled symbol", |doc, _| {
+            let art = doc.remove(inner)?;
+            let symbol = String::from("Sampled");
+            doc.symbols.push(Symbol { name: symbol.clone(), art, dynamic: false });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?.0)
+        })
+        .unwrap();
+    // Route against the saved light sample until a font scan rebuilds it from the dark pattern.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Repeat(repeat) = &mut Arc::make_mut(&mut doc.symbols[0].art).kind else { panic!("expected Repeater") };
+    let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected Repeater grid") };
+    grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(100.0), vec![[255; 3]]).map(Arc::new);
+
+    let closed = rect(&mut s, 190, 90, 30, 30);
+    let wire = id_of(&s.execute("connector.create", &json!({"start":{"object":instance,"port":"right"},"end":[220,120]})).unwrap());
+    s.execute("select.set", &json!({"ids":[closed,wire]})).unwrap();
+    let boundary = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let piece = rect(&mut s, 190, 90, 10, 10);
+    let outer = NodeId(id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    ));
+    let sample = |s: &Session| {
+        let NodeKind::Repeat(repeat) = &s.doc().unwrap().doc.node(outer).unwrap().kind else { panic!("expected Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("expected Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let points = |s: &mut Session| s.execute("connector.get", &json!({"id":wire})).unwrap()["points"].clone();
+    let old_route = points(&mut s);
+    let old_sample = sample(&s);
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+    assert_ne!(points(&mut s), old_route, "the connector follows the resampled symbol");
+    let refreshed = sample(&s);
+    assert!(refreshed != old_sample, "the outer sample must cover the rerouted boundary");
+
+    s.execute("object.repeater.options", &json!({"ids":[outer.0],"colorizer":"none"})).unwrap();
+    s.execute("object.repeater.options", &json!({"ids":[outer.0],"colorizer":"backdropContent"})).unwrap();
+    assert!(refreshed == sample(&s), "font refresh samples the final boundary geometry");
+}
+
 /// A command reads type measured in the fonts now, also when another session changed them.
 #[test]
 fn a_command_reads_type_measured_in_the_fonts_now() {
@@ -510,6 +868,9 @@ fn the_symbol_being_edited_follows_its_editing_layer() {
     s.execute("select.set", &json!({"ids": [label]})).unwrap();
     let group = id_of(&s.execute("object.group", &json!({})).unwrap());
     s.execute("object.textWrap.make", &json!({})).unwrap();
+    let fallback = text(&s, area);
+    assert_eq!(fallback.wrap.len(), 1);
+    let fallback_width = craft_geom::Shape::bounding_box(&fallback.wrap[0].path.to_bezpath()).width();
     s.execute("select.set", &json!({"ids": [area, group]})).unwrap();
     s.execute("symbol.new", &json!({"name": "Card"})).unwrap();
     s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
@@ -530,7 +891,25 @@ fn the_symbol_being_edited_follows_its_editing_layer() {
     let on_layer = wraps(d.node(layer).unwrap());
     let in_symbol = wraps(&d.symbols.iter().find(|x| x.name == "Card").unwrap().art);
     assert_eq!(on_layer.len(), 1);
-    assert_eq!(in_symbol, on_layer);
+    assert_eq!(in_symbol.len(), 1);
+    assert_eq!(on_layer[0].len(), 1);
+    assert_eq!(in_symbol[0].len(), 1);
+    let (on_layer, in_symbol) = (&on_layer[0][0], &in_symbol[0][0]);
+    assert!(craft_geom::Shape::bounding_box(&on_layer.path.to_bezpath()).width() > fallback_width, "the wider font changes the wrap");
+    assert_eq!(in_symbol.wrap, on_layer.wrap);
+    assert_eq!(on_layer.path.subpaths.len(), 1);
+    assert_eq!(in_symbol.path.subpaths.len(), 1);
+    let (on_layer, in_symbol) = (&on_layer.path.subpaths[0], &in_symbol.path.subpaths[0]);
+    assert!(on_layer.closed && in_symbol.closed);
+    assert_eq!(on_layer.anchors.len(), 4);
+    assert_eq!(in_symbol.anchors.len(), 4);
+    // Resolving the wrap independently in the definition and editing layer can round differently.
+    for (stored, edited) in in_symbol.anchors.iter().zip(&on_layer.anchors) {
+        assert_eq!(stored.kind, edited.kind);
+        for (a, b) in [(stored.p, edited.p), (stored.h_in, edited.h_in), (stored.h_out, edited.h_out)] {
+            assert!(a.distance(b) < 1e-9, "stored {a:?}, editing layer {b:?}");
+        }
+    }
 }
 
 /// Cancel in pattern editing mode puts back the pattern's art measured in the fonts now.
