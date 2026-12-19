@@ -51,6 +51,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("scaleCorners", "Live corner radii scale with the art, unless the scale chooses otherwise."),
     ("scaleStrokes", "Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise."),
     (
+        "scaleSymbolArtStrokes",
+        "With Scale Strokes & Effects on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance only. When off, they keep their weight.",
+    ),
+    (
         "trimInnerStrokeLobes",
         "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
     ),

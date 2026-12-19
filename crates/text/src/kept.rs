@@ -258,7 +258,7 @@ fn text_bytes(t: &TextObject) -> usize {
         + para_bytes(&t.para)
         + t.paras.iter().map(|p| size_of_val(p) + para_bytes(p)).sum::<usize>()
         + size_of_val(t.cached_baselines.as_slice())
-        + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path)).sum::<usize>()
+        + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path) + size_of_val(w.member_ends.as_slice())).sum::<usize>()
 }
 
 fn glyph_bytes(glyphs: &[PositionedGlyph]) -> usize {

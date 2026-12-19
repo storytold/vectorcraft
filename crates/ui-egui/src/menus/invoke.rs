@@ -442,8 +442,8 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     false
 }
 
-/// The Repeat dialogs and the Repeater panel the Repeat commands open when called without params; whether `id` was
-/// one of them. Repeat Options checks its opening selection in the dialog and applies through the selection-based
+/// The dialogs the Repeat commands open when called without params, Repeater Style included; whether `id` was one of
+/// them. Repeat Options checks its opening selection in the dialog and applies through the selection-based
 /// command.
 fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Params that are not an empty object or omitted go to the command, which rejects a value that is not an object.
@@ -479,21 +479,9 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id != "object.repeat.options" {
         return false;
     }
-    // Repeat Options with a Repeater target shows the Repeater panel. With Repeater Options in a
-    // Dialog on, a single Repeater target opens the dialog for its layout.
+    // Repeat Options on a Repeater opens its style.
     if crate::panels::repeater::any_selected(app) {
-        if app.session.prefs.repeater_options_dialog
-            && let Some(uid) = app.session.active().map(|st| st.uid)
-            && let Some(mut fields) = crate::panels::repeater::dialog_fields(app)
-        {
-            fields.insert("__doc".into(), json!(uid));
-            let params = json!({"command": "object.repeater.options", "label": "Repeater Options", "params": fields});
-            if let Err(e) = app.run("ui.paramDialog", params) {
-                app.status(e);
-            }
-            return true;
-        }
-        if let Err(e) = crate::panel_docking::reveal_panel(app, crate::panels::repeater::ID) {
+        if let Err(e) = crate::dialogs::repeater_style::open(app) {
             app.status(e);
         }
         return true;
@@ -687,51 +675,9 @@ mod tests {
         }
     }
 
-    /// When Repeater Options cannot open for a single Repeater, the status bar reports the error
-    /// and the document stays unchanged.
     #[test]
-    fn repeater_options_reports_a_missing_window_without_editing() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({})).unwrap();
-        app.run("prefs.set", json!({"key": "repeaterOptionsDialog", "value": true})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        let repeater = app.run("object.repeater.make", json!({})).unwrap();
-        app.run("select.set", json!({"ids": [repeater["id"]]})).unwrap();
-        let before = app.session.active().unwrap().doc.clone();
-
-        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-
-        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
-        assert_eq!(app.session.active().unwrap().doc, before);
-        assert!(app.command_dialog.label().is_none());
-    }
-
-    /// With a Repeater and a Grid repeat selected, Repeat Options reveals the Repeater panel
-    /// even with the dialog preference on.
-    #[test]
-    fn repeater_options_show_the_panel_for_mixed_repeats() {
+    fn repeat_options_opens_repeater_style_when_invoked_without_params() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("prefs.set", json!({"key": "repeaterOptionsDialog", "value": true})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        let repeater = app.run("object.repeater.make", json!({})).unwrap();
-        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 20, "height": 20})).unwrap();
-        let grid = app.run("object.repeat.grid", json!({"ids": [rect["id"]]})).unwrap();
-        app.run("select.set", json!({"ids": [repeater["id"], grid["id"]]})).unwrap();
-
-        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-
-        assert!(app.command_dialog.label().is_none());
-        assert!(crate::panel_docking::showing(&app.ui, crate::panels::repeater::ID));
-    }
-
-    #[test]
-    fn repeat_options_opens_the_repeater_panel_only_without_params() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
         app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
@@ -739,11 +685,14 @@ mod tests {
         app.run("object.repeater.make", json!({})).unwrap();
         let before = app.session.active().unwrap().doc.clone();
         let steps = app.session.active().unwrap().history.undo.len();
+        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
+        let host = app.dialogs().unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
         invoke(&mut app, "object.repeat.options", json!({}));
-        assert!(crate::panel_docking::showing(&app.ui, "repeater"));
-        app.ui.open_panel = None;
+        assert!(host.with(|host| host.open_serial(style).is_some()));
+        host.with(|host| host.cancel_by_id(&ctx, style));
         invoke(&mut app, "object.repeat.options", json!({"hSpacing": 5}));
-        assert!(app.ui.open_panel.is_none(), "params reach the engine instead of opening the panel");
+        assert!(host.with(|host| host.open_serial(style).is_none()));
         assert!(app.ui.status.contains("object.repeater.options"), "{}", app.ui.status);
         assert_eq!(app.session.active().unwrap().doc, before);
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps);

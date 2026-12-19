@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{ids?: Repeat ids (default: selection)} release the repeats back to their source art → {ids}",
+            "{ids?: Repeat ids (default: selection)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout and opacity mask (on a single object, or on a group around several) → {ids}",
             has_repeat,
             repeat_release
         ),
@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
             has_repeat,
             repeat_expand
         ),
@@ -1079,7 +1079,8 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
         let mut released = Beside::replacing(d, &reps);
         for r in &reps {
             let Some(n) = d.node(*r).cloned() else { continue };
-            let art: Vec<Node> = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            let art = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            let art = super::live::carry_look(d, &n, art);
             out.extend(art.iter().map(|c| c.id));
             released.put(d, *r, art)?;
         }
@@ -1188,10 +1189,13 @@ impl<'a> RepeatExpansion<'a> {
         Ok(())
     }
 
+    /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
+    /// attributes ([`super::live::keep_own_look`]).
     fn copies(&mut self, d: &mut Document, n: &Node) -> Result<Node> {
         let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
         let (mut group, _) = vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.copies_left)
             .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        super::live::keep_own_look(n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed);
         }
@@ -1321,7 +1325,14 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(v) = num("cols") {
                         *cols = (v as u32).clamp(1, 500);
                     }
-                    if let Some(t) = grid_type {
+                    if let Some(mut t) = grid_type {
+                        // Without a `brickOffset` each brick grid keeps its own.
+                        if num("brickOffset").is_none()
+                            && let TileType::BrickByRow { offset: kept } | TileType::BrickByColumn { offset: kept } = *gt
+                            && let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = &mut t
+                        {
+                            *offset = kept;
+                        }
                         *gt = t;
                     } else if let (Some(v), TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = (num("brickOffset"), &mut *gt) {
                         *offset = v;

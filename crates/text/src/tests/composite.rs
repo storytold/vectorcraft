@@ -30,7 +30,9 @@ fn face_id(db: &FontDb, family: &str) -> u32 {
 #[test]
 fn composite_runs_split_by_class() {
     let db = FontDb::with_font_dirs(vec![]);
-    db.set_composite_font(&mixed("Mixed"));
+    let font = mixed("Mixed");
+    db.set_composite_font(&font);
+    let _lent = db.lend_composite_fonts(std::slice::from_ref(&font));
     let mut t = TextObject::point(Point::ZERO, "Ae\u{301}12\u{304B}\u{3099}国", style("Mixed", 20.0));
     t.runs.insert(0, TextRun::new("x", style("Inter", 12.0)));
     let (split, from) = db.composite_split(&t).expect("split");
@@ -41,6 +43,8 @@ fn composite_runs_split_by_class() {
     );
     assert_eq!(from, [0, 1, 1, 1, 1]);
     assert_eq!(split.plain_text(), t.plain_text());
+    let font = db.composite_font("Mixed").expect("composite font");
+    assert_eq!(db.composite_run_count_for_font(&font, "Ae\u{301}12か"), Some(3), "adjacent graphemes in one class share a composite run");
     let roman = &split.runs[1].style;
     assert_eq!((roman.size, roman.baseline_shift, roman.h_scale, roman.v_scale), (10.0, 2.0, 100.0, 100.0));
     let numerals = &split.runs[2].style;
