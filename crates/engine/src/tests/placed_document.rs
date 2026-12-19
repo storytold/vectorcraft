@@ -3327,8 +3327,8 @@ fn flattening_regression_coverage_expands_decorated_placements() {
     art.opacity = 0.25;
     d.insert(Some(d.layers[0].id), 0, art).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
-    for nested in [false, true] {
-        for fill in [false, true] {
+    for (nested, fill) in [(false, false), (false, true), (true, false), (true, true)] {
+        for unused in [false, true] {
             let mut s = session();
             let mut id = place(&mut s, &src);
             let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -3351,6 +3351,17 @@ fn flattening_regression_coverage_expands_decorated_placements() {
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
             s.execute("transparency.set", &json!({"ids": [group], "opacity": 80})).unwrap();
+            if unused {
+                // A pattern whose tile draws a transparent Bitmap, used by nothing that is flattened.
+                let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let mut tile = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(RED));
+                tile.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "rasterize".into(),
+                    params: json!({"colorModel": "bitmap", "background": "transparent"}),
+                    visible: true,
+                });
+                doc.patterns.push(vectorcraft_doc::PatternDef::new("Unused Bitmap", vec![Arc::new(tile)]));
+            }
             let region = Rect::new(0.0, 0.0, 400.0, 300.0);
             let before = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true);
             let result = s
@@ -3377,7 +3388,7 @@ fn flattening_regression_coverage_expands_decorated_placements() {
             }
             for (x, y) in samples {
                 let (want, got) = (before.pixel(x, y), after.pixel(x, y));
-                assert_eq!(got[3], 255, "nested {nested}, fill {fill}, ({x}, {y}): painted interiors stay opaque");
+                assert_eq!(got[3], 255, "nested {nested}, fill {fill}, unused pattern {unused}, ({x}, {y}): painted interiors stay opaque");
                 for (a, b) in want.into_iter().zip(got) {
                     assert!(a.abs_diff(b) <= 2, "nested {nested}, fill {fill}, ({x}, {y}): {want:?} != {got:?}");
                 }

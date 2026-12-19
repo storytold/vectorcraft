@@ -4807,3 +4807,22 @@ fn empty_selection_cursor_checks_art_only_with_alt() {
     assert!(locked_artboard_measures() > before, "Alt measures art against the locked artboard");
     assert_eq!(t.cursor(&c, empty, alt), Cursor::Arrow);
 }
+
+/// Our two overlapping paths are isolated inside a blend key that turns them a quarter turn.
+#[test]
+fn select_behind_reaches_the_drawn_bounds_of_an_isolated_turned_blend_key() {
+    use std::sync::Arc;
+    let mut d = Document::new(500.0, 500.0);
+    let (key, back, front) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let path = craft_geom::shapes::rectangle(Rect::new(70.0, 90.0, 130.0, 110.0));
+    let art = vectorcraft_doc::Appearance::default_art();
+    let group = Node::group(key, vec![Arc::new(Node::path(back, path.clone(), art.clone())), Arc::new(Node::path(front, path, art))]);
+    let transform = add_turned_blend_key(&mut d, group);
+    let at = transform * Point::new(122.0, 100.0);
+    assert!(!d.node(front).unwrap().geometric_bounds().unwrap().contains(at));
+    let (mut selected, paint) = (Selection::default(), paint());
+    selected.set([front]);
+    let c = ToolContext { isolation: Some(key), select_behind: true, behind_armed: true, ..cx(&d, &selected, &paint) };
+    assert_eq!(object_behind(&c, at), Some(back), "the drawn stack contains the back path");
+    assert!(selects_behind_at(&c, at), "the bounds admission must reach the drawn key, outside its stored bounds");
+}
