@@ -362,6 +362,8 @@ pub struct VectorcraftApp {
     pub(crate) para_style_preview: dialogs::char_style_options::Preview,
     /// The Justification dialog, while it is open.
     pub(crate) justification: Option<dialogs::justification::Open>,
+    /// The Warichu Settings dialog, while it is open.
+    pub(crate) warichu: Option<dialogs::warichu::Open>,
     /// The Bullets and Numbering dialog's live preview.
     pub(crate) bullets_preview: Option<dialogs::bullets_numbering::Preview>,
     /// The paste that waits for the answer to its colour profile question.

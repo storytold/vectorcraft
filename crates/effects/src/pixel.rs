@@ -619,6 +619,12 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
 }
 
 impl PixelFx {
+    /// Whether the effect paints only where its input has pixels, so a transparent input stays
+    /// transparent. An SVG filter can paint without any, as one with an `feFlood` does.
+    pub(crate) fn needs_paint(&self) -> bool {
+        !matches!(self, PixelFx::Svg(_))
+    }
+
     /// How far beyond `bounds` (the content's, document units) the effect can paint.
     pub fn outset(&self, bounds: Rect) -> f64 {
         match *self {

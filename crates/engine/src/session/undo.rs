@@ -42,6 +42,7 @@ impl Session {
         {
             let isolation = st.isolation;
             let isolation_changes = st.isolation_changes;
+            let transform_again = (st.live_transform_again(), st.history_transform_again.clone());
             st.undo_group = Some(UndoGroup {
                 first: None,
                 redo: vec![],
@@ -55,6 +56,7 @@ impl Session {
                 gradient_marks,
                 isolation,
                 isolation_changes,
+                transform_again,
             });
         }
     }
@@ -72,6 +74,7 @@ impl Session {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
                 let isolation = st.isolation;
                 let isolation_changes = st.isolation_changes;
+                let transform_again = (st.live_transform_again(), st.history_transform_again.clone());
                 st.undo_group = Some(UndoGroup {
                     first: None,
                     redo: vec![],
@@ -85,6 +88,7 @@ impl Session {
                     gradient_marks,
                     isolation,
                     isolation_changes,
+                    transform_again,
                 });
             }
         }
@@ -152,14 +156,15 @@ impl Session {
     /// documents opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
         self.explicit_undo_group = None;
-        self.close_undo_groups(cancel, None, None);
+        let follow = self.prefs.transform_again_follows_history && !self.replaying();
+        self.close_undo_groups(cancel, None, None, follow);
     }
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the
     /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
-    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
+    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>, follow: bool) {
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
         // The selected gradient stops, midpoints and freeform points and the paints each canceled group began with.
@@ -180,8 +185,10 @@ impl Session {
             }
             let Some(mut g) = st.undo_group.take() else { continue };
             let group_step = g.has_undo_step(&st.history);
+            // The journal drops the canceled group's entries.
+            let dropped = cancel && (group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo));
             if cancel {
-                if group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo) {
+                if dropped {
                     if held == Some(st.uid) {
                         held_first = g.journal.iter().map(|&(n, _)| n).min();
                     }
@@ -240,6 +247,7 @@ impl Session {
                     paints_restored = true;
                 }
                 let undone = std::mem::replace(&mut st.doc, e.doc);
+                e.transform_again.go_to(st, follow);
                 // The restored document no longer belongs to the open preview's snapshot.
                 // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
                 if active == Some(st.uid)
@@ -264,6 +272,12 @@ impl Session {
             }
             if cancel {
                 restore_reselect_target(st, g.undone_target, g.reselect_changed);
+                // Restore the repeat state that playback reaches with the group's entries removed,
+                // even if Undo has already taken the group's step back.
+                if dropped {
+                    let (live, history) = g.transform_again;
+                    crate::history::TransformAgain::restore(st, live, history, follow);
+                }
             }
         }
         for (uid, edits) in swatches_restored {
@@ -388,7 +402,8 @@ impl Session {
         // same.
         let _ = self.finish_tool_edit_later();
         let journal = self.journal.len();
-        let st = self.active()?;
+        let paint = self.paint.clone();
+        let st = self.active_mut()?;
         let uid = st.uid;
         let color_mode_paints = st
             .undo_group
@@ -408,10 +423,10 @@ impl Session {
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
             .map(|e| (e.appearance_item.clone(), e.appearance_item_changed));
         let row_remaps = st.history.undo.last().map_or(0, |e| e.appearance_item_remaps);
-        let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
+        let transform_again = (st.live_transform_again(), st.history_transform_again.clone());
         if joined.is_none() {
             self.begin_undo_group();
         }
@@ -428,6 +443,7 @@ impl Session {
             paint,
             color_mode_paints,
             swatch_edits,
+            transform_again,
         })
     }
 
@@ -540,12 +556,14 @@ impl Session {
     /// undo step that the scope's first edit recorded goes too.
     pub fn end_undo_scope(&mut self, scope: UndoScope, cancel: bool) {
         let Some((doc, selection, first)) = scope.joined else {
-            self.close_undo_groups(cancel, Some(scope.uid), Some(scope.appearance_item));
+            let follow = self.prefs.transform_again_follows_history && !self.replaying();
+            self.close_undo_groups(cancel, Some(scope.uid), Some(scope.appearance_item), follow);
             return;
         };
         let menu = self.menu.clone();
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
+        let follow = self.prefs.transform_again_follows_history && !self.replaying();
         let active = self.active().map(|st| st.uid);
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
@@ -588,6 +606,10 @@ impl Session {
         let journal = g.journal.split_off(g.journal.partition_point(|&(n, _)| n < scope.journal));
         let steps = g.steps.split_off(g.steps.partition_point(|&(n, _)| n < scope.journal));
         let undone = std::mem::replace(&mut st.doc, doc);
+        // The journal drops the scope's entries: Transform Again goes back to what it repeated
+        // before the scope, as on playback.
+        let (live, history) = scope.transform_again;
+        crate::history::TransformAgain::restore(st, live, history, follow);
         // A joined scope restores its own baseline, just as a canceled group does.
         let interaction = st.discard_interaction();
         let discarded_preview = interaction.is_some();

@@ -279,7 +279,12 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some() && app.ui.home.is_none()
+    shown_document(app).is_some()
+}
+
+/// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
+pub(crate) fn shown_document(app: &VectorcraftApp) -> Option<u64> {
+    app.session.active().filter(|_| app.ui.home.is_none()).map(|d| d.uid)
 }
 
 /// Whether command `id` requires the active document to be shown, so that the Home screen holds it back while it
