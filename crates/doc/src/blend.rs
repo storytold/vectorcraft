@@ -769,22 +769,26 @@ fn top_fill_source(ap: &Appearance) -> Paint {
 
 /// Put each fill or stroke that step `out` at `t` copies from one key ([`lerp_appearance`]) on
 /// the side of the contents it has on that key. The other rows stay on their side, and the rows
-/// of each side keep their order.
+/// of each side keep their order. When the keys' stacks differ, a moved fill goes right above the
+/// top fill of its side (under every row without one) and a moved stroke over every row.
 fn keep_contents_sides(out: &mut Appearance, a: &Appearance, b: &Appearance, t: f64) {
+    // Each row's place: whether it is above the contents, then its order on that side. Row `i` is
+    // at `2 * i + 1`, so a moved row can go right above it or under every row.
     let at = out.contents_at();
-    let mut below: Vec<bool> = (0..out.items.len()).map(|i| i < at).collect();
+    let start: Vec<(bool, usize)> = (0..out.items.len()).map(|i| (i >= at, 2 * i + 1)).collect();
+    let mut places = start.clone();
     // A back key's stroke is hidden instead of copied.
     let stroke_side = |x: &Paint, y: &Paint| painted_against_none(x, y, t).filter(|side| *side == Side::B);
     if appearance_stacks_match(a, b) {
-        for (i, (slot, (x, y))) in below.iter_mut().zip(a.items.iter().zip(&b.items)).enumerate() {
+        for (i, (place, (x, y))) in places.iter_mut().zip(a.items.iter().zip(&b.items)).enumerate() {
             let side = match (x, y) {
                 (AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => painted_against_none(fill_source(x), fill_source(y), t),
                 (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => stroke_side(source_paint(x), source_paint(y)),
                 _ => None,
             };
             match side {
-                Some(Side::A) => *slot = i < a.contents_at(),
-                Some(Side::B) => *slot = i < b.contents_at(),
+                Some(Side::A) => place.0 = i >= a.contents_at(),
+                Some(Side::B) => place.0 = i >= b.contents_at(),
                 None => {}
             }
         }
@@ -798,23 +802,24 @@ fn keep_contents_sides(out: &mut Appearance, a: &Appearance, b: &Appearance, t: 
             let source = if side == Side::A { a } else { b };
             let top = |ap: &Appearance| ap.items.iter().rposition(|item| item.is_fill() == is_fill);
             if let (Some(row), Some(from)) = (top(out), top(source))
-                && let Some(slot) = below.get_mut(row)
+                && let Some(place) = places.get_mut(row)
+                && place.0 != (from >= source.contents_at())
             {
-                *slot = from < source.contents_at();
+                // The top fill stays over the other fills, under the strokes above them, and the
+                // top stroke goes over every row.
+                let above = !place.0;
+                let fill_below = start.iter().zip(&out.items).rfind(|(other, item)| other.0 == above && item.is_fill());
+                *place = (above, if is_fill { fill_below.map_or(0, |(other, _)| other.1 + 1) } else { usize::MAX });
             }
         }
     }
-    let count = below.iter().filter(|b| **b).count();
-    if count == at && below.iter().take(at).all(|b| *b) {
+    if places == start {
         return;
     }
-    let (mut items, mut above) = (Vec::with_capacity(below.len()), vec![]);
-    for (item, below) in std::mem::take(&mut out.items).into_iter().zip(below) {
-        let side = if below { &mut items } else { &mut above };
-        side.push(item);
-    }
-    items.append(&mut above);
-    out.items = items;
+    let mut rows: Vec<_> = places.into_iter().zip(std::mem::take(&mut out.items)).collect();
+    rows.sort_by_key(|(place, _)| *place);
+    let count = rows.iter().filter(|((above, _), _)| !above).count();
+    out.items = rows.into_iter().map(|(_, item)| item).collect();
     out.set_contents_at(count);
 }
 
@@ -963,9 +968,12 @@ fn lerp_appearance_prepared(
                     None => {
                         let source_index = painted.items.iter().rposition(|item| matches!(item, AppearanceItem::Fill(_)));
                         let k = out.contents_at();
-                        out.items.insert(k, AppearanceItem::Fill(src));
+                        // The fill goes under the strokes of its side.
                         if source_index.is_some_and(|i| i < painted.contents_at()) {
+                            out.items.insert(0, AppearanceItem::Fill(src));
                             out.set_contents_at(k + 1);
+                        } else {
+                            out.items.insert(k, AppearanceItem::Fill(src));
                         }
                     }
                 }
@@ -5035,7 +5043,21 @@ mod tests {
         assert_eq!(sides(&empty, &stroked, 0.25), (vec![blue.clone()], vec![none.clone(), none.clone()]));
         let empty_below = rows(&[stroke(&none), fill(&none), stroke(&none)], 3);
         let stroked_above = rows(&[fill(&none), stroke(&blue)], 0);
-        assert_eq!(sides(&empty_below, &stroked_above, 0.25), (vec![none.clone(), none], vec![blue]));
+        assert_eq!(sides(&empty_below, &stroked_above, 0.25), (vec![none.clone(), none.clone()], vec![blue.clone()]));
+        // A copied fill goes under the painted strokes of its side, whether it adds a row or
+        // moves one, and a moved stroke goes over the painted fills of its side.
+        let (red, below) = (Paint::solid(Color::rgb8(255, 0, 0)), |items: &[AppearanceItem]| rows(items, items.len()));
+        let both = below(&[fill(&red), stroke(&blue)]);
+        assert_eq!(sides(&below(&[stroke(&blue)]), &both, 0.25), (vec![red.clone(), blue.clone()], vec![]));
+        let unfilled = rows(&[stroke(&blue), fill(&none)], 1);
+        assert_eq!(sides(&unfilled, &both, 0.25), (vec![red.clone(), blue.clone()], vec![]));
+        // It stays over the other fills.
+        let green = Paint::solid(Color::rgb8(0, 255, 0));
+        let layered = rows(&[fill(&green), stroke(&blue), fill(&none)], 2);
+        assert_eq!(sides(&layered, &both, 0.25), (vec![green, red.clone(), blue.clone()], vec![]));
+        let unstroked = rows(&[stroke(&none), fill(&red)], 1);
+        let both_above = rows(&[fill(&red), stroke(&blue)], 0);
+        assert_eq!(sides(&unstroked, &both_above, 0.25), (vec![], vec![red, blue]));
     }
 
     /// The steps between two groups keep a copied stroke below the members, as the front group
