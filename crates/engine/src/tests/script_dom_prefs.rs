@@ -711,11 +711,20 @@ fn a_copy_or_cut_the_run_puts_back_is_not_reported() {
     // The clipboard holds a copy from before the run.
     s.execute("edit.copy", &json!({})).unwrap();
     let copies = s.copies;
+    let boundary = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [boundary, art]})).unwrap();
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    let geometry = s.repeater_geometry_clipboard.clone();
+    assert!(geometry.is_some());
+    s.execute("object.repeater.options", &json!({"spaceX": 3})).unwrap();
     // No command result reaches the script, so each command below is put back.
     crate::script::TEST_RESULT_BYTES.with(|b| b.set(Some(1)));
     let r = run(
         &mut s,
-        "try { vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]}); } catch (e) { vc.log(e.name); }\
+        "try { vc.run('object.repeater.geometry.copy'); } catch (e) { vc.log(e.name); }\
+         try { vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]}); } catch (e) { vc.log(e.name); }\
          try { vc.run('edit.cut'); } catch (e) { vc.log(e.name); }\
          try { vc.run('edit.copy'); } catch (e) { vc.log(e.name); }\
          try { vc.run('artboard.copy', {indices: [0]}); } catch (e) { vc.log(e.name); }\
@@ -724,7 +733,8 @@ fn a_copy_or_cut_the_run_puts_back_is_not_reported() {
     );
     crate::script::TEST_RESULT_BYTES.with(|b| b.set(None));
     let r = r.unwrap();
-    assert_eq!(r["log"], json!(["RangeError", "RangeError", "RangeError", "RangeError", "RangeError"]), "{r}");
+    assert_eq!(r["log"], json!(["RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError"]), "{r}");
+    assert_eq!(s.repeater_geometry_clipboard, geometry);
     assert_eq!(r.get("copied"), None, "{r}");
     assert_eq!(s.copies, copies);
     assert!(s.clipboard_copied);

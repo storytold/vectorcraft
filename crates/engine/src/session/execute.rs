@@ -239,15 +239,15 @@ impl Session {
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
-        // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
-        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
+        // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
+        let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
+        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {
             return Err(EngineError::Busy);
         }
         // A command-calling plug-in run blocks external document, selection and preference changes.
         // Its completion command can still apply the output.
         let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
-        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects))
-            || id.starts_with("clipboard.import");
+        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects)) || replaces_clipboard;
         if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
             return Err(EngineError::PluginBusy);
         }
@@ -571,6 +571,16 @@ impl Session {
         Ok((r?, noted))
     }
 
+    /// [`Session::preview`] run by a command: the preview notes what it took from the preferences or
+    /// the clock in its own params, as [`Session::execute_step`] runs a step.
+    pub(crate) fn preview_step(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
+        self.note_depth = self.depth + 1;
+        let r = self.preview(id, params);
+        (self.journal_note, self.note_depth) = outer;
+        r
+    }
+
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
@@ -650,14 +660,21 @@ impl Session {
         self.journal
             .since(start)
             .iter()
-            // An action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
-            .filter(|(id, p)| !(id == "command.batch" && p.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
+            .filter(|(id, p)| Self::action_records(id, p))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
                 (id, p)
             })
             .collect()
+    }
+
+    /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced
+    /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is. So are
+    /// the preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]):
+    /// an action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+    pub fn action_records(id: &str, params: &Value) -> bool {
+        !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
