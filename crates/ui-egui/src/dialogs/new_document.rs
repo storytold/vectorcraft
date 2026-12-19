@@ -646,9 +646,9 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     }
 }
 
-/// The Canvas choice of New Document and Document Setup: a standard canvas, or an infinite one
-/// that holds art much farther from the origin and zooms further.
-pub(crate) fn canvas_field(ui: &mut egui::Ui, canvas: &mut CanvasKind) {
+/// The Canvas choice of Advanced Options: a standard canvas, or an infinite one that holds art much
+/// farther from the origin and zooms further.
+fn canvas_field(ui: &mut egui::Ui, canvas: &mut CanvasKind) {
     let entries = [Entry::new(CanvasKind::Standard, text(tl!("Standard"))), Entry::new(CanvasKind::Infinite, text(tl!("Infinite")))];
     let name = text(tl!("Canvas"));
     Field::new(name.clone()).show(ui, |ui, _| {
