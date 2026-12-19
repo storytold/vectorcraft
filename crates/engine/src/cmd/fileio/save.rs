@@ -715,7 +715,7 @@ pub struct SavedFile {
     /// The document's uid.
     pub uid: u64,
     pub path: String,
-    /// The file's metadata, read as soon as the file was written.
+    /// The metadata of the file written, never that of a file another app put there since.
     pub metadata: std::fs::Metadata,
     /// The SHA-256 of the bytes written.
     pub digest: [u8; 32],
@@ -1491,10 +1491,10 @@ pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> 
             hash = Sha256::new();
             fill(&mut Hashed { inner: w, hash: &mut hash })
         };
-        super::write_save_file_with(path, &mut hashed).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })?;
+        let metadata =
+            super::access::write_save_file_noted(path, &mut hashed).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })?;
         if target.as_deref() == Some(path) {
-            // Read before the files beside it are written, which can take a while.
-            wrote = std::fs::metadata(path).ok().map(|metadata| (metadata, hash.finalize().into()));
+            wrote = metadata.map(|metadata| (metadata, hash.finalize().into()));
         }
         Ok(())
     };

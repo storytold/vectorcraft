@@ -604,13 +604,16 @@ impl Session {
         std::mem::take(&mut self.saved_files)
     }
 
-    /// Keeps `saved` for [`Session::take_saved_files`] when it is its document's own file.
-    pub(crate) fn note_saved_file(&mut self, saved: cmd::fileio::SavedFile) {
+    /// Keeps `saved` for [`Session::take_saved_files`], under the document's own path, when it is its
+    /// document's own file (also reached through `..` or a link). A copy written to another file
+    /// leaves what is kept as it is.
+    pub(crate) fn note_saved_file(&mut self, mut saved: cmd::fileio::SavedFile) {
         let docs = &self.docs;
+        let own = docs.iter().find(|d| d.uid == saved.uid).and_then(|d| d.path.as_ref());
+        let Some(own) = own.filter(|own| **own == saved.path || cmd::fileio::same_file(own, &saved.path)) else { return };
+        saved.path.clone_from(own);
         self.saved_files.retain(|f| f.uid != saved.uid && docs.iter().any(|d| d.uid == f.uid));
-        if docs.iter().any(|d| d.uid == saved.uid && d.path.as_deref() == Some(saved.path.as_str())) {
-            self.saved_files.push(saved);
-        }
+        self.saved_files.push(saved);
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
