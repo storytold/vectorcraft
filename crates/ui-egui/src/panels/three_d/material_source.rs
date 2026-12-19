@@ -298,6 +298,21 @@ mod tests {
     }
 
     #[test]
+    fn material_source_completion_is_applied_without_showing_its_panel() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let (tx, result) = channel();
+        tx.send(Ok(Finished::Search { query: "clay".into(), page: Page { materials: vec![], next_offset: Some(1) } })).unwrap();
+        app.three_d.library.source =
+            Model { consent: true, job: Some(Job { cancel: Arc::new(AtomicBool::new(false)), result }), ..Default::default() };
+        app.poll_finished_work();
+        let source = &app.three_d.library.source;
+        assert!(source.job.is_none());
+        assert!(source.searched);
+        assert_eq!(source.next, Some(1));
+        assert_eq!(source.submitted, "clay");
+    }
+
+    #[test]
     fn material_download_owner_is_the_drawing_that_started_the_request() {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
         app.run("file.new", json!({"width":100,"height":100})).unwrap();
