@@ -274,3 +274,35 @@ fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
         status(app, model.download(ui, material, download, drawing));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn a_cancelled_or_disconnected_catalog_result_cannot_update_the_panel() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        for (consent, cancelled) in [(true, true), (false, false)] {
+            let (tx, result) = channel();
+            tx.send(Ok(Finished::Search { query: "clay".into(), page: Page { materials: vec![], next_offset: Some(1) } })).unwrap();
+            let mut model = Model { consent, job: Some(Job { cancel: Arc::new(AtomicBool::new(cancelled)), result }), ..Default::default() };
+            model.poll(&mut app);
+            assert!(model.job.is_none());
+            assert!(model.next.is_none());
+            assert!(!model.searched);
+        }
+    }
+
+    #[test]
+    fn material_download_owner_is_the_drawing_that_started_the_request() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let first = Drawing::active(&app).unwrap();
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        assert!(!first.matches(&app));
+        assert!(app.session.set_active(0));
+        assert!(first.matches(&app));
+    }
+}
