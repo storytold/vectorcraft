@@ -1076,6 +1076,9 @@ impl<'a> Scene<'a> {
             self.shape(&shape, &path.to_bezpath(), *rule);
         }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        if layout.ruby_omitted {
+            self.warn("Ruby readings were omitted to keep text layout bounded");
+        }
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {

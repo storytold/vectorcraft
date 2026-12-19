@@ -1164,6 +1164,9 @@ fn dump_source_strings() {
         all.extend(tl_literals());
         all.extend(undo_labels());
         all.extend(undo_scan().templates);
+        all.extend(crate::panels::history::SUBJECT_TEMPLATES.map(String::from));
+        let (one, other) = crate::panels::history::SUBJECT_PLURAL;
+        all.extend([one.to_string(), other.to_string()]);
         all.extend(runtime_choice_names().into_iter().map(str::to_string));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
         assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
@@ -1475,6 +1478,12 @@ fn untranslated_report() {
             effect_ids.iter().filter(|id| !crate::i18n::has_effect_name(lang, id)).map(|id| id.to_string()).collect::<BTreeSet<_>>(),
         );
         add(code, "undo label templates", scan.templates.iter().filter(|t| !has(lang, t)).cloned().collect::<BTreeSet<_>>());
+        // History's step names that name the objects a step acted on (`panels::history::entry_name`).
+        let (one, other) = crate::panels::history::SUBJECT_PLURAL;
+        let plural = format!("{one}|{other}");
+        let subjects = crate::panels::history::SUBJECT_TEMPLATES.into_iter().filter(|t| !has(lang, t)).map(String::from);
+        let subjects = subjects.chain(catalog.get(lang, "@plural", &plural).is_none().then(|| format!("@plural: {plural}")));
+        add(code, "undo step subject templates", subjects.collect::<BTreeSet<_>>());
         let render_site =
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());

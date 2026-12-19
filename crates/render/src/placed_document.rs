@@ -765,6 +765,7 @@ fn mean_scale(a: Affine) -> f64 {
 pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
     f.brush_plate.is_none()
         && f.opts.progressive_placed
+        && !f.opts.coverage_opacity
         && f.ink == Ink::Display
         && !f.opts.outline
         && f.opts.proof.is_none()

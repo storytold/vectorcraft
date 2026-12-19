@@ -35,6 +35,7 @@ mod outlinetype;
 mod paintedbrush;
 mod paintedlook;
 pub(crate) mod placed_document;
+mod previewbounds;
 mod rasterize;
 mod setup;
 mod sourceicc;

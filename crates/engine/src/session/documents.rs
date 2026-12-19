@@ -95,6 +95,7 @@ impl Session {
             last_view: ViewInfo::default(),
             preview_memo: Default::default(),
             depth: 0,
+            suppress_step_subject: false,
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),

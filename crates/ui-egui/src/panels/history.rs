@@ -40,7 +40,8 @@ pub fn step_name(lang: crate::i18n::Lang, label: &str) -> Option<String> {
 /// document holds it. It returns `None` when the catalog has no row for the template. A step that
 /// applied or edited a built-in effect ([`vectorcraft_engine::HistoryEntry::effect`]) takes the
 /// effect's name as the Effect menu shows it ([`crate::i18n::effect_name`]), `None` when the
-/// catalog has no row for it. Any other step takes [`step_name`] of its label.
+/// catalog has no row for it. Any other step takes [`step_name`] of its label, with the objects it
+/// acted on ([`subject_name`]), `None` when the catalog has no row for the step or its template.
 pub fn entry_name(lang: crate::i18n::Lang, h: &vectorcraft_engine::HistoryEntry) -> Option<String> {
     use crate::i18n::{effect_name, fmt, has, has_effect_name, label_or_name, tr};
     if let Some(effect) = h.effect() {
@@ -48,14 +49,54 @@ pub fn entry_name(lang: crate::i18n::Lang, h: &vectorcraft_engine::HistoryEntry)
     }
     match h.named() {
         Some(n) => has(lang, n.template).then(|| fmt(tr(lang, n.template), &[("name", label_or_name(lang, &n.name, n.built_in))])),
-        None => step_name(lang, &h.label),
+        None => {
+            let step = step_name(lang, &h.label)?;
+            match h.subject() {
+                Some(s) => subject_name(lang, &step, s),
+                None => Some(step),
+            }
+        }
     }
 }
 
-/// A step's name as the panel lists it: in the UI language, else as recorded. Edit › Undo and Redo
-/// name the step the same way.
+/// The templates of a step name that says what the step acted on ([`subject_name`]): one object
+/// by its kind, one by its own name, and the plural forms for a count.
+const SUBJECT_KIND: &str = "{step} {kind}";
+const SUBJECT_NAME: &str = "{step} “{name}”";
+const SUBJECT_ONE: &str = "{step} {n} Object";
+const SUBJECT_MANY: &str = "{step} {n} Objects";
+
+/// The plain-row templates of [`subject_name`], for the translators' dump and report.
+#[cfg(test)]
+pub(crate) const SUBJECT_TEMPLATES: [&str; 2] = [SUBJECT_KIND, SUBJECT_NAME];
+/// The `@plural` row of [`subject_name`]'s count template: its one and other forms.
+pub(crate) const SUBJECT_PLURAL: (&str, &str) = (SUBJECT_ONE, SUBJECT_MANY);
+
+/// Step `step`, already in `lang`, with the objects `subject` it acted on, as the template's row
+/// in `lang` writes it; `None` when `lang` has no row for the template.
+fn subject_name(lang: crate::i18n::Lang, step: &str, subject: &vectorcraft_engine::StepSubject) -> Option<String> {
+    use crate::i18n::{fmt, has, tr, tr_ctx_row, trn};
+    use vectorcraft_engine::StepSubject;
+    let filled = match subject {
+        StepSubject::One { name, built_in: true } => {
+            has(lang, SUBJECT_KIND).then(|| fmt(tr(lang, SUBJECT_KIND), &[("step", step), ("kind", tr(lang, name))]))?
+        }
+        StepSubject::One { name, built_in: false } => {
+            has(lang, SUBJECT_NAME).then(|| fmt(tr(lang, SUBJECT_NAME), &[("step", step), ("name", name)]))?
+        }
+        StepSubject::Many(n) => {
+            tr_ctx_row(lang, "@plural", &format!("{}|{}", SUBJECT_PLURAL.0, SUBJECT_PLURAL.1))?;
+            fmt(&trn(lang, *n as u64, SUBJECT_ONE, SUBJECT_MANY), &[("step", step)])
+        }
+    };
+    Some(filled)
+}
+
+/// A step's name as the panel lists it: in the UI language, else the English name it was recorded
+/// with ([`vectorcraft_engine::HistoryEntry::described`]). Edit › Undo and Redo name the step the
+/// same way.
 pub(crate) fn shown(h: &vectorcraft_engine::HistoryEntry) -> String {
-    entry_name(crate::i18n::current(), h).unwrap_or_else(|| h.label.clone())
+    entry_name(crate::i18n::current(), h).unwrap_or_else(|| h.described())
 }
 
 /// The names of the rows, top to bottom: the document as opened, each step to undo, then each step
@@ -401,8 +442,14 @@ mod tests {
         app.session.execute("object.transform", &json!({ "matrix": [1, 0, 0, 1, 5, 0] })).unwrap();
         let h = app.session.active().unwrap().history.undo.last().cloned().unwrap();
         assert_eq!((h.label.as_str(), h.effect()), ("Transform", None));
+        // The step also names the rectangle it transformed; a language without a row for that
+        // template shows the English name.
+        assert_eq!(h.described(), "Transform Rectangle");
         for lang in some_languages() {
-            assert_eq!(entry_name(lang, &h), step_name(lang, "Transform"), "{}", lang.code());
+            if let Some(name) = entry_name(lang, &h) {
+                let own = step_name(lang, "Transform").unwrap_or_default();
+                assert!(!own.is_empty() && name.contains(&own), "{}: {name:?} names the step {own:?}", lang.code());
+            }
         }
     }
 
@@ -432,6 +479,50 @@ mod tests {
         let names = (shown(&h), shown(&undone));
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert_eq!(names, (menu.clone(), menu), "the step, and the step undone");
+    }
+
+    /// History and Edit › Undo name a move or paint by the objects it acted on: in English
+    /// as the engine recorded it; in a language with rows for the templates, the step, the kind and
+    /// the count in that language with the object's own name as it is; in a language without them,
+    /// in English, as a step named from a template without a row is.
+    #[test]
+    fn steps_name_the_objects_they_acted_on() {
+        let mut app = app_with_two_rectangles();
+        let mut run = |id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run("select.all", json!({}));
+        let first = app.session.active().unwrap().selection.objects.first().copied().expect("two rectangles");
+        let mut run = |id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run("object.move", json!({"dx": 4, "dy": 0}));
+        run("select.set", json!({"ids": [first.0]}));
+        run("object.nudge", json!({"dx": 1, "dy": 0}));
+        run("layer.setProps", json!({"ids": [first.0], "name": "Logo"}));
+        run("paint.setFill", json!({"color": "#ff0000"}));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let rows = names(&app);
+        let undo = &app.session.active().unwrap().history.undo;
+        let n = undo.len();
+        assert_eq!([&rows[n - 3], &rows[n - 2], &rows[n]], ["Move 2 Objects", "Move Rectangle", "Fill Color “Logo”"], "{rows:#?}");
+        assert_eq!(crate::menus::display_label(&app, "edit.undo", "Undo"), "Undo Fill Color “Logo”");
+        let step = |i: usize| &undo[n - 4 + i];
+        let pseudo = crate::i18n::Lang::PSEUDO;
+        let tr = |s: &str| crate::i18n::tr(pseudo, s).to_string();
+        let many = entry_name(pseudo, step(0)).expect("a pseudo row");
+        assert!(many.contains(&tr("Move")) && many.contains('2') && many != "Move 2 Objects", "{many}");
+        let kind = entry_name(pseudo, step(1)).expect("a pseudo row");
+        assert!(kind.contains(&tr("Move")) && kind.contains(&tr("Rectangle")) && kind != "Move Rectangle", "{kind}");
+        let named = entry_name(pseudo, step(3)).expect("a pseudo row");
+        assert!(named.contains(&tr("Fill Color")) && named.contains("Logo") && !named.contains(&tr("Logo")), "{named}");
+        let ja = crate::i18n::Lang::from_code("ja").expect("ja registered");
+        let move_ja = step_name(ja, "Move").expect("ja names the step");
+        let expected = crate::i18n::has(ja, SUBJECT_KIND).then(|| {
+            let kind = crate::i18n::tr(ja, "Rectangle");
+            crate::i18n::fmt(crate::i18n::tr(ja, SUBJECT_KIND), &[("step", &move_ja), ("kind", kind)])
+        });
+        assert_eq!(entry_name(ja, step(1)), expected);
+        crate::i18n::set_current(ja);
+        let shown_ja = shown(step(1));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown_ja, expected.as_deref().unwrap_or("Move Rectangle"));
     }
 
     fn app_with_two_rectangles() -> VectorcraftApp {

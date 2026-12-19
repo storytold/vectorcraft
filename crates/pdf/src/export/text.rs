@@ -25,6 +25,9 @@ impl Exporter<'_> {
         }
         let doc = self.doc;
         let (resolved, layout) = super::text_layout(doc, t);
+        if layout.ruby_omitted {
+            self.warn("Ruby readings were omitted to keep text layout bounded");
+        }
         let t = &*resolved;
         let source_xf = vectorcraft_doc::placed_document::mounted_source_xf(n, t.xf, self.mounted_origin);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
