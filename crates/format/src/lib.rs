@@ -1926,6 +1926,39 @@ mod tests {
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
     }
 
+    /// A standard canvas is saved as version 5, which VectorCraft 0.25 and 0.26 read, and a
+    /// version 6 file reads, in each form a reader takes, with every version newer than 6 refused.
+    #[test]
+    fn standard_files_are_version_5_and_version_6_files_read() {
+        let d = Document::new(10.0, 10.0);
+        let pretty = save_file(&d);
+        let compact = save(&d, false);
+        let compressed = save_with(&d, &SaveOptions { compress: true, ..SaveOptions::for_doc(&d) }).unwrap();
+        for bytes in [&pretty, &compact, &compressed] {
+            assert_eq!(load_info(bytes).unwrap().1.version, 5);
+        }
+        assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
+        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
+
+        let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
+        assert!(load(&array(5)).is_ok());
+        let infinite_array = array(6);
+        v["version"] = 6.into();
+        let infinite = serde_json::to_vec(&v).unwrap();
+        // A saved PDF preference that isn't a boolean is read in a second pass.
+        v["pdfCompatible"] = "yes".into();
+        let second_pass = serde_json::to_vec(&v).unwrap();
+        for bytes in [&infinite, &infinite_array, &second_pass] {
+            assert_eq!(load_info(bytes).unwrap().1.version, 6);
+            assert!(preview_checked(bytes).is_ok());
+        }
+        v["version"] = 7.into();
+        let newer = serde_json::to_vec(&v).unwrap();
+        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
+        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
+    }
+
     #[test]
     fn base64() {
         for s in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
