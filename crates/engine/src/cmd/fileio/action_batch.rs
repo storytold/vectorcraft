@@ -446,25 +446,42 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
     Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": false}))
 }
 
-/// Whether `a` and `b` name the same directory entry: a file whose name differs from the other's
-/// only in case is another file on a case-sensitive file system, and a link to a file is an entry
-/// of its own. On Unix the device and inode of each entry are compared, so two spellings of one
-/// name on a case-insensitive volume are the same entry.
-#[cfg(all(not(target_arch = "wasm32"), unix))]
+/// Whether `a` and `b` name the same directory entry: the same name listed in the same folder
+/// ([`listed_entry`]). A file whose name differs from the other's only in case is another file on
+/// a case-sensitive file system, and a link to a file, hard or symbolic, is an entry of its own;
+/// two spellings of one name on a case-insensitive volume are the same entry.
+#[cfg(not(target_arch = "wasm32"))]
 fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (a.symlink_metadata(), b.symlink_metadata()) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    listed_entry(a).is_some_and(|a| listed_entry(b) == Some(a))
 }
 
-/// Whether `a` and `b` name the same directory entry: neither is a link and both resolve to the
-/// same path.
-#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
-fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let link = |p: &std::path::Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
-    !link(a) && !link(b) && std::fs::canonicalize(a).ok().is_some_and(|c| std::fs::canonicalize(b).ok() == Some(c))
+/// The folder that holds `path`, with its links followed, and the name that folder lists for the
+/// entry `path` names ([`listed_name`]); none when there is no such entry.
+#[cfg(not(target_arch = "wasm32"))]
+fn listed_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, std::ffi::OsString)> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let name = listed_name(&dir, path.file_name()?)?;
+    Some((dir, name))
+}
+
+/// The name the folder `dir` lists for the entry `name` names in it: `name` itself when the folder
+/// lists it, else the one listed name that differs from it only in case (on a volume that ignores
+/// case); none when there is no entry, a link that leads nowhere included, by that name.
+#[cfg(not(target_arch = "wasm32"))]
+fn listed_name(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    dir.join(name).symlink_metadata().ok()?;
+    let lower = name.to_string_lossy().to_lowercase();
+    let mut others = Vec::new();
+    for listed in std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.file_name()) {
+        if listed == name {
+            return Some(listed);
+        }
+        if listed.to_string_lossy().to_lowercase() == lower {
+            others.push(listed);
+        }
+    }
+    if others.len() == 1 { others.pop() } else { None }
 }
 
 /// The output stem for a source file's name without its extension: without trailing periods and
@@ -839,10 +856,11 @@ struct DatasetOutput {
 /// exports with multiple artboards. Per-artboard names count for vectorcraft, template, AI and AIT
 /// saves unless the step gives `separateArtboards: false`, EPS saves of two or more artboards unless
 /// it gives `useArtboards: false`, and SVG, SVGZ, EPS, raster, DXF, EMF, WMF and AI exports unless
-/// the step gives `useArtboards: false`. A JPEG export whose `imageMap` is `client` or `server` also
-/// reserves the `.html` or `.map` file beside each image. An Export for Screens or Export Assets step
-/// reserves the folder `{stem}` ([`rewrite_paths`]). A step without a format and the Folder
-/// destination write `default_ext` (`vectorcraft` when it is empty).
+/// the step gives `useArtboards: false`. A legacy AI save counts them for two or more artboards
+/// whatever `separateArtboards` says ([`writes_legacy_ai`]). A JPEG export whose `imageMap` is
+/// `client` or `server` also reserves the `.html` or `.map` file beside each image. An Export for
+/// Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). A step without a
+/// format and the Folder destination write `default_ext` (`vectorcraft` when it is empty).
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, default_ext: &str) -> Vec<DatasetOutput> {
     let default_ext = if default_ext.is_empty() { "vectorcraft" } else { default_ext };
@@ -868,10 +886,10 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
             if safe_extension(&ext) {
                 let format_id = super::format(format.unwrap_or(default_ext)).map(|f| f.id).unwrap_or("vectorcraft");
                 let is_save = matches!(id, "document.save" | "file.saveAs");
-                let params = step.get("params");
-                let given =
-                    |key: &str| params.and_then(|p| p.get(key).or_else(|| p.get("options").and_then(|o| o.get(key)))).and_then(Value::as_bool);
-                let artboards = if is_save {
+                let given = |key: &str| step_value(step, key).and_then(Value::as_bool);
+                let artboards = if is_save && writes_legacy_ai(id, format_id, step_value(step, "aiVersion")) {
+                    doc.artboards.len() > 1
+                } else if is_save {
                     // An EPS save with Use Artboards writes `<name>_<artboard>.eps` for two or more
                     // artboards; a step that turns the option off writes no artboard files.
                     match format_id {
@@ -908,7 +926,7 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                 };
                 // A JPEG export with an image map also writes `{image stem}.html` or `.map`.
                 let map = (!is_save && format_id == "jpg")
-                    .then(|| params.and_then(|p| p.get("imageMap").or_else(|| p.get("options").and_then(|o| o.get("imageMap")))))
+                    .then(|| step_value(step, "imageMap"))
                     .flatten()
                     .and_then(Value::as_str)
                     .and_then(super::imagemap::MapKind::from_id)
@@ -921,13 +939,30 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
     outputs
 }
 
+/// The value of `key` a step gives, beside the path or, when there is none or null there, in its
+/// `options`, as a save reads it ([`super::save::save_plan`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn step_value<'a>(step: &'a Value, key: &str) -> Option<&'a Value> {
+    let params = step.get("params")?;
+    params.get(key).filter(|v| !v.is_null()).or_else(|| params.get("options").and_then(|o| o.get(key)))
+}
+
+/// Whether a save (`command`) in the format `format_id` with `version` as its `aiVersion` writes
+/// legacy `.ai` files, which hold one artboard each: with two or more artboards it writes a file
+/// for each, whatever `separateArtboards` says.
+#[cfg(not(target_arch = "wasm32"))]
+fn writes_legacy_ai(command: &str, format_id: &str, version: Option<&Value>) -> bool {
+    super::format(format_id).is_some_and(|f| super::save::legacy_file(command, f, &json!({"aiVersion": version})))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_exists(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> bool {
     !dataset_existing_outputs(folder, stem, outputs, doc).is_empty()
 }
 
 /// The files and folders of [`dataset_output_paths`] that already exist, in a destination folder
-/// the batch may read and write, each one a path the batch may read and write.
+/// the batch may read and write, each one a path the batch may read and write. A link counts
+/// whether or not it leads anywhere.
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> Vec<std::path::PathBuf> {
     let Some(folder) = folder else { return Vec::new() };
@@ -937,8 +972,11 @@ fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[Dataset
     dataset_output_paths(Some(folder), stem, outputs, doc)
         .into_iter()
         .filter(|path| {
+            // A link is an entry of the folder checked above, whatever it leads to; the file access
+            // checks a write to it as it is written.
+            let link = path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink());
             let path_text = path.to_string_lossy();
-            super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
+            link || super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
         })
         .collect()
 }
@@ -1951,6 +1989,65 @@ mod tests {
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(std::fs::read(dest.join("a-Artboard-1.vectorcraft")).unwrap(), b"keep", "{r}");
         assert_eq!(file_names(&dest), ["a-Artboard-1.vectorcraft", "a.vectorcraft"], "{r}");
+    }
+
+    /// Runs a folder batch of `commands` on `src` into `dest` with `options` → the batch's reply.
+    fn batch_into(src: &std::path::Path, dest: &std::path::Path, options: Value, commands: Value) -> Value {
+        let mut p = json!({"folder": src.to_string_lossy(), "destinationFolder": dest.to_string_lossy(), "commands": commands});
+        if let (Some(p), Some(options)) = (p.as_object_mut(), options.as_object()) {
+            p.extend(options.clone());
+        }
+        Session::new().execute("action.batch", &p).unwrap()
+    }
+
+    /// A legacy `.ai` save writes a file for each artboard whatever `separateArtboards` says, so an
+    /// artboard file already in the destination folder numbers the name. A null beside the path
+    /// leaves the version its `options` give.
+    #[test]
+    fn batch_counts_the_artboard_files_of_a_legacy_ai_save() {
+        let src = native_source("keep-legacy-ai-src", 2);
+        for (tag, params) in [
+            ("beside", json!({"format": "ai", "aiVersion": "7", "separateArtboards": false})),
+            ("nested", json!({"format": "ai", "aiVersion": null, "options": {"aiVersion": "7", "separateArtboards": false}})),
+        ] {
+            let dest = tmp(&format!("keep-legacy-ai-{tag}"));
+            std::fs::write(dest.join("a-Artboard-1.ai"), b"keep").unwrap();
+            let r = batch_into(&src, &dest, json!({}), json!([{"command": "document.save", "params": params}]));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a-Artboard-1.ai")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), ["a-2-Artboard-1.ai", "a-2-Artboard-2.ai", "a-Artboard-1.ai"], "{tag}: {r}");
+        }
+    }
+
+    /// A hard link in the destination folder to the source file is a file of its own there: Batch
+    /// exports `a-2.svg` and leaves the link in place.
+    #[cfg(unix)]
+    #[test]
+    fn batch_keeps_a_hard_link_to_the_source_file_in_the_destination_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let src = tmp("keep-hard-link-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("keep-hard-link-out");
+        std::fs::hard_link(src.join("a.svg"), dest.join("a.svg")).unwrap();
+        let r = batch_into(&src, &dest, json!({}), json!([{"command": "document.export", "params": {"format": "svg"}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
+        assert_eq!(dest.join("a.svg").metadata().unwrap().ino(), src.join("a.svg").metadata().unwrap().ino(), "{r}");
+    }
+
+    /// A link in the destination folder that leads nowhere keeps its name: Batch exports `a-2.svg`
+    /// instead of writing through or over the link.
+    #[cfg(unix)]
+    #[test]
+    fn batch_keeps_a_dangling_link_in_the_destination_folder() {
+        let src = tmp("keep-dangling-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("keep-dangling-out");
+        std::os::unix::fs::symlink(dest.join("missing.svg"), dest.join("a.svg")).unwrap();
+        let r = batch_into(&src, &dest, json!({}), json!([{"command": "document.export", "params": {"format": "svg"}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(dest.join("a.svg").symlink_metadata().unwrap().file_type().is_symlink(), "{r}");
+        assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
     }
 
     /// Override Export writes an Export Assets step's files into a folder for each data set inside

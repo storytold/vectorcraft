@@ -8122,7 +8122,8 @@ already walks Image Trace. Short agent entry points:
   sets: when it has the name of one a source file writes, other than the source file itself, that file's name gets the
   next free `-2`, `-3`… (with `a.svg` already there, `a.svg` exports `a-2.svg`). A file's artboard files count as its
   files, as for data sets: with `a.vectorcraft` and `a-Artboard-1.vectorcraft` saved in place with
-  `separateArtboards`, `a.vectorcraft` is saved as `a-2`.
+  `separateArtboards`, `a.vectorcraft` is saved as `a-2`. A link in `destinationFolder` is a file of its own there, a
+  hard link to the source file and a link that leads nowhere included.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
   top set; by default the current set) with its actions to an action set file at `path`, else a picked file named
   after the set (the web downloads it), and returns `{path}`. `id` holds the panel's own set id, which the panel menu
