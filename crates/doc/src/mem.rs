@@ -359,6 +359,7 @@ fn text_bytes(t: &TextObject) -> usize {
         + t.runs.iter().map(|r: &TextRun| r.text.capacity()).sum::<usize>()
         + t.paras.capacity() * size_of::<ParaStyle>()
         + vec_bytes(&t.wrap)
+        + t.wrap.iter().map(|shape| vec_bytes(&shape.member_ends)).sum::<usize>()
         + vec_bytes(&t.cached_baselines)
 }
 

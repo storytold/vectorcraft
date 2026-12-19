@@ -296,7 +296,16 @@ impl Scratch {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
                 let hook: &dyn Fn(&Node) -> Option<Node> = &effects::outline_text;
                 let hooks = vectorcraft_doc::live::Hooks { outline: Some(hook), symbols: Some(&self.doc), ..Default::default() };
-                Some(carry(n, vectorcraft_doc::live::expanded_group_hooks(n, hooks)))
+                let expanded = vectorcraft_doc::live::expanded_group_hooks(n, hooks);
+                // A distorted Repeater expands to the group carrying its boundary's effects, which
+                // run before the Repeater's own.
+                let distortion = expanded.appearance.effects.clone();
+                let mut carried = carry(n, expanded);
+                if !distortion.is_empty() {
+                    let own = std::mem::replace(&mut carried.appearance.effects, distortion);
+                    carried.appearance.effects.extend(own);
+                }
+                Some(carried)
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 let brushed = n
