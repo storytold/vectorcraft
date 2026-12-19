@@ -736,7 +736,7 @@ proptest! {
     fn freehand_garbage_never_panics(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
         let mut bytes = b"AGD4".to_vec();
         bytes.extend(tail);
-        survive("FreeHand garbage", || vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).ok().map(|l| l.doc))?;
+        prop_assert_ne!(freehand_artboards("FreeHand garbage", &bytes)?, Some(0));
     }
 
     #[test]
@@ -753,7 +753,7 @@ proptest! {
         }
         let keep = cut.max(8).min(bytes.len());
         bytes.truncate(keep);
-        survive("FreeHand mutated", || vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).ok().map(|l| l.doc))?;
+        prop_assert_ne!(freehand_artboards("FreeHand mutated", &bytes)?, Some(0));
     }
 
     // Shallow shared records through the importer: group A_k names List[A_{k-1}, A_{k-1}].
@@ -761,7 +761,7 @@ proptest! {
     #[test]
     fn freehand_shared_records_render_and_export(levels in 1u32..8) {
         let bytes = vectorcraft_freehand::synth::shared_groups(levels);
-        survive("FreeHand shared records", || vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).ok().map(|l| l.doc))?;
+        prop_assert_eq!(freehand_artboards("FreeHand shared records", &bytes)?, Some(1));
     }
 
     // A few modest paths, and a short compound-path child list, through the importer.
@@ -769,14 +769,26 @@ proptest! {
     #[test]
     fn freehand_many_paths_render_and_export(paths in 1u32..6, nodes in 2u32..6) {
         let bytes = vectorcraft_freehand::synth::many_paths(paths, nodes);
-        survive("FreeHand many paths", || vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).ok().map(|l| l.doc))?;
+        prop_assert_eq!(freehand_artboards("FreeHand many paths", &bytes)?, Some(1));
     }
 
     #[test]
     fn freehand_compound_children_render_and_export(children in 1u32..6, nodes in 2u32..6) {
         let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
-        survive("FreeHand compound children", || vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).ok().map(|l| l.doc))?;
+        prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
     }
+}
+
+/// Run the same import, render and export checks for every input. Damaged files
+/// may be refused, but each intact fixture must actually open its one page.
+fn freehand_artboards(what: &str, bytes: &[u8]) -> Result<Option<usize>, TestCaseError> {
+    let mut count = None;
+    survive(what, || {
+        let loaded = vectorcraft_engine::cmd::fileio::load("x.fh9", bytes).ok()?;
+        count = Some(loaded.doc.artboards.len());
+        Some(loaded.doc)
+    })?;
+    Ok(count)
 }
 
 #[test]

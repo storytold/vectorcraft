@@ -150,9 +150,9 @@ impl Builder {
         match fill {
             Fill::None => None,
             Fill::Solid(c) => Some((Paint::solid(color(*c)), c.a.clamp(0.0, 1.0) as f32)),
-            Fill::Linear { angle, stops } => {
+            Fill::Linear { angle, start, end, stops } => {
                 let kind = GradientKind::Linear;
-                let geom = GradientGeom::fit(kind, bounds, *angle);
+                let geom = GradientGeom { start: Point::new(start[0], start[1]), end: Point::new(end[0], end[1]), aspect: 1.0, focal: None };
                 Some((gradient(kind, stops, geom, *angle), 1.0))
             }
             Fill::Radial { cx, cy, stops } => {

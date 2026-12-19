@@ -781,8 +781,12 @@ fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
 /// Use the engine's content-first decision before reading past the FreeHand limit.
 /// The desktop keeps the same file open so a replacement cannot bypass the probe.
 fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
+}
+
+fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<vectorcraft_plugins::import::Mode>) -> Result<Vec<u8>, String> {
     if let Some(open) = &app.services.open_reader {
-        return fileio::read_document_stream(path, open(path)?, limit).map_err(|e| e.to_string());
+        return fileio::read_document_stream_for(path, open(path)?, limit, mode).map_err(|e| e.to_string());
     }
     let Some(head) = &app.services.read_head else {
         return read(app, path);
@@ -791,8 +795,19 @@ fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u
     if bytes.len() <= limit {
         return Ok(bytes);
     }
-    fileio::check_document_prefix(path, &bytes).map_err(|e| e.to_string())?;
+    let cap = fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
     drop(bytes);
+    if let Some(max) = cap {
+        let bytes = head(path, max + 1)?;
+        if bytes.len() > max {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
+        // A head-only service may have reopened a replaced file.
+        if bytes.len() > limit {
+            fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
+        }
+        return Ok(bytes);
+    }
     read(app, path)
 }
 
@@ -984,7 +999,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`.
 fn new_from_path(app: &mut VectorcraftApp, path: String) -> Result<Value, String> {
-    let bytes = read_for_open(app, &path, fileio::freehand_input_limit())?;
+    let bytes = read_document(app, &path, fileio::freehand_input_limit(), None)?;
     open_template(app, &path, &bytes, Some(&path))
 }
 

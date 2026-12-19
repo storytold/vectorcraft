@@ -50,6 +50,29 @@ fn a_synthetic_freehand_file_opens_with_its_page_layer_and_paints() {
 }
 
 #[test]
+fn linear_gradient_keeps_its_local_span_after_a_diagonal_transform() {
+    let bytes = vectorcraft_freehand::synth::grouped_gradients([1.0, -1.0, 1.0, 1.0], 0.0);
+    let mut s = Session::new();
+    open_bytes(&mut s, "gradient.fh11", &bytes, None).unwrap();
+    let mut spans = Vec::new();
+    walk(&s.doc().unwrap().doc.layers[0], &mut |node| {
+        for item in &node.appearance.items {
+            if let vectorcraft_doc::AppearanceItem::Fill(fill) = item
+                && let vectorcraft_color::Paint::Gradient(paint) = &fill.paint
+                && paint.gradient.kind == vectorcraft_color::GradientKind::Linear
+            {
+                let geom = paint.geom.as_ref().expect("explicit gradient placement");
+                spans.push((geom.end - geom.start).hypot());
+            }
+        }
+    });
+    assert_eq!(spans.len(), 2, "group and reflected symbol");
+    for span in spans {
+        assert!((span - 10.0 * 2.0_f64.sqrt()).abs() < 1e-6, "span {span}");
+    }
+}
+
+#[test]
 fn freehand_paragraphs_stay_in_one_editable_text_box() {
     use vectorcraft_doc::{NodeKind, TextKind};
 

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect};
+use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 
 use crate::Error;
 use crate::container::{self, Limits};
@@ -33,6 +33,9 @@ pub enum Fill {
     /// `angle` is degrees for a y-down page: 0 points to +x, positive angles point toward the top.
     Linear {
         angle: f64,
+        /// Endpoints in page points, already transformed with the outline.
+        start: [f64; 2],
+        end: [f64; 2],
         stops: Vec<Stop>,
     },
     /// Centre as a fraction of the shape bounds, `cx` from the left and `cy` from the top.
@@ -926,7 +929,13 @@ impl<'a> Builder<'a> {
             FillRec::Linear { c1, c2, angle, stops, note } => {
                 self.grad_note(*note, false);
                 let stops = self.stops(*stops, *c1, *c2);
-                if stops.is_empty() { Fill::None } else { Fill::Linear { angle: gradient_angle(*angle, matrix), stops } }
+                if stops.is_empty() {
+                    return Fill::None;
+                }
+                let Some((start, end)) = linear_placement(*angle, matrix, subpaths) else { return Fill::None };
+                let axis = end - start;
+                let angle = if axis == Vec2::ZERO { 0.0 } else { (-axis.y).atan2(axis.x).to_degrees() };
+                Fill::Linear { angle, start: [start.x, start.y], end: [end.x, end.y], stops }
             }
             FillRec::Radial { c1, c2, cx, cy, stops, note } => {
                 self.grad_note(*note, true);
@@ -1051,16 +1060,46 @@ fn normalize_text(chars: impl Iterator<Item = char>) -> String {
         .collect()
 }
 
-/// Transform the FreeHand direction without translation. The matrix includes the page flip,
-/// and VectorCraft measures positive angles toward the top of the y-down page.
-fn gradient_angle(fh_deg: f64, m: Matrix) -> f64 {
+/// Fit in FreeHand's y-up coordinates. The two end colours lie on lines perpendicular
+/// to the local axis. After a shear or stretch the mapped axis need not be perpendicular.
+fn linear_placement(fh_deg: f64, m: Matrix, subpaths: &[Subpath]) -> Option<(Point, Point)> {
+    let bounds = outline_bounds(subpaths, Affine::IDENTITY)?;
     let (sin, cos) = fh_deg.to_radians().sin_cos();
-    let x = m[0] * cos + m[1] * sin;
-    let y = m[3] * cos + m[4] * sin;
-    if !finite_pt([x, y]) || (x == 0.0 && y == 0.0) {
-        return 0.0;
+    let span = bounds.width() * cos.abs() + bounds.height() * sin.abs();
+    let local_start = bounds.center() - Vec2::new(cos, sin) * (span / 2.0);
+    let start = Affine::new([m[0], m[3], m[1], m[4], m[2], m[5]]) * local_start;
+    let map = |x, y| Vec2::new(m[0] * x + m[1] * y, m[3] * x + m[4] * y);
+    let axis = map(cos, sin) * span;
+    let band = map(-sin, cos);
+    // Project onto the normal of the mapped band, as GradientGeom::transform does.
+    // If the band collapses to a point, keep the mapped endpoints.
+    let length = band.hypot();
+    let end = if length > 0.0 {
+        let normal = Vec2::new(band.y, -band.x) / length;
+        start + normal * axis.dot(normal)
+    } else {
+        start + axis
+    };
+    (start.is_finite() && end.is_finite()).then_some((start, end))
+}
+
+fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
+    let point = |[x, y]: [f64; 2]| Point::new(x, y);
+    let mut bounds: Option<Rect> = None;
+    for sub in subpaths {
+        let mut start = sub.start;
+        for &[a, b, end] in &sub.cubics {
+            let curve = CubicBez::new(point(start), point(a), point(b), point(end));
+            let transformed = transform * curve;
+            if !transformed.is_finite() {
+                return None;
+            }
+            let mapped = transformed.bounding_box();
+            bounds = Some(bounds.map_or(mapped, |b| b.union(mapped)));
+            start = end;
+        }
     }
-    (-y).atan2(x).to_degrees()
+    bounds
 }
 
 /// Both formats store fractions of the outline bounds. Map the actual point, then express
@@ -1068,26 +1107,8 @@ fn gradient_angle(fh_deg: f64, m: Matrix) -> f64 {
 fn gradient_centre(cx: f64, cy: f64, m: Matrix, subpaths: &[Subpath]) -> [f64; 2] {
     // Translation cancels out of the fractions. Omit it to preserve small local offsets.
     let transform = Affine::new([m[0], m[3], m[1], m[4], 0.0, 0.0]);
-    let point = |[x, y]: [f64; 2]| Point::new(x, y);
-    let mut bounds: Option<(Rect, Rect)> = None;
-    for sub in subpaths {
-        let mut start = sub.start;
-        for &[a, b, end] in &sub.cubics {
-            let curve = CubicBez::new(point(start), point(a), point(b), point(end));
-            let transformed = transform * curve;
-            if !transformed.is_finite() {
-                return [0.5, 0.5];
-            }
-            let local = curve.bounding_box();
-            let mapped = transformed.bounding_box();
-            bounds = Some(match bounds {
-                Some((before, after)) => (before.union(local), after.union(mapped)),
-                None => (local, mapped),
-            });
-            start = end;
-        }
-    }
-    let Some((before, after)) = bounds else { return [0.5, 0.5] };
+    let Some(before) = outline_bounds(subpaths, Affine::IDENTITY) else { return [0.5, 0.5] };
+    let Some(after) = outline_bounds(subpaths, transform) else { return [0.5, 0.5] };
     let centre = transform * Point::new(before.x0 + cx * before.width(), before.y0 + cy * before.height());
     let fraction = |offset: f64, span: f64| {
         let value = offset / span;

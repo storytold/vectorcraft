@@ -84,16 +84,36 @@ fn gradient_angle_and_centre_follow_the_group_transform() {
         ([-1.0, 0.0, 0.0, 1.0], 150.0, 0.75, 0.375),
         ([1.0, -1.0, 1.0, 1.0], 75.0, 17.5 / 60.0, 37.5 / 60.0),
     ] {
-        let doc = read(&synth::grouped_gradients(matrix), Limits::default()).expect("grouped gradients");
+        let doc = read(&synth::grouped_gradients(matrix, 30.0), Limits::default()).expect("grouped gradients");
         let layer = doc.layers.first().expect("layer");
         let [Item::Group(group), Item::Group(symbol)] = layer.items.as_slice() else { panic!("expected group and symbol") };
         for (children, expected_angle, expected_x) in [(group, degrees, x), (symbol, 180.0 - degrees, 1.0 - x)] {
-            let [Item::Path(oval), Item::Path(rect)] = children.as_slice() else { panic!("expected two shapes") };
-            let Fill::Linear { angle, .. } = &oval.fill else { panic!("linear fill") };
+            let [Item::Path(square), Item::Path(rect)] = children.as_slice() else { panic!("expected two shapes") };
+            let Fill::Linear { angle, .. } = &square.fill else { panic!("linear fill") };
             let Fill::Radial { cx, cy, .. } = &rect.fill else { panic!("radial fill") };
             assert!(near(*angle, expected_angle), "{matrix:?}: angle {angle}");
             assert!(near(*cx, expected_x) && near(*cy, y), "{matrix:?}: centre {cx}, {cy}");
         }
+    }
+}
+
+#[test]
+fn linear_gradient_is_normal_to_the_transformed_bands() {
+    // The local square is 10 by 10. Its origin maps to (80, 95) on the y-down page.
+    for (matrix, input, degrees, from, to) in [
+        ([1.0, -1.0, 1.0, 1.0], 0.0, 45.0, [75.0, 90.0], [85.0, 80.0]),
+        ([2.0, 0.0, 0.0, 1.0], 45.0, 2.0_f64.atan().to_degrees(), [80.0, 95.0], [88.0, 79.0]),
+        ([1.0, 1.0, 0.0, 1.0], 0.0, -45.0, [85.0, 90.0], [90.0, 95.0]),
+        ([2.0, 0.0, 0.0, 0.0], 0.0, 0.0, [80.0, 95.0], [100.0, 95.0]),
+        ([0.0; 4], 0.0, 0.0, [80.0, 95.0], [80.0, 95.0]),
+    ] {
+        let doc = read(&synth::grouped_gradients(matrix, input), Limits::default()).unwrap();
+        let Some(Item::Group(group)) = doc.layers.first().and_then(|layer| layer.items.first()) else { panic!("group") };
+        let Some(Item::Path(square)) = group.first() else { panic!("square") };
+        let Fill::Linear { angle, start, end, .. } = &square.fill else { panic!("linear fill") };
+        assert!(near(*angle, degrees), "{matrix:?}: angle {angle}");
+        assert!(near(start[0], from[0]) && near(start[1], from[1]), "{matrix:?}: start {start:?}");
+        assert!(near(end[0], to[0]) && near(end[1], to[1]), "{matrix:?}: end {end:?}");
     }
 }
 

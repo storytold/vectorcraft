@@ -345,7 +345,7 @@ fn load_into(
         return Ok(Loaded { name, format, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
     let format = fileio::detect(src.name, &src.bytes);
-    if format.is_none_or(|f| !fileio::reads(f))
+    if !fileio::importer::built_in(format, &src.bytes)
         && let Some(plugin) = fileio::importer::for_place(src.name)
     {
         return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);

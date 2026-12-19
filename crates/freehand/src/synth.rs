@@ -850,8 +850,7 @@ fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 /// A FreeHand MX group with two gradients and a reflected symbol instance of the same art.
-#[cfg(test)]
-pub(crate) fn grouped_gradients([a, b, c, d]: [f64; 4]) -> Vec<u8> {
+pub fn grouped_gradients([a, b, c, d]: [f64; 4], angle: f64) -> Vec<u8> {
     let mut transform = Buf(Vec::new());
     transform.u8(0x03);
     transform.u8(0x60);
@@ -871,7 +870,8 @@ pub(crate) fn grouped_gradients([a, b, c, d]: [f64; 4]) -> Vec<u8> {
     records[11] = ("Xform", transform.0);
     records[12] = ("MList", list(&[19, 15]));
     records[14] = ("Rectangle", rectangle_at(28, [10.0, 10.0, 50.0, 30.0], 11));
-    records[16] = ("TaperedFillX", gradient(5, 6, 30.0, 16));
+    records[16] = ("TaperedFillX", gradient(5, 6, angle, 16));
+    records[18] = ("Rectangle", rectangle_at(18, [0.0, 0.0, 10.0, 10.0], 11));
     records[19] = ("MList", list(&[14, 30]));
     records.push(("RadialFill", radial.0)); // 27
     records.push(("ElemPropLst", elem_at(&[(1, 27)], 11))); // 28
