@@ -225,9 +225,15 @@ fn keep_case_selection(app: &mut VectorcraftApp, (text, start, before): (vectorc
         return;
     }
     let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
-    let at_story = before + start;
+    select_in_story(app, text, before + start, end - start, backward);
+}
+
+/// The Type tool, editing frame `text`, selects the `bytes` bytes of its story's text from byte
+/// `at_story`, up to the end of the frame that holds the first of them, with the anchor at the end
+/// when `backward`. It edits that frame when it can enter it.
+pub(crate) fn select_in_story(app: &mut VectorcraftApp, text: vectorcraft_doc::NodeId, at_story: usize, bytes: usize, backward: bool) {
     let Some((frame, at, len)) = app.session.active().and_then(|st| story_place(&st.doc, text, at_story)) else { return };
-    let (start, end) = (at, (at + (end - start)).min(len));
+    let (start, end) = (at, (at + bytes).min(len));
     let (anchor, caret) = if backward { (end, start) } else { (start, end) };
     if frame == text {
         app.session.set_tool_option("select", &json!({"start": anchor, "end": caret}));
@@ -274,7 +280,7 @@ fn keep_case_selection(app: &mut VectorcraftApp, (text, start, before): (vectorc
 /// The bytes of the text of the frames before frame `id` in its story ([`Document::story_of`]).
 ///
 /// [`Document::story_of`]: vectorcraft_doc::Document::story_of
-fn story_start(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> usize {
+pub(crate) fn story_start(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> usize {
     doc.story_of(id)
         .into_iter()
         .take_while(|f| *f != id)
