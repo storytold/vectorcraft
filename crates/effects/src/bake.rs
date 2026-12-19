@@ -61,6 +61,7 @@ pub fn needs_bake(n: &Node) -> bool {
         || has_pathfinder(n)
         || has_own_paint(n)
         || has_geometry(&n.appearance.effects)
+        || is_distorted_repeater(n)
         || n.projection().is_some()
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
@@ -141,6 +142,83 @@ thread_local! {
     /// Whether [`bake_node`] is baking inside an object the export does not write ([`unwritten`]),
     /// where no instance is placed.
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
+    /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
+    /// generate ([`charged_to_repeaters`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
+    static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
+    /// distorted Repeaters are charged to that Repeater's allowance.
+    static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts [`REPEATER_LEFT`] for the outermost bake on this thread and ends it with that bake.
+struct RepeaterBudget(bool);
+
+impl RepeaterBudget {
+    fn enter() -> Self {
+        Self(REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none()))
+    }
+}
+
+impl Drop for RepeaterBudget {
+    fn drop(&mut self) {
+        if self.0 {
+            REPEATER_LEFT.with(|c| c.set(None));
+        }
+    }
+}
+
+/// Sets [`IN_REPEATER`] until it is dropped.
+struct InRepeater;
+
+impl InRepeater {
+    fn enter() -> Self {
+        IN_REPEATER.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for InRepeater {
+    fn drop(&mut self) {
+        IN_REPEATER.with(|c| c.set(false));
+    }
+}
+
+/// Whether `n` is a Repeater that applies its boundary's effects to its copies.
+fn is_distorted_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+}
+
+/// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
+/// boundary's effects, followed by the Repeater's own, with its attributes, and the knockout
+/// between the copies off, as the canvas draws them. Writers expand a Repeater without the
+/// boundary's effects. `None` for other objects and inside an object the export leaves out
+/// ([`UNWRITTEN`]).
+fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
+    if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
+        return None;
+    }
+    let mut m = crate::expanded_live_group(Some(d), n);
+    m.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    m.extras_mut().attrs = n.extras().attrs.clone();
+    m.knockout = Knockout::Off;
+    Some(bake_node(d, &m).unwrap_or(m))
+}
+
+/// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
+/// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
+/// then stays as it is.
+fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    let _budget = RepeaterBudget::enter();
+    let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
+    let _inside = InRepeater::enter();
+    let baked = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        let m = bake();
+        let used = m.as_ref().map_or(0, Node::count_with_masks);
+        (m, used)
+    });
+    REPEATER_LEFT.with(|c| c.set(Some(left)));
+    baked.and_then(|(m, _)| m)
 }
 
 /// `f` run for an object one level deeper ([`LEVEL`]) than the one being baked.
@@ -268,7 +346,7 @@ fn placed_symbol_in(n: &Node, own_mask: bool) -> bool {
                 || (own_mask && !n.is_ruler_guide() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && walk(&m.art, symbols, true)))
                 || n.children().is_some_and(|ch| ch.iter().any(|c| walk(c, symbols, true))))
     }
-    !UNWRITTEN.with(|c| c.get()) && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| walk(n, &p.symbols, own_mask)))
+    !UNWRITTEN.with(|c| c.get()) && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty() && walk(n, &p.symbols, own_mask)))
 }
 
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
@@ -361,6 +439,10 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // An object whose own mask's art alone holds placed instances stays as it is here.
     if n.is_ruler_guide() || !(needs_bake(n) || placed_symbol_in(n, false)) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
+    }
+    // A distorted Repeater is charged once, whichever of its effects is baked first below.
+    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
+        return charged_to_repeaters(|| bake_object(d, n));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = n.separate_type_path()
@@ -483,6 +565,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // fills' and strokes' art) get ids of their own.
     if let Some(m) = container_keeping_type(d, n).or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
+    }
+    if let Some(m) = bake_distorted_repeater(d, n) {
+        return Some(m);
     }
     if let Some(ch) = n.children() {
         if matches!(n.kind, NodeKind::Compound { .. })
@@ -1209,6 +1294,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
         LEVEL.with(|c| c.replace(1)),
         UNWRITTEN.with(|c| c.replace(false)),
     );
+    let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     bake_node(doc, n)
@@ -1247,16 +1333,12 @@ impl Drop for Restore {
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
     let placed = doc.with_placed_art();
-    let placing = placing
-        .map(|(clip_slices, most_nodes, layers)| (drawn_symbols(&placed), clip_slices, most_nodes, layers))
-        .filter(|p| !p.0.is_empty())
-        .map(|(symbols, clip_slices, most_nodes, layers)| Placing {
-            symbols,
-            clip_slices,
-            most_nodes,
-            heights: vectorcraft_doc::depth::DrawnHeights::of(&placed),
-            layers,
-        });
+    let placing = placing.map(|(clip_slices, most_nodes, layers)| {
+        let symbols = drawn_symbols(&placed);
+        // Only placed art is measured.
+        let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
+        Placing { symbols, clip_slices, most_nodes, heights, layers }
+    });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
         PLACING.with(|p| p.replace(placing.map(Rc::new))),
@@ -1265,6 +1347,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         LEVEL.with(|c| c.replace(1)),
         UNWRITTEN.with(|c| c.replace(false)),
     );
+    let _repeaters = RepeaterBudget::enter();
     if !placed.layers.iter().any(|l| needs_bake(l) || holds_placed_symbol(l)) {
         return match placed {
             std::borrow::Cow::Owned(d) => Some(d),

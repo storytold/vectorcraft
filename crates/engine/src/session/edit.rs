@@ -656,6 +656,7 @@ impl Session {
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
         let previewing = self.previewing;
+        let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         let uid = st.uid;
@@ -719,7 +720,7 @@ impl Session {
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
                 // and one that selects the slices it makes leaves them out while they are locked
                 // or hidden.
-                deselect_hidden(&menu, &st.doc, &mut st.selection);
+                let selection_filtered = deselect_hidden(&menu, &st.doc, &mut st.selection);
                 // The art on a locked artboard can't stay selected, however it got there, except
                 // the new art this edit made and new art still selected.
                 st.protect_locked_artboards(&before_sel.objects, &before_sel.new_art, Some(&*before));
@@ -741,13 +742,28 @@ impl Session {
                 st.leave_isolation_if_gone();
                 st.revision += 1;
                 swatch_edits = crate::swatch_state::changes(&before, &st.doc, rename);
-                if st.interaction.is_none() {
+                // A filtered selection can leave out items the edit added, such as pasted guides.
+                let suppress_subject = suppress_step_subject
+                    || selection_filtered
+                    || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
+                        && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
+                if let Some(it) = &mut st.interaction {
+                    // Affine gestures record their matrix edit as Transform, including drag copies.
+                    let affine_preview =
+                        label == "Transform" && matches!(it.label.as_str(), "Move" | "Rotate" | "Scale" | "Reflect" | "Shear" | "Copy");
+                    it.suppress_subject |= suppress_subject
+                        || st.effect_step.is_some()
+                        || (label != it.label && !affine_preview)
+                        || (crate::history::names_added_objects(label) && !Arc::ptr_eq(&before, &it.doc))
+                        || before_sel.objects != it.selection.objects
+                        || crate::history::has_partial_picks(&before_sel);
+                } else {
                     let selection = match st.history.undo.last() {
                         Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
                     let baseline = Arc::as_ptr(&before);
-                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
+                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks), suppress_subject);
                     if let Some(e) = st.history.undo.last_mut()
                         && Arc::as_ptr(&e.doc) == baseline
                         && e.appearance_item.is_none()
@@ -1330,6 +1346,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
         it.active_appearance_item = None;
@@ -1596,6 +1613,7 @@ impl Session {
             swatch_edits: vec![],
             delivered_swatch_edits: vec![],
             effect: None,
+            suppress_subject: false,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
             active_appearance_item: None,
@@ -1710,8 +1728,9 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
-            // The effect and row remaps belong to this preview, not the discarded one.
+            // The effect, row remaps and subject suppression belong to this preview, not the discarded one.
             it.effect = None;
+            it.suppress_subject = false;
             it.appearance_rows_changed = false;
             if selection_changed {
                 st.selection.clone_from(&it.selection);
