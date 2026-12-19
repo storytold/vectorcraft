@@ -378,7 +378,14 @@ impl Kept {
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
                 // clipping Repeat must remain a clipping holder for the outline step.
+                let original = d.node(*repeat).cloned().ok_or(EngineError::NoNode(*repeat))?;
                 expansion.replace(d, *repeat, false)?;
+                // Unlike Object Expand, the opaque-art outline option keeps the object's own
+                // effects and attributes. Only its live copy layout is being replaced.
+                let group = d.node_mut(*repeat).ok_or(EngineError::NoNode(*repeat))?;
+                group.appearance.effects = original.appearance.effects.clone();
+                group.extras = original.extras;
+                group.bbox_angle = original.bbox_angle;
             }
             self = Self::of(d, self.id, o);
         }
@@ -2428,6 +2435,28 @@ mod tests {
         let got = renderer.render_region(doc, region, 1.0, false);
         let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
         assert_eq!(diff, 0, "nested Repeat copy placement changed");
+    }
+
+    #[test]
+    fn flatten_repeat_text_keeps_object_effects() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut actual, id) = repeated_text_session("object.repeat.grid", false);
+        let (mut expected, expected_id) = repeated_text_session("object.repeat.grid", false);
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_id.0]})).unwrap();
+        for (session, id) in [(&mut actual, id), (&mut expected, expected_id)] {
+            session.execute("effect.apply", &json!({"ids":[id.0], "item": null, "effect":"distort.transform", "params":{"moveH":40,"moveV":25}})).unwrap();
+            session.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        }
+        let doc = &actual.doc().unwrap().doc;
+        let root = doc.node(id).unwrap();
+        assert_eq!(root.appearance.effects.len(), 1);
+        assert_eq!(root.appearance.effects[0].id, "distort.transform");
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "repeat object effect changed");
     }
 
     /// A document without transparency: `n` groups, then the other objects of [`KeptArt`].
