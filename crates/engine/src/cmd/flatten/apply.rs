@@ -1355,18 +1355,18 @@ pub(crate) fn mask_drops_on<'a>(
     fn walk_visible<B>(
         n: &Node,
         mut clip: Rect,
-        symbols: &vectorcraft_doc::SymbolBoxes,
+        (symbols, font_doc): (&vectorcraft_doc::SymbolBoxes, &Document),
         skip_templates: bool,
-        f: &mut impl FnMut(&Node, Rect) -> std::ops::ControlFlow<B>,
+        f: &mut impl FnMut(&Node, Rect, &Document) -> std::ops::ControlFlow<B>,
         expand: &mut impl FnMut(&Node, Rect) -> std::ops::ControlFlow<B, Option<Node>>,
-        depth: usize,
+        (depth, placed_depth, inline_depth): (usize, usize, u32),
     ) -> std::ops::ControlFlow<B> {
         use craft_geom::kurbo::Shape;
 
         if !n.visible || (skip_templates && n.is_template()) || clip.area() <= 0.0 || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return Continue(());
         }
-        f(n, clip)?;
+        f(n, clip, font_doc)?;
         if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && m.clip && !m.invert)
             && let Some(bounds) = vectorcraft_render::painted_bounds_with(symbols, &mask.art).filter(finite)
         {
@@ -1375,17 +1375,30 @@ pub(crate) fn mask_drops_on<'a>(
         if clip.area() <= 0.0 {
             return Continue(());
         }
-        if let Some(placed) = expand(n, clip)? {
-            return walk_visible(&placed, clip, symbols, skip_templates, f, expand, depth + 1);
+        let placed = matches!(n.kind, NodeKind::PlacedDocument(_));
+        let inline = matches!(n.kind, NodeKind::Text(_));
+        if (placed && placed_depth >= vectorcraft_doc::placed_document::MAX_DEPTH) || (inline && inline_depth >= vectorcraft_doc::MAX_INLINE_DEPTH) {
+            return Continue(());
         }
-        if evaluates_children(n) {
+        if let Some(art) = expand(n, clip)? {
+            let read = match &n.kind {
+                NodeKind::PlacedDocument(p) => p.art_read(Some(symbols.document())).0,
+                _ => None,
+            };
+            let _lent = read.as_ref().map(|read| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts));
+            let font_doc = read.as_ref().map_or(font_doc, |read| read.doc.as_ref());
+            let depths = (depth + 1, placed_depth + usize::from(placed), inline_depth + u32::from(inline));
+            return walk_visible(&art, clip, (symbols, font_doc), skip_templates, f, expand, depths);
+        }
+        // A compound paints its combined path with the compound's own appearance and mask.
+        if evaluates_children(n) || matches!(n.kind, NodeKind::Compound { .. }) {
             return Continue(());
         }
         let mut children = n.children().into_iter().flatten();
         if n.clips() {
             let Some(path) = children.next() else { return Continue(()) };
             // The clipping path can paint outside its own outline.
-            walk_visible(path, clip, symbols, skip_templates, f, expand, depth + 1)?;
+            walk_visible(path, clip, (symbols, font_doc), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
             let Some((outline, _)) = effects::clip_outline(path) else { return Continue(()) };
             clip = clip.intersect(outline.bounding_box());
         }
@@ -1393,7 +1406,7 @@ pub(crate) fn mask_drops_on<'a>(
             return Continue(());
         }
         for child in children {
-            walk_visible(child, clip, symbols, skip_templates, f, expand, depth + 1)?;
+            walk_visible(child, clip, (symbols, font_doc), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
         }
         Continue(())
     }
@@ -1404,6 +1417,23 @@ pub(crate) fn mask_drops_on<'a>(
             .iter()
             .any(|i| matches!(i.paint(), Paint::Pattern { .. }) || matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()))
             || !effects::appearance_graphic_symbols(appearance).is_empty()
+    }
+
+    fn place_unlinked_masks(n: &mut Node, xf: Affine) -> Result<()> {
+        vectorcraft_doc::cancel::check()?;
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let art = Arc::make_mut(&mut mask.art);
+            if mask.linked {
+                place_unlinked_masks(art, xf)?;
+            } else {
+                vectorcraft_doc::pattern::place_art(art, xf, true);
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            place_unlinked_masks(Arc::make_mut(child), xf)?;
+        }
+        vectorcraft_doc::cancel::check()?;
+        Ok(())
     }
 
     fn may_draw_image(root: &Node) -> bool {
@@ -1432,14 +1462,12 @@ pub(crate) fn mask_drops_on<'a>(
         let mut pending = vec![def.art.as_ref()];
         while let Some(n) = pending.pop() {
             vectorcraft_doc::cancel::check()?;
-            if n.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art)) {
+            if n.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art)) || matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 cache.insert(def.name.as_str(), true);
                 return Ok(true);
             }
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && visited.insert(symbol.as_str())
-            {
-                match cache.get(symbol.as_str()) {
+            for symbol in referenced_symbols(n).filter(|symbol| visited.insert(*symbol)) {
+                match cache.get(symbol) {
                     Some(true) => {
                         cache.insert(def.name.as_str(), true);
                         return Ok(true);
@@ -1459,31 +1487,60 @@ pub(crate) fn mask_drops_on<'a>(
         Ok(false)
     }
 
+    fn referenced_symbols(n: &Node) -> impl Iterator<Item = &str> {
+        let instance = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        };
+        let runs = match &n.kind {
+            NodeKind::Text(t) => t.runs.as_slice(),
+            _ => &[],
+        };
+        instance.into_iter().chain(runs.iter().filter_map(|r| r.inline.as_ref().map(|i| i.symbol.as_str())))
+    }
+
     fn evaluates_children(n: &Node) -> bool {
         matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. })
             || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && effects::has_pathfinder(n))
     }
 
     fn children_have_image_mask<'a>(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes<'a>, cache: &mut HashMap<&'a str, bool>) -> Result<bool> {
-        let mut pending: Vec<_> = n.children().into_iter().flatten().map(Arc::as_ref).collect();
+        nodes_have_image_mask(n.children().into_iter().flatten().map(Arc::as_ref), symbols, cache)
+    }
+
+    fn nodes_have_image_mask<'a, 'b>(
+        nodes: impl Iterator<Item = &'b Node>,
+        symbols: &vectorcraft_doc::SymbolBoxes<'a>,
+        cache: &mut HashMap<&'a str, bool>,
+    ) -> Result<bool> {
+        let mut pending: Vec<_> = nodes.collect();
         while let Some(child) = pending.pop() {
             vectorcraft_doc::cancel::check()?;
-            if child.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art)) {
-                return Ok(true);
-            }
-            if let NodeKind::SymbolInstance { symbol, .. } = &child.kind
-                && let Some(def) = symbols.symbol(symbol)
-                && has_image_mask(symbols, def, cache)?
+            if child.extras().mask.as_ref().is_some_and(|m| !m.disabled && may_draw_image(&m.art))
+                || matches!(child.kind, NodeKind::PlacedDocument(_))
             {
                 return Ok(true);
+            }
+            for symbol in referenced_symbols(child) {
+                if let Some(def) = symbols.symbol(symbol)
+                    && has_image_mask(symbols, def, cache)?
+                {
+                    return Ok(true);
+                }
             }
             pending.extend(child.children().into_iter().flatten().map(Arc::as_ref));
         }
         Ok(false)
     }
 
-    let probe = |art: Arc<Node>, bounds: Rect| -> std::ops::ControlFlow<Result<bool>> {
+    // Mount the resources used by placed artwork under their private names.
+    vectorcraft_doc::cancel::check()?;
+    let mounted = doc.with_bitmap_placed_art().0;
+    let doc = mounted.as_ref();
+    vectorcraft_doc::cancel::check()?;
+    let probe = |art: Arc<Node>, bounds: Rect, font_doc: &Document| -> std::ops::ControlFlow<Result<bool>> {
         let mut tmp = doc.clone();
+        tmp.composite_fonts = font_doc.composite_fonts.clone();
         let mut layer = Node::layer(NodeId(u64::MAX), "mask", vectorcraft_doc::LayerColor::Preset(0));
         if let Some(children) = layer.children_mut() {
             children.push(art);
@@ -1506,6 +1563,95 @@ pub(crate) fn mask_drops_on<'a>(
     let mut image_masks = HashMap::new();
     let mut expanded_nodes = 0_u64;
     let mut expand = |n: &Node, clip: Rect| -> std::ops::ControlFlow<Result<bool>, Option<Node>> {
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0) {
+                return Continue(None);
+            }
+            if let Err(e) = vectorcraft_doc::cancel::check() {
+                return Break(Err(e.into()));
+            }
+            let (Some(read), _) = p.art_read(Some(doc)) else { return Continue(None) };
+            match nodes_have_image_mask(std::iter::once(read.art.as_ref()), &read.doc.symbol_boxes(), &mut HashMap::new()) {
+                Ok(false) => return Continue(None),
+                Err(e) => return Break(Err(e)),
+                Ok(true) => {}
+            }
+            let mut left = usize::try_from(vectorcraft_doc::MAX_SYMBOL_NODES.saturating_sub(expanded_nodes)).unwrap_or(usize::MAX);
+            if left == 0 {
+                return Continue(None);
+            }
+            let before = left;
+            // Use the same placed artwork and resource names as flattening coverage.
+            let reserve = |count| vectorcraft_doc::live::reserve_placement_work(|| count);
+            let hooks = vectorcraft_doc::live::Hooks { symbols: Some(doc), reserve: Some(&reserve), ..Default::default() };
+            let placed = vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut left);
+            expanded_nodes += (before - left) as u64;
+            if let Err(e) = vectorcraft_doc::cancel::check() {
+                return Break(Err(e.into()));
+            }
+            let Some((mut art, _)) = placed else { return Continue(None) };
+            // The placed file draws its unlinked masks in the same coordinate space as its art.
+            // The outer group carries the placement's own mask in the parent document's space.
+            if let Some(xf) = p.art_xf(read.frame) {
+                for child in art.children_mut().into_iter().flatten() {
+                    if let Err(e) = place_unlinked_masks(Arc::make_mut(child), xf) {
+                        return Break(Err(e));
+                    }
+                }
+            }
+            return match children_have_image_mask(&art, &symbols, &mut image_masks) {
+                Ok(true) => Continue(Some(art)),
+                Ok(false) => Continue(None),
+                Err(e) => Break(Err(e)),
+            };
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            let mut masked = HashSet::new();
+            for symbol in referenced_symbols(n) {
+                if let Some(def) = symbols.symbol(symbol) {
+                    match has_image_mask(&symbols, def, &mut image_masks) {
+                        Ok(true) => {
+                            masked.insert(symbol);
+                        }
+                        Ok(false) => {}
+                        Err(e) => return Break(Err(e)),
+                    }
+                }
+            }
+            if masked.is_empty()
+                || expanded_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES
+                || !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0)
+            {
+                return Continue(None);
+            }
+            let resolved = doc.inline_resolved(t);
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
+            if let Err(e) = vectorcraft_doc::cancel::check() {
+                return Break(Err(e.into()));
+            }
+            let mut children = Vec::new();
+            for inline in &layout.inlines {
+                if let Err(e) = vectorcraft_doc::cancel::check() {
+                    return Break(Err(e.into()));
+                }
+                let Some(run) = resolved.runs.get(inline.run).and_then(|r| r.inline.as_ref()) else { continue };
+                if !masked.contains(run.symbol.as_str()) {
+                    continue;
+                }
+                let Some(def) = symbols.symbol(&run.symbol) else { continue };
+                let count = def.art.count_with_masks() as u64;
+                if expanded_nodes.saturating_add(count) > vectorcraft_doc::MAX_SYMBOL_NODES {
+                    break;
+                }
+                // Inline artwork follows the glyph placement, including stroke scaling.
+                let mut art = (*def.art).clone();
+                art.transform(resolved.xf * inline.xf * doc.symbol_natural_xf(&run.symbol), true);
+                art.visible = true;
+                expanded_nodes += count;
+                children.push(Arc::new(art));
+            }
+            return Continue(Some(Node::group(n.id, children)));
+        }
         if evaluates_children(n) {
             match children_have_image_mask(n, &symbols, &mut image_masks) {
                 Ok(false) => return Continue(None),
@@ -1578,7 +1724,7 @@ pub(crate) fn mask_drops_on<'a>(
             art
         }))
     };
-    let mut check_mask = |n: &Node, clip: Rect| {
+    let mut check_mask = |n: &Node, clip: Rect, font_doc: &Document| {
         let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && may_draw_image(&m.art)) else { return Continue(()) };
         let mask_bounds = vectorcraft_render::painted_bounds_with(&symbols, &mask.art).filter(finite);
         let clip = if mask.clip && !mask.invert { mask_bounds.map_or(clip, |bounds| clip.intersect(bounds)) } else { clip };
@@ -1611,10 +1757,10 @@ pub(crate) fn mask_drops_on<'a>(
         if !mask_art.visible {
             Arc::make_mut(&mut mask_art).visible = true;
         }
-        probe(mask_art, bounds)
+        probe(mask_art, bounds, font_doc)
     };
     for root in art {
-        let found = walk_visible(root, raster, &symbols, opts.skip_templates, &mut check_mask, &mut expand, 0);
+        let found = walk_visible(root, raster, (&symbols, doc), opts.skip_templates, &mut check_mask, &mut expand, (0, 0, 0));
         if let Break(result) = found {
             return result;
         }
