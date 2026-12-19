@@ -708,6 +708,32 @@ fn save_as_saves_the_document_that_asked() {
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
 }
 
+/// An engine `document.save` of the document while its Save As panel is open leaves the panel's save
+/// to its answer.
+#[test]
+fn an_engine_save_leaves_an_open_save_as_panel_waiting() {
+    let dir = std::env::temp_dir().join(format!("vc-ui-picks-engine-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let own = dir.join("own.vectorcraft").to_string_lossy().to_string();
+    app.run("document.save", json!({"path": own})).unwrap();
+    asks(&mut app, "file.saveAs");
+    let saved = app.run("document.save", json!({}));
+    picker.answer_saved("/art/a.svg", None);
+    settle(&mut app);
+    let options = find(&app, "svgOptions");
+    if let Some(options) = options {
+        answer_dialog(&mut app, options, &[], true);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(saved.as_ref().is_ok_and(|r| r["bytes"].is_u64()), "the engine's save writes the file: {saved:?}");
+    assert!(options.is_some(), "the panel's answer goes on to SVG Options: {}", app.ui.status);
+    assert_eq!(picker.written(), ["/art/a.svg"]);
+}
+
 /// An answer for a document closed meanwhile (here through the engine, as an agent can) is dropped:
 /// nothing is written, no other document is saved, and the status says why.
 #[test]

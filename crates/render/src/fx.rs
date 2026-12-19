@@ -70,7 +70,7 @@ mod predicates;
 mod raster;
 mod renderer;
 
-pub use overlays::{plugin_effect_objects, plugin_overlays};
+pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
