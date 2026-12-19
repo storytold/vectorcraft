@@ -107,6 +107,15 @@ struct FlatLayerBounds {
     children: Option<Arc<[Rect]>>,
 }
 
+/// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
+/// member's entry is `None` until it has been measured; hidden members, sublayers, guides and
+/// templates stay `None`. `stamp` is the frame the boxes were last used in.
+struct WideLayerBoxes {
+    layer: Arc<Node>,
+    boxes: Arc<[Option<Option<Rect>>]>,
+    stamp: u64,
+}
+
 /// The state of a Rasterize image drawn in bands ([`RenderOptions::rasterize_bands`]).
 #[derive(Clone, Copy)]
 enum RasterizeBand {
@@ -145,6 +154,16 @@ pub struct Renderer {
     /// `outline_plain` keeps its copies.
     outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
+    /// The cull bounds of the members of wide layers, by layer id and the bits of the layer mode
+    /// they were measured in ([`LayerMode`](placed_document::LayerMode); see
+    /// [`Self::wide_layer_boxes`]): a frame culls the members against them without looking up
+    /// each member in `geom`, and an edit keeps the boxes of the members it does not replace.
+    /// A layer's boxes are dropped when `geom` drops the layer's bounds for any reason other
+    /// than age.
+    wide_layers: PtrMap<(NodeId, usize), Vec<WideLayerBoxes>>,
+    /// Counts the times boxes were dropped from `wide_layers`, so that boxes measured across one
+    /// are not kept.
+    wide_layers_dropped: u64,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -171,6 +190,9 @@ pub struct Renderer {
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
     layout_fonts: u64,
+    /// The bits of the document raster effects resolution ([`Document::raster_ppi`]) that `geom`'s
+    /// bounds were measured at (see [`Self::check_symbols`]); 0 before the first check.
+    raster_ppi: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,

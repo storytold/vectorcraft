@@ -1628,6 +1628,54 @@ pub fn variable_ligature_caret_font(caret: i16, delta: i16) -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// [`variable_ligature_caret_font`] whose ligature glyph's advance also changes by `advance_delta`
+/// font units at 700: through an `HVAR` table when `hvar`, else through the advance phantom point of
+/// a `gvar` table that leaves every outline where it is. `None` when it can't be built.
+pub fn varied_advance_ligature_caret_font(caret: i16, delta: i16, advance_delta: i16, hvar: bool) -> Option<Vec<u8>> {
+    use write_fonts::tables::hvar::Hvar;
+    use write_fonts::tables::variations::{ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList};
+
+    let base = variable_ligature_caret_font(caret, delta)?;
+    let font = skrifa::FontRef::new(&base).ok()?;
+    let ligature = u32::from(source_sans_gid(LIGATURE_CARET_GLYPH)?);
+    let glyphs = u32::from(font.maxp().ok()?.num_glyphs());
+    let mut builder = FontBuilder::new();
+    if hvar {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+        // One delta set of one 16-bit delta per glyph, read by glyph id: only the ligature's is not zero.
+        let deltas = (0..glyphs).flat_map(|g| if g == ligature { advance_delta } else { 0 }.to_be_bytes()).collect();
+        let data = ItemVariationData::new(u16::try_from(glyphs).ok()?, 1, vec![0], deltas);
+        let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(data)]);
+        builder.add_table(&Hvar::new(store, None, None, None)).ok()?;
+    } else {
+        let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
+        let mut variations = Vec::new();
+        for g in 0..glyphs {
+            let deltas = if g == ligature {
+                let points = match loca.get_glyf(GlyphId::new(g), &glyf).ok()?? {
+                    Glyph::Simple(s) => s.num_points(),
+                    Glyph::Composite(c) => c.components().count(),
+                };
+                let mut d: Vec<GlyphDelta> = (0..points).map(|_| GlyphDelta::required(0, 0)).collect();
+                // The phantom points: left side bearing, advance, top, bottom.
+                d.extend([(0, 0), (advance_delta, 0), (0, 0), (0, 0)].map(|(x, y)| GlyphDelta::required(x, y)));
+                vec![GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.0), None)], d)]
+            } else {
+                vec![]
+            };
+            variations.push(GlyphVariations::new(write_fonts::types::GlyphId::new(g), deltas));
+        }
+        builder.add_table(&Gvar::new(variations, 1).ok()?).ok()?;
+    }
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// [`ligature_caret_font`] with its one caret at x = `caret` font units and a `GPOS` `kern` single
 /// adjustment that places the ligature glyph `x` font units right of its pen position. `None` when
 /// it can't be built.

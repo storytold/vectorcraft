@@ -315,7 +315,7 @@ impl Component for SelectionWidgets {
         WidgetStyle {
             metrics: Metrics::new(),
             halo: cx.color(tokens.color.overlay.halo),
-            accent: cx.color(tokens.color.accent.solid),
+            accent: cx.color(tokens.color.accent.indicator),
             handle: tokens.size.handle.md,
         }
     }

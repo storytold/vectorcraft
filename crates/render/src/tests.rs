@@ -44,6 +44,7 @@ mod thincoverage;
 mod tileedge;
 mod typeedges;
 mod viewraster;
+mod widelayer;
 mod widthzoom;
 mod words;
 

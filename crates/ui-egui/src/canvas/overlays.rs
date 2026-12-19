@@ -236,8 +236,8 @@ impl Component for ToolMarks<'_> {
         ToolMarksStyle {
             metrics: Metrics::new(),
             dark: cx.color(tokens.color.overlay.halo),
-            ink: cx.color(tokens.color.text.on_strong),
-            accent: cx.color(tokens.color.accent.solid),
+            ink: cx.color(tokens.color.text.on_picture),
+            accent: cx.color(tokens.color.accent.indicator),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             radius: UiTokens::corner(tokens.shape.radius.control),
             small: tokens.size.handle.sm,
@@ -474,7 +474,7 @@ fn line_shapes(path: &BezPath, color: [u8; 3], look: LineLook, key: &LinesKey) -
                 if left > 0.0 {
                     shapes.push(egui::Shape::line(run_start(&points, left), egui::Stroke::new(key.dashed_width, color)));
                 }
-                shapes.extend(craft::ui::primitives::dashed(&points, pattern, key.dashed_width, color));
+                shapes.extend(craft::ui::primitives::dashed(&points, pattern, key.dashed_width, color, key.view.rect));
             }
         }
     }

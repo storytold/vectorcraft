@@ -11,9 +11,11 @@
 //! recording, a plug-in run, another save or file comparison of the same document); text being
 //! typed is saved, as by File → Save. A round that finds the app busy tries again a second later.
 //! The one question a save can still ask is the one File → Save asks too: whether to replace a file
-//! another app changed since VectorCraft read or wrote it. A location that refuses the write is
-//! reported once, as any failed save is but without File → Save's Save As offer, and that document
-//! is not saved automatically to that file again until a save the user asks for. A round waits
+//! another app changed since VectorCraft read or wrote it. Once that question is canceled, for an
+//! automatic save or for File → Save, the document is not saved automatically while the file stays
+//! the version it was asked about; a newer change to the file is asked about again. A location
+//! that refuses the write is reported once, as any failed save is but without File → Save's Save As
+//! offer, and that document is not saved automatically to that file again until a save the user asks for. A round waits
 //! while an agent's request runs, and says so once on the status bar. While the file of a save
 //! started here is compared, anything that would make the save wait (another document in front, a
 //! Close or Quit, a dialog or file picker, a recording, script, plug-in run or undo group) cancels
@@ -22,6 +24,10 @@
 //! saved automatically meanwhile. Data Recovery's copies are made as
 //! before, whatever this preference says. The web version saves by downloading, so it makes no
 //! automatic saves.
+
+use std::path::{Path, PathBuf};
+
+use craft::platform::watch::FileStamp;
 
 use crate::VectorcraftApp;
 use crate::io;
@@ -38,6 +44,9 @@ pub struct Timer {
     /// The documents and files whose automatic save was refused: reported once, and not saved
     /// automatically again until a save the user asks for.
     refused: Vec<(u64, String)>,
+    /// The documents whose changed-on-disk question was canceled, with the file and its stamp when
+    /// asked: not saved automatically while the file stays that version ([`declined`]).
+    declined: Vec<(u64, PathBuf, FileStamp)>,
     /// A round was put off for an agent's request, and the status bar said so.
     waited_for_agent: bool,
     /// The timer's own save is starting: it is not a save the user asked for ([`hand_over`]).
@@ -85,6 +94,31 @@ pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed:
     }
     timer.refused.push(refused);
     false
+}
+
+/// The changed-on-disk question about document `uid`'s file at `path` was canceled, asked when the
+/// file had `stamp`: the save ended without writing, and the document is not saved automatically
+/// while the file keeps that stamp. A file that could not be stamped is not remembered.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn declined(app: &mut VectorcraftApp, uid: u64, path: &Path, stamp: Option<FileStamp>) {
+    let timer = &mut app.autosave;
+    timer.saving.retain(|u| *u != uid);
+    timer.declined.retain(|(u, ..)| *u != uid);
+    if let Some(stamp) = stamp {
+        timer.declined.push((uid, path.to_path_buf(), stamp));
+    }
+}
+
+/// Whether document `uid`'s file at `path` is still the version whose changed-on-disk question
+/// was canceled ([`declined`]): the same stamp, or one whose change time alone differs, as when
+/// the file's permissions or tags change. A file that keeps its length and modification time
+/// counts as the same version; File → Save still compares its bytes.
+fn still_declined(app: &VectorcraftApp, uid: u64, path: &str) -> bool {
+    let path = Path::new(path);
+    app.autosave
+        .declined
+        .iter()
+        .any(|(u, p, stamp)| *u == uid && p == path && FileStamp::at(path).is_some_and(|now| now == *stamp || stamp.metadata_only_change(now)))
 }
 
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
@@ -209,14 +243,17 @@ fn is_mail_temp_copy(_path: &str) -> bool {
 /// Whether the document in front has unsaved changes and a file it can be saved to without
 /// asking where or how.
 /// A mail attachment's temporary copy is left for File › Save, which asks where to save it, and
-/// so is a document whose automatic save to the same file was refused.
+/// so is a document whose automatic save to the same file was refused, or whose file is still the
+/// version a canceled changed-on-disk question was about.
 fn saves_quietly(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
         st.is_dirty()
-            && st.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p) && !app.autosave.refused.iter().any(|(u, f)| *u == st.uid && f == p))
             && st.format == NATIVE
             && !st.converted
             && !st.recovered
+            && st.path.as_deref().is_some_and(|p| {
+                !is_mail_temp_copy(p) && !app.autosave.refused.iter().any(|(u, f)| *u == st.uid && f == p) && !still_declined(app, st.uid, p)
+            })
     })
 }
 
