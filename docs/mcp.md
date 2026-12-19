@@ -13607,6 +13607,24 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   that, then the topmost again. Cmd held to borrow the selection tool from another tool clicks as usual.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
   single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
+- `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
+  `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
+  outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
+  takes apart a clip group, the clipping path among its members loses its clipping-path mark, whether it was selected or
+  not. An object selected inside a selected group stays selected only when it is a direct member of a group that
+  Ungroup takes apart. Off, Ungroup takes apart every outermost selected group, clip groups included, and selects the
+  members of each. On, Ungroup takes apart the outermost selected plain groups and leaves each outermost selected clip
+  group, and each outermost selected group that is the clipping path of a clip group or a clipping layer, whole and
+  selected, in one undo step. When the outermost selected objects hold such groups and no other group, the document,
+  the selection and the undo history stay as they are (an `ids` param still selects those objects first), and
+  the reply's `warning` says how to remove the mask: Object › Clipping Mask › Release (`object.clippingMask.release`)
+  with the clip group selected, or, for the clipping path of a clipping layer, the Layers panel's Make/Release
+  Clipping Mask (`layer.clippingMask.toggle`) on that layer. The
+  Properties panel's Quick Actions then offer Ungroup only when a plain group is among the selected objects Ungroup acts
+  on. `includeClipGroups: true` takes clip groups apart whatever the preference is, and `false`
+  keeps them; a value that is not true or false is refused. The value used joins the command's journal entry; a saved
+  step without `includeClipGroups` takes clip groups apart, as it did when it was recorded. An Ungroup step that
+  `ui.action.insertMenuItem` inserts holds `includeClipGroups` as the preference sets it at insertion.
 - `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair.
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
