@@ -1779,6 +1779,60 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
+/// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+}
+
+/// `ui.render`, `screenshot` and `render_preview` warn as a PNG export does when an image couldn't
+/// be decoded and when a Rasterize image was made at the resolution of the drawing around it, and
+/// say nothing when neither happened.
+#[test]
+fn headless_render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 1100, "height": 80}})).unwrap();
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render.get("warnings"), None, "{render}");
+    place_undecodable_png(&mut h.session);
+    h.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    h.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    h.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    h.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render["warnings"], warnings, "ui.render warns as a PNG export does");
+    let mut s = Server::new(Box::new(h));
+    for (id, (name, args)) in (1..).zip([("screenshot", json!({})), ("render_preview", json!({}))]) {
+        let r = call(&mut s, id, name, args);
+        let info: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(info["warnings"], warnings, "{name}: {info}");
+    }
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {
