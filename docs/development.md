@@ -1,6 +1,6 @@
 # Development
 
-> **Last updated:** 2026-11-24 · **Change:** Fonts: the interface font stack is the framework's, set up by `ui_fonts()` and installed by `embed::install`; `theme::install_fonts` is gone and the `interface-fonts` feature changes nothing.
+> **Last updated:** 2026-12-08 · **Change:** Tamil: Noto Sans Tamil is a `demand` web font, and the Tamil font names are in the script font list; previously: Fonts: the interface font stack is the framework's, set up by `ui_fonts()` and installed by `embed::install`; `theme::install_fonts` is gone and the `interface-fonts` feature changes nothing.
 > **Last updated:** 2026-11-12 · **Change:** Tests canonicalize temporary roots and normalize Windows verbatim prefixes before comparing preset refusal paths or probing a case-variant script folder (#6860); production access checks unchanged.
 > **Last updated:** 2026-11-12 · **Change:** minor (clipboard failure helper follows its Linux/BSD and test callers; previously: Hindi catalog and zero/one plural rule; desktop Devanagari fallback and optional craft-fonts UI face; native review pending).
 > **Last updated:** 2026-11-01 · **Change:** Linux: Automatic Linux Display Server opens the window through XWayland when a pen is attached on a Wayland session, so the pen draws (#4967); `VECTORCRAFT_NATIVE_WAYLAND=1` keeps Wayland unless Linux Display Server is set to X11.
@@ -347,7 +347,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
   `tl!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
-  error meanings, default swatch names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
+  error meanings, default swatch names, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).

@@ -47,6 +47,11 @@ struct SaveDone {
     retry: Option<super::read_only_save::Retry>,
     /// The changed-on-disk question, while it is open.
     question: Option<DialogId>,
+    /// The stamp of the document's own file when its comparison started.
+    compared_stamp: Option<FileStamp>,
+    /// The file the open changed-on-disk question is about, with its stamp when the question opened
+    /// if the file kept the stamp it had when its comparison started.
+    asked_about: Option<(PathBuf, Option<FileStamp>)>,
     /// The file-access scope and automation flag of the request that started the save: the steps
     /// [`pump`] runs once the flow answers run under them, not under the desktop's access of that frame.
     asked: (ScopeHandle, bool),
@@ -708,18 +713,34 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
     }
     if let Some(id) = app.saves.done.get(&uid).and_then(|d| d.question) {
         let answer = app.dialogs()?.with(|host| host.take_by_id::<StandardPrompt>(id))?;
-        if let Some(done) = app.saves.done.get_mut(&uid) {
+        let asked_about = app.saves.done.get_mut(&uid).and_then(|done| {
             done.question = None;
-        }
+            done.asked_about.take()
+        });
         let flow = app.saves.flows.get_mut(&uid)?;
         return match answer {
             DialogResult::Ok(a) if a.choice == PromptChoice::Proceed => Some(flow.replace()),
             DialogResult::Ok(a) if a.choice == PromptChoice::Alternate => Some(flow.save_elsewhere(app.host.files())),
-            _ => flow.cancel(app.host.files()),
+            _ => {
+                let step = flow.cancel(app.host.files());
+                // The automatic saves leave this version of the file alone ([`crate::autosave::declined`]).
+                if let Some((path, stamp)) = asked_about {
+                    crate::autosave::declined(app, uid, &path, stamp);
+                }
+                step
+            }
         };
     }
-    let Saves { flows, watch, .. } = &mut app.saves;
+    let Saves { flows, watch, checks, done, .. } = &mut app.saves;
     let step = flows.get_mut(&uid)?.take_pick(app.host.files(), watch)?;
+    if !checks.contains_key(&uid)
+        && matches!(step, SaveStep::Picking | SaveStep::AskChangedOnDisk { .. })
+        && let Some(done) = done.get_mut(&uid)
+    {
+        // The pick named the document's own file, whose comparison starts or answers with this pick.
+        let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
+        done.compared_stamp = own.and_then(|p| FileStamp::at(Path::new(p)));
+    }
     if matches!(step, SaveStep::Picking) {
         // The pick named the document's own file: the flow compares it before it writes or asks.
         if let Some(path) = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone()) {
@@ -763,6 +784,9 @@ fn ask_changed_on_disk(app: &mut VectorcraftApp, key: u64, path: &Path) -> Resul
     let id = app.dialogs().ok_or("no window to ask in")?.with(|host| host.open(prompt));
     if let Some(done) = app.saves.done.get_mut(&key) {
         done.question = Some(id);
+        // A file that changed since its comparison started may not be the version compared.
+        let stamp = FileStamp::at(path).filter(|now| done.compared_stamp == Some(*now));
+        done.asked_about = Some((path.to_path_buf(), stamp));
     }
     Ok(json!({ "pending": "changedOnDisk" }))
 }
@@ -903,6 +927,8 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     // A save of the document's own file in place compares it first; while it does, the flow's step is Picking.
     let compares = target == SaveTarget::InPlace && document.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p));
     let own = document.path.clone();
+    // Taken before the comparison starts: a file changed meanwhile is not remembered as declined.
+    let compared_stamp = if compares { own.as_deref().and_then(FileStamp::at) } else { None };
     let ui = app.ui_ctx.clone();
     // A save the user asks for takes over an automatic save of the document still comparing its file.
     crate::autosave::hand_over(app, uid);
@@ -936,6 +962,8 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         retrying: s.retrying,
         retry: s.retry,
         question: None,
+        compared_stamp,
+        asked_about: None,
         asked: (ScopeHandle::capture(), app.automation_asked()),
         then,
     };
