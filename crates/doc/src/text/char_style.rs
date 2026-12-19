@@ -69,6 +69,12 @@ pub struct CharStyle {
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
+    /// The original character fill paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub fill_plate_source: Option<Box<Paint>>,
+    /// The original character stroke paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub stroke_plate_source: Option<Box<Paint>>,
     /// Transient source inks of a stained character fill; never serialized.
     #[serde(skip)]
     pub fill_source_inks: crate::PaintSources,
@@ -663,6 +669,8 @@ pub(super) fn yes() -> bool {
 impl Default for CharStyle {
     fn default() -> Self {
         Self {
+            fill_plate_source: None,
+            stroke_plate_source: None,
             fill_source_inks: None,
             stroke_source_inks: None,
             font_family: "Source Sans 3".into(),

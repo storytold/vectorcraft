@@ -552,7 +552,8 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
                     Chip::Fill | Chip::Stroke => {
                         let stroke = *chip == Chip::Stroke;
                         let (paint, mixed) = if stroke { (&paints.1, paints.3) } else { (&paints.0, paints.2) };
-                        let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(paint, &|_| None)) };
+                        let display = crate::panels::color::indicator_paint(app, paint);
+                        let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(&display, &|_| None)) };
                         // The fallback is unused: without the popover a click never switches the paint to Solid.
                         let chip = PaintChip::new(chip.label(has_shape), Bind::given(value), Srgba::BLACK)
                             .popover(false)

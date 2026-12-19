@@ -1208,10 +1208,14 @@ struct ColorChips<'a> {
 impl<'a> ColorChips<'a> {
     /// The chips as `app` has them, reporting into `clicked`.
     fn of(app: &VectorcraftApp, clicked: &'a mut Vec<(&'static str, bool)>) -> ColorChips<'a> {
+        let cmyk = crate::panels::color::cmyk_document(app);
+        let last_solid = app.session.last_solid;
         ColorChips {
-            paints: format!("{:?}\n{:?}", app.session.last_solid, app.session.last_gradient),
-            last_solid: app.session.last_solid,
-            last_gradient: app.session.last_gradient.clone(),
+            paints: format!("{cmyk}\n{last_solid:?}\n{:?}", app.session.last_gradient),
+            // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
+            // command still applies the unmodified last solid colour.
+            last_solid: crate::panels::color::indicator_color(app, last_solid),
+            last_gradient: crate::panels::color::indicator_gradient(app, &app.session.last_gradient),
             color: crate::panels::color_key(),
             enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
             lang: crate::i18n::current(),

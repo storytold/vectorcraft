@@ -41,6 +41,7 @@ mod sourceicc;
 mod stackedmasks;
 mod strokegradient;
 mod strokeunion;
+mod symbolartstrokes;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
