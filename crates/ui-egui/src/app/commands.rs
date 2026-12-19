@@ -537,7 +537,7 @@ impl VectorcraftApp {
         }
         let draft_note = if id == "document.save" {
             let note =
-                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
                     .map_err(|error| error.to_string())?;
             if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
                 self.set_command_error(id, &e);
@@ -551,6 +551,8 @@ impl VectorcraftApp {
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
         let mut r = self.execute_engine_command(id, &params, for_download);
+        // Also when the command failed: a batch's earlier step may have saved.
+        io::save::engine_saves(self);
         let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);

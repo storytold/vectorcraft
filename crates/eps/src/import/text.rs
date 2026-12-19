@@ -42,13 +42,18 @@ fn style_word(w: &str) -> String {
     .to_string()
 }
 
+/// A font's PostScript name without a subset prefix (`ABCDEF+`).
+pub(super) fn without_subset_tag(name: &str) -> &str {
+    match name.split_once('+') {
+        Some((prefix, rest)) if prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+        _ => name,
+    }
+}
+
 /// A font's PostScript name without a subset prefix (`ABCDEF+`) or the `*1` of a re-encoded copy
 /// (`ABCDEF+RollerBabyBV*1` is `RollerBabyBV`).
 pub(super) fn bare_name(name: &str) -> &str {
-    let name = match name.split_once('+') {
-        Some((prefix, rest)) if prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase()) => rest,
-        _ => name,
-    };
+    let name = without_subset_tag(name);
     match name.rsplit_once('*') {
         Some((base, n)) if !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
         _ => name,

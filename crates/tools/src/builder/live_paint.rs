@@ -11,6 +11,8 @@ use super::{
 use craft_pathops as po;
 use vectorcraft_color::Paint;
 
+use crate::xform::eyedropper::EyedropperTool;
+
 // ---------- Live Paint Bucket ----------
 
 /// What the Live Paint tools highlight under the cursor.
@@ -929,8 +931,9 @@ pub const LP_SELECT_WIDTH: f64 = 4.0;
 pub const LP_SELECT_WIDTH_RANGE: (f64, f64) = (1.0, 20.0);
 
 /// Live Paint Selection: a click selects an edge within 4 screen pixels or the face under the
-/// pointer. With Select Strokes on, Alt-click selects only an edge. A drag draws a marquee,
-/// and on release the faces and edges it touches ([`lp_parts_in`]) become the selection;
+/// pointer. Alt-click samples attributes with the Eyedropper, and Alt+Shift-click samples a point
+/// color. A drag started without Alt draws a marquee. On release the faces and edges it touches
+/// ([`lp_parts_in`]) become the selection;
 /// with Shift held at the press, each of them leaves the selection if it is selected and joins it
 /// otherwise. A double-click on a face selects it and the faces of its group that are not parted
 /// from it by a stroked edge; on an edge, it selects the edge and the edges joined to it end to end
@@ -948,9 +951,9 @@ pub const LP_SELECT_WIDTH_RANGE: (f64, f64) = (1.0, 20.0);
 /// or on a locked artboard, or in isolation mode outside the isolated art. Its Tool Options
 /// (double-click the tool) are `selectFills` and `selectStrokes` (both on), the highlight `color`
 /// (`#rrggbb`, red by default) and its `width` ([`LP_SELECT_WIDTH`] pixels). With
-/// Select Strokes off, Alt-click selects the face under the pointer as a click does and a marquee
-/// takes no edges; with Select Fills off, a click selects the edge nearest the pointer as Alt-click
-/// does and a marquee takes no faces; with both off, a click or a marquee selects no face or edge.
+/// Select Strokes off, a click selects the face under the pointer and a marquee takes no edges.
+/// With Select Fills off, a click selects the edge nearest the pointer and a marquee takes no faces.
+/// With both off, a click or a marquee selects no face or edge. Sampling works with either option off.
 /// The pointer shows what a click at that point selects ([`LivePaintSelectionTool::pick_at`]): a
 /// face, an edge, or nothing. From the press to the release it keeps the look it had at the press.
 pub struct LivePaintSelectionTool {
@@ -962,6 +965,7 @@ pub struct LivePaintSelectionTool {
     width: f64,
     /// The drag in progress, from the press to the release.
     drag: Option<LpDrag>,
+    sample: LpSample,
     /// The part each of the last two clicks toggled with Shift held, the latest last (None for a
     /// click that toggled nothing). A click or marquee without Shift clears both.
     recent: [Option<NodeId>; 2],
@@ -970,6 +974,15 @@ pub struct LivePaintSelectionTool {
     /// them back as it toggles the parts with the clicked part's paint, so the selection ends as it
     /// was before the clicks with those parts toggled.
     toggled: Vec<NodeId>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LpSample {
+    #[default]
+    Idle,
+    Pressed,
+    /// Multi-click events arrive after release. Suppress them until the next press.
+    Released,
 }
 
 /// `a` (which lists each id once) with each id of `b` toggled in turn: an id `b` lists an odd number
@@ -1026,6 +1039,7 @@ impl Default for LivePaintSelectionTool {
             color: HIGHLIGHT_RED,
             width: LP_SELECT_WIDTH,
             drag: None,
+            sample: LpSample::Idle,
             recent: [None; 2],
             toggled: vec![],
         }
@@ -1033,9 +1047,8 @@ impl Default for LivePaintSelectionTool {
 }
 
 impl LivePaintSelectionTool {
-    /// The eligible part under the pointer. With Select Strokes on, a nearby edge takes priority,
-    /// and Alt requires an edge. All pointer gestures use this target.
-    fn part_at<'a>(&self, cx: &ToolContext<'a>, p: Point, mods: Mods) -> Option<(NodeId, &'a Arc<Node>, bool)> {
+    /// The eligible part under the pointer. With Select Strokes on, a nearby edge takes priority.
+    fn part_at<'a>(&self, cx: &ToolContext<'a>, p: Point) -> Option<(NodeId, &'a Arc<Node>, bool)> {
         if !self.fills && !self.strokes {
             return None;
         }
@@ -1044,39 +1057,39 @@ impl LivePaintSelectionTool {
         if let Some(edge) = parts.edge {
             return Some((parts.group, edge, true));
         }
-        if self.fills && !(self.strokes && mods.alt) {
+        if self.fills {
             return parts.face.map(|face| (parts.group, face, false));
         }
         None
     }
 
     /// The part a click selects, with the cursor for the same target as its highlight.
-    fn pick_at(&self, cx: &ToolContext, p: Point, mods: Mods) -> (Option<NodeId>, Cursor) {
-        match self.part_at(cx, p, mods) {
+    fn pick_at(&self, cx: &ToolContext, p: Point) -> (Option<NodeId>, Cursor) {
+        match self.part_at(cx, p) {
             Some((_, part, true)) => (Some(part.id), Cursor::LivePaintSelectEdge),
             Some((_, part, false)) => (Some(part.id), Cursor::LivePaintSelectFace),
             None => (None, Cursor::LivePaintSelectOutside),
         }
     }
 
-    /// What a double-click at `p` selects, Alt held or not: on the face a click there picks
+    /// What an ordinary double-click at `p` selects: on the face a click there picks
     /// ([`LivePaintSelectionTool::part_at`]), that face and the faces of its group a flood from it
     /// reaches across edges that are hidden or draw no stroke ([`flood_faces`]); on the edge a click
     /// picks, that edge and the edges of its group joined to it end to end through edges that draw
     /// with the stroke paint it draws with ([`connected_edges`], [`lp_stroke_paint`]). Empty where a click selects no face or edge.
-    fn reach_at(&self, cx: &ToolContext, p: Point, mods: Mods) -> Vec<NodeId> {
-        let Some((gid, part, edge)) = self.part_at(cx, p, mods) else { return vec![] };
+    fn reach_at(&self, cx: &ToolContext, p: Point) -> Vec<NodeId> {
+        let Some((gid, part, edge)) = self.part_at(cx, p) else { return vec![] };
         let Some(group) = cx.doc.node(gid) else { return vec![] };
         if edge { connected_edges(group, part.id, &lp_stroke_paint(part)) } else { flood_faces(group, part.id) }
     }
 
-    /// What a triple-click at `p` selects, Alt held or not: on the face a click there picks
+    /// What an ordinary triple-click at `p` selects: on the face a click there picks
     /// ([`LivePaintSelectionTool::part_at`]), that face and every other face of its group that is
     /// not hidden and has its fill; on the edge a click picks, that edge and every other edge of its
     /// group that is not hidden and draws with the stroke paint it draws with ([`lp_stroke_paint`]).
     /// The part under the pointer comes first. Empty where a click selects no face or edge.
-    fn same_paint_at(&self, cx: &ToolContext, p: Point, mods: Mods) -> Vec<NodeId> {
-        let Some((gid, part, edge)) = self.part_at(cx, p, mods) else { return vec![] };
+    fn same_paint_at(&self, cx: &ToolContext, p: Point) -> Vec<NodeId> {
+        let Some((gid, part, edge)) = self.part_at(cx, p) else { return vec![] };
         let Some(group) = cx.doc.node(gid) else { return vec![] };
         let others: Vec<NodeId> = if edge {
             let like = lp_stroke_paint(part);
@@ -1167,10 +1180,14 @@ impl Tool for LivePaintSelectionTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
+            PointerKind::Move if self.sample == LpSample::Pressed || (self.drag.is_none() && ev.mods.alt) => {
+                self.hover = LpHover::None;
+                vec![]
+            }
             PointerKind::Move => {
                 // Only the parts of Live Paint groups highlight, so no map of the selection is built.
                 self.hover = self
-                    .part_at(cx, p, ev.mods)
+                    .part_at(cx, p)
                     .and_then(|(_, part, edge)| {
                         let path = part.path_data()?.to_bezpath();
                         Some(if edge { LpHover::Edge(path) } else { LpHover::Part(path) })
@@ -1178,8 +1195,18 @@ impl Tool for LivePaintSelectionTool {
                     .unwrap_or_default();
                 vec![]
             }
+            PointerKind::Down if self.busy() => vec![],
+            PointerKind::Down if ev.mods.alt => {
+                self.sample = LpSample::Pressed;
+                self.hover = LpHover::None;
+                self.recent = [None; 2];
+                self.toggled.clear();
+                let sample = PointerEvent { mods: Mods { alt: false, ..ev.mods }, ..*ev };
+                EyedropperTool::default().pointer(cx, &sample)
+            }
             PointerKind::Down => {
-                let (hit, cursor) = self.pick_at(cx, p, ev.mods);
+                self.sample = LpSample::Idle;
+                let (hit, cursor) = self.pick_at(cx, p);
                 self.drag = Some(LpDrag { start: p, cur: p, shift: ev.mods.shift, hit, cursor });
                 vec![]
             }
@@ -1190,8 +1217,15 @@ impl Tool for LivePaintSelectionTool {
                 }
                 vec![]
             }
+            PointerKind::Up if self.sample == LpSample::Pressed => {
+                self.sample = LpSample::Released;
+                vec![]
+            }
             PointerKind::Up => {
                 let Some(d) = self.drag.take() else { return vec![] };
+                if ev.mods.alt {
+                    self.hover = LpHover::None;
+                }
                 let d = LpDrag { cur: p, ..d };
                 let Some(r) = d.marquee(cx) else {
                     // A click selects what the press picked.
@@ -1223,10 +1257,11 @@ impl Tool for LivePaintSelectionTool {
                     (false, false) => vec![Action::Exec("select.set".into(), json!({ "ids": json_ids(&ids) }))],
                 }
             }
+            PointerKind::DoubleClick | PointerKind::TripleClick if self.sample != LpSample::Idle || ev.mods.alt => vec![],
             PointerKind::DoubleClick => {
                 // The two clicks before it already selected the part under the pointer (or, with
                 // Shift, toggled it twice); the double-click selects the part with what it reaches.
-                let ids = self.reach_at(cx, p, ev.mods);
+                let ids = self.reach_at(cx, p);
                 self.toggled.clear();
                 if ev.mods.shift {
                     let clicks: Vec<NodeId> = self.recent.iter().flatten().copied().collect();
@@ -1244,7 +1279,7 @@ impl Tool for LivePaintSelectionTool {
                 // triple-click selects the part with every part of its group that has its paint.
                 // With Shift held, the double-click and the third click toggled parts too, and the
                 // triple-click toggles those back.
-                let ids = self.same_paint_at(cx, p, ev.mods);
+                let ids = self.same_paint_at(cx, p);
                 let toggled = std::mem::take(&mut self.toggled);
                 self.recent = [None; 2];
                 if ids.is_empty() {
@@ -1264,12 +1299,13 @@ impl Tool for LivePaintSelectionTool {
         // Escape during a press or drag drops it; the release then selects nothing.
         if key == ToolKey::Escape {
             self.drag = None;
+            self.sample = LpSample::Idle;
         }
         vec![]
     }
 
     fn busy(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.sample == LpSample::Pressed
     }
 
     fn edits_on_release(&self) -> bool {
@@ -1278,6 +1314,7 @@ impl Tool for LivePaintSelectionTool {
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drag = None;
+        self.sample = LpSample::Idle;
         self.recent = [None; 2];
         self.toggled.clear();
         vec![]
@@ -1298,7 +1335,8 @@ impl Tool for LivePaintSelectionTool {
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         match &self.drag {
             Some(d) => d.cursor,
-            None => self.pick_at(cx, p, m).1,
+            None if self.sample == LpSample::Pressed || m.alt => Cursor::Eyedropper,
+            None => self.pick_at(cx, p).1,
         }
     }
 

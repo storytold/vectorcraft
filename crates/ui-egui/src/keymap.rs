@@ -323,7 +323,7 @@ pub(crate) mod stored {
     pub(super) fn legacy_on(overrides: &Value, set: Option<&str>, holds: &Value, p: Platform) -> Profiles {
         let mut ov = from_value(overrides.clone());
         // Mouse buttons go before the edit primaries are pinned, so an entry they leave empty gets its defaults there.
-        shortcut_editor::drop_clicks(&mut ov);
+        shortcut_editor::drop_clicks(&mut ov, p);
         // A hold on Zoom In expands its defaults without the shifted alias, which this old set never had.
         add_holds(&mut ov, holds);
         pin_edit_primaries(&mut ov, p);
