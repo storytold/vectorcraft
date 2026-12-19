@@ -1552,8 +1552,8 @@ impl RepeatSpec {
         count.repeat_costs.borrow_mut().insert(key, cost);
         cost
     }
-    /// One copy of the repeated art placed by `m` (ids 0).
-    fn copy(&self, instance: RepeatInstance) -> Node {
+    /// One placed copy of the repeated art.
+    fn copy(&self, instance: RepeatInstance, keep_source_ids: bool) -> Node {
         #[cfg(test)]
         tests::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let paint = instance.color.map(|rgb| {
@@ -1570,7 +1570,9 @@ impl RepeatSpec {
                 if let Some(paint) = &paint {
                     color_repeat_copy(&mut n, paint);
                 }
-                zero_ids(&mut n);
+                if !keep_source_ids {
+                    zero_ids(&mut n);
+                }
                 Arc::new(n)
             })
             .collect();
@@ -1580,12 +1582,12 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        self.expand_with(doc, |_| true).unwrap_or_default()
+        self.expand_with(doc, false, |_| true).unwrap_or_default()
     }
 
     /// The same expansion, reserving the cost of its output before cloning any source art.
-    pub(crate) fn expand_bounded(&self, doc: Option<&Document>, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.expand_with(doc, |instances| {
+    pub(crate) fn expand_bounded(&self, doc: Option<&Document>, keep_source_ids: bool, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.expand_with(doc, keep_source_ids, |instances| {
             if instances == 0 {
                 return true;
             }
@@ -1603,12 +1605,12 @@ impl RepeatSpec {
         })
     }
 
-    fn expand_with(&self, doc: Option<&Document>, fits: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+    fn expand_with(&self, doc: Option<&Document>, keep_source_ids: bool, fits: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
         let instances = self.placed_instances(doc);
         if !fits(instances.len()) {
             return None;
         }
-        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance)).collect();
+        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance, keep_source_ids)).collect();
         Some(match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let mut clip = match (&b.kind, crate::blend::node_path(b)) {
@@ -1623,7 +1625,9 @@ impl RepeatSpec {
                     // A path keeps its live shape, so the expanded clip stays editable.
                     _ => (**b).clone(),
                 };
-                zero_ids(&mut clip);
+                if !keep_source_ids {
+                    zero_ids(&mut clip);
+                }
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                     *clipping = true;
@@ -1748,7 +1752,7 @@ impl RepeatSpec {
                 if linear == [1.0, 0.0, 0.0, 1.0] {
                     self.repeated().iter().filter_map(|n| n.bounds_in_frame(symbols, to_frame, visual)).reduce(|a, b| a.union(b))
                 } else {
-                    let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color: None, source: None });
+                    let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color: None, source: None }, false);
                     placed.bounds_in_frame(symbols, to_frame, visual)
                 }
             });
@@ -3125,7 +3129,7 @@ mod tests {
         assert_eq!(children[0].appearance.fill_paint(), Paint::None);
         assert_eq!(children[0].appearance.stroke_paint(), Paint::None, "no member paint or effect reaches the clip");
         let reserved = Cell::new(0);
-        let bounded = r.expand_bounded(None, |n| {
+        let bounded = r.expand_bounded(None, false, |n| {
             reserved.set(n);
             true
         });

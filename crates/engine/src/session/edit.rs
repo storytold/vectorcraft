@@ -312,6 +312,33 @@ fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
     siblings.get(index).cloned()
 }
 
+/// Save the matches worked out for edited keys before the edit enters history.
+fn refresh_blend_matches(before: &Document, doc: &mut Document) {
+    fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, Vec<vectorcraft_doc::BlendPairMatches>)>) {
+        for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
+            let Some(children) = node.children() else { continue };
+            let old_children = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
+            collect(old_children, children, updates);
+            if let (NodeKind::Blend { spec, .. }, Some(NodeKind::Blend { .. })) = (&node.kind, old.map(|n| &n.kind))
+                && (old_children.len() != children.len() || old_children.iter().zip(children).any(|(a, b)| !Arc::ptr_eq(a, b)))
+            {
+                let matches = vectorcraft_doc::blend::blend_matches(children, spec);
+                if matches != spec.matches {
+                    updates.push((node.id, matches));
+                }
+            }
+        }
+    }
+
+    let mut updates = vec![];
+    collect(&before.layers, &doc.layers, &mut updates);
+    for (id, matches) in updates {
+        if let Some(NodeKind::Blend { spec, .. }) = doc.node_mut(id).map(|node| &mut node.kind) {
+            spec.matches = matches;
+        }
+    }
+}
+
 fn refresh_after_edit(
     before: &Document,
     before_sel: &Selection,
@@ -331,6 +358,7 @@ fn refresh_after_edit(
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
     let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    refresh_blend_matches(before, Arc::make_mut(doc));
     snapped |= rebuilt_snap;
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
     let mut resolved = None;

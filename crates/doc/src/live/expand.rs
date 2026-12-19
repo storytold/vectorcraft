@@ -656,7 +656,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         }
         NodeKind::Repeat(r) if hooks.reserve.is_none() && !PlacementBudget::active() => r.expand(hooks.symbols),
         // Both budgets are charged for every copy before any source art is cloned.
-        NodeKind::Repeat(r) => r.expand_bounded(hooks.symbols, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default(),
+        NodeKind::Repeat(r) => r.expand_bounded(hooks.symbols, false, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default(),
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
@@ -718,6 +718,16 @@ pub fn expanded_group_charged(n: &Node, hooks: Hooks, left: &mut usize) -> Optio
     })
 }
 
+/// Expand a Repeat for editing, keeping source IDs until the caller assigns each copy fresh IDs.
+pub fn expanded_repeat_group_charged(n: &Node, doc: &crate::Document, left: &mut usize) -> Option<(Node, usize)> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    with_placement_work(left, || {
+        let group = expanded_group_from(n, || repeat.expand_bounded(Some(doc), true, PlacementBudget::reserve).unwrap_or_default());
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
@@ -735,6 +745,10 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
+    expanded_group_from(n, || expand_live_hooks(n, hooks))
+}
+
+fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
     let _generating = Generating::enter();
     let clipped = matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped));
     if PlacementBudget::active() {
@@ -744,7 +758,7 @@ pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
             return Node::group(n.id, vec![]);
         }
     }
-    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+    expanded_group_with_children(n, expand())
 }
 
 /// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency

@@ -858,6 +858,13 @@ impl Node {
                 if let Some(s) = &mut spec.spine {
                     s.transform(a);
                 }
+                if a.determinant() < 0.0 {
+                    // A reflection changes both drawn windings without moving their starts.
+                    for contour in spec.matches.iter_mut().flat_map(|pair| &mut pair.contours) {
+                        // Keep malformed signs invalid, including i8::MIN.
+                        contour.winding = contour.winding.map(|signs| signs.map(i8::wrapping_neg));
+                    }
+                }
             }
             NodeKind::Envelope { content, kind, frame, .. } => {
                 for c in content.iter_mut() {
