@@ -114,11 +114,16 @@ pub fn scale_for_drag(r: Rect, handle: Handle, p: Point, proportional: bool, fro
 
 /// Rotation about `center` taking `from` to `to`; `snap` constrains to 45° steps.
 pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Affine, f64) {
+    rotate_for_drag_step(center, from, to, snap.then_some(45.0))
+}
+
+/// Rotation about `center` taking `from` to `to`, optionally snapped to a step in degrees.
+fn rotate_for_drag_step(center: Point, from: Point, to: Point, step_degrees: Option<f64>) -> (Affine, f64) {
     let a0 = (from - center).atan2();
     let a1 = (to - center).atan2();
     let mut a = a1 - a0;
-    if snap {
-        let step = std::f64::consts::FRAC_PI_4;
+    if let Some(step_degrees) = step_degrees.filter(|step| step.is_finite() && *step > 0.0) {
+        let step = step_degrees.to_radians();
         a = (a / step).round() * step;
     }
     (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
@@ -129,8 +134,13 @@ pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Af
 /// ([`TickSnap::turn`]) takes that tick's turn. [`TickSnap::NONE`], as
 /// [`TickSnap::rotation`] gives with the ticks off, snaps to none.
 pub(crate) fn rotate_for_drag_ticked(center: Point, from: Point, to: Point, snap: bool, ticks: TickSnap) -> (Affine, f64) {
-    let (a, deg) = rotate_for_drag(center, from, to, snap);
-    if snap {
+    rotate_for_drag_ticked_with_step(center, from, to, snap.then_some(45.0), ticks)
+}
+
+/// [`rotate_for_drag_ticked`] with a caller-selected Shift step in degrees.
+pub(crate) fn rotate_for_drag_ticked_with_step(center: Point, from: Point, to: Point, step_degrees: Option<f64>, ticks: TickSnap) -> (Affine, f64) {
+    let (a, deg) = rotate_for_drag_step(center, from, to, step_degrees);
+    if step_degrees.is_some() {
         return (a, deg);
     }
     match ticks.turn(deg, (to - center).hypot()) {
@@ -250,5 +260,17 @@ mod tests {
         assert!((deg + 45.0).abs() < 1e-9);
         assert!(in_rotate_zone(R, Point::new(-8.0, -8.0), 4.0, 20.0).is_some());
         assert!(in_rotate_zone(R, Point::new(5.0, 5.0), 4.0, 20.0).is_none());
+    }
+
+    #[test]
+    fn rotation_can_snap_to_a_shape_specific_step() {
+        let center = Point::ZERO;
+        let from = Point::new(10.0, 0.0);
+        let angle = 16.0_f64.to_radians();
+        let to = Point::new(10.0 * angle.cos(), 10.0 * angle.sin());
+        let (turn, degrees) = rotate_for_drag_ticked_with_step(center, from, to, Some(30.0), TickSnap::NONE);
+        assert!((degrees + 30.0).abs() < 1e-9);
+        let expected = Point::new(10.0 * 30.0_f64.to_radians().cos(), 10.0 * 30.0_f64.to_radians().sin());
+        assert!((turn * from).distance(expected) < 1e-9);
     }
 }
