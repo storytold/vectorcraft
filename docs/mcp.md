@@ -13837,6 +13837,20 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   move with the art. `object.nudge` (the arrow keys) and `path.moveAnchors` (a Direct Selection drag of selected
   anchors, and a Direct Selection or Group Selection drag from an object while anchors are selected) take the same
   param, with the same default, for the objects they move whole.
+- `transformAgainFollowsHistory` (General › Transform Again Follows Undo History, off by default): on, `edit.undo` and
+  `edit.redo` also put back what `object.transformAgain` repeats (a transformation or a perspective move) as it was on
+  the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
+  past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
+  transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
+  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
+  keeps the one before the run. `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts
+  back what Transform Again repeated before the group, as a played-back journal has it. An Undo or Redo in the group
+  of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
+  the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
+  Off, Undo and Redo do not change what Transform Again repeats: the last transformation made, or what an earlier Undo
+  or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
+  the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
+  Params must be an object or null, and a supplied flag must be true or false. Invalid params leave history unchanged.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
   of a global or spot swatch; on, only the same tint.
 
@@ -21814,6 +21828,22 @@ Envelope Options.
 
 ## Picking several mesh points
 
+Hold Shift before pressing a single gradient mesh point with the Mesh tool to slide it along a mesh line.
+The first drag chooses the nearer row or column and keeps that choice until release. A Shift-click still adds
+or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
+point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
+
+`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt}` exposes the same operation.
+It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
+`tolerance` in both directions (default 0.1 pt, range 0.001–1 pt). This is an approximation for general curves,
+not exact reconstruction. The crossing line changes as its intersection moves. Point colors and opacity stay
+the same. Line endpoints, fits outside the bound and verification past its work limit are refused without
+changing the mesh. Preview uses the original gesture snapshot; release makes one undo step and Escape cancels.
+The nearer line is chosen before endpoints are checked, so a drag nearer a line the point ends is refused. A
+command run during the slide is its own undo step and the slide goes on from the document it leaves; a command
+that adds or removes rows or columns of that mesh ends the slide without an edit of its own. The same holds for a
+drag of mesh points or handles. `command.batch` keeps a drag in progress as its own undo step before it runs.
+
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
@@ -22990,7 +23020,8 @@ The current and resulting SVG projections must each fit within 1 MiB during repl
 the draft does not count toward that limit. Replay reapplies the submitted path geometry even if pixel alignment
 restored the original outline of the edited object while Global Edit moved a matching object. Replay returns an
 error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs
-from the recorded result at SVG Source's seven-decimal precision.
+from the recorded result at SVG Source's seven-decimal precision, or if Global Edit was on in the recording
+and changes or removes a path that it left unchanged there, such as the route of a connector bound to a matching object.
 During Global Edit, path changes can propagate to matching objects before pixel alignment.
 The command refuses a draft or Action if propagation would overwrite an explicit path edit. It allows coordinate
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.

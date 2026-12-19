@@ -19,7 +19,6 @@ pub(crate) enum EditValidation<'a> {
     BeforeCommit {
         before: &'a Document,
         doc: &'a Document,
-        global_edit_peers: &'a [NodeId],
         refresh_explicit: &'a dyn Fn(Arc<Document>, Selection) -> Result<Arc<Document>>,
         commit: &'a mut bool,
     },
@@ -698,7 +697,6 @@ impl Session {
             validate(EditValidation::BeforeCommit {
                 before: &before,
                 doc: &st.doc,
-                global_edit_peers: &spread.edited,
                 refresh_explicit: &|mut doc, mut selection| {
                     refresh_after_edit(&before, &before_sel, &mut doc, &mut selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
                     Ok(doc)
@@ -1185,7 +1183,8 @@ impl Session {
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
     /// and so does one with anchors or segments selected on a path the command changed in more
-    /// than a move. A document the command left an interaction of its own on keeps that one.
+    /// than a move, and a drag of points of a mesh it added lines to or removed lines from. A
+    /// document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
     /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
@@ -1320,7 +1319,7 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        let ends = renumbered(&it.selection, &it.doc, &st.doc) || field_changed;
+        let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc) || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art), false);
         if ends {
@@ -1974,7 +1973,8 @@ impl Session {
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
-        // `keep_interaction` records no undo step): the last real transformation stands.
+        // `keep_interaction` records no undo step): the last real transformation stands. When one
+        // still sets it without an undo step, the history state keeps what it repeated.
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
         // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
         let moved = craft_geom::Vec2::new(
@@ -1989,9 +1989,8 @@ impl Session {
             vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
             st.revision += 1;
         }
-        if preview.0 == "object.transform" && changed {
-            let m = cmd::matrix_param(&preview.1, "matrix");
-            if let Some(m) = m {
+        let transform = if preview.0 == "object.transform" && changed {
+            cmd::matrix_param(&preview.1, "matrix").map(|m| {
                 // The options are the last preview's params with the values it noted, without the
                 // matrix, the ids and `drawBehind` (Transform Again puts its copies above).
                 let mut options = preview.1.clone();
@@ -2000,9 +1999,8 @@ impl Session {
                     o.remove("ids");
                     o.remove("drawBehind");
                 }
-                st.last_transform = Some(LastTransform::Matrix(m, options));
-                st.last_perspective = None;
-            }
+                LastTransform::Matrix(m, options)
+            })
         } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
             // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
             // selected): Transform Again moves the selected anchors and the objects selected whole
@@ -2013,15 +2011,15 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
-            st.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
-            st.last_perspective = None;
+            Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
             // Transform Again repeats it as it stood when OK was pressed.
-            st.last_transform = Some(LastTransform::Each(preview.1.clone()));
-            st.last_perspective = None;
-        }
-        if perspective_again.is_some() {
-            st.last_perspective = perspective_again;
+            Some(LastTransform::Each(preview.1.clone()))
+        } else {
+            None
+        };
+        if transform.is_some() || perspective_again.is_some() {
+            crate::history::TransformAgain::record(st, changed, transform, perspective_again);
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
@@ -2336,6 +2334,32 @@ fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool
     let (dx, dy) = (b0.p.x - a0.p.x, b0.p.y - a0.p.y);
     let alike = |a: craft_geom::Point, b: craft_geom::Point| (b.x - a.x - dx).abs() <= craft_geom::EPS && (b.y - a.y - dy).abs() <= craft_geom::EPS;
     std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
+}
+
+/// The meshes and envelopes whose points the drag preview `cmd` names by index.
+fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
+    if !matches!(cmd, "object.mesh.slidePoint" | "object.mesh.movePoint" | "object.mesh.movePoints") {
+        return vec![];
+    }
+    let items = params.get("items").and_then(Value::as_array).into_iter().flatten();
+    std::iter::once(params).chain(items).filter_map(|p| p.get("id")?.as_u64()).map(NodeId).collect()
+}
+
+/// Whether a mesh or an envelope whose points the drag `it` names by index has other rows or columns
+/// in `doc` than in the document the drag began from, or a grid in only one of them. The tool gives
+/// the meshes it drags points of (`dragged`) from the press on, before the drag's first preview.
+/// After a second press during a drag, the preview can still name points of another mesh.
+fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Document) -> bool {
+    if it.dialog {
+        return false;
+    }
+    if let Some((cmd, p)) = &it.preview {
+        dragged.extend(previewed_meshes(cmd, p));
+    }
+    dragged.into_iter().any(|id| {
+        let size = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
+        size(&it.doc) != size(doc)
+    })
 }
 
 /// The journal entries that select `selection` again in `doc` after `made`, the selection a

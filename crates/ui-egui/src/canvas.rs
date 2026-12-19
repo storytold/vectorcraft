@@ -111,10 +111,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
     end_released_trace_hold(app, ui.ctx());
-    // A document that opened, closed or became active since Home was chosen replaces it.
-    if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
-        app.ui.home = None;
-    }
+    app.clear_stale_home();
     // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
         app.canvas.selection_marks = None;

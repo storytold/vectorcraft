@@ -1292,6 +1292,9 @@ impl Tool for DirectSelectionTool {
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
+    fn dragged_meshes(&self) -> Vec<NodeId> {
+        self.mesh.dragged_meshes()
+    }
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })
     }
