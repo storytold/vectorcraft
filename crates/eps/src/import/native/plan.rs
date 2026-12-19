@@ -2843,7 +2843,19 @@ mod tests {
         (!result.unchecked).then_some(result.left_out)
     }
 
+    fn review_page_piece(id: u64, s: &str, x: f64) -> Arc<Node> {
+        let mut piece = text(id, s);
+        let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+        t.xf = Affine::translate((x, 50.0));
+        Arc::new(piece)
+    }
+
     fn review_page_comparison(frames: &[(u32, usize, &str, [Rect; 2])], page: &[(&str, f64)]) -> PageComparison {
+        let shown: Vec<_> = page.iter().enumerate().map(|(i, &(s, x))| vec![review_page_piece(i as u64 + 100, s, x)]).collect();
+        review_page_comparison_nodes(frames, &shown)
+    }
+
+    fn review_page_comparison_nodes(frames: &[(u32, usize, &str, [Rect; 2])], shown: &[Vec<Arc<Node>>]) -> PageComparison {
         let mut content = Vec::new();
         let mut infos = Vec::new();
         let mut boxes = Vec::new();
@@ -2856,17 +2868,90 @@ mod tests {
             infos.push(SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None });
             boxes.push(Some(parts));
         }
-        let shown: Vec<_> = page
-            .iter()
-            .enumerate()
-            .map(|(i, &(s, x))| {
-                let mut piece = text(i as u64 + 100, s);
-                let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
-                t.xf = Affine::translate((x, 50.0));
-                vec![Arc::new(piece)]
-            })
-            .collect();
-        compare_page_type(&mut content, &mut boxes, &shown, Some(&infos)).unwrap()
+        compare_page_type(&mut content, &mut boxes, shown, Some(&infos)).unwrap()
+    }
+
+    #[test]
+    fn outlined_page_pieces_do_not_exhaust_text_pair_budget() {
+        let region = Rect::new(0.0, 0.0, 400.0, 100.0);
+        let outline = Arc::new(Node::path(
+            NodeId(4),
+            craft_geom::shapes::rectangle(region),
+            vectorcraft_doc::Appearance::basic(vectorcraft_doc::Paint::None, vectorcraft_doc::Paint::None, 1.0),
+        ));
+        let piece = review_page_piece(3, "TOP", 20.0);
+        let shown = vec![vec![Arc::clone(&outline), Arc::clone(&piece)]; 1001];
+        let mut content: Vec<_> = (0..2000).map(|_| Content::Empty).collect();
+        content[0] = Content::Made(Box::new(text(1, "TOP")), Some(region), false);
+        let infos: Vec<_> = (0..2000).map(|_| SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None }).collect();
+        let compared = see_page_type(&mut content, &[], &shown, Some(&infos));
+        assert_eq!((compared.left_out, compared.unchecked), (0, false));
+        assert!(matches!(content[0], Content::Made(_, _, true)));
+    }
+
+    #[test]
+    fn geometry_retry_keeps_an_uncovered_piece_of_a_held_page_object() {
+        let held = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let shown = [vec![review_page_piece(10, "TOP", 20.0), review_page_piece(11, "EXTRA", 200.0)]];
+        let info = SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None };
+        let mut ordinary = vec![Content::Made(Box::new(text(1, "TOP")), Some(held), false)];
+        let compared = see_page_type(&mut ordinary, &[], &shown, Some(std::slice::from_ref(&info)));
+        assert_eq!((compared.left_out, compared.unchecked), (1, false));
+        let mut large = vec![Content::Made(Box::new(text(1, &"X".repeat(MAX_PAIRS + 1))), Some(held), false)];
+        let retried = see_page_type(&mut large, &[], &shown, Some(std::slice::from_ref(&info)));
+        assert_eq!((retried.left_out, retried.unchecked), (1, true));
+        assert!(matches!(large[0], Content::Made(_, _, true)));
+    }
+
+    #[test]
+    fn an_unavailable_piece_cannot_hide_another_pieces_confirmed_word_omission() {
+        let unknown = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let ordinary = Rect::new(150.0, 0.0, 300.0, 100.0);
+        let far = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let large = "X".repeat(MAX_PAIRS / 3 + 1);
+        let mut frames = [(0, 0, large.as_str(), [unknown; 2]), (0, 1, "", [far; 2]), (1, 0, "OTHER", [ordinary; 2])];
+        let shown = [vec![review_page_piece(10, "TOP", 20.0), review_page_piece(11, "EXTRA", 200.0)]];
+        let compared = review_page_comparison_nodes(&frames, &shown);
+        assert_eq!((compared.left_out, compared.unchecked), (1, true));
+        frames[2].2 = "EXTRA";
+        let found = review_page_comparison_nodes(&frames, &shown);
+        assert_eq!((found.left_out, found.unchecked), (0, true));
+    }
+
+    #[test]
+    fn complete_mixed_path_object_spends_occurrence_before_glyph_only_copy() {
+        let path = Rect::new(250.0, 0.0, 400.0, 100.0);
+        let glyphs = Rect::new(0.0, 0.0, 230.0, 100.0);
+        let frames = [(0, 0, "TOP END", [path, glyphs])];
+        let standalone = vec![review_page_piece(10, "TOP", 20.0)];
+        let mixed = vec![review_page_piece(11, "TOP", 280.0), review_page_piece(12, "END", 120.0)];
+        for shown in [[standalone.clone(), mixed.clone()], [mixed.clone(), standalone.clone()]] {
+            let compared = review_page_comparison_nodes(&frames, &shown);
+            assert_eq!((compared.left_out, compared.unchecked), (1, false));
+        }
+        let rejected = vec![review_page_piece(11, "TOP", 280.0), review_page_piece(12, "EXTRA", 120.0)];
+        let compared = review_page_comparison_nodes(&frames, &[standalone, rejected]);
+        assert_eq!((compared.left_out, compared.unchecked), (1, false));
+    }
+
+    #[test]
+    fn joined_object_keeps_its_exclusive_direct_demand() {
+        let first = Rect::new(0.0, 0.0, 250.0, 100.0);
+        let second = Rect::new(100.0, 0.0, 350.0, 100.0);
+        let alternative = Rect::new(0.0, 0.0, 120.0, 100.0);
+        let far = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let frames = [
+            (0, 0, "END IN", [first; 2]),
+            (0, 1, "", [far; 2]),
+            (1, 0, "END", [alternative; 2]),
+            (1, 1, "", [far; 2]),
+            (2, 0, "A", [second; 2]),
+        ];
+        let page = [("END", 30.0), ("END INA", 150.0)];
+        let compared = review_page_comparison(&frames, &page);
+        assert_eq!((compared.left_out, compared.unchecked), (0, false));
+        let shortage = review_page_comparison(&[frames[0], frames[1], frames[4]], &page);
+        assert_eq!((shortage.left_out, shortage.unchecked), (1, false));
     }
 
     #[test]
