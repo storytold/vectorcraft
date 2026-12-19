@@ -343,10 +343,10 @@ fn type_from_the_editing_data_keeps_the_fallback_when_the_page_font_merges_two_n
     }
 }
 
-/// All Caps and Small Caps type takes a subset only when it has the capitals the type is drawn in
-/// as well as the letters as typed, which the layout picks the face by.
+/// All Caps and Small Caps type takes a subset when it has the capitals the type is drawn in,
+/// whether or not it has the letters as typed.
 #[test]
-fn cased_type_takes_a_subset_with_its_letters_and_their_capitals() {
+fn cased_type_takes_a_subset_with_the_capitals_it_is_drawn_in() {
     let postscript = "PageOnlySans-Bold";
     let (doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
     let plain = texts(&doc)[0].runs[0].style.clone();
@@ -354,10 +354,12 @@ fn cased_type_takes_a_subset_with_its_letters_and_their_capitals() {
     let small_caps = CharStyle { small_caps: Some(70.0), ..plain.clone() };
     for (style, subset, taken) in [
         (&plain, "Hi", true),
+        (&plain, "HI", false),
         (&all_caps, "Hi", false),
-        (&all_caps, "HI", false),
+        (&all_caps, "HI", true),
         (&all_caps, "HIi", true),
         (&small_caps, "Hi", false),
+        (&small_caps, "HI", true),
         (&small_caps, "HIi", true),
     ] {
         let mut doc = doc.clone();
