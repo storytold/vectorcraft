@@ -129,6 +129,20 @@ metrics to the outline width rounded up to a whole unit plus `margin` on
 each side. The margin accepts integers from 0 to 500 and defaults to 50.
 The original artwork stays in place.
 
+In **Create Font**, open **OpenType features** and choose **Import Feature File**
+or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
+blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
+Each block in an import replaces that block's draft rules; omitted blocks and
+other font settings stay intact. Imported rules use glyphs mapped to artboards,
+and unsupported rules are refused. Export writes production glyph names.
+
+Automation uses `document.importFontFeatures` with `source` text, `path`, or a
+file `name` and `dataBase64`. It returns the validated `features` and `pairs` for
+the draft; use `document.setFontSettings` with the remaining settings to save it.
+`document.exportFontFeatures` reads the draft or saved settings, returns `source`
+and `bytes` when no `path` is given, or writes a feature file at that path.
+Export refuses unsupported authored layout rules rather than omitting them.
+
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 `autoSpace`, `margin`, `features` and `gap`. The target gap accepts integers
