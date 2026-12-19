@@ -928,10 +928,21 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
                 return Some(Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY));
             }
             let symbols = cx.doc.symbol_boxes();
-            let reach = tops.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
-            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &tops, true);
-            let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &tops, false);
-            reach.chain(drawn).chain(geometric).reduce(|a, b| a.union(b))
+            let (plain, mapped): (Vec<_>, Vec<_>) =
+                tops.into_iter().map(|id| (id, drawn_transform(cx.doc, id))).partition(|(_, m)| *m == Affine::IDENTITY);
+            let plain: Vec<_> = plain.into_iter().map(|(id, _)| id).collect();
+            let reach = plain.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
+            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, true);
+            let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, false);
+            let mapped = mapped.into_iter().filter_map(|(id, m)| {
+                let node = cx.doc.node(id)?;
+                use vectorcraft_effects::preview::{Measure, bounds_in_with};
+                let reach = node.reach_bounds_with(&symbols).map(|b| m.transform_rect_bbox(b));
+                let drawn = bounds_in_with(&symbols, node, m, Measure { preview: true, glyphs: false });
+                let geometric = bounds_in_with(&symbols, node, m, Measure { preview: false, glyphs: false });
+                reach.into_iter().chain(drawn).chain(geometric).reduce(|a, b| a.union(b))
+            });
+            reach.chain(drawn).chain(geometric).chain(mapped).reduce(|a, b| a.union(b))
         },
     )
 }

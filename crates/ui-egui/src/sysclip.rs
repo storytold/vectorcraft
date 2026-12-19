@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use craft::platform::clipboard::{CRAFT_OBJECTS, ClipCopy, ClipFormat, Clipboard, ClipboardError, ClipboardLimits, CopyPart, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
+use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
     TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
@@ -182,7 +183,7 @@ pub(crate) fn pasted_with_losses(n: usize, first: &str) -> String {
     crate::i18n::msg_n(n as u64, "Pasted without {n} feature: {first}", "Pasted without {n} features: {first}", &[("first", first)])
 }
 
-/// What a paste from another Craft app couldn't keep, as the status bar names it.
+/// What an objects paste couldn't keep, as the status bar names it.
 pub(crate) fn feature_label(feature: &Feature) -> String {
     let label = match feature {
         Feature::BlendMode => tl!("Blend modes"),
@@ -232,6 +233,10 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
         Feature::Hyphenation => tl!("Hyphenation"),
         Feature::CharStyle => tl!("Character styles"),
         Feature::ParaStyle => tl!("Paragraph styles"),
+        Feature::Table => tl!("Tables"),
+        Feature::InlineTable => tl!("Tables in text"),
+        Feature::MergedCells => tl!("Merged cells"),
+        Feature::RowHeightRule => tl!("Row height rules"),
         Feature::UnknownNodeKind => tl!("Objects of an unknown kind"),
         Feature::UnknownPaint => tl!("Paint of an unknown kind"),
         Feature::UnknownTextFrame => tl!("Text frames of an unknown kind"),
@@ -243,9 +248,63 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
         Feature::Leading => tl!("Leading"),
         Feature::TextDirection => tl!("Text direction"),
         Feature::ImageFormat => tl!("Image formats"),
-        other => other.name(),
+        Feature::Other(name) => match requirement(name) {
+            Some(Requirement::Effects) => tl!("Effects"),
+            Some(Requirement::OpacityMask) => tl!("Opacity masks"),
+            Some(Requirement::PaintBlend) => tl!("Paint blend modes"),
+            Some(Requirement::PaintOrder) => tl!("Paint order"),
+            Some(Requirement::ContainerPaint) => tl!("Paint on groups, images, or text"),
+            Some(Requirement::Pattern) => tl!("Patterns"),
+            Some(Requirement::FreeformGradient) => tl!("Freeform gradients"),
+            Some(Requirement::ContourGradient) => tl!("Contour gradients"),
+            Some(Requirement::ConicGradient) => tl!("Conic gradients"),
+            Some(Requirement::DiamondGradient) => tl!("Diamond gradients"),
+            Some(Requirement::GradientSpread) => tl!("Gradient spread"),
+            Some(Requirement::GradientMethod) => tl!("Gradient interpolation"),
+            Some(Requirement::StrokeGradient) => tl!("Gradients on strokes"),
+            Some(Requirement::Brush) => tl!("Brushes"),
+            Some(Requirement::WidthProfile) => tl!("Width profiles"),
+            Some(Requirement::DashCorners) => tl!("Dash corner alignment"),
+            Some(Requirement::ArrowheadShape) => tl!("Arrowhead shapes"),
+            Some(Requirement::ArrowheadTip) => tl!("Arrowhead tip alignment"),
+            Some(Requirement::LiveObject) => tl!("Live objects"),
+            Some(Requirement::Text) => tl!("Text"),
+            Some(Requirement::VerticalText) => tl!("Vertical text"),
+            Some(Requirement::CharRotation) => tl!("Character rotation"),
+            Some(Requirement::EastAsianType) => tl!("East Asian typography"),
+            Some(Requirement::MiddleEasternType) => tl!("Middle Eastern typography"),
+            Some(Requirement::Ruby) => tl!("Ruby annotations"),
+            Some(Requirement::TextLayout) => tl!("Text layout options"),
+            Some(Requirement::Lists) => tl!("Lists"),
+            Some(Requirement::InlineArt) => tl!("Inline artwork"),
+            Some(Requirement::GlyphAlternate) => tl!("Alternate glyphs"),
+            Some(Requirement::FontHeight) => tl!("Font height reference"),
+            Some(Requirement::FileFonts) => tl!("Document fonts"),
+            Some(Requirement::CharStrokeStyle) => tl!("Character stroke styles"),
+            Some(Requirement::AreaTypeOptions) => tl!("Area text options"),
+            Some(Requirement::PathTypeOptions) => tl!("Text on a path options"),
+            Some(Requirement::TextWrap) => tl!("Text wrap"),
+            Some(Requirement::TypePathPaint) => tl!("Paint on text paths"),
+            Some(Requirement::ImagePixels) => tl!("Image pixels"),
+            Some(Requirement::ImageColorize) => tl!("Image colorization"),
+            Some(Requirement::ImageColorMask) => tl!("Image color masks"),
+            Some(Requirement::ImageDistort) => tl!("Image distortion"),
+            Some(Requirement::ImagePixelated) => tl!("Pixelated image rendering"),
+            Some(Requirement::ClipPaint) => tl!("Paint on clipping paths"),
+            Some(Requirement::ClipOverlap) => tl!("Clipping by overlap"),
+            Some(Requirement::Perspective) => tl!("Perspective projection"),
+            None => return unknown_feature(name),
+        },
+        other => return unknown_feature(other.name()),
     };
     label.to_string()
+}
+
+/// A feature named only by the payload's wire name: a later version's feature or one the sending
+/// app named itself. The name shows with its control characters left out.
+fn unknown_feature(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    crate::i18n::fmt(tl!("Unknown feature: {name}"), &[("name", &name)])
 }
 
 /// Reads formats from the same clipboard snapshot on the paste worker.

@@ -8220,9 +8220,20 @@ already walks Image Trace. Short agent entry points:
   destination, `a.svg` is saved as `a.svg`, so the Export for Screens folder of `a.svg.svg` is `a.svg-2`. When
   `destinationFolder` holds source files, only a file's own output takes its name, and no export folder takes the
   name of a subfolder that holds source files: with `a..svg` and `a.svg` saved in place, `a..svg` is saved as
-  `a-2.svg` and `a.svg` over itself. A file's artboard files count as its files, as for data sets: with
-  `a.vectorcraft` and `a-Artboard-1.vectorcraft` saved in place with `separateArtboards`, `a.vectorcraft` is saved
-  as `a-2`.
+  `a-2.svg` and `a.svg` over itself. A file or folder already in `destinationFolder` keeps its contents, as for data
+  sets: when it has the name of one a source file writes, other than the source file itself, that file's name gets the
+  next free `-2`, `-3`… (with `a.svg` already there, `a.svg` exports `a-2.svg`). A file's artboard files count as its
+  files, as for data sets: with `a.vectorcraft` and `a-Artboard-1.vectorcraft` saved in place with
+  `separateArtboards`, `a.vectorcraft` is saved as `a-2`. They count for the Folder destination's save too when the
+  document remembers `separateArtboards` from an earlier save or a step saves with it in the source file's format. A
+  link in `destinationFolder` is a file of its own there, a hard link to the source file and a link that leads nowhere
+  included. A write into `destinationFolder`, or a folder inside it, that would replace a file or link there that the
+  batch did not write fails instead, other than
+  the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
+  artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
+  `images: link` does not write an image again when the file by its name is a plain file that is not read-only,
+  that the file access in force lets Batch read, and that holds its bytes already; otherwise the write is checked as
+  any other, so it fails on a file the batch did not write. A link to a folder there is not replaced either.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
   top set; by default the current set) with its actions to an action set file at `path`, else a picked file named
   after the set (the web downloads it), and returns `{path}`. `id` holds the panel's own set id, which the panel menu
@@ -10672,7 +10683,9 @@ Template continues to place the source that matches each area's name.
 `object.repeater.geometry.save`, `.list`, and `.apply` with `scope` set to `style` for the drawing
 or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
-clipboard or the named style or preset. Apply accepts `data` in place of a name.
+clipboard or the named style or preset. Apply accepts `data` in place of a name. Paste, Apply,
+`object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
+the changed one without a source to place.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
@@ -13552,7 +13565,7 @@ would write a name already written in the batch to the next free `-2`, `-3` suff
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,
 `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters in the data set's name as `-`, and adds the next free `-2`,
 `-3` suffix to a stem already used in the batch (compared without case). An output already in a destination folder
-gets the next free suffix only when the batch may read and write that folder before it starts. A save in VectorCraft,
+gets the next free suffix only when the batch may write that folder before it starts. A save in VectorCraft,
 template, AI or AIT format counts artboard file names when the document has any artboard; a per-artboard export
 counts them when the document has several artboards.
 Under Data Set Name, VectorCraft makes Windows device names safe (`CON` becomes `CON-`). This is
@@ -22271,13 +22284,19 @@ the stem under a letter's bowl.
 The two junctions of an H stay separate when each joins exactly two stem runs and the bar,
 the stems run straight and roughly parallel, and the bar runs across both.
 Results have no fill and use the source fill as their stroke.
-Strokes have round caps and joins. Width is the mean sampled diameter, or sampled diameters along an open
-variable-width stroke when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
+Source-supported square ends and sharp corners are recovered before curve fitting, including corners on closed rings.
+A branch with matching end caps remains one editable path. Different free-end caps split into two adjoining paths only
+at a straight, constant-width seam; this requires a visible, opaque solid fill. An unsupported opposite end or
+insufficient room for a safe seam refuses the whole command. Recovered ends are placed so that the stroke ends at the
+source's faces at the width it uses. Corners need separated straight runs and enough samples to distinguish
+a point from rounding. Width is the mean recovered diameter, or sampled diameters along an open variable-width stroke
+when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.
 
 Limits per object are 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches and
-200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. Clipping boundaries and
+200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. End and corner recovery also has
+a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)). Clipping boundaries and
 components too small to produce a center path are refused. A contour with no interior sample, including a tiny hole,
 is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
 edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check
