@@ -70,6 +70,11 @@ impl Clipboard {
         for (name, options) in &self.symbol_options {
             options.give(&mut d, name);
         }
+        // Objects past a standard canvas's limit are written on an infinite canvas, which the reader
+        // keeps them on; a copy within the limit stays a standard canvas, which older versions read.
+        if d.clone().drop_beyond_canvas().objects > 0 {
+            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        }
         let side = Side {
             symbol_options: self.symbol_options.keys().cloned().collect(),
             source_artboard: self.source_artboard,
@@ -221,6 +226,25 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A copy holding an object past a standard canvas's limit keeps it through the private flavour;
+    /// a copy within the limit is written as version 5.
+    #[test]
+    fn a_copy_of_far_art_round_trips_through_the_private_flavour() {
+        let mut clip = copy();
+        let near = clip.to_private();
+        let far = [Point::new(9.0e8, 0.0), Point::new(9.0e8 + 10.0, 0.0), Point::new(9.0e8, 10.0)];
+        clip.nodes.push(Node::path(NodeId(3), PathData::single(SubPath::polyline(&far, true)), Default::default()));
+        let back = Clipboard::from_private(&clip.to_private()).unwrap();
+        assert_eq!(back.nodes.len(), 3, "the far path is kept");
+        assert_eq!(back, clip);
+        let version = |bytes: &[u8]| {
+            let side = u64::from_le_bytes(bytes[MAGIC.len() + 4..MAGIC.len() + 12].try_into().unwrap());
+            let doc = &bytes[HEADER + usize::try_from(side).unwrap()..];
+            vectorcraft_format::load_file(doc).unwrap().info.version
+        };
+        assert_eq!(version(&near), vectorcraft_format::LIVE_STAR_SINCE);
     }
 
     #[test]
