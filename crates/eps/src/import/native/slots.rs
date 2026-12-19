@@ -192,6 +192,7 @@ fn baseline(n: &Node) -> Option<f64> {
 /// and nodes that don't are never one text object.
 pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
     let is_text = |n: &Node| matches!(n.kind, NodeKind::Text(_));
+    let shows = |n: &Node| on && n.visible;
     let (mut i, mut free) = (0, 0);
     while let Some(n) = nodes.get(i) {
         if !is_text(n) {
@@ -206,14 +207,14 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
         let (mut start, mut end) = (i, i);
         while start > free
             && let Some(p) = nodes.get(start - 1)
-            && p.visible == n.visible
+            && shows(p) == shows(n)
             && outlines(p, bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
         }
         while let Some(next) = nodes.get(end + 1)
-            && next.visible == n.visible
+            && shows(next) == shows(n)
             && let Some(b) = next.visual_bounds()
             && (is_text(next)
                 && !b.intersect(bounds.inflate(OUTLINE_REACH, OUTLINE_REACH)).is_zero_area()
@@ -226,7 +227,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
             bounds = bounds.union(b);
         }
         let object = nodes.get(start..=end).unwrap_or_default().to_vec();
-        let into = if on && n.visible { &mut *shown } else { &mut *hidden };
+        let into = if shows(n) { &mut *shown } else { &mut *hidden };
         into.push(object);
         i = end + 1;
         free = i;
@@ -928,19 +929,22 @@ mod tests {
         let mark = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
         let stroke = |id: u64| Node::path(NodeId(id), mark.clone(), Appearance::default_art());
         // The ids of the nodes of each object that shows and of each that doesn't.
-        let found = |visible: [bool; 4]| {
+        let found = |on: bool, visible: [bool; 4]| {
             let mut nodes = [stroke(1), text(2), text(3), stroke(4)];
             for (n, visible) in nodes.iter_mut().zip(visible) {
                 n.visible = visible;
             }
             let (mut shown, mut hidden) = (vec![], vec![]);
-            text_objects(&nodes.map(Arc::new), true, &mut shown, &mut hidden);
+            text_objects(&nodes.map(Arc::new), on, &mut shown, &mut hidden);
             [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
         };
-        assert_eq!(found([true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
-        assert_eq!(found([false; 4]), [vec![], vec![vec![1, 2, 3, 4]]]);
-        assert_eq!(found([true, true, false, false]), [vec![vec![1, 2]], vec![vec![3, 4]]]);
-        assert_eq!(found([false, true, true, false]), [vec![vec![2, 3]], vec![]]);
+        assert_eq!(found(true, [true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
+        assert_eq!(found(true, [false; 4]), [vec![], vec![vec![1, 2, 3, 4]]]);
+        assert_eq!(found(true, [true, true, false, false]), [vec![vec![1, 2]], vec![vec![3, 4]]]);
+        assert_eq!(found(true, [false, true, true, false]), [vec![vec![2, 3]], vec![]]);
+        // On a hidden layer, none of them shows.
+        assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+        assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.
