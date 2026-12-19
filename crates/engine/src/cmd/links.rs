@@ -2813,6 +2813,23 @@ impl Resolved {
     }
 }
 
+/// Whether a linked picture still displays the importer's no-preview placeholder.
+/// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
+pub(crate) fn shows_linked_placeholder(d: &Document) -> bool {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return true };
+    let view = with_brush_art(d);
+    let mut found = false;
+    view.visit_stored(|n, _| {
+        if !found
+            && let Some((_, key, None)) = linked(n)
+            && let Some(blob) = view.images.get(key)
+        {
+            found = blob.is_proxy() && blob.bytes.as_slice() == placeholder.as_slice();
+        }
+    });
+    found
+}
+
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
 /// read again (their images had the preview), modified ones are read again when `update`, links
 /// found away from their path take the new path. A link nothing is known of whose image, or placed

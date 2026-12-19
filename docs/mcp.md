@@ -624,6 +624,15 @@ when they form a valid input. The check ignores the `U+17C1` that the shaper add
 for a Khmer split vowel (`U+17BE`, `U+17BF`, `U+17C0`, `U+17C4` or `U+17C5`).
 Enter the vowel itself, as in `U+1780 U+17BE`. The rest of the rule is still
 checked, including the order of its marks.
+In Indic and some other scripts the shaper puts a dotted circle (`U+25CC`)
+between a vowel and a sign that together look like another vowel, as in
+`U+0905 U+093E`. To substitute such a pair, map a dotted circle glyph and enter
+`U+0905 U+25CC U+093E`. The shaper moves a Hangul tone mark (`U+302E` or `U+302F`)
+that has an advance in front of its syllable, so enter the mark first in a
+ligature: `U+302E U+AC00`. A tone mark with an advance of 0 stays after its
+syllable. When a ligature contains such a mark after a syllable or a dotted circle,
+give the weight masters of the mark an advance of 0 too. A contextual rule keeps
+its tone marks where you enter them.
 Map each source and
 replacement character to a separate artboard. You can
 name helper artboards with private-use values such as `U+E000` and enter the
@@ -7243,6 +7252,8 @@ the window's edge.
 
 `window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
 Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
+A new strip lays its tools out in one column, or in one row while the preference `toolStripsInRow` (User Interface ›
+Torn-Off Tool Groups in a Row, off by default) is on; a strip that is already open keeps its layout.
 When `toolbar.addTool`, `toolbar.removeTool` or `toolbar.reset` changes the Tools panel's toolbar, it closes each open
 strip whose first tool no longer starts a group. A command that leaves the toolbar as it was keeps every strip open.
 The status bar reports when the command closes a tool strip.
@@ -12786,8 +12797,10 @@ shear. A reflection across one axis is allowed.
 With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` without Alt) sets the first point of an axis, and a second
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
-Alt held when the second click is released, the transform has `copy: true` and reflects a copy. A second click whose snapped
-point is within 3 screen pixels of the first point's snapped point does nothing.
+Alt held when the second click is released, the transform has `copy: true` and reflects a copy. With Shift held then, the
+line turns about the first point to the nearest 45° step, as in a Shift-drag: the steps are counted from the selection's
+bounding box, or from the page's axes when anchors selected with Direct Selection reflect alone. A second click whose
+snapped point is within 3 screen pixels of the first point's snapped point does nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"sy":100}}}
@@ -14058,7 +14071,8 @@ control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK an
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
-default: on, a click away from a panel popped out of the icon column puts it away), `displayPrintSize` (on by
+default: on, a click away from a panel popped out of the icon column puts it away), `toolStripsInRow` (off by default:
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main
@@ -17590,7 +17604,9 @@ Assets are pieces of art collected for export on their own (Window › Asset Exp
 Layers panel ≡ menu and row menu, File › Export Selection…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
-under it (sublayers included). Art already collected keeps its asset. Assets name their objects, so they follow edits:
+under it (sublayers included). An object inside another collected object is part of that object's asset and gets none
+of its own, and a path of a compound path stands for the whole compound path. Art already collected keeps its asset.
+Assets name their objects, so they follow edits:
 moving the art moves the crop, and deleting it removes it from its asset (an asset left with nothing goes).
 `assets.list` gives each asset's id, name, objects and crop (`bounds`); `assets.rename {asset, name}` and
 `assets.remove {assets}` are undo steps. Object › Collect for Export and the Layers panel's Collect for Export entries
@@ -19799,7 +19815,8 @@ the paragraph's text now starts; when the text before `at` starts no list, nothi
 `text.setRangeStyle {id, start, end, kerning}` (a range) and `text.setFormat {ids?, kerning}`
 (the selected type) accept `kerning: "auto" | "optical" | number` (1/1000 em). Auto uses the font's
 pair metrics; Optical spaces horizontal pairs from their glyph shapes, moving each toward the font's own
-stem spacing; ideographs, kana, fullwidth forms and dashes keep the font's spacing. Vertical text uses font
+stem spacing (two capitals toward the gap of `HH`, other pairs toward that of `nn`, and a capital beside another
+character toward the mean of the two) without tightening a pair past about 0.75 of that gap at its closest points; ideographs, kana, fullwidth forms and dashes keep the font's spacing. Vertical text uses font
 metrics in either mode. A number sets a manual pair value,
 replacing that pair's automatic correction while tracking remains additive. Choosing `"optical"` or
 `"auto"` clears existing manual pair values in the text it applies to. New text and files without an Optical setting use Auto. The Character
