@@ -438,10 +438,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
     ),
-    (
-        "exportSelectionPerObject",
-        "File › Export Selection collects one asset per selected object. When off, it collects the selection as one asset.",
-    ),
+    ("exportSelectionPerObject", "File › Export Selection collects one asset per selected object. When off, it collects the selection as one asset."),
     (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",
