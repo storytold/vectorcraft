@@ -2322,6 +2322,7 @@ impl Session {
                     // symbol's 9-slice guide being dragged.
                     if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
                         self.clear_deferred_overlay_cache();
+                        self.journal_dropped_preview_commands();
                         let menu = self.menu.clone();
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {

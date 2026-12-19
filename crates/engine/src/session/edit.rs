@@ -1516,7 +1516,7 @@ impl Session {
             let start = self.journal.len();
             self.journal_rebased_preview(&mut journaled, Some(start), context, false);
         }
-        self.cancel_interaction()
+        self.cancel_interaction_with(false)
     }
 
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
@@ -2064,14 +2064,19 @@ impl Session {
     /// Journal the commands run directly in the active document's preview that a cancel or the next
     /// preview drops, after the preview they ran on, as one `command.batch` with `discard: true`: a
     /// replay runs them on that preview and cancels them, so it keeps what they changed outside the
-    /// document (the clipboard), as the live session does. Only a top-level cancel or preview journals.
-    fn journal_dropped_preview_commands(&mut self) {
+    /// document (the clipboard), as the live session does. File output that a save journaled before
+    /// itself ([`Session::journal_preview_output_before_save`]) is left out, so a replay does not write
+    /// it over the saved file. Only a top-level cancel or preview journals.
+    pub(crate) fn journal_dropped_preview_commands(&mut self) {
         if self.depth != 0 {
             return;
         }
-        let Some(it) = self.active().and_then(|st| st.interaction.as_ref()).filter(|it| !it.preview_commands.is_empty()) else { return };
-        let commands: Vec<_> =
-            it.preview_commands.iter().map(|(command, params)| serde_json::json!({ "command": command, "params": params })).collect();
+        let Some(it) = self.active().and_then(|st| st.interaction.as_ref()) else { return };
+        let unrecorded = it.preview_commands.iter().filter(|(_, params)| params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true);
+        let commands: Vec<_> = unrecorded.map(|(command, params)| serde_json::json!({ "command": command, "params": params })).collect();
+        if commands.is_empty() {
+            return;
+        }
         let mut entry = serde_json::json!({ "label": it.label, "discard": true, "commands": commands });
         if let Some((command, params)) = it.preview.as_ref().filter(|_| !it.preview_queued) {
             entry["preview"] = serde_json::json!({ "command": command, "params": params });
@@ -2132,9 +2137,18 @@ impl Session {
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        self.cancel_interaction_with(true)
+    }
+
+    /// Cancel the interaction in progress. With `journal_dropped`, the commands run inside its preview
+    /// are journaled first ([`Session::journal_dropped_preview_commands`]); without it, the caller has
+    /// journaled them.
+    fn cancel_interaction_with(&mut self, journal_dropped: bool) -> Result<()> {
         let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
-        self.journal_dropped_preview_commands();
+        if journal_dropped {
+            self.journal_dropped_preview_commands();
+        }
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
