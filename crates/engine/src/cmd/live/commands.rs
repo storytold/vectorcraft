@@ -209,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Envelope Distort"],
             None,
-            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask) → {ids}",
+            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask, and its effects on a group around the content with the envelope's id) → {ids}",
             has_envelope,
             env_release
         ),
@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),
