@@ -16442,7 +16442,11 @@ build does not check folders. The folder in the example below must exist before 
 Separately from recovery copies, the desktop app can save to the document's own file: while the
 `saveToFileAutomatically` preference is on (off by default), every `saveToFileInterval` minutes it saves the document
 in front as File › Save does, when it has unsaved changes, a file, and the native `.vectorcraft` format, and is neither
-converted from an older version, restored by Data Recovery nor a mail attachment's temporary copy. A round waits while a drag, an undo group, a dialog or file
+converted from an older version, restored by Data Recovery nor a mail attachment's temporary copy. An SVG Source draft that
+has not been applied yet counts as an unsaved change, even while the panel is hidden. When it is the only change, the round
+applies it first, and when it fails or changes nothing, nothing is written and the panel keeps the draft and its error; with
+other changes the save applies it as File › Save does. A draft whose apply failed does not start another round. A round waits
+while a drag, an undo group, a dialog or file
 picker, a Close or Quit, an action recording, a script, a plug-in run or another save of the document is under way; text being typed is
 saved, as by File › Save. As with File › Save, a file another app changed since VectorCraft read or wrote it is asked
 about before it is replaced. Once that question is canceled, for an automatic save or for File › Save, the document is
