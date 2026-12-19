@@ -62,11 +62,11 @@ pub fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientP
 const LINEAR_CHIP_CUTS_PER_POINT: f32 = 2.0;
 
 /// Cuts a Classic linear gradient without spread into strips at each stop and
-/// midpoint, with up to three more cuts in each half of a span while the budget set by
-/// [`LINEAR_CHIP_CUTS_PER_POINT`] has room for them. Returns `None` for other mixing methods, for
-/// stops out of offset order or with a non-finite offset or midpoint, for a chip too small to
-/// hold the two outer cuts, and when the distinct stop and midpoint positions inside the chip
-/// alone exceed the budget.
+/// midpoint, with up to three more cuts in each half of a span, the widest slices first, while the
+/// budget set by [`LINEAR_CHIP_CUTS_PER_POINT`] has room for them. Returns `None` for other mixing
+/// methods, for stops out of offset order or with a non-finite offset or midpoint, for a chip too
+/// small to hold the two outer cuts, and when the distinct stop and midpoint positions inside the
+/// chip alone exceed the budget.
 fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
     const SLICES_PER_HALF: usize = 4;
     let g = &gp.gradient;
@@ -101,18 +101,27 @@ fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
     cuts.retain(|t| (0.0..=1.0).contains(t));
     cuts.sort_by(f32::total_cmp);
     cuts.dedup();
-    if cuts.len() > budget {
-        return None;
-    }
+    // Cuts at 0 and 1 fall on the chip's outer bounds, which the budget already reserves.
+    let spare = budget.checked_sub(cuts.iter().filter(|t| 0.0 < **t && **t < 1.0).count())?;
     // Extra cuts limit the interpolation error from profile conversion and premultiplied opacity.
-    // They take only the room the stops and midpoints leave.
-    let extra = ((budget - cuts.len()) / (2 * spans.len()).max(1)).min(SLICES_PER_HALF - 1);
-    for &(start, middle, end) in &spans {
-        for (from, to) in [(start, middle), (middle, end)] {
-            cuts.extend((1..=extra).map(|i| from + (to - from) * (i as f32 / (extra + 1) as f32)));
-        }
+    // They take only the room the stops and midpoints leave, and each one goes to the half of a
+    // span whose slices on the chip are the widest so far.
+    let halves: Vec<_> = spans
+        .iter()
+        .flat_map(|&(start, middle, end)| [(start, middle), (middle, end)])
+        .map(|(from, to)| (from.max(0.0), to.min(1.0)))
+        .filter(|(from, to)| from < to)
+        .collect();
+    let mut slices: Vec<_> =
+        halves.iter().enumerate().flat_map(|(half, (from, to))| (1..SLICES_PER_HALF).map(move |n| ((to - from) / n as f32, half))).collect();
+    slices.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut extra = vec![0_usize; halves.len()];
+    for &(_, half) in slices.iter().take(spare) {
+        extra[half] += 1;
     }
-    cuts.retain(|t| (0.0..=1.0).contains(t));
+    for (&(from, to), &extra) in halves.iter().zip(&extra) {
+        cuts.extend((1..=extra).map(|i| from + (to - from) * (i as f32 / (extra + 1) as f32)));
+    }
     cuts.extend([f32::NEG_INFINITY, f32::INFINITY]);
     cuts.sort_by(f32::total_cmp);
     cuts.dedup();
@@ -580,6 +589,37 @@ mod tests {
         let gp = narrow_band(0.40, 0.46, 12);
         assert_eq!(gp.gradient.stops.len(), 18);
         assert_band_is_white(gp, 0.40, 0.46);
+    }
+
+    /// A 24-point face has room for 96 cuts with its two outer edges. Stops and midpoints at 95
+    /// positions, the edges included, are cut into strips, and 97 positions use the grid.
+    #[test]
+    fn linear_face_counts_its_outer_edges_once_in_the_cut_budget() {
+        let side = 24.0;
+        assert_band_is_white(narrow_band(0.40, 0.46, 44), 0.40, 0.46);
+        let over = narrow_band(0.40, 0.46, 45);
+        let (cols, rows) = chip_grid(&over.gradient, side, side);
+        assert_eq!(face_mesh(over, 1.0, Some(side)).vertices.len(), (cols + 1) * (rows + 1));
+    }
+
+    /// Stops crowded at the end of a gradient leave too little room for a cut in every half of a
+    /// span. The long fade before them still gets three cuts in each half, and the face stays
+    /// within its budget.
+    #[test]
+    fn linear_face_gives_spare_cuts_to_the_widest_spans() {
+        let mut gp = paint(GradientKind::Linear, 0.0);
+        gp.gradient.stops = vec![GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::WHITE) }];
+        gp.gradient.stops.extend((0..24).map(|i| GradientStop::new(0.99 + 0.01 * i as f32 / 23.0, Color::BLACK)));
+        let mesh = face_mesh(gp, 1.0, Some(24.0));
+        let bounds = mesh.calc_bounds();
+        let mut offsets: Vec<_> = mesh.vertices.iter().map(|v| (v.pos.x - bounds.left()) / bounds.width()).collect();
+        offsets.sort_by(f32::total_cmp);
+        offsets.dedup();
+        assert!(offsets.len() <= 96, "{}", offsets.len());
+        for (start, end) in [(0.0, 0.495), (0.495, 0.99)] {
+            let inside = offsets.iter().filter(|&&t| start + 1e-3 < t && t < end - 1e-3).count();
+            assert_eq!(inside, 3, "{start} to {end}: {offsets:?}");
+        }
     }
 
     /// A linear gradient with more stops than its face has room to cut strips for is drawn on the
