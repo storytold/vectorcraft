@@ -842,9 +842,10 @@ fn without_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
     super::encode::hidden_nodes(layers, &|l| matches!(l.kind, NodeKind::Layer { printable: false, .. }))
 }
 
-/// The layers and sublayers that do not print are hidden and emptied, so the symbols and
-/// patterns only their art names count as unused; `None` when nothing changes. Sublayers
-/// under a layer with a container appearance stay because that layer draws them into its image.
+/// The layers and sublayers that do not print are hidden and emptied, and lose their appearance
+/// and opacity mask, so the symbols and patterns that only they or their art name count as unused;
+/// `None` when nothing changes. Sublayers under a layer with a container appearance stay because
+/// that layer draws them into its image.
 fn emptied_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
     let mut changed = false;
     let layers = layers
@@ -860,10 +861,7 @@ fn emptied_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
                 return l.clone();
             };
             changed = true;
-            let mut n = (**l).clone();
-            if !printable {
-                n.visible = false;
-            }
+            let mut n = if *printable { (**l).clone() } else { Node { visible: false, ..Node::new(l.id, l.kind.clone()) } };
             if let NodeKind::Layer { children: out, .. } = &mut n.kind {
                 *out = children;
             }

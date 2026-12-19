@@ -703,6 +703,54 @@ fn pdf_export_reports_a_rasterize_band_fallback_only_on_its_pages_and_layers() {
     assert_eq!(warnings_with(&out, BAND_FALLBACK), 1, "the PDF includes the non-printing sublayer");
 }
 
+/// A PDF reports no Rasterize band fallback for a pattern that only the fill or the opacity mask
+/// of a layer it leaves out uses.
+#[test]
+fn pdf_export_reports_no_rasterize_band_fallback_in_a_pattern_of_a_layer_it_leaves_out() {
+    use std::sync::Arc;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{NodeId, OpacityMask, PatternDef};
+
+    let layer_using_the_pattern = |masked: bool| {
+        let mut s = session(1100.0, 80.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let tile = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap()["id"].as_u64().unwrap();
+        // At 2400 ppi the image is wider than the band limit.
+        let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        let notes = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("layer.setProps", &json!({"id": notes, "printable": false})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let mask = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let tile = doc.remove(NodeId(tile)).unwrap();
+        doc.patterns.push(PatternDef::new("Wide", vec![tile]));
+        let fill = Paint::Pattern { pattern: "Wide".into(), xf: Default::default() };
+        let mut mask = (*doc.remove(NodeId(mask)).unwrap()).clone();
+        let layer = doc.node_mut(NodeId(notes)).unwrap();
+        if masked {
+            mask.appearance.set_fill(fill);
+            layer.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+        } else {
+            layer.appearance.set_fill(fill);
+        }
+        s
+    };
+    let mut found = vec![];
+    for masked in [false, true] {
+        let mut s = layer_using_the_pattern(masked);
+        for include in [false, true] {
+            let p = json!({"includeNonPrinting": include, "thumbnails": false, "preserveEditing": false});
+            let out = s.execute("document.exportPdf", &p).unwrap();
+            found.push((masked, include, warnings_with(&out, BAND_FALLBACK)));
+        }
+    }
+    let expected = [(false, false, 0), (false, true, 1), (true, false, 0), (true, true, 1)];
+    assert_eq!(found, expected, "(opacity mask, includeNonPrinting, band warnings)");
+}
+
 /// SVG export reports no Rasterize band fallback for a symbol that no art uses: the SVG writes
 /// only the symbols its art places or its type shows as inline graphics.
 #[test]
