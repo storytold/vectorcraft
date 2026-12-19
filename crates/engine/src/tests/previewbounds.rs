@@ -2532,6 +2532,18 @@ fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcra
     (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins())
 }
 
+/// What `run` gives in a run during which no other test read a placed file, which the memo also
+/// answers for ([`vectorcraft_doc::placed_document::reads_revision`]).
+fn with_steady_reads<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        let reads = vectorcraft_doc::placed_document::reads_revision();
+        let out = run();
+        if vectorcraft_doc::placed_document::reads_revision() == reads {
+            return out;
+        }
+    }
+}
+
 #[test]
 fn a_hover_checks_the_memo_as_often_however_many_objects_are_selected() {
     let checks = |objects: u32| {
@@ -2548,10 +2560,12 @@ fn a_hover_checks_the_memo_as_often_however_many_objects_are_selected() {
             s.cursor(Point::new(350.0, 350.0), Mods::default(), v)
         };
         let _steady = steady_live_inputs();
-        hover(&mut s);
-        let before = s.preview_memo.checks();
-        hover(&mut s);
-        s.preview_memo.checks() - before
+        with_steady_reads(|| {
+            hover(&mut s);
+            let before = s.preview_memo.checks();
+            hover(&mut s);
+            s.preview_memo.checks() - before
+        })
     };
     let few = checks(3);
     assert!(few > 0, "a hover asks the memo");
@@ -2573,15 +2587,18 @@ fn hovering_over_an_unchanged_document_measures_nothing_again() {
     };
     let xs = [210.0, 150.0, 151.0, 180.0, 250.0];
     let _steady = steady_live_inputs();
-    for x in xs {
-        hover(&mut s, x);
-    }
-    let measured = s.preview_memo.measurements();
+    let (measured, again) = with_steady_reads(|| {
+        for x in xs {
+            hover(&mut s, x);
+        }
+        let measured = s.preview_memo.measurements();
+        for x in xs {
+            hover(&mut s, x);
+        }
+        (measured, s.preview_memo.measurements())
+    });
     assert!(measured > 0, "the first hover measures");
-    for x in xs {
-        hover(&mut s, x);
-    }
-    assert_eq!(s.preview_memo.measurements(), measured, "hovering again measures nothing");
+    assert_eq!(again, measured, "hovering again measures nothing");
     assert_eq!(hover(&mut s, 210.0), Cursor::ResizeH, "the right edge of the offset shape");
     assert_ne!(hover(&mut s, 230.0), Cursor::ResizeH);
 

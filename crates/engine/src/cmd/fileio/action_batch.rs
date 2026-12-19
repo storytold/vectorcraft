@@ -120,47 +120,55 @@ struct Run<'a> {
     written: &'a std::rc::Rc<std::cell::RefCell<Written>>,
 }
 
-/// The files the redirected steps of a batch run wrote, by [`written_key`], each with the source
-/// whose pass wrote it and whether a save step wrote it.
+/// The files the steps of a batch run wrote, grouped by [`written_key`], each with the path it was
+/// written at, the source whose pass wrote it and whether a save step that Override Save points into
+/// the destination folder wrote it.
 #[cfg(not(target_arch = "wasm32"))]
-type Written = std::collections::HashMap<String, (String, bool)>;
+type Written = std::collections::HashMap<String, Vec<(std::path::PathBuf, String, bool)>>;
 
-/// What the write guard of a pass knows about the step that runs: whether Override Save or Export
-/// points it into the destination folder, whether it is a save, and the files it has asked to
-/// write, by key, each with its path and the [`stamp`] of the file before the step wrote it.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct StepWrites {
-    redirected: bool,
-    save: bool,
-    seen: std::collections::HashMap<String, (std::path::PathBuf, Stamp)>,
-}
-
-/// A file's modification time, length and, on Unix, inode number, which a file written in place
-/// of it by renaming a new file over it changes; `None` when there is no file at the path.
-#[cfg(not(target_arch = "wasm32"))]
-type Stamp = Option<(Option<std::time::SystemTime>, u64, u64)>;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn stamp(path: &std::path::Path) -> Stamp {
-    #[cfg(unix)]
-    let inode = |m: &std::fs::Metadata| std::os::unix::fs::MetadataExt::ino(m);
-    #[cfg(not(unix))]
-    let inode = |_: &std::fs::Metadata| 0;
-    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| (m.modified().ok(), m.len(), inode(&m)))
-}
-
-/// The key a file is compared by in [`Written`]: the file with links followed when it exists, else
-/// its folder with links followed and its name, with the name in lower case, as the data set and
-/// source file names are compared ([`dataset_stems`], [`StemPicker`]).
+/// The group a file is kept under in [`Written`]: the file with links followed when it exists, else
+/// its folder with links followed (or, when the system cannot give that, as written and made
+/// absolute) and its name, all in lower case and then in upper case (`K` and the Kelvin sign, `σ`
+/// and `ς` give one group). Names that a folder may open as one file, such as names that differ only
+/// in case, fall in one group; [`same_file`] then tells whether they are one file.
 #[cfg(not(target_arch = "wasm32"))]
 fn written_key(path: &std::path::Path) -> String {
-    let real = std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
-    let real = real.unwrap_or_else(|| path.to_path_buf());
-    match (real.parent(), real.file_name()) {
-        (Some(folder), Some(name)) => folder.join(name.to_string_lossy().to_lowercase()).to_string_lossy().into_owned(),
-        _ => real.to_string_lossy().into_owned(),
+    use crate::cmd::findfiles::real_path;
+
+    let real = real_path(path).unwrap_or_else(|_| {
+        let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let folder = real_path(folder).or_else(|_| std::path::absolute(folder)).unwrap_or_else(|_| folder.to_path_buf());
+        folder.join(path.file_name().unwrap_or_default())
+    });
+    real.to_string_lossy().to_lowercase().to_uppercase()
+}
+
+/// Whether `a` and `b` name one existing file now, as the folder holding it opens them: on Unix
+/// the same device and inode, on Windows the same volume and file index (the `same-file` crate).
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |path: &std::path::Path| std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| (m.dev(), m.ino()));
+    identity(a).is_some_and(|a| identity(b) == Some(a))
+}
+
+/// Whether `a` and `b` name one existing file now: the same volume and file index (the `same-file`
+/// crate), or, when a file cannot be opened to read its index, the same path with links followed.
+/// Each file is opened with no read or write access, so a file that may not be read, or that another
+/// program holds open without sharing it, is compared too.
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let identity = |path: &std::path::Path| ::same_file::Handle::from_file(std::fs::OpenOptions::new().access_mode(0).open(path)?);
+    match (identity(a), identity(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.is_file() && std::fs::canonicalize(a).ok().is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a)),
     }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix), not(windows)))]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.is_file() && std::fs::canonicalize(a).ok().is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a))
 }
 
 /// Whether Override Save or Override Export points step `c` into the destination folder
@@ -667,52 +675,64 @@ fn play_steps(
 }
 
 /// Runs the `command.batch` with `params` of the pass over `source`, keeping in [`Run::written`] the
-/// files that the steps Override Save or Override Export points into the destination folder make or
-/// change. Such a save step fails, before it writes a file, when one of its files, named as the step
-/// runs (after an artboard rename), is a file that such an export step of the run wrote, or that
-/// such a save step of another source's pass wrote. A save step may write again the files an earlier
-/// save step of its own pass wrote. `hook` gets each step as `command.batch` reports it.
+/// files that the steps put in place, also those at a step's own path, as the file writers report
+/// each one ([`crate::file_access::with_write_record`]). A save step that Override Save points into
+/// the destination folder fails, before it writes a file, when one of its files, named as the step
+/// runs (after an artboard rename), is a file that such a save step of another source's pass wrote,
+/// or that any other step of the run wrote. A file counts while the name it was written at still
+/// opens it ([`same_file`]), also after another step wrote it again, so a name the folder opens as
+/// that file matches it. A save step may write again the files an earlier save step of its own pass
+/// wrote. `hook` gets each step as `command.batch` reports it.
 #[cfg(not(target_arch = "wasm32"))]
 fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &str, mut hook: impl FnMut(super::batch::Step<'_>)) -> Result<Value> {
     use super::batch::{Step, batch_with};
 
-    let step = std::rc::Rc::new(std::cell::RefCell::new(StepWrites::default()));
-    let (checked, written, pass) = (step.clone(), run.written.clone(), source.to_string());
+    // Whether the step that runs is a save step that Override Save points into the destination folder.
+    let save = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (checked, written, pass) = (save.clone(), run.written.clone(), source.to_string());
     let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &std::path::Path| {
-        let mut step = checked.borrow_mut();
-        if !step.redirected {
+        if !checked.get() {
             return Ok(());
         }
-        let key = written_key(path);
-        let earlier = |(by, by_save): &(String, bool)| !*by_save || *by != pass;
-        if step.save && written.borrow().get(&key).is_some_and(earlier) {
+        // A save that makes a new file replaces nothing.
+        if !path.is_file() {
+            return Ok(());
+        }
+        let written = written.borrow();
+        let earlier = |file: &(std::path::PathBuf, String, bool)| (!file.2 || file.1 != pass) && same_file(path, &file.0);
+        // The file's group first, then all files: a name outside the group (such as a hard link or
+        // another Unicode form of the name) may open this file too, also when a save step of this
+        // pass wrote it under this name before.
+        let group = written.get(&written_key(path)).map_or(&[][..], Vec::as_slice);
+        let replaces = group.iter().any(earlier) || written.values().flatten().any(earlier);
+        if replaces {
             let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
             return Err(format!("the save would replace {name}, which an earlier step of this batch wrote"));
         }
-        step.seen.entry(key).or_insert_with(|| (path.to_path_buf(), stamp(path)));
         Ok(())
     });
-    // The files the step that ran last made or changed. A file it only checked, or one it did not
-    // write after all (an export that asks before it replaces a file), keeps its stamp.
-    let keep_writes = || {
-        let mut step = step.borrow_mut();
-        let save = step.save;
-        let wrote = step.seen.drain().filter(|(_, (path, before))| stamp(path).is_some_and(|now| Some(now) != *before));
-        run.written.borrow_mut().extend(wrote.map(|(key, _)| (key, (source.to_string(), save))));
-    };
-    let result = crate::file_access::with_write_guard(guard, || {
-        s.execute_with("command.batch", params, |s, _, p| {
-            batch_with(s, p, |point| {
-                if let Step::Prepare(_, command) = &point {
-                    keep_writes();
-                    *step.borrow_mut() = StepWrites { redirected: redirects(run, command), save: is_save(command), seen: Default::default() };
-                }
-                hook(point);
+    let (recorded, written, pass) = (save.clone(), run.written.clone(), source.to_string());
+    let record: crate::file_access::WriteRecord = std::rc::Rc::new(move |path: &std::path::Path| {
+        let file = (path.to_path_buf(), pass.clone(), recorded.get());
+        let mut written = written.borrow_mut();
+        let files = written.entry(written_key(path)).or_default();
+        match files.iter_mut().find(|(at, ..)| at == path) {
+            Some(kept) => *kept = file,
+            None => files.push(file),
+        }
+    });
+    crate::file_access::with_write_guard(guard, || {
+        crate::file_access::with_write_record(record, || {
+            s.execute_with("command.batch", params, |s, _, p| {
+                batch_with(s, p, |point| {
+                    if let Step::Prepare(_, command) = &point {
+                        save.set(is_save(command) && redirects(run, command));
+                    }
+                    hook(point);
+                })
             })
         })
-    });
-    keep_writes();
-    result
+    })
 }
 
 /// The text naming the member at `index` of an `action.batch`'s `commands`, counted from 1, with
@@ -2936,6 +2956,203 @@ mod tests {
         let mut opened = Session::new();
         opened.execute("document.open", &json!({"path": dest.join("Alpha-Notes.vectorcraft").to_string_lossy()})).unwrap();
         assert_eq!(opened.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    #[test]
+    fn batch_redirected_save_checks_an_export_another_step_wrote_again() {
+        let dest = tmp("save-after-copy-over-export");
+        let mut s = with_data_sets(&["Alpha"]);
+        // The export numbers its name past the save's to `Alpha-2.ai`; the rename then gives the
+        // save's artboard file that name.
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "document.export", "params": {"format": "ai"}},
+                        {"command": "file.saveCopy", "params": {"path": dest.join("Alpha-2.ai").to_string_lossy()}},
+                        {"command": "artboard.rename", "params": {"index": 0, "name": "2"}},
+                        {"command": "file.saveAs", "params": {"format": "ai", "separateArtboards": true}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("action step 4 (`file.saveAs`) failed: the save would replace Alpha-2.ai"), "{error}");
+        assert_eq!(file_names(&dest), ["Alpha-2.ai"]);
+    }
+
+    #[test]
+    fn batch_redirected_save_checks_a_file_the_destination_save_wrote_again() {
+        let dest = tmp("save-after-destination-save");
+        let mut s = with_data_sets(&["Alpha-Notes", "Alpha"]);
+        // The first pass writes `Alpha-Notes.vectorcraft` with its Save As step and again as its
+        // destination file; the second pass's Save As names its artboard file the same. Each pass
+        // starts with the artboard named `Artboard 1`, so `Alpha` keeps its stem.
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                    "destination": "folder", "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "artboard.rename", "params": {"index": 0, "name": "Notes"}},
+                        {"command": "file.saveAs", "params": {"separateArtboards": true}},
+                        {"command": "artboard.rename", "params": {"index": 0, "name": "Artboard 1"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][1]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("the save would replace Alpha-Notes.vectorcraft"), "{error}");
+        assert!(!dest.join("Alpha.vectorcraft").exists());
+    }
+
+    #[test]
+    fn batch_redirected_save_checks_files_that_steps_wrote_at_their_own_paths() {
+        let steps = [
+            (false, json!({"command": "document.export", "params": {"format": "pdf"}})),
+            (true, json!({"command": "document.exportPdf", "params": {}})),
+            (true, json!({"command": "file.saveCopy", "params": {"format": "pdf"}})),
+        ];
+        for (n, (override_export, mut step)) in steps.into_iter().enumerate() {
+            let dest = tmp(&format!("save-over-own-path-{n}"));
+            let own = dest.join("Alpha.pdf");
+            step["params"]["path"] = json!(own.to_string_lossy());
+            let batch = |commands: Value| {
+                with_data_sets(&["Alpha"])
+                    .execute(
+                        "action.batch",
+                        &json!({
+                            "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                            "destinationFolder": dest.to_string_lossy(), "overrideExport": override_export, "commands": commands
+                        }),
+                    )
+                    .unwrap()
+            };
+            let r = batch(json!([step, {"command": "file.saveAs", "params": {"format": "pdf"}}]));
+            assert_eq!(r["failed"], 1, "{r}");
+            let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+            assert!(error.contains("action step 2 (`file.saveAs`) failed: the save would replace Alpha.pdf"), "{error}");
+            assert_eq!(file_names(&dest), ["Alpha.pdf"]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hard_link_is_one_file_while_another_handle_denies_reading_it() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tmp("same-file-unshared");
+        let (a, b, other) = (dir.join("a.svg"), dir.join("b.pdf"), dir.join("other.svg"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::write(&other, b"one").unwrap();
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&a).unwrap();
+        assert!(std::fs::File::open(&b).is_err(), "the file cannot be opened for reading");
+        assert!(same_file(&a, &b));
+        assert!(!same_file(&a, &other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_redirected_save_checks_an_export_that_wrote_its_earlier_file_under_another_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// Gives a folder mode 0o755 again when dropped, also when an assertion fails, so the test
+        /// folder can be removed.
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let src = tmp("save-after-linked-export-src");
+        let dest = tmp("save-after-linked-export");
+        write_svg(&src, "a.svg", "red");
+        // One file under two names, in a folder that takes no new file: each step writes into it.
+        std::fs::write(dest.join("a.svg"), b"old").unwrap();
+        std::fs::hard_link(dest.join("a.svg"), dest.join("a.pdf")).unwrap();
+        let _unlock = Unlock(dest.clone());
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(dest.join("probe"), b"").is_ok() {
+            return; // An account that may write anyway (root) replaces each name with its own file.
+        }
+        let mut s = with_data_sets(&[]);
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(), "stopOnError": false,
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "file.saveAs", "params": {"format": "svg"}},
+                        {"command": "document.export", "params": {"format": "pdf"}},
+                        {"command": "file.saveAs", "params": {"format": "svg"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("action step 3 (`file.saveAs`) failed: the save would replace a.svg"), "{error}");
+        assert!(std::fs::read(dest.join("a.pdf")).unwrap().starts_with(b"%PDF"), "the export is kept");
+    }
+
+    /// Whether the folder `dir` opens a name in another case as the same file.
+    fn folder_ignores_case(dir: &std::path::Path) -> bool {
+        let probe = dir.join("case-probe");
+        std::fs::write(&probe, b"").unwrap();
+        let ignores = dir.join("CASE-PROBE").exists();
+        std::fs::remove_file(probe).unwrap();
+        ignores
+    }
+
+    /// Plays a Save As of each artboard with the artboard renamed to `notes` for the save on the data
+    /// sets `Alpha-Notes` and `alpha`: the first pass writes `Alpha-Notes.vectorcraft`, and the second
+    /// saves its artboard file as `alpha-notes.vectorcraft`. The artboard gets its name back after the
+    /// save, so the second pass is named before the batch can tell that the two names meet.
+    fn save_over_a_name_in_another_case(dest: &std::path::Path) -> Value {
+        let mut s = with_data_sets(&["Alpha-Notes", "alpha"]);
+        s.execute(
+            "action.batch",
+            &json!({
+                "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                "destinationFolder": dest.to_string_lossy(),
+                "commands": [
+                    {"command": "artboard.rename", "params": {"index": 0, "name": "notes"}},
+                    {"command": "file.saveAs", "params": {"separateArtboards": true}},
+                    {"command": "artboard.rename", "params": {"index": 0, "name": "Artboard 1"}}
+                ]
+            }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_redirected_save_checks_a_name_in_another_case_in_a_folder_that_ignores_case() {
+        let dest = tmp("save-case-ignored");
+        if !folder_ignores_case(&dest) {
+            return; // The folder tells names in another case apart; the next test covers it.
+        }
+        let r = save_over_a_name_in_another_case(&dest);
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][1]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("the save would replace alpha-notes.vectorcraft"), "{error}");
+        assert_eq!(file_names(&dest), ["Alpha-Notes-notes.vectorcraft", "Alpha-Notes.vectorcraft"]);
+    }
+
+    #[test]
+    fn batch_redirected_save_keeps_a_name_in_another_case_in_a_folder_that_tells_case_apart() {
+        let dest = tmp("save-case-kept");
+        if folder_ignores_case(&dest) {
+            return; // The folder opens names in another case as one file; the test before covers it.
+        }
+        let r = save_over_a_name_in_another_case(&dest);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["Alpha-Notes-notes.vectorcraft", "Alpha-Notes.vectorcraft", "alpha-notes.vectorcraft", "alpha.vectorcraft"]);
     }
 
     #[test]
