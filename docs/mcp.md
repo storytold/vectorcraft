@@ -18292,6 +18292,12 @@ already are) adds no undo step and keeps redo.
 {"name":"run_command","arguments":{"command":"text.reshapeArea","params":{"id":42,"anchors":[[0,2]],"dx":40,"dy":60}}}
 ```
 
+### Text Wrap around groups
+
+`text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
+Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
+For unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
+
 ### Vertical alignment
 
 `text.areaOptions {verticalAlign: top|center|bottom|justify}` (Area Type Options › Align) places the lines of each
