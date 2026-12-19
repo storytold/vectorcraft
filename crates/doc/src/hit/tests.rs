@@ -6415,3 +6415,190 @@ fn outline_symbol_admission_classification_invalidates_on_edit() {
         assert_eq!(symbol_extends_outline(&old), Some(false));
     });
 }
+
+/// [`half_clipped`] as a clip group moved by `y`: shown from 0 to 100, its art reaching to 200.
+fn half_clipped_group(d: &mut Document, y: f64) -> Arc<Node> {
+    let (mask, art) = half_clipped(d);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    clip.set_clips(true);
+    Arc::new(moved(&clip, craft_geom::Affine::translate((0.0, y))))
+}
+
+/// In Preview, a layer of a symbol whose Preview is off shows its art past the clipping paths in it.
+/// Clicks and marquees reach that art past the instance's box, also in a group, in another symbol
+/// or a repeat in one, and on a moved and scaled instance. The clipped art beside the layer stays hidden there.
+#[test]
+fn a_preview_off_layer_in_symbol_art_is_reached_past_its_mask_in_preview() {
+    use craft_geom::Affine;
+    let scaled = Affine::translate((30.0, 10.0)) * Affine::scale(1.5);
+    for (nest, xf) in ["", "symbol", "repeat"].into_iter().flat_map(|nest| [(nest, Affine::IDENTITY), (nest, scaled)]) {
+        let mut d = Document::new(600.0, 600.0);
+        let l = d.layers[0].id;
+        let mut layer = Node::layer(d.alloc_id(), "Off", crate::LayerColor::Preset(2));
+        let exposed = half_clipped_group(&mut d, 0.0);
+        if let NodeKind::Layer { children, preview, .. } = &mut layer.kind {
+            (*children, *preview) = (vec![exposed], false);
+        }
+        let hidden = half_clipped_group(&mut d, 200.0);
+        group_symbol(&mut d, "Mixed", vec![Arc::new(layer), hidden]);
+        let mut symbol = "Mixed";
+        if !nest.is_empty() {
+            let mut inner = instance_of(&mut d, "Mixed");
+            if nest == "repeat" {
+                inner = Arc::new(outline_one_cell_grid(vec![inner]));
+            }
+            group_symbol(&mut d, "Outer", vec![inner]);
+            symbol = "Outer";
+        }
+        let inst = d.alloc_id();
+        let g = d.alloc_id();
+        let node = Node::new(inst, NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        d.insert(Some(l), 0, Node::group(g, vec![Arc::new(node)])).unwrap();
+        let at = |x: f64, y: f64, opt: HitOptions| hit_test(&d, xf * Point::new(x, y), opt).map(|h| h.leaf);
+        let touched = |x: f64, y: f64| {
+            let r = Rect::from_center_size(xf * Point::new(x, y), (20.0, 20.0));
+            (marquee(&d, r, None, false), marquee(&d, r, None, true))
+        };
+        let opt = HitOptions::default();
+        assert_eq!(at(50.0, 50.0, opt), Some(inst), "in the box, nested {nest}");
+        assert_eq!(at(200.0, 50.0, opt), Some(inst), "on the exposed edge, nested {nest}");
+        assert_eq!(at(200.0, 50.0, HitOptions { ignore_layer_preview: true, ..opt }), None, "the layer taken in Preview, nested {nest}");
+        assert_eq!(at(150.0, 50.0, opt), None, "inside the exposed outline, nested {nest}");
+        assert_eq!(at(200.0, 250.0, opt), None, "the clipped art beside the layer, nested {nest}");
+        assert_eq!(touched(200.0, 50.0), (vec![g], vec![inst]), "marquee on the exposed edge, nested {nest}");
+        assert_eq!(touched(150.0, 50.0), (vec![], vec![]), "marquee inside the exposed outline, nested {nest}");
+        assert_eq!(touched(200.0, 250.0), (vec![], vec![]), "marquee on the clipped art beside the layer, nested {nest}");
+    }
+}
+
+/// Instances far from a click leave the shared allowance for the instance under it, so art past
+/// that instance's mask is still hit and touched: copies at different scales of a definition of
+/// plain objects, with and without appearance changes of their own, and moved copies of one that
+/// holds a repeat.
+#[test]
+fn distant_clipped_instances_leave_the_art_allowance_for_a_near_one() {
+    use craft_geom::Affine;
+    for (repeat, changed) in [(false, false), (false, true), (true, false)] {
+        let mut d = Document::new(9000.0, 9000.0);
+        let l = d.layers[0].id;
+        let mut members = vec![half_clipped_group(&mut d, 0.0)];
+        members.extend((0..62).map(|_| Arc::new(square(&mut d, 0.0, 0.0))));
+        if repeat {
+            let dot = Arc::new(square(&mut d, 0.0, 0.0));
+            members.push(Arc::new(outline_one_cell_grid(vec![dot])));
+        }
+        group_symbol(&mut d, "Clipped", members);
+        let mut place = |xf: Affine, at: usize| {
+            let mut inst = Arc::unwrap_or_clone(instance_of(&mut d, "Clipped"));
+            if let NodeKind::SymbolInstance { xf: placed, .. } = &mut inst.kind {
+                *placed = xf;
+            }
+            if changed {
+                inst.extras_mut().symbol_overrides =
+                    vec![crate::SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+            }
+            d.insert(Some(l), at, inst).unwrap()
+        };
+        let near = place(Affine::IDENTITY, 0);
+        for i in 1..=100 {
+            let scale = if repeat { 1.0 } else { 1.0 + f64::from(i) / 100.0 };
+            place(Affine::translate((4000.0 + f64::from(i), 4000.0)) * Affine::scale(scale), usize::try_from(i).unwrap());
+        }
+        let outline = HitOptions { outline: true, ..HitOptions::default() };
+        let case = format!("repeat {repeat}, changed {changed}");
+        let edge = Point::new(200.0, 50.0);
+        // 100 placements of the definition would take more than 6,000 objects.
+        let (hit, ..) = with_art_limit(2000, || hit_test(&d, edge, outline).map(|h| h.leaf));
+        assert_eq!(hit, Some(near), "click, {case}");
+        let (touched, ..) = with_art_limit(2000, || marquee_in_view(&d, Rect::from_center_size(edge, (20.0, 20.0)), None, false, true, false));
+        assert_eq!(touched, [near], "marquee, {case}");
+        // A far instance is still reached past its own mask.
+        let far = Affine::translate((4100.0, 4000.0)) * Affine::scale(if repeat { 1.0 } else { 2.0 });
+        assert!(hit_test(&d, far * Point::new(200.0, 50.0), outline).is_some(), "far, {case}");
+    }
+}
+
+/// Outline view draws a template layer in Preview, so its clipping paths clip by the region their
+/// live effects give them: a click, a part's outline, a marquee and the ancestor clips all follow
+/// the moved region, in symbol art and on the canvas.
+#[test]
+fn a_template_layer_in_outline_view_clips_by_the_region_of_its_masks_effects() {
+    set_clip_region(moved_clip_region);
+    let outline = HitOptions { outline: true, ..HitOptions::default() };
+    // `test.move` moves the region from 20..80 to 120..180, over a bar from 0 to 300.
+    let template = |d: &mut Document| {
+        let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default());
+        mask.appearance.effects.push(test_move());
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 50.0, 300.0, 60.0)), Appearance::default_art());
+        let art_id = art.id;
+        let mut layer = Node::layer(d.alloc_id(), "Template", crate::LayerColor::Preset(2));
+        if let NodeKind::Layer { children, template, .. } = &mut layer.kind {
+            (*children, *template) = (vec![Arc::new(mask), Arc::new(art)], true);
+        }
+        layer.set_clips(true);
+        (layer, art_id)
+    };
+    let (shown, old, past) = (Point::new(150.0, 50.0), Point::new(50.0, 50.0), Point::new(250.0, 50.0));
+    let mut d = Document::new(400.0, 200.0);
+    let (layer, art) = template(&mut d);
+    d.layers.push(Arc::new(layer));
+    let at = |p: Point| hit_test_visible(&d, p, outline).map(|h| h.leaf);
+    assert_eq!((at(shown), at(old), at(past)), (Some(art), None, None), "on the canvas");
+    let clips = AncestorClips::new(&d, art, outline);
+    assert_eq!((clips.contains(shown), clips.contains(old), clips.contains(past)), (true, false, false), "ancestor clips");
+
+    let mut d = Document::new(400.0, 200.0);
+    let (layer, _) = template(&mut d);
+    let root = Node::group(d.alloc_id(), vec![Arc::new(layer)]);
+    d.symbols.push(crate::Symbol { dynamic: true, name: "Template".into(), art: Arc::new(root) });
+    let inst = instance_of(&mut d, "Template");
+    let id = inst.id;
+    d.insert(Some(d.layers[0].id), 0, Arc::unwrap_or_clone(inst)).unwrap();
+    let n = d.node(id).unwrap();
+    let at = |p: Point| hit_test(&d, p, outline).map(|h| h.leaf);
+    assert_eq!((at(shown), at(past)), (Some(id), None), "the instance");
+    let touched = |p: Point| marquee_in_view(&d, Rect::from_center_size(p, (10.0, 10.0)), None, false, true, false);
+    assert_eq!((touched(shown), touched(past)), (vec![id], vec![]), "a marquee");
+    let b = craft_geom::kurbo::Shape::bounding_box(&symbol_part_outline_in_view(&d, n, &[0, 1], outline).unwrap());
+    assert!((b.x0 - 120.0).abs() < 1e-6 && (b.x1 - 180.0).abs() < 1e-6, "the part's outline: {b:?}");
+}
+
+/// Outline view draws the art of a blend or an envelope whole, so a marquee there touches its
+/// contours past the clipping paths in its sources, on the canvas and in symbol art. In Preview a
+/// marquee touches it by its box.
+#[test]
+fn an_outline_marquee_touches_blend_and_envelope_contours_past_their_masks() {
+    for (envelope, symbol) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = Document::new(600.0, 600.0);
+        let l = d.layers[0].id;
+        let source = half_clipped_group(&mut d, 0.0);
+        let kind = if envelope {
+            NodeKind::Envelope {
+                content: vec![source],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 100.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            }
+        } else {
+            let end = Arc::new(square(&mut d, 0.0, 300.0));
+            NodeKind::Blend { children: vec![source, end], spec: Default::default() }
+        };
+        let live = Node::new(d.alloc_id(), kind);
+        let id = if symbol {
+            group_symbol(&mut d, "Live", vec![Arc::new(live)]);
+            let inst = instance_of(&mut d, "Live");
+            d.insert(Some(l), 0, Arc::unwrap_or_clone(inst)).unwrap()
+        } else {
+            d.insert(Some(l), 0, live).unwrap()
+        };
+        let touched =
+            |x: f64, outline: bool| marquee_in_view(&d, Rect::from_center_size(Point::new(x, 50.0), (20.0, 20.0)), None, false, outline, false);
+        let case = format!("envelope {envelope}, in a symbol {symbol}");
+        assert_eq!(touched(50.0, false), [id], "its box in Preview, {case}");
+        assert!(touched(200.0, false).is_empty(), "past its box in Preview, {case}");
+        assert_eq!(touched(200.0, true), [id], "the exposed edge in Outline view, {case}");
+        assert!(touched(150.0, true).is_empty(), "inside the exposed outline, {case}");
+    }
+}

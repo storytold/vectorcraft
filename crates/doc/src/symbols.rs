@@ -83,6 +83,11 @@ pub(crate) struct ArtBox {
     /// regions, each measured by [`Node::reach_bounds_with`]. `None` when nothing in the art has
     /// one.
     pub(crate) reshaped: Option<Rect>,
+    /// The box and stroke reach of [`unclipped_reach`], for Outline view.
+    unclipped: Option<(Rect, f64)>,
+    /// Whether the art, or the art of a symbol an instance in it shows, holds a layer whose
+    /// Preview is off, which draws in outline in Preview too. Template layers don't count.
+    pub(crate) outlined: bool,
 }
 
 impl ArtBox {
@@ -154,6 +159,9 @@ pub struct SymbolBoxes<'a> {
     sliced_most: u64,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
+    /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
+    /// Preview is ignored.
+    outline_placements: RefCell<HashMap<(Placing, bool), Option<Rect>>>,
     /// While [`Self::consulted`] runs: the symbols whose art boxes [`Self::art`] has given outside
     /// the measuring of symbol art.
     consulted: RefCell<Option<HashSet<String>>>,
@@ -327,6 +335,7 @@ impl Document {
             stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
             widths: RefCell::default(),
+            outline_placements: RefCell::default(),
             consulted: RefCell::default(),
             reads: Cell::default(),
         }
@@ -824,6 +833,54 @@ impl<'a> SymbolBoxes<'a> {
         self.art(name).is_some_and(|a| a.effects)
     }
 
+    /// A box round everything symbol instance `inst` draws in outline, art outside the clipping
+    /// paths included, found without placing the art ([`unclipped_reach`]). `None` when the art has
+    /// no such box, or the instance is placed through 9-slice guides.
+    pub(crate) fn unclipped_placement(&self, inst: &Node) -> Option<Rect> {
+        let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
+        let (mut bounds, mut reach) = self.art(symbol)?.unclipped?;
+        if self.slice_map(symbol, *xf).is_some() {
+            return None;
+        }
+        // The instance's own fills and strokes can paint farther than the symbol's.
+        for part in crate::symbol_overrides::changed_parts(self.symbol_art(symbol)?, &inst.extras().symbol_overrides) {
+            reach += part.appearance.outset();
+            if matches!(part.kind, NodeKind::Text(_)) {
+                bounds = craft_geom::union_opt(Some(bounds), part.visual(Some(self)))?;
+            }
+        }
+        let reach = reach * inst.art_stroke_scale().max(1.0) + inst.appearance.outset();
+        Some(xf.transform_rect_bbox(bounds).inflate(reach, reach))
+    }
+
+    /// The box that `measure` finds round the art of symbol instance `inst` placed in outline. It
+    /// is kept for the copies of the instance that are only moved, unless the instance changes
+    /// the appearance or the stroke scale of the art. `measure` returns `None` when it ran out of
+    /// work, which is not kept.
+    pub(crate) fn outline_placement(
+        &self,
+        inst: &Node,
+        ignore_layer_preview: bool,
+        measure: impl FnOnce() -> Option<Option<Rect>>,
+    ) -> Option<Option<Rect>> {
+        let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return measure() };
+        if !inst.extras().symbol_overrides.is_empty() || crate::symbol_overrides::scales_art_strokes(inst) {
+            return measure();
+        }
+        let [a, b, c, d, e, f] = xf.as_coeffs();
+        let by = craft_geom::Vec2::new(e, f);
+        let key = ((symbol.clone(), [a, b, c, d].map(f64::to_bits)), ignore_layer_preview);
+        let kept = self.outline_placements.borrow().get(&key).copied();
+        if let Some(kept) = kept {
+            return Some(kept.map(|r| r + by));
+        }
+        let measured = measure()?;
+        if self.outline_placements.borrow().len() < MAX_MEASURED_PLACEMENTS {
+            self.outline_placements.borrow_mut().insert(key, measured.map(|r| r - by));
+        }
+        Some(measured)
+    }
+
     /// How far the effects in the art of the symbol named `name` paint past that art when a
     /// transform with the linear part `linear` places it, as `measure` measures it for a linear
     /// part. `measure` runs once for each symbol and linear part. For symbols whose art holds
@@ -1259,6 +1316,43 @@ fn give_up(path: &[(String, Vec<String>, usize)], learned: &mut HashMap<String, 
     None
 }
 
+/// The box round all of symbol art `n`, the art outside its clipping paths included, and the
+/// farthest its strokes reach past that box. Strokes keep their weight when the art is placed, so
+/// any placement of the art lies within its transform of the box, grown by that reach. `None` when
+/// placing the art can reshape it: for repeats, blends, envelopes, live corners, art in perspective,
+/// and instances that change the art they show or whose symbol has 9-slice guides or no art box.
+fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64)> {
+    if n.extras().perspective.is_some() || has_rebuilt_geometry(n) {
+        return None;
+    }
+    let own = n.appearance.outset();
+    match &n.kind {
+        NodeKind::Path { path, .. } => Some((path.control_bounds(), own)),
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Intertwine { children } => {
+            let (mut bounds, mut reach) = (None, 0.0_f64);
+            for c in children {
+                let (b, r) = unclipped_reach(c, symbols)?;
+                (bounds, reach) = (craft_geom::union_opt(bounds, b), reach.max(r));
+            }
+            Some((bounds, reach + own))
+        }
+        NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } => None,
+        NodeKind::SymbolInstance { symbol, xf } => {
+            if !n.extras().symbol_overrides.is_empty() || symbols.doc.symbol_nine_slice(symbol).is_some() {
+                return None;
+            }
+            let (b, r) = symbols.art(symbol)?.unclipped?;
+            Some((Some(xf.transform_rect_bbox(b)), r * n.art_stroke_scale().max(1.0) + own))
+        }
+        // Character strokes scale with the art, and its visual box holds them.
+        NodeKind::Text(t) => Some((n.visual(Some(symbols)), own + t.type_path_outset())),
+        _ => Some((n.geometric(Some(symbols)), own)),
+    }
+}
+
 /// Measures symbol art `art`, with the instances in it measured by `symbols`.
 fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
@@ -1273,7 +1367,9 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let mut uniform_minimum: f64 = 0.0;
     let mut legacy_corners = false;
     let mut scales_art_strokes = false;
+    let mut outlined = false;
     art.walk(&mut |n| {
+        outlined |= matches!(n.kind, NodeKind::Layer { preview: false, .. }) && !n.is_template();
         if has_rebuilt_geometry(n) {
             rebuilds_when_scaled = true;
             uniform_minimum = uniform_minimum.max(minimum_uniform_scale(n));
@@ -1308,6 +1404,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
             if let Some(nested) = symbols.art(symbol) {
                 scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
+                outlined |= nested.outlined;
                 if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
                     brush = Some(brush.map_or(w, |b| b.max(w)));
                 }
@@ -1345,6 +1442,8 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         brush,
         sliced,
         reshaped,
+        unclipped: unclipped_reach(art, symbols).and_then(|(b, r)| Some((b.filter(finite)?, r))),
+        outlined,
     })
 }
 
