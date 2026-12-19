@@ -638,9 +638,10 @@ pub(super) fn build_weighing(
     }
     // The frames still threaded: a blank story's frame an unread object left alone isn't.
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
-    let flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
+    let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
     resolve_text_wrap(&mut doc)?;
+    flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
     // Without a page to compare the layers with, envelopes of type keep their drawn art: like the

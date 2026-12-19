@@ -834,15 +834,22 @@ pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
         && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
     {
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let glyphs = Some(laid.bounds).filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite());
-        let o = node.appearance.outset().max(t.char_stroke_outset());
-        let glyphs = glyphs.map(|b| t.xf.transform_rect_bbox(b).inflate(o, o));
+        let glyphs = path_glyph_box(node, t, &laid);
         return match (node.visual_bounds(), glyphs) {
             (Some(path), Some(glyphs)) => Some([path, glyphs]),
             (one, other) => one.or(other).map(|b| [b, b]),
         };
     }
     drawn_box(node).map(|b| [b, b])
+}
+
+/// The visible glyphs of an already laid-out path frame, including the text and its strokes.
+pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, laid: &vectorcraft_text::TextLayout) -> Option<Rect> {
+    let o = node.appearance.outset().max(text.char_stroke_outset());
+    Some(laid.bounds)
+        .filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite())
+        .map(|b| text.xf.transform_rect_bbox(b).inflate(o, o))
+        .filter(|b| !b.is_zero_area() && b.is_finite())
 }
 
 #[cfg(test)]

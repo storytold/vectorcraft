@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use super::build::Frame;
-use super::plan::FlowedPathMatches;
-use super::slots::{OUTLINE_REACH, drawn_box};
+use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
+use super::slots::{MAX_PAIRS, OUTLINE_REACH, drawn_box};
 use super::{Arc, Document, Node, NodeId, NodeKind, Rect};
 
 /// `doc` with its layers that don't print hidden, when it has any.
@@ -340,8 +340,8 @@ struct Layered {
 
 /// Budgeted flowed glyph regions of already recognized path frames. The comparison may also weigh
 /// alternate layer readings and removals, so a region is available only while its whole thread
-/// still has the same ordered text objects and their geometry. Keep references without copying the
-/// story's text or laying it out again for each page.
+/// still has the same ordered text objects and their geometry. Keep references and the recognized path shares;
+/// each page can use their measured regions without flowing the story again.
 #[derive(Default)]
 pub(super) struct FlowedPaths {
     threads: std::collections::HashMap<NodeId, FlowedThread>,
@@ -349,12 +349,12 @@ pub(super) struct FlowedPaths {
 
 struct FlowedThread {
     frames: Vec<Arc<Node>>,
-    regions: Vec<(NodeId, Rect)>,
+    regions: Vec<(NodeId, FlowedRegion)>,
 }
 
 impl FlowedPaths {
     pub(super) fn new(doc: &Document, made: &[(u32, usize, NodeId)], matches: FlowedPathMatches) -> Self {
-        let by_id: std::collections::HashMap<_, _> = matches
+        let mut by_id: std::collections::HashMap<_, _> = matches
             .into_iter()
             .filter_map(|(frame, glyphs)| {
                 let i = made.binary_search_by_key(&frame, |&(story, frame, _)| (story, frame)).ok()?;
@@ -366,7 +366,7 @@ impl FlowedPaths {
             return paths;
         }
         for thread in &doc.text_threads {
-            let regions: Vec<_> = thread.iter().filter_map(|id| by_id.get(id).map(|&glyphs| (*id, glyphs))).collect();
+            let regions: Vec<_> = thread.iter().filter_map(|id| by_id.remove(id).map(|region| (*id, region))).collect();
             if regions.is_empty() {
                 continue;
             }
@@ -377,6 +377,21 @@ impl FlowedPaths {
         paths
     }
 
+    /// Wrapping changes the preceding area frames before the page is weighed. Measure affected threads again, keeping
+    /// a recognized path only when the same share still reaches it. Later alternate readings still need an exact snapshot.
+    pub(super) fn refresh_wrapped(&mut self, doc: &Document) {
+        if self.threads.is_empty() {
+            return;
+        }
+        let mut budget = MAX_PAIRS;
+        for thread in &doc.text_threads {
+            let Some(saved) = thread.first().and_then(|head| self.threads.get_mut(head)) else { continue };
+            if !saved.matches(doc, thread) {
+                saved.refresh(doc, thread, &mut budget);
+            }
+        }
+    }
+
     fn regions(&self, doc: &Document, reflow: bool) -> Vec<Rect> {
         if !reflow || self.threads.is_empty() {
             return vec![];
@@ -384,16 +399,41 @@ impl FlowedPaths {
         let mut areas = vec![];
         for thread in &doc.text_threads {
             let Some(saved) = thread.first().and_then(|head| self.threads.get(head)) else { continue };
-            if thread.len() == saved.frames.len()
-                && thread
-                    .iter()
-                    .zip(&saved.frames)
-                    .all(|(&id, old)| id == old.id && doc.node_arc(id).is_some_and(|node| same_thread_frame(node, old)))
-            {
-                areas.extend(saved.regions.iter().filter(|(id, _)| doc.is_visible(*id)).map(|(_, region)| *region));
+            if saved.matches(doc, thread) {
+                areas.extend(saved.regions.iter().filter(|(id, _)| doc.is_visible(*id)).map(|(_, region)| region.glyphs));
             }
         }
         areas
+    }
+}
+
+impl FlowedThread {
+    fn matches(&self, doc: &Document, thread: &[NodeId]) -> bool {
+        thread.len() == self.frames.len()
+            && thread
+                .iter()
+                .zip(&self.frames)
+                .all(|(&id, old)| id == old.id && doc.node_arc(id).is_some_and(|node| same_thread_frame(node, old)))
+    }
+
+    fn refresh(&mut self, doc: &Document, ids: &[NodeId], budget: &mut usize) {
+        let old: std::collections::HashMap<_, _> = std::mem::take(&mut self.regions).into_iter().collect();
+        let Some(frames) = ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<Vec<_>>>() else { return };
+        let Some(texts) = frames.iter().map(|node| match &node.kind {
+            NodeKind::Text(text) => Some(text.as_ref()),
+            _ => None,
+        }).collect::<Option<Vec<_>>>() else { return };
+        if frames.len() != self.frames.len() || frames.iter().zip(&self.frames).any(|(a, b)| a.id != b.id) {
+            return;
+        }
+        let paths: Vec<_> = frames.iter().zip(&texts).map(|(node, text)| {
+            (old.contains_key(&node.id) && matches!(text.kind, vectorcraft_doc::TextKind::OnPath { .. })).then_some(node.as_ref())
+        }).collect();
+        let Some(measured) = measure_thread(&texts, &paths, budget) else { return };
+        self.regions = ids.iter().zip(measured).filter_map(|(&id, (text, glyphs))| {
+            old.get(&id)?.text.split_whitespace().eq(text.split_whitespace()).then_some((id, FlowedRegion { text, glyphs: glyphs? }))
+        }).collect();
+        self.frames = frames;
     }
 }
 
@@ -1158,7 +1198,7 @@ mod tests {
         doc.insert(Some(layer), 1, Node::new(path, NodeKind::Text(Box::new(path_text)))).unwrap();
         doc.text_threads = vec![vec![first, path]];
         let glyphs = Rect::new(10.0, 30.0, 35.0, 40.0);
-        let paths = FlowedPaths::new(&doc, &[(0, 0, first), (0, 1, path)], vec![((0, 1), glyphs)]);
+        let paths = FlowedPaths::new(&doc, &[(0, 0, first), (0, 1, path)], vec![((0, 1), FlowedRegion { text: "TOP".into(), glyphs })]);
         assert_eq!(paths.regions(&doc, true), [glyphs]);
         assert!(paths.regions(&doc, false).is_empty());
         let mut unmarked = doc.clone();
@@ -1174,6 +1214,40 @@ mod tests {
         let mut hidden = doc.clone();
         hidden.node_mut(path).unwrap().visible = false;
         assert!(paths.regions(&hidden, true).is_empty());
+    }
+
+    #[test]
+    fn resolving_wrap_remeasures_only_the_recognized_path_share() {
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextWrap, WrapShape};
+        let mut doc = Document::new(250.0, 250.0);
+        let layer = doc.layers[0].id;
+        let (first, path) = (doc.alloc_id(), doc.alloc_id());
+        let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 30.0, ..CharStyle::default() };
+        let mut area = TextObject::point(craft_geom::Point::ZERO, "ONE\nTOP", style.clone());
+        area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 40.0)) };
+        let mut on_path = TextObject::point(craft_geom::Point::ZERO, "", style);
+        let points = [craft_geom::Point::new(5.0, 200.0), craft_geom::Point::new(195.0, 200.0)];
+        on_path.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0., end: None };
+        let node = Node::new(path, NodeKind::Text(Box::new(on_path.clone())));
+        let mut budget = MAX_PAIRS;
+        let measured = measure_thread(&[&area, &on_path], &[None, Some(&node)], &mut budget).unwrap();
+        let region = FlowedRegion { text: measured[1].0.clone(), glyphs: measured[1].1.unwrap() };
+        assert_eq!(region.text, "TOP");
+        doc.insert(Some(layer), 0, Node::new(first, NodeKind::Text(Box::new(area)))).unwrap();
+        doc.insert(Some(layer), 1, node).unwrap();
+        doc.text_threads = vec![vec![first, path]];
+        let mut paths = FlowedPaths::new(&doc, &[(0, 0, first), (0, 1, path)], vec![((0, 1), region.clone())]);
+        let wrap = |doc: &mut Document, bounds| {
+            let NodeKind::Text(text) = &mut doc.node_mut(first).unwrap().kind else { panic!("text") };
+            text.wrap = vec![WrapShape { path: craft_geom::shapes::rectangle(bounds), member_ends: vec![], wrap: TextWrap::default() }];
+        };
+        wrap(&mut doc, Rect::new(180.0, 0.0, 200.0, 40.0));
+        assert!(paths.regions(&doc, true).is_empty(), "the previous snapshot no longer describes the area frame");
+        paths.refresh_wrapped(&doc);
+        assert_eq!(paths.regions(&doc, true), [region.glyphs]);
+        wrap(&mut doc, Rect::new(-10.0, -10.0, 210.0, 50.0));
+        paths.refresh_wrapped(&doc);
+        assert!(paths.regions(&doc, true).is_empty(), "a different visible share cannot reuse the previous match");
     }
 
     /// Shares and areas counted pixel by pixel match those read from sums.

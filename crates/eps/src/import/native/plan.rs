@@ -1,7 +1,7 @@
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
-    region_boxes, same_type, word_pieces, words,
+    path_glyph_box, region_boxes, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
 
@@ -141,7 +141,14 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
 }
 
 /// Actual flowed glyph regions of visible threaded paths, by their story and frame.
-pub(super) type FlowedPathMatches = Vec<((u32, usize), Rect)>;
+pub(super) type FlowedPathMatches = Vec<((u32, usize), FlowedRegion)>;
+
+/// The visible share of a flowed path and the glyphs that drew it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FlowedRegion {
+    pub text: String,
+    pub glyphs: Rect,
+}
 
 /// Each slot's made type, where its slot is (the page's type that shows isn't put anywhere, but for
 /// the type of the copies that looks draw, see [`fill_look_slots`]). Shown made type with none of
@@ -626,18 +633,25 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 struct PageComparison {
     left_out: usize,
     unchecked: bool,
-    flowed_paths: Vec<(usize, Rect)>,
+    flowed_paths: Vec<(usize, FlowedRegion)>,
 }
 
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> PageComparison {
+    if shown.is_empty() {
+        return PageComparison { left_out: 0, unchecked: false, flowed_paths: vec![] };
+    }
     let mut boxes = boxes.to_vec();
-    if let Some(result) = compare_page_type(content, &mut boxes, shown, count) {
+    let mut measured = std::collections::HashMap::new();
+    if let Some(result) = compare_page_type_measured(content, &mut boxes, shown, count, &mut measured) {
         return result;
     }
     // If word comparison runs out of work, preserve coverage marks and the omissions that can
     // be established from geometry alone. The unavailable text comparisons remain unchecked.
-    let left_out = if count.is_some() { compare_page_type(content, &mut boxes, shown, None).map_or(0, |result| result.left_out) } else { 0 };
-    PageComparison { left_out, unchecked: true, flowed_paths: vec![] }
+    let retry = count.and_then(|_| compare_page_type_measured(content, &mut boxes, shown, None, &mut measured));
+    match retry {
+        Some(result) => PageComparison { unchecked: true, ..result },
+        None => PageComparison { left_out: 0, unchecked: true, flowed_paths: vec![] },
+    }
 }
 
 /// Allocate competing counted holders together, including threaded shares and glyph-only regions.
@@ -657,7 +671,7 @@ fn apply_counted_reservations(
             continue;
         }
         for page in &holders[j] {
-            if page.counted {
+            if page.counted && (words.len() != 1 || page.covers(&words[0].1)) {
                 eligible[j].push(page.holder.slot);
                 labels.entry(page.holder.slot).or_insert(&page.holder.spelled);
             }
@@ -690,11 +704,22 @@ fn apply_counted_reservations(
     (unchecked, uncertain)
 }
 
+#[cfg(test)]
 fn compare_page_type(
     content: &mut [Content],
     boxes: &mut Vec<Option<[Rect; 2]>>,
     shown: &[Vec<Arc<Node>>],
     count: Option<&[SlotInfo]>,
+) -> Option<PageComparison> {
+    compare_page_type_measured(content, boxes, shown, count, &mut std::collections::HashMap::new())
+}
+
+fn compare_page_type_measured(
+    content: &mut [Content],
+    boxes: &mut Vec<Option<[Rect; 2]>>,
+    shown: &[Vec<Arc<Node>>],
+    count: Option<&[SlotInfo]>,
+    measured: &mut std::collections::HashMap<usize, FlowedRegion>,
 ) -> Option<PageComparison> {
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
     // each with where it is.
@@ -719,6 +744,9 @@ fn compare_page_type(
         Some(infos) => threaded_shares(infos, content, &mut budget, true),
         None => Default::default(),
     };
+    measured.extend(shares.glyph_boxes.iter().filter_map(|(&slot, &glyphs)| {
+        Some((slot, FlowedRegion { text: shares.known.get(&slot)?.clone(), glyphs }))
+    }));
     // Preserve original path/region geometry. Extend only the glyph box measured on the flowed
     // frame, so the geometry-only retry observes the same boxes without flowing a second time.
     for (&slot, &glyphs) in &shares.glyph_boxes {
@@ -764,6 +792,7 @@ fn compare_page_type(
     };
     let mut seen_slots = Vec::new();
     let mut unknown_held = vec![false; objects.len()];
+    let mut covered_pieces: Vec<Vec<bool>> = objects.iter().map(|(rects, _, _)| vec![false; if count.is_some() { rects.len() } else { 0 }]).collect();
     let mut takes = std::collections::HashMap::new();
     let mut slots: Vec<_> = (0..content.len()).collect();
     slots.sort_by_key(|slot| {
@@ -807,14 +836,18 @@ fn compare_page_type(
         }
         for &index in &order {
             let (rects, words, held) = &mut objects[index];
-            let by_box = |b: [Rect; 2]| rects.iter().flatten().any(|r| holds(b, r));
-            let before = by_box([parts[0], parts[0]]);
-            if !(before || by_box(parts)) {
-                continue;
-            }
+            let mut covered = rects.iter().enumerate().filter_map(|(piece, r)| r.filter(|r| holds(parts, r)).map(|_| piece));
+            let Some(first) = covered.next() else { continue };
             *held = true;
             if region.is_some() && seen_slots.last() != Some(&slot) {
                 seen_slots.push(slot);
+            }
+            if count.is_none() {
+                continue;
+            }
+            let covered: Vec<_> = std::iter::once(first).chain(covered).collect();
+            for &piece in &covered {
+                covered_pieces[index][piece] = true;
             }
             if unavailable {
                 unknown_held[index] = true;
@@ -827,14 +860,14 @@ fn compare_page_type(
                 if !counted && !unknown_held[index] {
                     budget =
                         words.iter().try_fold(budget, |left, (word, _)| left.checked_sub(holder.spelled.len().saturating_add(word.len()).max(1)))?;
-                    words.retain(|(word, _)| !holder.spelled.contains(word.as_str()));
+                    words.retain(|(word, at)| covered.binary_search(&at.piece).is_err() || !holder.spelled.contains(word.as_str()));
                 }
                 let path_pieces = if two && !threaded {
-                    rects.iter().enumerate().filter_map(|(piece, r)| r.filter(|r| holds([parts[0]; 2], r)).map(|_| piece)).collect()
+                    covered.iter().copied().filter(|&piece| rects[piece].is_some_and(|r| holds([parts[0]; 2], &r))).collect()
                 } else {
                     vec![]
                 };
-                holders[index].push(PageHolder { holder: Arc::clone(holder), counted, path_pieces });
+                holders[index].push(PageHolder { holder: Arc::clone(holder), counted, path_pieces, covered_pieces: Some(covered) });
             }
         }
     }
@@ -848,13 +881,18 @@ fn compare_page_type(
     } else {
         false
     };
-    let flowed_paths = seen_slots.iter().filter_map(|&slot| shares.glyph_boxes.get(&slot).map(|&glyphs| (slot, glyphs))).collect();
+    let flowed_paths = seen_slots.iter().filter_map(|&slot| measured.remove(&slot).map(|region| (slot, region))).collect();
     for slot in seen_slots {
         if let Content::Made(_, _, seen) = &mut content[slot] {
             *seen = true;
         }
     }
-    let left_out = objects.iter().zip(unknown_held).filter(|((_, words, held), unknown)| !held || (!words.is_empty() && !unknown)).count();
+    let left_out = objects
+        .iter()
+        .zip(unknown_held)
+        .zip(covered_pieces)
+        .filter(|(((_, words, held), unknown), covered)| !held || (!words.is_empty() && !unknown) || words.iter().any(|(_, at)| !covered[at.piece]))
+        .count();
     Some(PageComparison { left_out, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
 }
 
@@ -1076,18 +1114,53 @@ fn reserve_threaded_matches(
 struct AssignedOccurrence<'a> {
     slot: usize,
     word: &'a str,
-    end: usize,
-    place: Option<(&'a Look, PlaceBounds)>,
+    end: Option<usize>,
+    place: Option<(&'a Look, Cell, PlaceBounds)>,
 }
 
 fn commit_assigned_occurrences(takes: &mut std::collections::HashMap<usize, Takes>, usage: Vec<AssignedOccurrence<'_>>) {
     for AssignedOccurrence { slot, word, end, place } in usage {
         let taken = takes.entry(slot).or_default().0.entry(word.to_owned()).or_default();
-        taken.next = end;
-        if let Some((look, bounds)) = place {
-            taken.places.entry(look.clone()).or_default().insert(bounds.min, bounds);
+        if let Some(end) = end {
+            taken.next = end;
+        }
+        if let Some((look, anchor, bounds)) = place {
+            taken.places.entry(look.clone()).or_default().insert(anchor, bounds);
         }
     }
+}
+
+type StagedRepaints<'a> = std::collections::HashMap<(usize, &'a str, &'a Look, Cell), PlaceBounds>;
+
+/// A single-word object can use a repaint already accepted in the original path-box pass. Stage only the group
+/// bounds, keeping the cursor and distinct occurrences available for other objects. The component commits the
+/// staged groups along with its fresh assignments, or drops both on exhaustion.
+fn committed_repaint<'a>(
+    word: &'a str,
+    at: &'a At,
+    eligible: &[usize],
+    initial: &std::collections::HashMap<usize, Takes>,
+    staged: &mut StagedRepaints<'a>,
+    budget: &mut usize,
+) -> Option<(Option<AssignedOccurrence<'a>>, bool)> {
+    let Some((cell @ (x, y), look)) = at.cell().zip(at.look.as_ref()) else { return Some((None, false)) };
+    let mut contested = false;
+    for &slot in eligible {
+        *budget = budget.checked_sub(look.len().max(1).saturating_mul(10))?;
+        let Some(groups) = initial.get(&slot).and_then(|takes| takes.0.get(word)).and_then(|taken| taken.places.get(look)) else { continue };
+        for anchor in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy))) {
+            let Some(original) = groups.get(&anchor).filter(|bounds| bounds.including(cell).is_some()) else { continue };
+            let key = (slot, word, look, anchor);
+            let before = staged.get(&key).unwrap_or(original);
+            if let Some(bounds) = before.including(cell) {
+                staged.insert(key, bounds);
+                return Some((Some(AssignedOccurrence { slot, word, end: None, place: Some((look, anchor, bounds)) }), contested));
+            }
+            // Another compatible copy already extended the group. A remaining lack of capacity is ambiguous.
+            contested = true;
+        }
+    }
+    Some((None, contested))
 }
 
 fn reserve_threaded_matches_with_usage<'a>(
@@ -1126,7 +1199,8 @@ fn reserve_threaded_matches_with_usage<'a>(
             continue;
         };
         let local_eligible: Vec<_> = component.iter().map(|&j| eligible[j].clone()).collect();
-        let (reservations, allocated) = reserve_competing_words(&local_words, &local_eligible, spelled, budget, initial);
+        let local_holders = holders.map(|holders| component.iter().map(|&j| holders[j].as_slice()).collect::<Vec<_>>());
+        let (reservations, allocated) = reserve_competing_words(&local_words, &local_eligible, spelled, budget, initial, local_holders.as_deref());
         usage.extend(allocated);
         for (j, reservation) in component.into_iter().zip(reservations) {
             result[j] = reservation;
@@ -1144,6 +1218,7 @@ fn reserve_competing_words<'a>(
     spelled: &[String],
     budget: &mut usize,
     initial: Option<&std::collections::HashMap<usize, Takes>>,
+    holders: Option<&[&[PageHolder]]>,
 ) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
     // Initialize every competing demand to unchecked. An exhausted allocation cannot claim a
     // match or omission for a demand it has not resolved.
@@ -1152,6 +1227,7 @@ fn reserve_competing_words<'a>(
     let allocated = (|| {
         let mut by_word = std::collections::BTreeMap::<&str, Vec<WordDemand<'_>>>::new();
         let mut ambiguous_words = std::collections::HashSet::<&str>::new();
+        let mut staged = StagedRepaints::new();
         for (j, object_words) in words.iter().enumerate() {
             if result[j] != ThreadReservation::Unchecked {
                 continue;
@@ -1160,9 +1236,15 @@ fn reserve_competing_words<'a>(
                 // A multiword allocation may need backtracking across several capacities. Do not
                 // spend any occurrence on it, but a word absent from all possible holders is a
                 // confirmed omission even without that allocation.
-                for (word, _) in object_words {
+                for (word, at) in object_words {
                     let mut possible = false;
                     for &slot in &eligible[j] {
+                        if let Some(holders) = holders {
+                            *budget = budget.checked_sub(holders[j].len())?;
+                            if !holders[j].iter().any(|page| page.holder.slot == slot && page.covers(at)) {
+                                continue;
+                            }
+                        }
                         let text = spelled.get(slot)?;
                         *budget = budget.checked_sub(text.len().saturating_add(word.len()).max(1))?;
                         if text.contains(word.as_str()) {
@@ -1181,6 +1263,17 @@ fn reserve_competing_words<'a>(
                 continue;
             }
             let (word, at) = object_words[0];
+            if let Some(initial) = initial {
+                let (repaint, contested) = committed_repaint(word, at, &eligible[j], initial, &mut staged, budget)?;
+                if let Some(repaint) = repaint {
+                    usage.push(repaint);
+                    result[j] = ThreadReservation::Matched;
+                    continue;
+                }
+                if contested {
+                    ambiguous_words.insert(word);
+                }
+            }
             let demands = by_word.entry(word).or_default();
             let cell = at.cell();
             let mut repaint = None;
@@ -1240,9 +1333,9 @@ fn reserve_competing_words<'a>(
                 let mut used = std::collections::HashMap::<usize, usize>::new();
                 for (demand, slot) in demands.iter().zip(assigned).filter_map(|(demand, slot)| Some((demand, slot?))) {
                     let n = used.entry(slot).or_default();
-                    let place = demand.look.zip(demand.bounds);
-                    *budget = budget.checked_sub(place.map_or(1, |(look, _)| look.len().max(1)))?;
-                    usage.push(AssignedOccurrence { slot, word, end: *ends.get(&slot)?.get(*n)?, place });
+                    let place = demand.look.zip(demand.bounds).map(|(look, bounds)| (look, bounds.min, bounds));
+                    *budget = budget.checked_sub(place.map_or(1, |(look, _, _)| look.len().max(1)))?;
+                    usage.push(AssignedOccurrence { slot, word, end: Some(*ends.get(&slot)?.get(*n)?), place });
                     *n += 1;
                 }
             }
@@ -1503,59 +1596,75 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize, 
             })
             .collect();
         let Some(texts) = texts else { continue };
-        // Flowing a story can lay out its remaining text in each frame. Bound that work before
-        // laying out any of it, including a second layout of the last frame to trim overflow.
-        let cost = texts
-            .iter()
-            .try_fold(0usize, |sum, t| sum.checked_add(t.plain_text().len()))
-            .and_then(|bytes| bytes.checked_mul(texts.len().saturating_add(1)));
-        let Some(remaining) = cost.and_then(|cost| budget.checked_sub(cost)) else {
+        let paths: Vec<_> = frames.iter().zip(&texts).map(|(&(_, slot), frame)| {
+            if measure_paths && infos[slot].shown && matches!(frame.kind, TextKind::OnPath { .. })
+                && let Content::Made(node, ..) = &content[slot]
+            {
+                Some(node.as_ref())
+            } else {
+                None
+            }
+        }).collect();
+        let Some(flowed) = measure_thread(&texts, &paths, budget) else {
             shares.unknown.extend(frames.iter().map(|&(_, slot)| slot));
             continue;
         };
-        *budget = remaining;
-        let runs = vectorcraft_text::thread::story(&texts);
-        let paras = vectorcraft_text::thread::story_paras(&texts, &[]);
-        let db = vectorcraft_text::FontDb::global();
-        let slices = vectorcraft_text::thread::distribute(db, &texts, &runs, &paras);
-        let last = slices.len().saturating_sub(1);
-        for (k, ((&(_, slot), frame), slice)) in frames.iter().zip(&texts).zip(slices).enumerate() {
-            let mut text: String = slice.runs.iter().map(|r| r.text.as_str()).collect();
-            // The last frame takes the story's overflow too, which it doesn't show. The all-made
-            // comparison also measures the actual glyphs of a flowed, visible path frame.
-            let measure = measure_paths && infos[slot].shown && matches!(frame.kind, TextKind::OnPath { .. });
-            if k == last || measure {
-                let mut shown = (*frame).clone();
-                shown.runs = slice.runs;
-                shown.set_paragraph_styles(slice.paras);
-                shown.first_para_continues = slice.continues;
-                shown.list_count = slice.list_count;
-                shown.list_level_counts = slice.list_level_counts;
-                if k == last {
-                    let fits = vectorcraft_text::thread::shown_bytes(db, &shown);
-                    if text.is_char_boundary(fits) {
-                        text.truncate(fits);
-                    }
-                }
-                if measure {
-                    let Some(left) = budget.checked_sub(shown.plain_text().len().max(1)) else {
-                        shares.unknown.insert(slot);
-                        continue;
-                    };
-                    *budget = left;
-                    if let Content::Made(node, ..) = &content[slot] {
-                        let mut measured = (**node).clone();
-                        measured.kind = NodeKind::Text(Box::new(shown));
-                        if let Some([_, glyphs]) = matched_box(&measured).filter(|[_, glyphs]| glyphs.is_finite() && !glyphs.is_zero_area()) {
-                            shares.glyph_boxes.insert(slot, glyphs);
-                        }
-                    }
-                }
+        for (&(_, slot), (text, glyphs)) in frames.iter().zip(flowed) {
+            if let Some(glyphs) = glyphs {
+                shares.glyph_boxes.insert(slot, glyphs);
             }
             shares.known.insert(slot, text);
         }
     }
     shares
+}
+
+/// A story's visible frame shares, measuring only the path nodes requested by the comparison.
+pub(super) fn measure_thread(
+    texts: &[&vectorcraft_doc::TextObject],
+    paths: &[Option<&Node>],
+    budget: &mut usize,
+) -> Option<Vec<(String, Option<Rect>)>> {
+    // Flowing a story can lay out its remaining text in each preceding frame. Bound this work before laying
+    // out any of it, reserving the final frame layout and the disjoint earlier glyph-measurement slices.
+    let bytes = texts.iter().flat_map(|text| &text.runs).try_fold(0usize, |sum, run| sum.checked_add(run.text.len()))?;
+    let cost = bytes.max(1).checked_mul(texts.len().saturating_add(1))?;
+    *budget = budget.checked_sub(cost)?;
+    let runs = vectorcraft_text::thread::story(texts);
+    let paras = vectorcraft_text::thread::story_paras(texts, &[]);
+    let db = vectorcraft_text::FontDb::global();
+    let slices = vectorcraft_text::thread::distribute(db, texts, &runs, &paras);
+    let last = slices.len().saturating_sub(1);
+    let mut measured = Vec::with_capacity(texts.len());
+    for (k, ((frame, path), slice)) in texts.iter().zip(paths).zip(slices).enumerate() {
+        let mut text: String = slice.runs.iter().map(|r| r.text.as_str()).collect();
+        let mut glyphs = None;
+        // The last frame also has the story's overflow. On a visible path, the layout that identifies the
+        // overflow also provides the glyph bounds, so it is measured just once.
+        if !text.is_empty() && (k == last || path.is_some()) {
+            let mut shown = (*frame).clone();
+            shown.runs = slice.runs;
+            shown.set_paragraph_styles(slice.paras);
+            shown.first_para_continues = slice.continues;
+            shown.list_count = slice.list_count;
+            shown.list_level_counts = slice.list_level_counts;
+            let layout = path.map(|_| vectorcraft_text::layout(db, &shown));
+            if k == last {
+                let fits = layout.as_ref().map_or_else(
+                    || vectorcraft_text::thread::shown_bytes(db, &shown),
+                    |laid| if laid.overflow { laid.lines.last().map_or(0, |line| line.end) } else { text.len() },
+                );
+                if text.is_char_boundary(fits) {
+                    text.truncate(fits);
+                }
+            }
+            if let Some((node, laid)) = path.zip(layout.as_ref()) {
+                glyphs = path_glyph_box(node, &shown, laid);
+            }
+        }
+        measured.push((text, glyphs));
+    }
+    Some(measured)
 }
 
 /// A made text object holding a piece of the page's type, with the text and direction used for joins.
@@ -1572,9 +1681,16 @@ struct PageHolder {
     holder: Arc<Holder>,
     counted: bool,
     path_pieces: Vec<usize>,
+    /// Pieces covered by either box in the all-made comparison. The fallback planner's cached holders use its own
+    /// object-level placement test.
+    covered_pieces: Option<Vec<usize>>,
 }
 
 impl PageHolder {
+    fn covers(&self, at: &At) -> bool {
+        self.covered_pieces.as_ref().is_none_or(|pieces| pieces.binary_search(&at.piece).is_ok())
+    }
+
     fn permissive(&self, at: &At) -> bool {
         !self.counted || self.path_pieces.binary_search(&at.piece).is_ok()
     }
@@ -1670,18 +1786,12 @@ fn match_page_object<'a>(
         let mut result = ThreadReservation::Matched;
         for (word, at) in priority.into_iter().chain(remaining) {
             *budget = budget.checked_sub(by.len())?;
-            let filtered;
-            let eligible = if unlimited {
-                filtered = by.iter().copied().filter(|page| page.permissive(at)).collect::<Vec<_>>();
-                filtered.as_slice()
-            } else {
-                by
-            };
-            let direct = reserve_direct(word, at, eligible, takes, uncertain, &mut undo, budget)?;
+            let eligible: Vec<_> = by.iter().copied().filter(|page| page.covers(at) && (!unlimited || page.permissive(at))).collect();
+            let direct = reserve_direct(word, at, &eligible, takes, uncertain, &mut undo, budget)?;
             if direct == ThreadReservation::Matched {
                 continue;
             }
-            let joined = joined_by_two(word, at, eligible, takes, uncertain, &mut undo, budget)?;
+            let joined = joined_by_two(word, at, &eligible, takes, uncertain, &mut undo, budget)?;
             if joined == ThreadReservation::Matched {
                 continue;
             }
@@ -1751,13 +1861,16 @@ fn has_join_candidate<'a>(words: impl IntoIterator<Item = &'a (String, At)>, by:
     if by.len() < 2 {
         return Some(false);
     }
-    for (word, _) in words {
+    for (word, at) in words {
         for first in by {
             *budget = budget.checked_sub(word.len().max(1))?;
+            if !first.covers(at) {
+                continue;
+            }
             let Some((_, tail)) = join_start(word, &first.holder) else { continue };
             for second in by {
                 *budget = budget.checked_sub(tail.len().max(1))?;
-                if join_follows(&first.holder, &second.holder, tail) {
+                if second.covers(at) && join_follows(&first.holder, &second.holder, tail) {
                     return Some(true);
                 }
             }
@@ -1905,6 +2018,7 @@ fn fallback_page_holder(
         }),
         counted: known.contains_key(&slot),
         path_pieces: vec![],
+        covered_pieces: None,
     })
 }
 
@@ -2795,6 +2909,32 @@ mod tests {
     }
 
     #[test]
+    fn a_join_on_one_page_piece_cannot_use_the_holder_of_another_piece() {
+        let first = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let second = Rect::new(200.0, 0.0, 400.0, 100.0);
+        let info = |story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let infos = [info(0), info(1)];
+        let piece = |id, value, x| {
+            let mut node = text(id, value);
+            let NodeKind::Text(t) = &mut node.kind else { panic!("text") };
+            t.xf = Affine::translate((x, 50.0));
+            Arc::new(node)
+        };
+        let page = [vec![piece(3, "OK", 20.0), piece(4, "INA", 250.0)]];
+        let compare = |glyphs: Rect| {
+            let mut content = vec![
+                Content::Made(Box::new(text(1, "OK IN")), Some(first.union(glyphs)), false),
+                Content::Made(Box::new(text(2, "A")), Some(second), false),
+            ];
+            see_page_type(&mut content, &[Some([first, glyphs]), Some([second; 2])], &page, Some(&infos))
+        };
+        let separate = compare(first);
+        assert_eq!((separate.left_out, separate.unchecked), (1, false));
+        let shared = compare(Rect::new(150.0, 0.0, 330.0, 100.0));
+        assert_eq!((shared.left_out, shared.unchecked), (0, false));
+    }
+
+    #[test]
     fn path_join_spends_its_occurrence_before_glyph_only_words() {
         let path = Rect::new(0.0, 0.0, 200.0, 100.0);
         let glyphs = Rect::new(0.0, 0.0, 400.0, 100.0);
@@ -2910,7 +3050,7 @@ mod tests {
         let retried = see_page_type(&mut measured, &boxes, &[page], Some(&infos));
         assert!(retried.unchecked, "the long unrelated word exhausts the comparison budget");
         assert_eq!(retried.left_out, 0);
-        assert_eq!(retried.flowed_paths, [(1, glyph_box)], "the geometry retry returns the flowed glyph region it used");
+        assert_eq!(retried.flowed_paths, [(1, FlowedRegion { text: "TOP".into(), glyphs: glyph_box })], "the geometry retry returns the flowed region it used");
     }
 
     #[test]
