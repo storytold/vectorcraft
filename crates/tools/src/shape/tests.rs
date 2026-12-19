@@ -281,6 +281,51 @@ fn previewed_box(a: &[Action]) -> [f64; 4] {
     ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap_or(f64::NAN))
 }
 
+fn check_drawing_spacing_gesture(id: &str) {
+    let (a, b) = (Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0));
+    let gap = b.x0 - a.x1;
+    let doc = doc_holding_paths([a, b].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    let press = Point::new(130.0, 311.0);
+    // One point inside the equal gap and clear of the reference rectangles' alignment targets.
+    let raw = Point::new(a.x0 - gap + 1.0, 369.0);
+
+    for drawing_spacing_guides in [false, true] {
+        let c = ToolContext { drawing_spacing_guides, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+        let preview = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y));
+        let [x, y, w, h] = previewed_box(&preview);
+        let overlays = tool.overlays(&c);
+        // A bare Commit keeps the last preview geometry, including its snapped endpoint.
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
+
+        assert!(Point::new(x, y).distance(press) < 1e-9, "press corner moved: {preview:?}");
+        let expected_x = if drawing_spacing_guides { a.x0 - gap } else { raw.x };
+        let expected = Point::new(expected_x, raw.y);
+        assert!(Point::new(x + w, y + h).distance(expected) < 1e-9, "expected moving corner at {expected:?}: {preview:?}");
+
+        for (left, right) in [(a.x0 - gap, a.x0), (a.x1, b.x0)] {
+            let marked = overlays.iter().any(|o| {
+                matches!(o, Overlay::Line { a, b, color, dashed: false }
+                    if (a.x.min(b.x) - left).abs() < 1e-9 && (a.x.max(b.x) - right).abs() < 1e-9
+                        && a.y == b.y && *color == c.smart_guide_color)
+            });
+            assert_eq!(marked, drawing_spacing_guides, "gap {left}–{right}: {overlays:?}");
+        }
+    }
+}
+
+#[test]
+fn drawing_a_rectangle_snaps_its_moving_edge_to_an_equal_gap() {
+    check_drawing_spacing_gesture("rectangle");
+}
+
+#[test]
+fn drawing_an_ellipse_snaps_its_moving_edge_to_an_equal_gap() {
+    check_drawing_spacing_gesture("ellipse");
+}
+
 /// An Alt+Shift drag with the Ellipse tool from `center` to `to`: the circle's box as previewed,
 /// and the overlays it shows.
 fn circle_drag(c: &ToolContext, center: Point, to: Point) -> ([f64; 4], Vec<Overlay>) {
