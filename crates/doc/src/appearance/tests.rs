@@ -561,6 +561,81 @@ fn mixed_appearances_share_their_equal_rows() {
     assert_eq!(SharedStack::of(&[&a, &a.clone(), &a.clone()]).items, vec![vec![0, 0, 0], vec![1, 1, 1]]);
 }
 
+/// An effect's settings are equal by their values: a number stored as `5` (typed in a dialog) and as
+/// `5.0` (an effect's default) is one number, also inside a list or an object. Another value, a
+/// number given as text, a missing setting and an integer past what a float holds exactly against
+/// its neighbour or the nearest float stay different.
+#[test]
+fn effects_are_equal_by_the_values_of_their_settings() {
+    use serde_json::json;
+    let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let feather = |radius: serde_json::Value| fx("stylize.feather", json!({ "radius": radius }));
+    assert_eq!(feather(json!(5)), feather(json!(5.0)));
+    assert_eq!(feather(json!(-3.0)), feather(json!(-3)));
+    assert_eq!(
+        fx("distort.freeDistort", json!({"corners": [[0, 0.5], [1.0, 0]], "light": {"x": 2}})),
+        fx("distort.freeDistort", json!({"corners": [[0.0, 0.5], [1, 0.0]], "light": {"x": 2.0}}))
+    );
+    for other in [json!(5.5), json!("5"), json!([5]), json!(null), json!(true)] {
+        assert_ne!(feather(json!(5)), feather(other.clone()), "{other}");
+        assert_ne!(feather(json!(5.0)), feather(other.clone()), "{other}");
+    }
+    assert_ne!(fx("distort.freeDistort", json!({"corners": [[0, 0], [1, 0]]})), fx("distort.freeDistort", json!({"corners": [[0, 0], [1.0, 0.5]]})));
+    assert_ne!(feather(json!(5)), fx("stylize.feather", json!({"radius": 5.0, "linear": false})), "a setting only one has");
+    assert_ne!(feather(json!(5)), fx("stylize.feather", json!({"blur": 5.0})), "another setting of the same value");
+    assert_ne!(feather(json!([1, 2])), feather(json!([1.0, 2.0, 3.0])), "a longer list");
+    assert_ne!(feather(json!(5)), fx("blur.gaussian", json!({"radius": 5.0})), "another effect");
+    // 2^53 + 1 is no float: it equals itself, not its neighbour and not the float nearest to it.
+    let (exact, next) = (1u64 << 53, (1u64 << 53) + 1);
+    assert_ne!(feather(json!(exact)), feather(json!(next)));
+    assert_eq!(feather(json!(next)), feather(json!(next)));
+    assert_eq!(feather(json!(exact)), feather(json!(exact as f64)));
+    assert_ne!(feather(json!(next)), feather(json!(exact as f64)));
+    assert_eq!(feather(json!(0)), feather(json!(-0.0)));
+    // A setting that is null is not a setting left out, whichever effect has it.
+    assert_ne!(fx("stylize.feather", json!({"radius": null})), fx("stylize.feather", json!({"blur": null})));
+    assert_ne!(fx("stylize.feather", json!({"radius": 5, "linear": null})), feather(json!(5)));
+    assert_ne!(feather(json!(5)), fx("stylize.feather", json!({"radius": 5, "linear": null})));
+    // Either effect first: the same answer.
+    for (a, b) in [(json!(5), json!(5.0)), (json!(next), json!(exact as f64)), (json!([1, 2.0]), json!([1.0, 2])), (json!("5"), json!(5.0))] {
+        assert_eq!(feather(a.clone()) == feather(b.clone()), feather(b.clone()) == feather(a.clone()), "{a} and {b}");
+    }
+    // The surface a classic 3D effect maps art onto is read as an integer only, and a map with
+    // `1.0` there is not drawn: the two forms are different maps. The map's other numbers are not.
+    let mapped = |surface: serde_json::Value, x: serde_json::Value| {
+        fx("threeD.classicExtrude", json!({"mapArt": [{"surface": surface, "symbol": "Logo", "x": x}]}))
+    };
+    assert_ne!(mapped(json!(1), json!(2)), mapped(json!(1.0), json!(2)));
+    assert_ne!(mapped(json!(1.0), json!(2)), mapped(json!(1), json!(2)));
+    assert_eq!(mapped(json!(1), json!(2)), mapped(json!(1), json!(2.0)));
+    assert_eq!(mapped(json!(1.0), json!(2)), mapped(json!(1.0), json!(2.0)));
+    // Only there: a `mapArt` or a `surface` anywhere else is a setting like any other.
+    let nested = |surface: serde_json::Value| fx("threeD.classicExtrude", json!({"extra": {"mapArt": [{"surface": surface}]}}));
+    assert_eq!(nested(json!(1)), nested(json!(1.0)));
+    let deeper = |surface: serde_json::Value| fx("threeD.classicExtrude", json!({"mapArt": [{"surface": 1, "extra": {"surface": surface}}]}));
+    assert_eq!(deeper(json!(1)), deeper(json!(1.0)));
+    // Hidden and shown differ as effects and have the same settings.
+    let hidden = Effect { visible: false, ..feather(json!(5.0)) };
+    assert_ne!(hidden, feather(json!(5)));
+    assert!(hidden.same_settings(&feather(json!(5))) && !hidden.same_settings(&feather(json!(6))));
+}
+
+/// A fill whose own effect is stored in the other number form is still the same fill: the row is
+/// shared, as is the object's effect.
+#[test]
+fn rows_with_effects_in_another_number_form_are_shared() {
+    let feather = |radius: serde_json::Value| Effect { id: "stylize.feather".into(), params: serde_json::json!({ "radius": radius }), visible: true };
+    let fill =
+        |radius: serde_json::Value| AppearanceItem::Fill(FillLayer { effects: vec![feather(radius)], ..FillLayer::new(Paint::solid(Color::WHITE)) });
+    let a = Appearance { items: vec![fill(5.0.into())], effects: vec![feather(8.0.into())], ..Appearance::default() };
+    let b = Appearance { items: vec![fill(5.into())], effects: vec![feather(8.into())], ..Appearance::default() };
+    let shared = SharedStack::of(&[&a, &b]);
+    assert_eq!((shared.items, shared.effects), (vec![vec![0, 0]], vec![vec![0, 0]]));
+    let c = Appearance { items: vec![fill(5.5.into())], effects: vec![feather(8.5.into())], ..Appearance::default() };
+    let shared = SharedStack::of(&[&a, &c]);
+    assert!(shared.items.is_empty() && shared.effects.is_empty(), "other values are other rows");
+}
+
 /// Matches keep their stacking order: two equal rows in the opposite order match once.
 #[test]
 fn aligned_rows_never_cross() {
