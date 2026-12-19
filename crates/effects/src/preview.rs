@@ -932,9 +932,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     self.charge_instance()?;
                 }
                 let art = self.symbols.measure_art(symbol, Arc::clone)?;
-                // Paint overrides can remove a projected surface or change its stroke outline.
-                let art =
-                    if n.extras().symbol_overrides.is_empty() { art } else { Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(&art, n)) };
+                // Paint overrides can remove a projected surface or change its stroke outline, and so
+                // can scaled art strokes.
+                let art = if n.extras().symbol_overrides.is_empty() && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n) {
+                    art
+                } else {
+                    Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(&art, n))
+                };
                 if needed {
                     return required(reshape(doc, n, Some(&*art)).or_else(|| outline_art(doc, n, Some(&*art))));
                 }

@@ -534,13 +534,15 @@ impl Exporter<'_> {
                 // Placing through 9-slice guides needs room for the most objects it can make
                 // (`NineSliceMap::most_placed`), and the objects it makes count.
                 // A dynamic symbol's instance shows its own appearance changes, and the instance's
-                // fill stains its art. Generated Repeater colors also replace its paints, as on the canvas.
+                // fill stains its art. Generated Repeater colors also replace its paints, and an
+                // instance that scales its art's strokes draws them scaled, as on the canvas.
                 let doc = self.doc;
                 if let Some(sym) = self.symbols.symbol(symbol) {
                     let changed;
                     let art: &Node = if n.extras().symbol_overrides.is_empty()
                         && n.extras().repeater_color.is_none()
                         && vectorcraft_doc::symbol_overrides::stain(n).is_none()
+                        && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
                     {
                         &sym.art
                     } else {
