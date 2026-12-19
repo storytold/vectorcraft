@@ -325,6 +325,8 @@ fn document_base(s: &Session) -> Value {
         "keyAnchor": st.selection.key_anchor.map(|(id, (si, ai))| json!({"id": id.0, "anchor": [si, ai]})),
         "history": st.history.undo.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "redo": st.history.redo.iter().rev().map(|h| h.label.clone()).collect::<Vec<_>>(),
+        "historyNames": st.history.undo.iter().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
+        "redoNames": st.history.redo.iter().rev().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
         "objects": d.node_count(),
         "tool": s.tool_id(),
         "paint": {"fill": s.paint.fill.label(), "stroke": s.paint.stroke.label(), "strokeWidth": s.paint.stroke_width, "fillActive": s.fill_active, "appearanceItem": s.appearance_item()},
