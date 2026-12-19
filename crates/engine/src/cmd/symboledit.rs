@@ -139,8 +139,9 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         super::distortcmds::finish_edit_text(s.doc_mut()?, i);
     }
     s.end_text_edit();
-    let st = s.doc()?;
+    let st = s.doc_mut()?;
     let back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()) };
+    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
     let layer = s.edit(ENTER, |d, sel| {
         let layer = begin(d, sel, &name, xf, instance)?;
@@ -149,8 +150,18 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
             e.back_layer = active_layer;
         }
         Ok(layer)
-    })?;
-    s.doc_mut()?.symbol_edit_return = back;
+    });
+    let st = s.doc_mut()?;
+    let layer = match layer {
+        Ok(layer) => {
+            st.history.drop_symbol_edit_bookmarks(&previous, &st.doc, st.undo_group.as_ref());
+            layer
+        }
+        Err(err) => {
+            st.history.symbol_edit_return = previous;
+            return Err(err);
+        }
+    };
     show_editing(s, layer)?;
     let mut out = json!({ "name": name, "layer": layer.0 });
     if let Some(i) = instance {
@@ -202,7 +213,6 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     s.end_text_edit();
     let st = s.doc_mut()?;
     let unchanged = !st.doc.symbol_edit.as_ref().is_some_and(|e| e.changed);
-    let Return { redo, before } = std::mem::take(&mut st.symbol_edit_return);
     // Saved while editing: the saved file holds no editing layer, so leaving keeps it saved.
     let saved_here = st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == se.layer);
     let clean = !st.is_dirty();
@@ -216,7 +226,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         && st.history.redo.is_empty()
         && let Some(entry) = st.history.undo.last()
         && entry.swatch_edits.is_empty()
-        && before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
+        && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
         && let Some(entry) = st.history.undo.pop()
     {
         let now = std::mem::replace(&mut st.doc, entry.doc);
@@ -224,14 +234,17 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         // What changed outside the undo history while editing (the current symbol and brush, the
         // perspective grid's view, export settings, the grid preferences) stays as it is now.
         if st.doc.unknown != now.unknown || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
+            let back = Arc::as_ptr(&st.doc);
             let d = Arc::make_mut(&mut st.doc);
             d.unknown = now.unknown.clone();
             d.export_settings = now.export_settings.clone();
             d.grid = now.grid.clone();
+            // A bookmark on the restored state stays on it.
+            st.history.rebind_bookmarks(back, &st.doc);
         }
         st.selection = Arc::unwrap_or_clone(entry.selection);
         st.selection.prune(&st.doc);
-        st.history.redo = Arc::unwrap_or_clone(redo);
+        st.history.redo = Arc::unwrap_or_clone(std::mem::take(&mut st.history.symbol_edit_return).redo);
         st.revision += 1;
         st.rollbacks += 1;
     } else {
@@ -265,8 +278,8 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
 /// Copies of the document's state share the redo steps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Return {
-    redo: Arc<Vec<crate::HistoryEntry>>,
-    before: Option<Arc<Document>>,
+    pub(crate) redo: Arc<Vec<crate::HistoryEntry>>,
+    pub(crate) before: Option<Arc<Document>>,
 }
 
 /// Isolate the editing layer `layer` and draw into it.
@@ -282,7 +295,7 @@ fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
 /// layer from before it, while they are still there.
 pub(crate) fn leave_editing(s: &mut Session, se: &SymbolEdit) -> Result<()> {
     let st = s.doc_mut()?;
-    st.symbol_edit_return = Return::default();
+    st.history.discard_symbol_edit_return(&st.doc, st.undo_group.as_ref());
     go_back(st, se);
     st.revision += 1;
     Ok(())

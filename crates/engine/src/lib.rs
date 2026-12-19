@@ -673,7 +673,7 @@ pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRow
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
-pub use history::{History, HistoryEntry, NamedStep, default_history_budget};
+pub use history::{BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, default_history_budget};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};

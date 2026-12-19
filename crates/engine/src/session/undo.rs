@@ -5,6 +5,10 @@ use crate::{BatchStepGroups, History, HistoryEntry, interaction::BatchUndoStep, 
 use super::{Arc, BatchSteps, Document, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
 impl UndoGroup {
+    pub(crate) fn keeps_bookmark(&self, bookmark: &crate::Bookmark) -> bool {
+        self.redo.iter().chain(&self.earlier_redo).any(|e| bookmark.marks(&e.doc))
+    }
+
     fn has_undo_step(&self, history: &History) -> bool {
         self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
     }
@@ -196,6 +200,8 @@ impl Session {
                 for step in &mut st.history.redo {
                     step.group_redo = false;
                 }
+                g.earlier_redo.append(&mut g.redo);
+                st.history.drop_bookmarks_of(&g.earlier_redo, |b| b.marks(&st.doc));
             }
             // Redo of a group that changed document color mode restores the new-art colors the
             // whole group left, not the ones right after the conversion.

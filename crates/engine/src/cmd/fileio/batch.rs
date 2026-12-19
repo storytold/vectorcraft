@@ -426,7 +426,10 @@ fn run_steps(
         s.restoring_selection = false;
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let (v, noted) = match step {
-            Ok(done) => done,
+            Ok(done) => {
+                s.follow_bookmarks();
+                done
+            }
             Err(e) => match restored.then(|| skipped_restoration(&e)).flatten() {
                 Some(skipped) => (skipped, params),
                 None => return Err(step_error(&e.to_string())),

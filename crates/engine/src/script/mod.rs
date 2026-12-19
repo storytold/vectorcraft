@@ -179,6 +179,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "file.recovery.",
         "stroke.widthProfile.",
         "proof.",
+        "history.",
     ];
     const IDS: &[&str] = &[
         "text.addFontFiles",
@@ -629,6 +630,7 @@ impl World {
         for st in &mut docs {
             st.history.undo.clear();
             st.history.redo.clear();
+            st.history.bookmarks.clear();
             st.history.start_swatch_prefix();
         }
         Self {
@@ -770,7 +772,7 @@ impl Savepoint {
     pub(crate) fn keep(self, s: &mut Session) {
         for saved in &self.docs {
             if let Some(st) = s.docs.iter_mut().find(|d| d.uid == saved.state.uid) {
-                st.history.release(&saved.mark);
+                st.history.release(&saved.mark, &st.doc, st.undo_group.as_ref());
             }
         }
     }
@@ -786,13 +788,13 @@ impl Savepoint {
             state.history = match (whole, now) {
                 (Some(history), _) => history,
                 (None, Some(mut history)) => {
-                    exact &= history.put_back(mark);
+                    exact &= history.put_back(mark, &state.doc, state.undo_group.as_ref());
                     history
                 }
                 (None, None) => {
                     exact = false;
                     let mut history = crate::History::default();
-                    history.put_back(mark);
+                    history.put_back(mark, &state.doc, state.undo_group.as_ref());
                     history
                 }
             };
@@ -2400,6 +2402,7 @@ impl Session {
         // The job's working copy went with it, with the documents the run opened.
         self.plugin_events_script_ended(false);
         raise_ids(self);
+        self.follow_bookmarks();
         self.script_stop.clear();
         self.reset_tool();
         cmd::compositefonts::sync(self);
@@ -2824,6 +2827,7 @@ impl Session {
         self.keep_engines_palettes();
         self.plugin_events_script_ended(false);
         raise_ids(self);
+        self.follow_bookmarks();
         self.script_stop.clear();
         self.reset_tool();
         cmd::compositefonts::sync(self);
@@ -2870,7 +2874,11 @@ impl Session {
         for st in &mut self.docs {
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
                 // A document the script opened or made starts with no undo steps.
-                st.history = crate::History { limit: st.history.limit, ..crate::History::default() };
+                st.history = crate::History {
+                    limit: st.history.limit,
+                    symbol_edit_return: std::mem::take(&mut st.history.symbol_edit_return),
+                    ..crate::History::default()
+                };
                 st.revision += 1;
                 changed_names.push(st.title());
                 continue;
@@ -2885,7 +2893,10 @@ impl Session {
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
+            let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
             st.history = std::mem::take(&mut b.history);
+            let previous = std::mem::replace(&mut st.history.symbol_edit_return, symbol_edit_return);
+            st.history.drop_symbol_edit_bookmarks(&previous, &st.doc, st.undo_group.as_ref());
             st.recovery.clone_from(&b.recovery);
             if changed {
                 st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
@@ -3342,6 +3353,20 @@ thread_local! {
 mod history_tests {
     use super::*;
     use crate::swatch_state::SwatchEdit;
+
+    /// A script's working copy starts with no bookmarks, so the bookmarks of the steps it left out
+    /// do not count against its memory, and the live history keeps them.
+    #[test]
+    fn a_scripts_working_history_has_no_bookmarks() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        s.execute("history.addBookmark", &json!({"index": 0})).unwrap();
+        let world = World::working(&s);
+        assert!(world.docs[0].history.bookmarks().is_empty());
+        assert_eq!(world.docs[0].history.bytes(), 0);
+        assert_eq!(s.doc().unwrap().history.bookmarks().len(), 1);
+    }
 
     /// A failed branch must put the set-aside redo back without changing trimmed edits.
     #[test]

@@ -125,8 +125,6 @@ pub struct DocState {
     /// The forms Start Global Edit compared the selected object with
     /// ([`cmd::globaledit::FormCache`]). Not saved, not undoable.
     pub(crate) global_edit_forms: cmd::globaledit::FormCache,
-    /// What leaving symbol editing mode goes back to ([`cmd::symboledit`]).
-    pub(crate) symbol_edit_return: cmd::symboledit::Return,
     pub interaction: Option<Interaction>,
     /// Edits made while this is open are one undo step (a scrubbed numeric field).
     pub undo_group: Option<UndoGroup>,
@@ -580,6 +578,11 @@ impl SameContent {
 }
 
 impl DocState {
+    /// The document on the current history row, before any interaction preview.
+    pub fn history_document(&self) -> &Arc<Document> {
+        self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
+    }
+
     pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
         self.history_restores += 1;
         self.take_freed_svg_source_targets(previous_next_id);
@@ -652,7 +655,6 @@ impl DocState {
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
             global_edit_forms: Default::default(),
-            symbol_edit_return: Default::default(),
             interaction: None,
             undo_group: None,
             effect_step: None,
@@ -900,6 +902,7 @@ impl DocState {
             && std::ptr::eq(Arc::as_ptr(&it.doc), before.as_ptr())
         {
             it.doc = self.doc.clone();
+            self.history.rebind_bookmarks(before.as_ptr(), &it.doc);
         }
         self.unsaved_changes.replaced(before, &self.doc);
     }
@@ -989,9 +992,11 @@ impl DocState {
         let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         e.gradient_marks = gradient_marks;
-        self.history.undo.push(e);
+        self.history.push_undo(e);
         let group_redo = self.undo_group.as_mut().map(|group| {
-            group.earlier_redo.extend(group.redo.drain(..).filter(|e| !e.group_redo));
+            let dropped: Vec<_> = group.redo.extract_if(.., |e| e.group_redo).collect();
+            group.earlier_redo.append(&mut group.redo);
+            self.history.drop_bookmarks_of(&dropped, |b| b.marks(&self.doc) || group.keeps_bookmark(b));
             &mut group.redo
         });
         self.history.clear_redo(group_redo);

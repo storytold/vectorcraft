@@ -1172,6 +1172,9 @@ pub struct UiState {
     /// The Artboards panel's session state. Not saved.
     #[serde(skip)]
     pub artboards_ui: crate::panels::artboards::ArtboardsUi,
+    /// The History panel's Show Bookmarks Only and the bookmark it shows for editing. Not saved.
+    #[serde(skip)]
+    pub history_ui: crate::panels::history::HistoryUi,
     /// The Info panel's Hide Options. Not saved.
     #[serde(skip)]
     pub info_hide_options: bool,
@@ -1839,6 +1842,7 @@ impl Default for UiState {
             attributes_panel: Default::default(),
             layers_ui: Default::default(),
             artboards_ui: Default::default(),
+            history_ui: Default::default(),
             info_hide_options: false,
             doc_info: Default::default(),
             links: Default::default(),
