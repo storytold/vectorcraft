@@ -106,6 +106,11 @@ pub struct NodeExtras {
     /// pixels knock out what is below instead of being clear. It counts only while
     /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
     pub colorize_opaque: bool,
+    /// An opaque colorized image ([`Self::colorize_opaque`]) that Object › Flatten Transparency
+    /// made opaque to keep its overprint: with Overprint Preview off the canvas draws its white
+    /// pixels clear, as it drew them before. Printing and export keep it opaque. It counts only
+    /// while the image is opaque and overprints ([`crate::Node::colorize_clear_on_screen`]).
+    pub colorize_clear_on_screen: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -211,6 +216,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     colorize: None,
     colorize_overprint: false,
     colorize_opaque: false,
+    colorize_clear_on_screen: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),

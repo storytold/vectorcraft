@@ -3455,6 +3455,80 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
 }
 
+/// An image in a pattern's tile reads back where it was: the tile's images are written about the
+/// canvas point of art space's origin, and the header marks them so the reader takes them that way.
+#[test]
+fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    // Turned a little and skewed, so the pixels' rows running downwards count too.
+    let xf = Affine::translate((8.0, 4.0)) * Affine::rotate(0.1) * Affine::skew(0.1, 0.0) * Affine::scale(7.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut def = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 30.0);
+    doc.patterns.push(def);
+    let n = painted(
+        &mut doc,
+        shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)),
+        vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }))],
+    );
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let tile = back.patterns.iter().find(|p| p.name == "Pic").expect("the pattern is defined");
+    let mut found = vec![];
+    let mut stack: Vec<&Node> = tile.art.iter().map(|a| a.as_ref()).collect();
+    while let Some(n) = stack.pop() {
+        match &n.kind {
+            NodeKind::Image(im) => found.push(im.xf),
+            _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+        }
+    }
+    let [got] = found[..] else { panic!("{:#?}", tile.art) };
+    for p in [craft_geom::Point::ZERO, craft_geom::Point::new(3.0, 0.0), craft_geom::Point::new(0.0, 2.0)] {
+        assert!((got * p - xf * p).hypot() < 1e-6, "pixel {p:?}: {:?}, want {:?}", got * p, xf * p);
+    }
+}
+
+/// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile
+/// (the `Xh` and the raster's own) are in the canvas's space turned y up about art space's origin,
+/// as Illustrator writes them, and the image reopens with the same place and pixels. A round trip
+/// alone would pass with the writer and the reader wrong the same way.
+#[test]
+fn a_pattern_raster_is_saved_about_the_canvas_origin() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::new([2.0, 1.0, -1.0, 3.0, 5.0, 7.0]);
+    let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+    pattern.tile = Rect::new(0.0, 0.0, 16.0, 16.0);
+    doc.patterns.push(pattern);
+    let filled = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 80.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+
+    let text = program_shown(&doc);
+    // This 200 × 100 board's origin is (8091, 8141) on the canvas: pixel (u, v) at
+    // (2u - v + 5, u + 3v + 7) in the pattern's y-down space is (2u + v - 8086, u - 3v + 8148) there,
+    // applied to (u, -v).
+    assert!(text.contains("%AI3_TemplateBox: 100.5 -50.5 100.5 -50.5"), "{text}");
+    let matrix = "[2 1 1 -3 -8086 8148]";
+    let (_, tile) = text.split_once("%AI3_BeginPattern: (Pic)").unwrap();
+    let (tile, _) = tile.split_once("%AI3_EndPattern").unwrap();
+    assert!(tile.contains(&format!("{matrix} 3 2 0 Xh")), "{tile}");
+    assert!(tile.contains(&format!("{matrix} 0 0 3 2 3 2 8 3")), "{tile}");
+
+    let back = read_back(&doc);
+    let mut want = vec![];
+    pictures(&doc, &doc.pattern("Pic").unwrap().art, "", &mut want);
+    let mut got = vec![];
+    pictures(&back, &back.pattern("Pic").unwrap().art, "", &mut got);
+    assert_eq!(want.len(), 1);
+    assert_eq!(got, want);
+}
+
 /// A pattern fill in another pattern's tile is written there as its tiles cut to the shape; the
 /// outer pattern is defined and fills the shape.
 #[test]
@@ -12586,6 +12660,70 @@ fn variable_font_instances_name_their_design_space() {
         styles[..3],
         [(VARIABLE_FAMILY.into(), "Regular".into()), (VARIABLE_FAMILY.into(), "Bold".into()), (VARIABLE_FAMILY.into(), "Bold".into())]
     );
+}
+
+/// Type in a static font whose PostScript name is also an installed variable font's named
+/// instance's names that instance's design vector and the variable font's version: the app that
+/// opens the file takes the name for the instance, and without them sets the variable font's
+/// default instance (#6756). VectorCraft's reader takes that record for the variable face, so the
+/// save reports the change. A run that selects the static font's version keeps its static face,
+/// without a design vector or a loss warning.
+#[test]
+fn a_static_font_named_like_a_variable_instance_names_the_instance() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{SHADOWED_FAMILY, shadowed_fonts};
+    let db = vectorcraft_text::FontDb::global();
+    let (variable, static_font) = shadowed_fonts().unwrap();
+    // The static face first, so that its family and style resolve to it, as in the report.
+    db.add_font(static_font);
+    db.add_font(variable);
+    let regular = db.face(SHADOWED_FAMILY, "Regular").unwrap();
+    assert!(regular.axes().is_empty(), "Regular resolves to the static face");
+    assert_eq!(regular.postscript_name(), "ShadowtestSans-Regular");
+    let mut doc = Document::new(300.0, 200.0);
+    let st = CharStyle { font_family: SHADOWED_FAMILY.into(), font_style: "Regular".into(), ..style_of(12.0) };
+    let n = text_node(&mut doc, TextObject::point(craft_geom::Point::new(10.0, 20.0), "Regular", st));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.is_empty(), "reopening sets the type in the variable face");
+    let td = text_document(&program(&doc));
+    // 400 × 65536: the default instance's weight.
+    assert!(td.contains("ShadowtestSans-Regular) /2 1 /4 [ 26214400 ] /5 ("), "{td}");
+    assert!(td.contains("Version 2.000) >>"), "the variable font's version: {td}");
+    assert!(!td.contains("Version 1.500"), "{td}");
+
+    let back = read_back(&doc);
+    let styles: Vec<(String, String, Option<String>)> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => {
+                let s = &t.runs[0].style;
+                Some((s.font_family.clone(), s.font_style.clone(), s.font_version.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(styles.len(), 1);
+    assert_eq!((styles[0].0.as_str(), styles[0].1.as_str()), (SHADOWED_FAMILY, "Regular"));
+    let reopened = db.face_version(SHADOWED_FAMILY, "Regular", styles[0].2.as_deref()).unwrap();
+    assert_ne!(reopened.id(), regular.id(), "the record reads back as the variable face");
+    assert!(!reopened.axes().is_empty());
+
+    // A run that selects the static font's version keeps its static face on readback, without a
+    // design vector; one that selects the variable font's keeps that face. Only the static face
+    // is loaded first here.
+    let runs = [("Static", SHADOWED_FAMILY, Some("Version 1.500")), ("Var", SHADOWED_FAMILY, Some("Version 2.000"))];
+    assert_eq!(text_document(&program(&runs_doc(&runs))).matches("ShadowtestSans-Regular) /2 1 /4 [").count(), 1);
+    let (warnings, back) = fonts_saved(&runs);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let face = |v: Option<&str>| db.face_version(SHADOWED_FAMILY, "Regular", v).unwrap().id();
+    assert_eq!(back.len(), 2);
+    assert_eq!(face(back[0].2.as_deref()), regular.id());
+    assert_ne!(face(back[1].2.as_deref()), regular.id());
 }
 
 /// Style 12 pt black in family `family` and style `style`, with the Variable Font settings `axes`.
