@@ -65,7 +65,7 @@ pub use expand::{
     expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
     reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
 };
-pub(crate) use expand::{max_outset, warp_image_pieces};
+pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds};

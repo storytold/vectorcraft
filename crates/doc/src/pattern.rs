@@ -579,6 +579,18 @@ pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
     })
 }
 
+/// Whether the node, its descendants or recursively linked opacity-mask artwork uses a
+/// pattern fill or stroke that follows a transform of the node.
+pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
+    let mut uses = false;
+    n.walk(&mut |c| {
+        if !uses {
+            uses = uses_pattern(c, None) || c.extras().mask.as_deref().is_some_and(|m| m.linked && uses_pattern_with_linked_masks(&m.art));
+        }
+    });
+    uses
+}
+
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
 /// everything inside it, and the art stays where it is. A generated art object keeps the move, so
 /// its art drawn again has its tiles moved too.
@@ -1579,6 +1591,29 @@ impl RepeatSpec {
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
         let symbols = doc.map(Document::symbol_boxes);
         self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
+    }
+
+    /// The farthest paint that reaches `reach[i]` past the `i`th source ([`Self::repeated`]) can
+    /// reach past the copies that draw that source, stretched as [`Self::transforms`] places them.
+    /// The named symbols of Templates are measured by `symbols`, so nested symbols keep the boxes it
+    /// has made.
+    pub(crate) fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
+        let most = reach.iter().copied().fold(0.0, f64::max);
+        // Only a Repeater scales its copies, and paint that reaches nowhere needs no layout. A
+        // clipped Repeater measures as its boundary, which its copies do not paint past.
+        match &self.kind {
+            RepeatKind::Repeater(grid) if grid.clipped => return 0.0,
+            RepeatKind::Repeater(_) if most > 0.0 => {}
+            _ => return most,
+        }
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(symbols));
+        let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
+        let placed = self.placed_in(bounds, interrupted, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default();
+        let copy_reach = |copy: &RepeatInstance| {
+            let reach = copy.source.map_or(most, |index| reach.get(index).copied().unwrap_or(most));
+            reach * crate::image_quad::max_stretch(copy.transform)
+        };
+        placed.kept.iter().map(copy_reach).fold(most, f64::max)
     }
 
     fn transforms_in(&self, count: &NestedCount) -> Vec<Affine> {
@@ -3742,6 +3777,22 @@ mod tests {
         let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
         assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
         assert!(n.iter().all(|n| n.id == NodeId(0)));
+    }
+
+    #[test]
+    fn pattern_detection_follows_only_linked_masks_at_every_level() {
+        let mut paint = (*sq(0.0, 0.0, 5.0)).clone();
+        paint.appearance.set_fill(pattern_paint("tiles"));
+        let mut inner = (*sq(0.0, 0.0, 10.0)).clone();
+        inner.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(paint, true)));
+        let mut root = (*sq(0.0, 0.0, 20.0)).clone();
+        root.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner.clone(), true)));
+        assert!(uses_pattern_with_linked_masks(&root));
+        root.extras_mut().mask.as_mut().unwrap().linked = false;
+        assert!(!uses_pattern_with_linked_masks(&root));
+        inner.extras_mut().mask.as_mut().unwrap().linked = false;
+        root.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner, true)));
+        assert!(!uses_pattern_with_linked_masks(&root));
     }
 
     #[test]
