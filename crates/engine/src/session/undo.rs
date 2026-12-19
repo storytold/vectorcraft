@@ -61,6 +61,7 @@ impl Session {
             let isolation_changes = st.isolation_changes;
             let transform_again = RepeatBaseline::capture(st);
             st.undo_group = Some(UndoGroup {
+                id: Arc::new(()),
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
@@ -96,6 +97,7 @@ impl Session {
                 let isolation_changes = st.isolation_changes;
                 let transform_again = RepeatBaseline::capture(st);
                 st.undo_group = Some(UndoGroup {
+                    id: Arc::new(()),
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
@@ -479,7 +481,7 @@ impl Session {
             Some(g) if g.has_undo_step(&st.history) => st.history.undo.iter().map(|e| e.selection.clone()).collect(),
             _ => vec![],
         };
-        let id = Arc::new(());
+        let mut id = Arc::new(());
         let (outer_scopes, moved_states) = st.undo_group.as_mut().map_or((vec![], 0), |g| {
             let outer = g.joined_scopes.clone();
             g.joined_scopes.push(JoinedScope { id: id.clone(), kept: cmd::Unrecorded::of(&st.doc) });
@@ -487,6 +489,9 @@ impl Session {
         });
         if joined.is_none() {
             self.begin_undo_group();
+            if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) {
+                id = g.id.clone();
+            }
         }
         let appearance_item = self.active_appearance_item.clone();
         Some(UndoScope {
@@ -619,15 +624,17 @@ impl Session {
     /// step is still the newest one). The journal drops the scope's entries and steps, and an
     /// undo step that the scope's first edit recorded goes too. An Undo or Redo in the scope of a step
     /// from before the group stays when the scope recorded the group's step; the document is then put
-    /// back as that Undo or Redo left it. A scope that joined a group which has closed since does nothing.
+    /// back as that Undo or Redo left it. A scope whose group has closed since, opened or joined, does nothing.
     pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
+        let (uid, id) = (scope.uid, scope.id.clone());
+        let Some(group) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) else { return };
         let Some(joined) = scope.joined.take() else {
-            self.close_undo_groups(cancel, Some(scope.uid), Some(scope.appearance_item));
+            if Arc::ptr_eq(&group.id, &id) {
+                self.close_undo_groups(cancel, Some(uid), Some(scope.appearance_item));
+            }
             return;
         };
-        let (uid, id) = (scope.uid, scope.id.clone());
-        let group = self.document_mut(uid).and_then(|st| st.undo_group.as_ref());
-        let Some(own) = group.and_then(|g| g.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id))) else { return };
+        let Some(own) = group.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id)) else { return };
         let kept = own.kept.clone();
         self.end_joined_scope(scope, joined, kept, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {

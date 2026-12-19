@@ -768,6 +768,24 @@ fn ending_a_scope_leaves_a_later_undo_group_alone() {
 }
 
 #[test]
+fn ending_a_scope_that_opened_a_group_leaves_a_later_group_open() {
+    for cancel in [true, false] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+        let old = s.begin_undo_scope().unwrap();
+        s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+        s.end_undo_scope(old, cancel);
+        assert_eq!(top_left(&s, a), (113.0, 100.0), "the old scope's group has closed");
+        assert!(s.doc().unwrap().undo_group.is_some(), "the later group is still open");
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        assert_eq!(top_left(&s, a), (110.0, 100.0), "the later group cancels its own edit only");
+    }
+}
+
+#[test]
 fn a_canceled_scope_puts_back_the_selection_of_the_steps_it_undid_and_redid() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);

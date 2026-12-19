@@ -262,6 +262,8 @@ pub(crate) struct PreviewCopies {
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
+    /// What tells the group from a later one in the same document.
+    pub(crate) id: Arc<()>,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
@@ -348,7 +350,8 @@ pub(crate) enum BatchUndoStep {
 pub struct UndoScope {
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
-    /// What tells the scope from the others that joined its undo group.
+    /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
+    /// group the scope opened from a later one ([`UndoGroup::id`]).
     pub(crate) id: Arc<()>,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
