@@ -100,6 +100,11 @@ fn step_name(st: &crate::DocState, row: usize) -> String {
     step.map_or_else(|| "Open".to_owned(), crate::HistoryEntry::described)
 }
 
+/// Whether the command changes the history's bookmarks.
+pub(crate) fn changes_bookmarks(id: &str) -> bool {
+    matches!(id, "history.addBookmark" | "history.editBookmark" | "history.removeBookmark")
+}
+
 /// Refuse bookmark changes inside a batch, whose successful steps are journaled.
 fn require_standalone(s: &Session, cmd: &str) -> Result<()> {
     if s.batch_stash.is_some() {

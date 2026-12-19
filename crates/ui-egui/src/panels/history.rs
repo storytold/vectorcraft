@@ -240,6 +240,7 @@ impl ThumbSource<BookmarkThumb> for BookmarkThumbs {
             if cancel.is_cancelled() {
                 return Err(craft::ui::primitives::LoadFailure::Message("cancelled".to_owned()));
             }
+            let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
             let picture = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, || render_state(&doc, side)));
             Ok(LoadedPicture::Image(crate::canvas::color_image_owned(picture)))
         }))
@@ -1347,6 +1348,60 @@ mod tests {
     }
 
     #[test]
+    fn a_bookmark_picture_uses_its_states_composite_fonts() {
+        const FAMILY: &str = "History Bookmark Composite Font";
+        let db = vectorcraft_text::FontDb::global();
+        db.add_font(include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").to_vec());
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+        let font = json!({"name": FAMILY, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": 50}}});
+        app.run("type.compositeFonts.set", json!({"fonts": [font]})).unwrap();
+        let fonts = app.session.active().unwrap().doc.composite_fonts.clone();
+        {
+            let _fonts = db.lend_document_composite_fonts(&fonts);
+            app.run("text.create", json!({"x": 100, "y": 215, "text": "Hg", "font": FAMILY, "size": 100})).unwrap();
+        }
+        app.run("history.addBookmark", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        let key = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let source = BookmarkThumbs::of(&st.history);
+        let doc = st.doc.clone();
+        let request = ThumbRequest::for_cell(128.0, 1.0);
+        let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("expected a deferred picture") };
+        let draw = |doc: &Document| {
+            vectorcraft_color::cms::with_active(state_colors(doc), || {
+                with_trim_inner_lobes(source.trim & 1 != 0, || crate::canvas::color_image_owned(render_state(doc, request.side)))
+            })
+        };
+        let expected = {
+            let _fonts = db.lend_document_composite_fonts(&doc.composite_fonts);
+            draw(&doc)
+        };
+        // The renderer lends nonempty definitions itself. Remove the definitions to draw
+        // the same text with its composite font unavailable.
+        let mut missing = (*doc).clone();
+        missing.composite_fonts = Default::default();
+        let missing = Arc::new(missing);
+        let without = {
+            let _fonts = db.lend_document_composite_fonts(&[]);
+            let without = draw(&missing);
+            let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("expected the picture") };
+            assert_eq!(image.pixels, expected.pixels);
+            without
+        };
+        assert_ne!(expected.pixels, without.pixels);
+
+        // A state without the definition must also draw without it when another document lends
+        // that font on this thread.
+        let missing_source =
+            BookmarkThumbs { states: vec![(key.id, Arc::downgrade(&missing))], trim: source.trim, layout_inputs: source.layout_inputs };
+        let ThumbRender::Later(job) = missing_source.render(&key, &request) else { panic!("expected a deferred picture") };
+        let _fonts = db.lend_document_composite_fonts(&doc.composite_fonts);
+        let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("expected the picture") };
+        assert_eq!(image.pixels, without.pixels);
+    }
+
+    #[test]
     fn a_canceled_bookmark_picture_job_returns_an_error() {
         let mut app = app_with_two_rectangles();
         app.run("history.addBookmark", json!({})).unwrap();
@@ -1433,6 +1488,41 @@ mod tests {
         let changed = BookmarkThumbs::with_layout_inputs(&st.history, source.layout_inputs.wrapping_add(1));
         let request = ThumbRequest::for_cell(32.0, 1.0);
         assert_ne!(source.revision(&key, &request), changed.revision(&key, &request));
+    }
+
+    #[test]
+    fn bookmark_thumbnail_revision_changes_with_stroke_trimming() {
+        let mut app = app_with_two_rectangles();
+        app.run("history.addBookmark", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        let key = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let source = with_trim_inner_lobes(false, || BookmarkThumbs::of(&st.history));
+        let changed = with_trim_inner_lobes(true, || BookmarkThumbs::with_layout_inputs(&st.history, source.layout_inputs));
+        let request = ThumbRequest::for_cell(32.0, 1.0);
+        assert_ne!(source.revision(&key, &request), changed.revision(&key, &request));
+        let unchanged = BookmarkThumbs { states: source.states.clone(), trim: source.trim, layout_inputs: source.layout_inputs };
+        assert_eq!(source.revision(&key, &request), unchanged.revision(&key, &request));
+    }
+
+    #[test]
+    fn bookmark_thumbnail_revision_changes_with_state_color_settings() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("panels::history::tests::bookmark_thumbnail_revision_changes_with_state_color_settings") {
+            return;
+        }
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+        let mut app = app_with_two_rectangles();
+        app.run("history.addBookmark", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        let key = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let source = BookmarkThumbs::of(&st.history);
+        let request = ThumbRequest::for_cell(32.0, 1.0);
+        let before = source.revision(&key, &request);
+        let settings = state_colors(&st.doc).settings().clone();
+        cms::set_active(&cms::ColorSettings { bpc: !settings.bpc, ..settings }).unwrap();
+        let changed = source.revision(&key, &request);
+        assert_ne!(before, changed);
+        assert_eq!(changed, source.revision(&key, &request));
     }
 
     /// A bookmark's picture is drawn from the state it marks, at the size asked, and changes with

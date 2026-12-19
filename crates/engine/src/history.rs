@@ -660,7 +660,10 @@ pub const BOOKMARK_THUMBNAIL_BYTES: usize = (BOOKMARK_THUMBNAIL_SIDE as usize) *
 /// the state by identity only ([`std::sync::Weak`]), so it keeps none of the document's memory,
 /// and it is removed when its state leaves the history: when the step is trimmed by the History
 /// States limit or the memory budget, cleared by Clear History, or cleared from the redo steps by a
-/// new edit. Undo and Redo keep it, since they keep the state's document.
+/// new edit. Undo and Redo keep it, since they keep the state's document. A bookmark on a redo
+/// state that an open undo group sets aside stays in the history while the group is open. It is
+/// absent from the list while set aside. Canceling the group restores its redo state and lists it
+/// again.
 #[derive(Clone, Debug)]
 pub struct Bookmark {
     /// A number no other bookmark of the same history takes, from 1.
@@ -799,6 +802,8 @@ pub(crate) struct HistoryMark {
     /// Taken while an enclosing mark held the history: the enclosing mark keeps the hold, its
     /// limits and the redo steps it set aside.
     nested: Option<Nested>,
+    /// Current-state tracking before the held edit.
+    seen_now: Option<SeenNow>,
 }
 
 /// The state of the enclosing hold when a nested [`HistoryMark`] was taken.
@@ -1234,6 +1239,7 @@ impl History {
             rewrites: self.rewrites,
             symbol_edit_return: self.symbol_edit_return.clone(),
             nested: None,
+            seen_now: self.seen_now.clone(),
         };
         if self.held {
             mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
@@ -1294,6 +1300,9 @@ impl History {
         let redo = mark.redo.put_back(&mut self.redo, &mut dropped);
         self.drop_bookmarks_of(&dropped, |b| b.marks(now) || group.is_some_and(|g| g.keeps_bookmark(b)));
         let intact = self.rewrites == mark.rewrites && undo && redo;
+        if intact {
+            self.seen_now = mark.seen_now;
+        }
         if mark.nested.is_some() {
             return intact;
         }

@@ -379,15 +379,21 @@ fn bad_bookmark_params_are_errors_that_change_nothing() {
     let refused = [
         ("history.addBookmark", json!({ "index": 9 })),
         ("history.addBookmark", json!({ "index": "1" })),
+        ("history.addBookmark", json!({ "index": 0.5 })),
+        ("history.addBookmark", json!({ "index": -1 })),
         ("history.addBookmark", json!({ "index": 1 })),
         ("history.addBookmark", json!({ "name": "   " })),
         ("history.addBookmark", json!({ "name": 5 })),
+        ("history.addBookmark", json!({ "name": null })),
+        ("history.addBookmark", json!({ "note": null })),
         ("history.addBookmark", json!({ "name": long })),
         ("history.addBookmark", json!({ "note": false })),
         ("history.addBookmark", json!({ "note": long_note })),
         ("history.addBookmark", json!({ "note": padded_note })),
         ("history.editBookmark", json!({ "id": id + 1, "name": "X" })),
         ("history.editBookmark", json!({ "id": id, "name": "" })),
+        ("history.editBookmark", json!({ "id": id, "name": null })),
+        ("history.editBookmark", json!({ "id": id, "note": null })),
         ("history.editBookmark", json!({ "id": id, "note": 1 })),
         ("history.editBookmark", json!({ "id": id, "note": padded_note })),
         ("history.editBookmark", json!({ "name": "X" })),
@@ -1056,4 +1062,84 @@ fn a_bookmark_removed_during_a_script_stays_removed_on_cancel() {
     let st = s.doc().unwrap();
     assert_eq!(st.doc.layers, before.layers);
     assert!(st.history.bookmark(id).is_none());
+}
+
+#[test]
+fn discarded_batches_refuse_bookmark_changes_before_ending_an_open_preview() {
+    let mut s = session_with_steps(1);
+    let id = add(&mut s, json!({"name": "Kept", "note": "Original"}));
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+    let interaction = s.doc().unwrap().interaction.as_ref().unwrap().id;
+    let before = vec![s.doc().unwrap().history.clone()];
+    let clipboard = s.clipboard.clone();
+    let start = s.journal.len();
+    let mut refused = |batch: Value, command: &str| {
+        let error = s.execute("command.batch", &batch).unwrap_err();
+        assert!(error.to_string().contains(command), "{error}");
+        assert_histories_unchanged(&s, &before);
+        let st = s.doc().unwrap();
+        assert_eq!(st.interaction.as_ref().unwrap().id, interaction);
+        assert!(std::sync::Arc::ptr_eq(&st.doc, &shown));
+        assert_eq!(s.journal.len(), start);
+        assert!(s.clipboard == clipboard);
+    };
+    let copy = json!({"command": "edit.copy", "params": {}});
+    let mut check = |command: &str, params: Value| {
+        let change = json!({"command": command, "params": params});
+        refused(json!({"discard": true, "commands": [copy, change]}), command);
+        refused(json!({"discard": true, "commands": [copy], "preview": change}), command);
+        let preview = json!({"command": "command.batch", "params": {"commands": [copy, change]}});
+        refused(json!({"discard": true, "commands": [copy], "preview": preview}), command);
+    };
+    check("history.addBookmark", json!({"index": 0}));
+    check("history.editBookmark", json!({"id": id, "name": "Changed"}));
+    check("history.removeBookmark", json!({"id": id}));
+}
+
+#[test]
+fn a_failed_perspective_drawing_keeps_bookmarks_through_a_change_without_an_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let g = vectorcraft_tools::distort::perspective::PerspectiveGrid::effective(&s.doc().unwrap().doc);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let row = s.doc().unwrap().history.undo.len();
+    add(&mut s, json!({"name": "Current"}));
+    add(&mut s, json!({"index": row + 1, "name": "Redo"}));
+    let before = listed(&mut s);
+    let revision = s.doc().unwrap().revision;
+    // The shape is created, but its left edge lies on the plane's vanishing line.
+    let rect = json!({"x": g.vp_left, "y": g.horizon + 100.0, "width": 20, "height": 10});
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
+    let error = s.execute("perspective.draw", &params).unwrap_err();
+    assert!(error.to_string().contains("beyond the plane's horizon"), "{error}");
+    assert!(s.doc().unwrap().revision > revision, "the drawing reached its rollback");
+    // Do not list the bookmarks until after this edit, since listing also tracks the current state.
+    let restored = s.doc().unwrap().doc.clone();
+    s.execute("perspective.grid.snap", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&st.doc, &restored));
+    assert_eq!(st.history.undo.len(), row);
+    assert_eq!(st.history.redo.len(), 1);
+    assert_eq!(listed(&mut s), before);
+}
+
+#[test]
+fn a_finished_script_keeps_the_bookmark_before_it_and_drops_the_cleared_redo_bookmark() {
+    let mut s = session_with_steps(2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let current = add(&mut s, json!({"name": "Before"}));
+    let redo = add(&mut s, json!({"index": 2, "name": "Redo"}));
+    let source = "vc.run('shape.rectangle', {x: 20, y: 0, width: 5, height: 5}); vc.run('shape.rectangle', {x: 30, y: 0, width: 5, height: 5});";
+    s.execute("script.run", &json!({"source": source, "name": "bookmarks.js"})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), 2);
+    assert!(st.history.redo.is_empty());
+    assert!(st.history.bookmark(redo).is_none());
+    assert!(st.history.bookmark(current).unwrap().marks(&st.history.undo[1].doc));
+    assert_eq!(listed(&mut s), [(1, "Before".to_owned(), String::new())]);
 }
