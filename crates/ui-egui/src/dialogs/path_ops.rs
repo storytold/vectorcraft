@@ -18,7 +18,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
-use craft::ui::text::{NumberField, NumberOutput};
+use craft::ui::text::{NumberField, NumberOutput, StepArrows};
 use craft::ui::value_drag::SliderScale;
 use craft_geom::PathData;
 use serde_json::{Map, Value, json};
@@ -244,8 +244,8 @@ fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, v
     Field::new(label).side(SideLabel::new().role(role)).id_salt(name.as_str()).show(ui, |ui, _| {
         let bind = Bind::given(Some(value));
         let out: NumberOutput = match lengths {
-            Some(l) => NumberField::length(name.clone(), bind, l).show(ui),
-            None => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).show(ui),
+            Some(l) => NumberField::length(name.clone(), bind, l).step_arrows(StepArrows::Leading).show(ui),
+            None => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).step(1.0).step_arrows(StepArrows::Leading).show(ui),
         };
         edited = out.edit.events.landed().copied().flatten();
     });
