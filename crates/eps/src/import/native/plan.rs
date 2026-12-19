@@ -396,12 +396,12 @@ fn placed_words(o: &[Arc<Node>]) -> Placed {
 
 /// Where each of `words`, the page's words of its text object `o`, starts to draw on the page, and
 /// how its glyphs are drawn: each piece of type with one of them is laid out once, as the import set
-/// it. The word starts where the glyph of its first character is drawn, and its look is the em of
-/// each of its glyphs in turn ([`Look`]). Where no glyph starts there, its start stays unknown; where
+/// it. The word starts where the glyph of its first character is drawn. Its look includes the face
+/// and em of each of its glyphs in turn ([`Look`]). Where no glyph starts there, its start stays unknown; where
 /// a glyph's font isn't known, its look does.
 fn lay_out_words(o: &[Arc<Node>], words: &mut Placed) {
-    // Each piece's glyphs by the byte their character starts at: where the first is drawn, and its em.
-    type Drawn = Vec<Option<(Point, Option<[f64; 4]>)>>;
+    // Each piece's glyphs by the byte their character starts at: position, face and em.
+    type Drawn = Vec<Option<(Point, u32, Option<[f64; 4]>)>>;
     let db = vectorcraft_text::FontDb::global();
     let mut pieces: std::collections::HashMap<usize, Drawn> = std::collections::HashMap::new();
     let mut ems: std::collections::HashMap<u32, Option<f64>> = std::collections::HashMap::new();
@@ -416,17 +416,17 @@ fn lay_out_words(o: &[Arc<Node>], words: &mut Placed) {
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let em = em.map(|u| [a, b, c, d].map(|v| v * u)).filter(|m| m.iter().all(|v| v.is_finite()));
                 if let Some(first) = by_byte.get_mut(g.byte) {
-                    first.get_or_insert((xf * Point::ZERO, em));
+                    first.get_or_insert((xf * Point::ZERO, g.font_id, em));
                 }
             }
             by_byte
         });
-        let Some(Some((start, _))) = drawn.get(at.byte).copied() else { continue };
+        let Some(Some((start, _, _))) = drawn.get(at.byte).copied() else { continue };
         at.start = Some(start);
         let glyphs = drawn.get(at.byte..(at.byte + at.len).min(drawn.len())).unwrap_or_default().iter().flatten();
-        // Each glyph's em, and where it is drawn from where the word starts.
+        // Each glyph's face, em, and position relative to the start of the word.
         let step = |v: f64| steps(v, 0.01);
-        at.look = glyphs.map(|&(p, em)| em.map(|m| (m.map(step), [step(p.x - start.x), step(p.y - start.y)]))).collect();
+        at.look = glyphs.map(|&(p, face, em)| em.map(|m| (face, m.map(step), [step(p.x - start.x), step(p.y - start.y)]))).collect();
     }
 }
 
@@ -556,7 +556,7 @@ struct At {
     look: Option<Look>,
 }
 
-/// How a word's glyphs are drawn on the page: each glyph in turn, its em (the piece's matrix times the
+/// How a word's glyphs are drawn on the page: each glyph in turn, its font face, its em (the piece's matrix times the
 /// glyph's own, in points: its size, Horizontal and Vertical Scale, turn and slant) and where it is
 /// drawn from where the word's first glyph is (in points on the page), each number to a hundredth of
 /// a point. A word drawn twice the same way has the same look, a word on a curve or in runs of
@@ -567,7 +567,7 @@ struct At {
 /// are: copies painted twice are the same numbers through the same reader and layout, so they round
 /// alike, and two that only fall either side of a hundredth are taken as two copies, which keeps the
 /// note.
-type Look = Vec<([i64; 4], [i64; 2])>;
+type Look = Vec<(u32, [i64; 4], [i64; 2])>;
 
 /// Words of the page, each with where it is.
 type Placed = Vec<(String, At)>;
@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn a_word_far_out_on_the_page_is_taken_as_any_other() {
         let left = |start: Option<Point>| {
-            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![([1200, 0, 0, 1200], [0, 0]); 3]) };
+            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![(0, [1200, 0, 0, 1200], [0, 0]); 3]) };
             let mut words = vec![("two".to_owned(), at.clone()), ("two".to_owned(), at.clone()), ("six".to_owned(), at)];
             Takes::default().take(&mut words, "onetwo");
             words.into_iter().map(|(w, _)| w).collect::<Vec<_>>()
@@ -1204,6 +1204,28 @@ mod tests {
         let mixed = |id, rest| sized(id, &[("T", 12.0), ("WO", rest)], at);
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[mixed(11, 6.0), mixed(12, 6.0)]), Some(0));
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[mixed(11, 6.0), mixed(12, 8.0)]), Some(1));
+    }
+
+    /// Painting the same letter in two faces at the same position is two copies. Repainting one
+    /// face there for its fill and stroke is one.
+    #[test]
+    fn copies_of_a_word_in_different_faces_are_distinct() {
+        let piece = |id, family: &str| {
+            let style = CharStyle { font_family: family.into(), size: 12.0, ..CharStyle::default() };
+            let mut t = TextObject::point(Point::ZERO, "I", style);
+            t.xf = Affine::translate((20.0, 50.0));
+            vec![Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))]
+        };
+        let sans = piece(11, "Source Sans 3");
+        let serif = piece(12, "Source Serif 4");
+        let face = |o: &[Arc<Node>]| {
+            let NodeKind::Text(t) = &o[0].kind else { panic!("type") };
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs[0].font_id
+        };
+        assert_ne!(face(&sans), face(&serif), "both bundled faces must resolve");
+        assert!((starts_at(&sans, 0) - starts_at(&serif, 0)).hypot() < SAME_PLACE);
+        assert_eq!(left_out_of_a_thread_nodes("I", &[sans.clone(), piece(13, "Source Sans 3")]), Some(0));
+        assert_eq!(left_out_of_a_thread_nodes("I", &[sans, serif]), Some(1));
     }
 
     /// Copies of a word spaced otherwise are two: "TWO" twice where it starts, as big, one with its
