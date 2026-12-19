@@ -475,22 +475,39 @@ pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::
 /// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
 /// checked again as it is opened, and the file goes into that open folder
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
-/// check does not redirect the write.
+/// check does not redirect the write. A file put in place is given to the thread's write record
+/// ([`crate::file_access::with_write_record`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let path = std::path::Path::new(path);
-    if !crate::file_access::writes_checked() {
-        return vectorcraft_format::write_atomic_with(path, fill);
+    let committed = std::cell::RefCell::new(None);
+    let written = if !crate::file_access::writes_checked() {
+        vectorcraft_format::write_atomic_with(path, fill)
+    } else {
+        vectorcraft_format::write_atomic_checked(path, fill, |opened| {
+            *committed.borrow_mut() = Some(opened.to_path_buf());
+            // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
+            // without looking the folder up again. Elsewhere it is `path` itself.
+            #[cfg(unix)]
+            let checked = crate::file_access::check_write_real(opened);
+            #[cfg(not(unix))]
+            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            checked.map_err(std::io::Error::other)
+        })
+    };
+    note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    written
+}
+
+/// Gives `path`, where a write put its file (the path its last check was given, when writes are
+/// checked), to the thread's write record ([`crate::file_access::with_write_record`]) when the write
+/// that ended with `written` put the file in place, also when only flushing its folder failed
+/// afterwards ([`vectorcraft_format::put_in_place`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        crate::file_access::note_written(path);
     }
-    vectorcraft_format::write_atomic_checked(path, fill, |opened| {
-        // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
-        // without looking the folder up again. Elsewhere it is `path` itself.
-        #[cfg(unix)]
-        let checked = crate::file_access::check_write_real(opened);
-        #[cfg(not(unix))]
-        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
-        checked.map_err(std::io::Error::other)
-    })
 }
 
 /// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
@@ -520,9 +537,44 @@ pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// [`write_save_file`] for a streamed save.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
+    write_save_file_noted(path, fill).map(drop)
+}
+
+/// [`write_save_file_with`] → the metadata of the file written ([`metadata_of_written`]), when it
+/// could be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<Option<std::fs::Metadata>> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    write_checked(path, |f| fill(f)).map_err(|e| save_write_error(path, e))
+    let mut written = None;
+    write_checked(path, |f| {
+        fill(f)?;
+        written = f.metadata().ok();
+        Ok(())
+    })
+    .map_err(|e| save_write_error(path, e))?;
+    Ok(written.map(|w| metadata_of_written(w, path)))
+}
+
+/// The metadata of the file at `path` when it is the file that had the metadata `written` before it
+/// was put in place (which changes its change time on Unix), otherwise `written`: a file another
+/// app put there since is never taken for the one written.
+#[cfg(not(target_arch = "wasm32"))]
+fn metadata_of_written(written: std::fs::Metadata, path: &str) -> std::fs::Metadata {
+    let same = |now: &std::fs::Metadata| {
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt as _;
+            (now.dev(), now.ino()) == (written.dev(), written.ino())
+        };
+        #[cfg(not(unix))]
+        let same_file = now.is_file();
+        same_file && now.len() == written.len() && now.modified().ok() == written.modified().ok()
+    };
+    std::fs::metadata(path).ok().filter(same).unwrap_or(written)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -536,6 +588,14 @@ pub(super) fn save_write_error(path: &str, error: std::io::Error) -> EngineError
 #[cfg(target_arch = "wasm32")]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     write_file_with(path, fill)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<Option<std::fs::Metadata>> {
+    write_file_with(path, fill).map(|()| None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -552,21 +612,27 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Create a complete new file without replacing an existing destination. Uses the same
-/// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`.
+/// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`. A
+/// file put in place is given to the thread's write record ([`crate::file_access::with_write_record`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
     let path = std::path::Path::new(path);
-    if !crate::file_access::writes_checked() {
-        return vectorcraft_format::write_new_with(path, fill);
-    }
-    vectorcraft_format::write_new_checked(path, fill, |opened| {
-        #[cfg(unix)]
-        let checked = crate::file_access::check_write_real(opened);
-        #[cfg(not(unix))]
-        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
-        checked.map_err(std::io::Error::other)
-    })
+    let committed = std::cell::RefCell::new(None);
+    let written = if !crate::file_access::writes_checked() {
+        vectorcraft_format::write_new_with(path, fill)
+    } else {
+        vectorcraft_format::write_new_checked(path, fill, |opened| {
+            *committed.borrow_mut() = Some(opened.to_path_buf());
+            #[cfg(unix)]
+            let checked = crate::file_access::check_write_real(opened);
+            #[cfg(not(unix))]
+            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            checked.map_err(std::io::Error::other)
+        })
+    };
+    note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    written
 }
 
 /// The highest number [`copy_new`] gives a copy's name (`Name 99.png`).
@@ -881,6 +947,31 @@ mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
 
+    /// A file another app puts at the path as soon as a save is in place is not described as the
+    /// file the save wrote.
+    #[test]
+    fn a_file_put_over_a_saved_one_is_not_taken_for_it() {
+        let dir = std::env::temp_dir().join(format!("vc-access-noted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.vectorcraft");
+        let name = path.to_str().unwrap();
+        let noted = write_save_file_noted(name, &mut |w| w.write_all(b"saved")).unwrap().unwrap();
+        let in_place = std::fs::metadata(&path).unwrap();
+        let other = dir.join("b");
+        std::fs::write(&other, b"another app's version").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let later = metadata_of_written(noted.clone(), name);
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let stamp = |m: &std::fs::Metadata| (m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+            assert_eq!(stamp(&noted), stamp(&in_place), "the save's metadata is that of the file in place");
+        }
+        assert_eq!(noted.len(), in_place.len());
+        assert_eq!(later.len(), 5, "the other app's file is not taken for the saved one");
+    }
+
     #[test]
     fn scoped_read_limit_bounds_reads_and_restores_the_previous_limit() {
         let path = std::env::temp_dir().join(format!("vc-access-read-limit-{}", std::process::id()));
@@ -901,6 +992,27 @@ mod tests {
         let _ = std::panic::catch_unwind(|| with_read_limit(0, || panic!("test unwind")));
         assert_eq!(read_file(path_text).unwrap(), b"123456");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn writers_report_each_file_they_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("vc-access-write-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (same, new, checked) = (dir.join("same.bin"), dir.join("new.bin"), dir.join("checked.bin"));
+        std::fs::write(&same, b"12345").unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = seen.clone();
+        crate::file_access::with_write_record(std::rc::Rc::new(move |path: &std::path::Path| record.borrow_mut().push(path.to_path_buf())), || {
+            // The same bytes again: a file system with coarse times can show the file unchanged.
+            write_file(same.to_str().unwrap(), b"12345").unwrap();
+            write_new_file(new.to_str().unwrap(), b"x").unwrap();
+            assert!(write_new_file(same.to_str().unwrap(), b"x").is_err());
+            may_write(checked.to_str().unwrap()).unwrap();
+        });
+        write_file(checked.to_str().unwrap(), b"after").unwrap();
+        assert_eq!(*seen.borrow(), [same, new]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An error about a path the client did not give, under roots that don't let it be read: the

@@ -839,6 +839,196 @@ fn a_selected_diamond_shows_and_sets_its_midpoint_in_location() {
     assert_eq!(rig.number("Location"), Some(0.0), "the stop's location again");
 }
 
+/// The first stop's midpoint, in percent.
+fn first_midpoint(rig: &Rig) -> f64 {
+    f64::from(fill(&rig.app()).gradient.stops[0].midpoint) * 100.0
+}
+
+/// The range of the field named `label`.
+fn field_range(rig: &Rig, label: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    rig.fixture.tree().numeric_of(rig.target(label).node).map(|n| n.range)
+}
+
+/// A Location typed key by key for a selected diamond keeps its text: "6", outside the midpoint range, shows the
+/// midpoint at 13 % while the text stays "6", so "60" moves the midpoint to 60 %, and Enter keeps 60 % as one undo
+/// step with the diamond still selected.
+#[test]
+fn a_midpoint_location_typed_key_by_key_ends_at_the_typed_value() {
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    rig.click("Midpoint 1");
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    let field = rig.target("Location");
+    rig.fixture.click(&field).key(Key::A, Modifiers::COMMAND).type_text("6").settle();
+    assert_eq!(rig.text("Location").as_deref(), Some("6 %"), "the field keeps the typed 6");
+    assert!((first_midpoint(&rig) - 13.0).abs() < 1e-3, "\"6\" shows the midpoint at its 13 % end");
+    rig.fixture.type_text("0").settle();
+    assert!((first_midpoint(&rig) - 60.0).abs() < 1e-3, "\"60\" moves the midpoint to 60 %");
+    rig.fixture.key(Key::Enter, Modifiers::NONE).settle();
+    let midpoint = fill(&rig.app()).gradient.stops[0].midpoint;
+    assert!((midpoint - 0.6).abs() < 1e-6, "Enter writes 60 %: {midpoint}");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the diamond stays selected");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the typed Location is one undo step");
+    assert_eq!(rig.number("Location"), Some(60.0));
+}
+
+#[test]
+fn a_stop_location_typed_key_by_key_commits_when_another_stop_is_clicked() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.3, "color": "#808080"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    panel.click("Color stop 2 of 3");
+    assert_eq!(panel.app().session.selected_stop(), Some(1));
+    let original = fill(&panel.app()).gradient.stops;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click_role("Location", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("6");
+    let mut expected = original.clone();
+    expected[1].offset = 0.06;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the first key previews 6%");
+    panel.type_text("0");
+    expected[1].offset = 0.6;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the second key previews 60%");
+    assert!(panel.app().session.in_interaction(), "typing opens a preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+
+    panel.click("Color stop 3 of 3");
+    assert_eq!(panel.app().session.selected_stop(), Some(2));
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the click keeps the typed location");
+    assert!(!panel.app().session.in_interaction(), "the marker click closes the Location preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original stops");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_midpoint_location_typed_key_by_key_commits_when_a_stop_is_clicked() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    panel.click("Midpoint 1");
+    assert_eq!(panel.app().session.selected_gradient_midpoint(), Some(0));
+    let original = fill(&panel.app()).gradient.stops;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click_role("Location", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("6");
+    let mut expected = original.clone();
+    expected[0].midpoint = 0.13;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the first key previews the lower midpoint limit");
+    panel.type_text("0");
+    expected[0].midpoint = 0.6;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the second key previews 60%");
+    assert!(panel.app().session.in_interaction(), "typing opens a preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+
+    panel.click("Color stop 2 of 2");
+    assert_eq!(panel.app().session.selected_stop(), Some(1));
+    assert_eq!(panel.app().session.selected_gradient_midpoint(), None);
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the click keeps the typed midpoint");
+    assert!(!panel.app().session.in_interaction(), "the marker click closes the Location preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original midpoint");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A Location typed for a diamond and left unfinished by a click on a stop of the ramp keeps its value on that
+/// diamond's midpoint (a value outside the midpoint range at its nearer end), one Undo puts it back, and the stop takes
+/// the selection. Escape instead puts the midpoint back and records nothing.
+#[test]
+fn a_typed_midpoint_location_commits_when_a_stop_is_clicked() {
+    for (typed, expected) in [("60", 60.0), ("5", 13.0), ("1", 13.0)] {
+        let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+        let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+        rig.click("Midpoint 1");
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        rig.type_unfinished("Location", typed);
+        rig.click("Color stop 2 of 2");
+        assert!((first_midpoint(&rig) - expected).abs() < 1e-3, "{typed} leaves the midpoint at {expected} %");
+        assert_eq!(fill(&rig.app()).gradient.stops[1].offset, 1.0, "the clicked stop keeps its location after {typed}");
+        assert_eq!(rig.app().session.selected_stop(), Some(1), "the clicked stop is selected after {typed}");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert!((first_midpoint(&rig) - 30.0).abs() < 1e-3, "one Undo puts the midpoint back at 30 % after {typed}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "{typed} was one undo step");
+    }
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    rig.click("Midpoint 1");
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    rig.type_unfinished("Location", "5");
+    assert!((first_midpoint(&rig) - 13.0).abs() < 1e-3, "the typed 5 shows the midpoint at 13 %");
+    rig.fixture.key(Key::Escape, Modifiers::NONE).settle();
+    rig.click("Color stop 2 of 2");
+    assert!((first_midpoint(&rig) - 30.0).abs() < 1e-3, "Escape puts the midpoint back at 30 %");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "Escape records no undo step");
+}
+
+/// With a diamond selected, Location takes the midpoint range: a value typed outside 13 % to 87 % goes to the nearer
+/// end and the field shows the value written. With a stop selected, Location takes 0 % to 100 % again, so a typed
+/// 5 moves the stop to 5 %.
+#[test]
+fn a_midpoint_location_outside_its_range_goes_to_the_nearer_end() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff", "midpoint": 0.3},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    rig.click("Midpoint 1");
+    assert_eq!(field_range(&rig, "Location"), Some(13.0..=87.0), "a diamond's Location takes the midpoint range");
+    for (typed, end) in [("5", 13.0), ("95", 87.0)] {
+        rig.type_into("Location", typed);
+        assert!((first_midpoint(&rig) - end).abs() < 1e-3, "{typed} gives {end} %");
+        assert_eq!(rig.number("Location"), Some(end), "the field shows {end} % after {typed}");
+    }
+    rig.click("Color stop 2 of 3");
+    assert_eq!(field_range(&rig, "Location"), Some(0.0..=100.0), "a stop's Location takes 0 % to 100 %");
+    rig.type_into("Location", "5");
+    let offsets: Vec<f64> = fill(&rig.app()).gradient.stops.iter().map(|s| percent(s.offset)).collect();
+    assert_eq!(offsets, [0.0, 5.0, 100.0], "the stop moves to 5 %");
+}
+
+/// A diamond dragged on the ramp past the midpoint range stops at 13 %, where the ramp draws it, and dragged back
+/// inside it in the same gesture lands where the pointer is, as one undo step.
+#[test]
+fn a_diamond_dragged_past_its_range_follows_the_pointer_back() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.5}, {"offset": 1, "color": "#000000"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    let (left, right) = (rig.at("Color stop 1 of 2"), rig.at("Color stop 2 of 2"));
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    let past = pos2(left.x + (right.x - left.x) * 0.06, from.y);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(past)]);
+    rig.fixture.settle();
+    assert!((first_midpoint(&rig) - 13.0).abs() < 1e-3, "the midpoint stops at 13 %");
+    let shown = (rig.at("Midpoint 1").x - left.x) / (right.x - left.x);
+    assert!((shown - 0.13).abs() < 0.01, "the ramp draws the diamond at 13 %, where the midpoint is: {shown}");
+    let back = pos2(left.x + (right.x - left.x) * 0.3, from.y);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(back)]);
+    rig.fixture.frame(vec![button(back, false)]);
+    rig.fixture.settle();
+    assert!((first_midpoint(&rig) - 30.0).abs() < 2.0, "the diamond follows the pointer back to about 30 %: {}", first_midpoint(&rig));
+    assert!(!rig.app().session.in_interaction(), "the drag's preview ends on release");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+}
+
 /// With a part of a symbol instance's art picked, `gradient.selectMidpoint` refuses, so the ramp shows no diamond to
 /// click or focus and no error reaches the status bar; a painting tool's default ramp keeps its diamonds selectable.
 #[test]

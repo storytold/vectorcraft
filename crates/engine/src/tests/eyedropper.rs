@@ -1,6 +1,7 @@
 //! Eyedropper Options and modes (M3.52): the Picks Up / Applies trees, type attributes, Alt-click
 //! (reverse) and Shift+Alt-click (append), image pixels, colour models and the preference.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, Justify, LineCap, Node, NodeKind};
@@ -43,6 +44,178 @@ fn source_and_target(s: &mut Session) -> (NodeId, NodeId) {
     s.execute("paint.default", &json!({})).unwrap();
     s.execute("stroke.set", &json!({"weight": 2})).unwrap();
     (src, dst)
+}
+
+/// Two synthetic overlapping rectangles supply editable parts and hidden construction paths.
+fn live_paint_sampling_selection(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    use vectorcraft_tools::builder::{edge_near, face_at};
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.default", &json!({})).unwrap();
+    let a = rect(s, 10.0);
+    let b = rect(s, 35.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = id_of(s.execute("livePaint.make", &json!({})).unwrap());
+    let art = node(s, group);
+    let face = face_at(&art, Point::new(20.0, 35.0)).unwrap().id;
+    let edge = edge_near(&art, Point::new(10.0, 35.0), 0.5).unwrap().id;
+    s.select_tool("livePaintSelection", ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [face.0, edge.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![face, edge]);
+    (group, face, edge)
+}
+
+fn assert_sampling_leaves_other_live_paint_art(s: &Session, before: &Node, face: NodeId, edge: NodeId) {
+    let after = node(s, before.id);
+    assert_eq!(after.appearance, before.appearance);
+    assert_eq!(after.opacity, before.opacity);
+    assert_eq!(after.blend, before.blend);
+    let untouched = |group: &Node| group.children().unwrap().iter().filter(|n| n.id != face && n.id != edge).cloned().collect::<Vec<_>>();
+    assert_eq!(untouched(&after), untouched(before), "unselected parts and hidden construction paths");
+}
+
+#[test]
+fn live_paint_selection_sampling_copies_appearance_to_selected_parts_and_defaults() {
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#d52b38"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#254ac7"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5, "cap": "round"})).unwrap();
+    let source = node(&s, src);
+    let (group, face, edge) = live_paint_sampling_selection(&mut s);
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_len(&s);
+    let edge_weight = node(&s, edge).appearance.stroke_width();
+    let default_weight = s.paint.stroke_width;
+    let v = ViewInfo::default();
+    let press = PointerEvent::new(PointerKind::Down, 325.0, 35.0).with_mods(Mods { alt: true, ..Default::default() });
+
+    s.pointer(&press, v).unwrap();
+    let picked_fill = source.appearance.fill_paint();
+    let picked_stroke = source.appearance.stroke_paint();
+    assert_eq!(node(&s, face).appearance.fill_paint(), picked_fill);
+    let styled_edge = node(&s, edge);
+    assert_eq!(styled_edge.appearance.stroke_paint(), picked_stroke);
+    assert_eq!(styled_edge.appearance.stroke().unwrap().cap, source.appearance.stroke().unwrap().cap);
+    assert_eq!(styled_edge.appearance.stroke_width(), edge_weight, "the pickup option keeps the edge weight");
+    let strokes = |n: &Node| n.appearance.items.iter().filter(|item| !item.is_fill()).count();
+    assert_eq!(strokes(&styled_edge), strokes(before.node(edge).unwrap()), "the existing stroke takes the pick");
+    assert_eq!((&s.paint.fill, &s.paint.stroke, s.paint.stroke_width), (&picked_fill, &picked_stroke, default_weight));
+    let after_press = s.doc().unwrap().doc.clone();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 325.0, 35.0), v).unwrap();
+    assert_eq!(s.doc().unwrap().doc, after_press);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.tool_id(), "livePaintSelection");
+    assert_eq!(node(&s, src), source);
+    assert_sampling_leaves_other_live_paint_art(&s, before.node(group).unwrap(), face, edge);
+    assert_eq!(undo_len(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before, "one undo restores both parts' paint");
+}
+
+#[test]
+fn live_paint_selection_sampling_with_shift_uses_the_active_paint_and_the_point_color() {
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute(
+        "paint.setFill",
+        &json!({"gradient": {
+            "start": [300, 35], "end": [350, 35],
+            "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]
+        }}),
+    )
+    .unwrap();
+    let source = node(&s, src);
+    let (group, face, edge) = live_paint_sampling_selection(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let v = ViewInfo::default();
+    let mods = Mods { alt: true, shift: true, ..Default::default() };
+    for fill_active in [true, false] {
+        s.fill_active = fill_active;
+        let undo = undo_len(&s);
+        let defaults = s.paint.clone();
+        let press = PointerEvent::new(PointerKind::Down, 325.0, 35.0).with_mods(mods);
+        s.pointer(&press, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 325.0, 35.0).with_mods(mods), v).unwrap();
+
+        let face_after = node(&s, face);
+        let edge_after = node(&s, edge);
+        let (applied, current) = if fill_active {
+            assert_eq!(s.paint.stroke, defaults.stroke);
+            assert_eq!(edge_after.appearance.stroke_paint(), before.node(edge).unwrap().appearance.stroke_paint());
+            (face_after.appearance.fill_paint(), &s.paint.fill)
+        } else {
+            assert_eq!(s.paint.fill, defaults.fill);
+            assert_eq!(face_after.appearance.fill_paint(), before.node(face).unwrap().appearance.fill_paint());
+            (edge_after.appearance.stroke_paint(), &s.paint.stroke)
+        };
+        let color = applied.color().expect("a solid point sample");
+        let [r, g, b] = color.to_rgb();
+        assert!(r > 0.1 && b > 0.1 && g < 0.01, "the midpoint mixes both stops: {color:?}");
+        assert_eq!(&applied, current);
+        assert_eq!(edge_after.appearance.stroke_width(), before.node(edge).unwrap().appearance.stroke_width());
+        assert_eq!(node(&s, src), source, "the source still has its gradient");
+        assert_sampling_leaves_other_live_paint_art(&s, before.node(group).unwrap(), face, edge);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(s.tool_id(), "livePaintSelection");
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "undo restores the selected parts");
+    }
+}
+
+#[test]
+fn live_paint_selection_sampling_reads_an_image_with_both_selection_options_off() {
+    let mut s = session();
+    // Two opaque pixels, orange and teal, drawn at 100 pt per pixel.
+    let rgba = vec![255, 128, 0, 255, 0, 128, 128, 255];
+    let image = craft_image_codecs::Image::from_raw(2, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba).unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let src = s
+        .edit("Place", |d, _| {
+            let key = String::from("px");
+            d.images.insert(key.clone(), ImageBlob::png(png.to_vec()));
+            let xf = craft_geom::Affine::translate((300.0, 0.0)) * craft_geom::Affine::scale(100.0);
+            let image = ImageObject { key, width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(image))))
+                .map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            Ok(id)
+        })
+        .unwrap();
+    let (group, face, edge) = live_paint_sampling_selection(&mut s);
+    s.set_tool_option_cmd(&json!({"tool": "livePaintSelection", "values": {"selectFills": false, "selectStrokes": false}})).unwrap();
+    // Ordinary Eyedropper image samples follow the active paint even without Shift.
+    s.fill_active = false;
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let default_fill = s.paint.fill.clone();
+    let undo = undo_len(&s);
+    let v = ViewInfo::default();
+    let alt = Mods { alt: true, ..Default::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 450.0, 50.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 450.0, 50.0), v).unwrap();
+
+    let teal = Paint::solid(Color::rgb8(0, 128, 128));
+    let sampled_face = node(&s, face);
+    assert_eq!(sampled_face.appearance.stroke_paint(), teal);
+    assert_eq!(node(&s, edge).appearance.stroke_paint(), teal);
+    assert_eq!(node(&s, edge).appearance.stroke_width(), before.node(edge).unwrap().appearance.stroke_width());
+    assert_eq!(s.paint.stroke, teal);
+    assert_eq!(s.paint.fill, default_fill);
+    let mut expected_face = before.node(face).unwrap().clone();
+    expected_face.appearance.set_stroke(teal);
+    assert_eq!(sampled_face, expected_face, "only the sampled stroke changes on the face");
+    assert_eq!(&node(&s, src), before.node(src).unwrap());
+    assert_sampling_leaves_other_live_paint_art(&s, before.node(group).unwrap(), face, edge);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.tool_id(), "livePaintSelection");
+    assert_eq!(undo_len(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 #[test]

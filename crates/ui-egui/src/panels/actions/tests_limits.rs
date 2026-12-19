@@ -73,6 +73,28 @@ fn steps_inserted_into_a_recording_keep_an_action_set_that_load_actions_reads() 
     assert!(set_file(&app, 0).len() <= files::MAX_SET_FILE);
 }
 
+/// The commands a canceled panel preview dropped (a `command.batch` with `discard: true`) are left
+/// out of the action, so they do not count toward its 10,000 steps, journaled or about to run.
+#[test]
+fn dropped_preview_commands_do_not_count_toward_the_step_limit() {
+    let (mut app, _) = app_with_three_moves();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 1..files::MAX_ACTION_STEPS {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    let dropped = json!({"discard": true, "commands": [{"command": "edit.copy"}]});
+    app.session.journal.push(("command.batch".to_string(), dropped.clone()));
+    let group = json!({});
+    assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]), Ok(()), "the 10,000th step goes in");
+    app.session.journal.push(("object.group".to_string(), json!({})));
+    assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "a dropped preview's commands still run");
+    let steps = "the action already has 10,000 steps";
+    assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]).unwrap_err(), steps);
+    // A recording past the limit (the Enclosing Lasso can leave one) still runs them.
+    app.session.journal.push(("object.group".to_string(), json!({})));
+    assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "they run past the limit too");
+}
+
 /// A step put by its set and action into the action that the recording in progress records into
 /// counts the steps recorded so far, which Stop Playing/Recording adds to that action.
 #[test]
@@ -247,6 +269,48 @@ fn recording_with(app: &mut VectorcraftApp, filler: usize) {
     app.run(START_RECORDING, json!({})).unwrap();
     for _ in 0..filler {
         app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+}
+
+#[test]
+fn a_full_recording_refuses_font_file_exports() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut doc = Document::new(600., 1000.);
+    doc.artboards[0].name = "A".into();
+    let layer = doc.layers[0].id;
+    let glyph = shapes::rectangle(Rect::new(50., 200., 500., 800.));
+    let node = Node::path(doc.alloc_id(), glyph, Appearance::default_art());
+    doc.insert(Some(layer), 0, node).unwrap();
+    let mut session = vectorcraft_engine::Session::new();
+    session.add_document(doc, None);
+    let mut app = VectorcraftApp::new(session, Default::default());
+    recording_with(&mut app, files::MAX_ACTION_STEPS);
+    let dir = vectorcraft_testkit::TempDir::new("full-font-export-recording");
+    let start = app.session.journal.len();
+
+    for preview in [false, true] {
+        if preview {
+            app.session.begin_interaction("Rename Artboard").unwrap();
+            app.session.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            app.session.preview("artboard.rename", &json!({"index": 0, "name": "B"})).unwrap();
+        }
+        for (id, name, params) in [
+            ("document.exportFont", "proof.ttf", json!({"family": "Proof", "format": "ttf"})),
+            (vectorcraft_engine::font_specimen::COMMAND, "proof.pdf", json!({"family": "Proof", "sizes": [12]})),
+        ] {
+            let path = dir.join(name);
+            let mut file_params = params.clone();
+            file_params["path"] = json!(path);
+            let result = app.run(id, file_params);
+            assert_eq!(result, Err("the action already has 10,000 steps".into()), "{id} with a path, preview: {preview}");
+            assert!(!path.exists(), "{id} writes no file, preview: {preview}");
+
+            let inline = app.run(id, params).unwrap();
+            assert!(inline["dataBase64"].as_str().is_some_and(|data| !data.is_empty()), "{id} returns bytes without a path");
+            assert_eq!(app.session.journal.len(), start, "{id} adds no step");
+        }
     }
 }
 

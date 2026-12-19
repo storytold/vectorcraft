@@ -70,6 +70,7 @@ impl Document {
             symbol_edit,
             next_id: _,
             unknown,
+            repeater_styles,
             page_isolate,
             page_knockout,
             spot_use_lab,
@@ -156,6 +157,7 @@ impl Document {
             && *mask_edit == other.mask_edit
             && *symbol_edit == other.symbol_edit
             && *unknown == other.unknown
+            && *repeater_styles == other.repeater_styles
             && *page_isolate == other.page_isolate
             && *page_knockout == other.page_knockout
             && *spot_use_lab == other.spot_use_lab
@@ -296,6 +298,7 @@ impl Document {
             symbol_edit: None,
             next_id: 1,
             unknown: Default::default(),
+            repeater_styles: Default::default(),
             page_isolate: false,
             page_knockout: false,
             spot_use_lab: true,

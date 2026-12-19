@@ -90,6 +90,8 @@ pub(crate) struct GeomEntry {
     pub(crate) node: Arc<Node>,
     pub(crate) bounds: Option<Rect>,
     pub(crate) path: Option<Arc<BezPath>>,
+    /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
+    pub(crate) raster_ppi: u64,
     pub(crate) stamp: u64,
 }
 

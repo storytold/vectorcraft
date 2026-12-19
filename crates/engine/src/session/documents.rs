@@ -65,6 +65,7 @@ impl Session {
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
+            repeater_geometry_clipboard: None,
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
@@ -97,6 +98,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
             tool_set_since_reset: false,
@@ -203,6 +205,7 @@ impl Session {
             press_options_stored: false,
             press_type_selection: None,
             press_point: None,
+            press_left_dialog_preview: false,
             ruler_guide: None,
             ruler_origin: None,
             port_marks: Default::default(),
@@ -836,7 +839,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // has now.
         cmd::textwrap::refresh(&before, d);
         if !d.text_threads.is_empty() {
-            cmd::threads::reflow(&before, d);
+            cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
         }
         // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
         // step back.
@@ -858,7 +861,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             let synced = d.clone();
             d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
             if !d.text_threads.is_empty() {
-                cmd::threads::reflow(&synced, d);
+                cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
             }
         }
         if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
