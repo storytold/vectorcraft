@@ -3558,7 +3558,7 @@ mod tests {
         let p = prepare_threaded_words(&shown, &[None, None, None], &regions, &mut budget).unwrap();
         assert_eq!(p.eligible, [vec![0, 1], vec![0], vec![2]]);
         let shares =
-            ThreadedShares { known: [(0, "TWO".into()), (1, "TWO".into()), (2, "TWO".into())].into_iter().collect(), unknown: Default::default() };
+            ThreadedShares { known: [(0, "TWO".into()), (1, "TWO".into()), (2, "TWO".into())].into_iter().collect(), ..Default::default() };
         let mut budget = 0;
         let spelled = vec!["two".to_owned(); 3];
         let mut matches = FallbackMatches::default();
