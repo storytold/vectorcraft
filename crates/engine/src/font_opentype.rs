@@ -564,22 +564,32 @@ impl Features {
         Ok(anchors)
     }
 
-    /// Check the preview weight and alternate index, which need no glyph mapping.
-    pub(crate) fn validate_preview(&self) -> Result<(), String> {
+    /// Check the preview settings, the italic angle and the metadata, which need no glyph mapping.
+    pub(crate) fn validate_values(&self) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
-        Ok(())
+        if !(75..=100).contains(&self.preview_width) || !(-12..=0).contains(&self.preview_slant) || (self.slant_axis && self.style.italic()) {
+            return Err("Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.".into());
+        }
+        let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
+        let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
+        if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
+            return Err("Choose distinct OpenType preview tags.".into());
+        }
+        if !(-45..=45).contains(&self.italic_angle) || (!self.style.italic() && self.italic_angle != 0) {
+            return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
+        }
+        self.metadata.validate()
     }
 
     fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
-        self.validate_preview()?;
+        self.validate_values()?;
         let glyph = |s: &str| -> Result<char, String> {
             one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
         self.font_metrics.validate(letters.baseline)?;
         let mut plan = Plan { font_metrics: self.font_metrics, ..Default::default() };
-        self.metadata.validate()?;
         plan.metadata.clone_from(&self.metadata);
         for (seq, dst) in rules(&self.ligatures)? {
             let chars: Vec<_> = seq.chars().collect();
@@ -660,23 +670,12 @@ impl Features {
                 return Err("Give each weight from 401 to 900 a distinct style name using letters, numbers, spaces or hyphens.".into());
             }
         }
-        if !(-45..=45).contains(&self.italic_angle) || (!self.style.italic() && self.italic_angle != 0) {
-            return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
-        }
         plan.style = self.style;
         plan.italic_angle = self.italic_angle;
         plan.weight_instances.clone_from(&self.weight_instances);
         plan.intermediate_masters = self.intermediate_master_rules(&plan.masters, &glyph, None)?;
-        if !(75..=100).contains(&self.preview_width) || !(-12..=0).contains(&self.preview_slant) || (self.slant_axis && self.style.italic()) {
-            return Err("Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.".into());
-        }
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
-        let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
-        let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
-        if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
-            return Err("Choose distinct OpenType preview tags.".into());
-        }
         let mut add_replacements = |tag, text: &str| -> Result<(), String> {
             let mut substitutions = BTreeMap::new();
             for (input, output) in rules(text)? {

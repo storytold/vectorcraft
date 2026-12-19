@@ -13365,9 +13365,10 @@ steps and the Folder destination's final output reserve the unnumbered name for 
 order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
 names without case. It skips names reserved for saves
-or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files. A
-step that keeps its recorded path, such as `document.exportPdf`, reserves no name, so a later redirected export that
-writes to the same file replaces it. For numbered
+or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
+linked images and image maps. An export that writes one file compares only that file's name, so after an export that
+wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
+`document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
 skips the names of the original input file and both files of every open drawing (its own file and the file it was read
 from) when those files are in the destination folder. Batch estimates output names
@@ -13406,7 +13407,8 @@ without a command, with a command the engine does not have, with params its comm
 ``invalid parameters for `action.batch`: action step 2 (`prefs.import`) failed: `prefs.import` runs on its own, not as a batch step``.
 Batch checks explicit options for `document.exportFont` and `document.exportFontSpecimen`, including the font format,
 specimen sizes, the line and length limits of an explicit sample, family names, kerning pair syntax, the preview weight
-(400 to 900) and alternate index (0 to 32), and a blank `path` that Override Export does not replace, before opening a
+(400 to 900), alternate index (0 to 32), width (75 to 100), slant (-12 to 0) and feature tags, the italic angle, the font
+metadata, and a blank `path` that Override Export does not replace, before opening a
 source file or selecting a data set. It reports the command's error with the step number. Each step checks saved font
 settings, glyphs, and the output path when it runs.
 Override Open skips `document.open` steps, and Override Save points `document.save` and `file.saveAs` steps at the

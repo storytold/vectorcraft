@@ -996,9 +996,38 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
                     | "hpgl"
                     | "ai"
             )
+            && !writes_one_file(format_id, step)
     };
     let picked = if artboards { picked_artboard_parts(step, doc) } else { Vec::new() };
     Some(DatasetOutput { ext, step_number: 1, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false, picked })
+}
+
+/// Whether the options of the `document.export` step `step` in format `format_id` make it write one file
+/// for any number of artboards: it names one artboard by index, turns `useArtboards` off, or leaves out
+/// what the format needs to write a file per artboard. SVG needs named artboards, EPS named artboards or
+/// `useArtboards`, and the other formats `useArtboards`. An AI export counts as several files because a
+/// version 7 file holds one artboard. Options that do not read count as several files too.
+#[cfg(not(target_arch = "wasm32"))]
+fn writes_one_file(format_id: &str, step: &Value) -> bool {
+    use serde::Deserialize;
+    let empty = json!({});
+    let params = step.get("params").filter(|p| p.is_object()).unwrap_or(&empty);
+    let svg = matches!(format_id, "svg" | "svgz");
+    // SVG also reads its options, the artboards included, from its `svg` object.
+    let params = if svg { super::svg::options_map(params).map(|map| Cow::Owned(Value::Object(map))) } else { Ok(Cow::Borrowed(params)) };
+    let Ok(params) = params else { return false };
+    let Ok(pick) = super::ArtboardPick::deserialize(&*params) else { return false };
+    let use_artboards = params.get("useArtboards").and_then(Value::as_bool);
+    let one_named = pick.range.is_none() && pick.artboards.as_ref().map_or(pick.artboard.is_some(), |boards| boards.len() == 1);
+    let named = pick.range.is_some() || pick.artboards.is_some() || pick.artboard.is_some();
+    one_named
+        || use_artboards == Some(false)
+        || match format_id {
+            "svg" | "svgz" => !named,
+            "eps" => !named && use_artboards != Some(true),
+            "ai" => false,
+            _ => use_artboards != Some(true),
+        }
 }
 
 /// The artboard name suffixes of the artboards `step` picks, in the order the export writes them, so a
@@ -1160,25 +1189,26 @@ fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-/// The assigned file name for a single write, or the reported files beside it for a multi-artboard write.
+/// The assigned file name for a single write, or the reported files beside it for a multi-artboard write,
+/// then the linked images and image maps the write put beside them (`linked`).
 /// A web font package writes one archive, and its `files` lists the archive's members.
 #[cfg(not(target_arch = "wasm32"))]
 fn written_names(assigned: &Path, result: &Value) -> Vec<String> {
-    let web_package = result.get("format").and_then(Value::as_str) == Some("web");
-    let Some(files) = result.get("files").and_then(Value::as_array).filter(|_| !web_package) else {
-        let name = assigned.file_name().and_then(|name| name.to_str());
-        return result.get("path").and_then(Value::as_str).and(name).map(str::to_lowercase).into_iter().collect();
-    };
     let path = normalized_absolute_path(assigned);
     let parent = path.as_deref().and_then(Path::parent);
-    files
-        .iter()
-        .filter_map(Value::as_str)
-        .map(Path::new)
-        .filter_map(normalized_absolute_path)
-        .filter(|path| path.parent().is_some_and(|dir| Some(dir) == parent))
-        .filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase))
-        .collect()
+    let beside = |key: &str| -> Option<Vec<String>> {
+        let files = result.get(key)?.as_array()?.iter().filter_map(Value::as_str).map(Path::new).filter_map(normalized_absolute_path);
+        let files = files.filter(|path| path.parent().is_some_and(|dir| Some(dir) == parent));
+        Some(files.filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase)).collect())
+    };
+    let web_package = result.get("format").and_then(Value::as_str) == Some("web");
+    let files = if web_package { None } else { beside("files") };
+    let mut names = files.unwrap_or_else(|| {
+        let name = assigned.file_name().and_then(|name| name.to_str());
+        result.get("path").and_then(Value::as_str).and(name).map(str::to_lowercase).into_iter().collect()
+    });
+    names.extend(beside("linked").unwrap_or_default());
+    names
 }
 
 /// The lowercase file name of `source` when it is in `folder`. Font and specimen exports protect
@@ -3126,6 +3156,121 @@ mod tests {
         assert_eq!(written_names(Path::new("exports/Proof.pdf"), &result), ["proof.pdf"]);
     }
 
+    /// A later source named like the image an SVG export links to does not export over that image.
+    #[test]
+    fn batch_folder_reserves_the_linked_images_of_an_svg_export() {
+        let root = vectorcraft_testkit::TempDir::new("batch-linked-image-names");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+        let png = s.execute("document.serialize", &json!({"format": "png"})).unwrap();
+        s.execute("document.open", &json!({"name": "dot.png", "dataBase64": png["dataBase64"]})).unwrap();
+        let first = root.join("a.vectorcraft");
+        s.execute("document.save", &json!({"path": first})).unwrap();
+        let probe = root.join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        let alone = s.execute("document.export", &json!({"path": probe.join("a.svg"), "images": "link"})).unwrap();
+        let image = Path::new(alone["linked"][0].as_str().unwrap()).file_name().unwrap().to_owned();
+        assert_eq!(Path::new(&image).extension().unwrap(), "png");
+
+        // `z/img….vectorcraft` comes after `a.vectorcraft`, and its PNG export would take the image's name.
+        let src = root.join("src");
+        let sub = src.join("z");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::copy(&first, src.join("a.vectorcraft")).unwrap();
+        std::fs::copy(&first, sub.join(Path::new(&image).with_extension("vectorcraft"))).unwrap();
+        let dest = root.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let result = Session::new()
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src, "includeSubdirs": true, "destinationFolder": dest,
+                    "commands": [
+                        {"command": "document.export", "params": {"format": "svg", "images": "link"}},
+                        {"command": "document.export", "params": {"format": "png"}},
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["count"], 2, "{result}");
+        assert_eq!(result["failed"], 0, "{result}");
+        let rows = result["processed"].as_array().unwrap();
+        assert_eq!(rows[0]["result"]["results"][0]["linked"], json!([dest.join(&image)]), "{result}");
+        let png = rows[1]["result"]["results"][1]["path"].as_str().unwrap();
+        assert_ne!(Path::new(png), dest.join(&image), "the PNG export replaced the linked image: {result}");
+        assert_eq!(std::fs::read(dest.join(&image)).unwrap(), std::fs::read(probe.join(&image)).unwrap());
+    }
+
+    #[test]
+    fn written_names_include_linked_files_in_the_same_folder() {
+        let folder = Path::new("out");
+        let single = json!({"path": folder.join("a.svg"), "linked": [folder.join("Img1.png"), Path::new("other").join("img2.png")]});
+        assert_eq!(written_names(&folder.join("a.svg"), &single), ["a.svg", "img1.png"]);
+        let several = json!({"files": [folder.join("a-X.svg"), folder.join("a-Y.svg")], "linked": [folder.join("img1.png")]});
+        assert_eq!(written_names(&folder.join("a.svg"), &several), ["a-x.svg", "a-y.svg", "img1.png"]);
+    }
+
+    /// An export that writes one file takes the unnumbered name after an export that wrote only artboard
+    /// files, and an export of every artboard is numbered past an earlier one.
+    #[test]
+    fn batch_gives_a_single_export_the_free_name_beside_artboard_exports() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 40, "height": 40, "artboards": 2})).unwrap();
+        for (index, name) in ["A", "B"].into_iter().enumerate() {
+            s.execute("artboard.rename", &json!({"index": index, "name": name})).unwrap();
+        }
+        s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alpha"})).unwrap();
+        let export = |params: Value| json!({"command": "document.export", "params": params});
+        let png = || export(json!({"format": "png", "useArtboards": true}));
+        let svg = || export(json!({"format": "svg", "artboards": [0, 1]}));
+        for (first, second, want) in [
+            (png(), export(json!({"format": "png", "useArtboards": false})), ["Alpha-A.png", "Alpha-B.png", "Alpha.png"].as_slice()),
+            (png(), export(json!({"format": "png"})), &["Alpha-A.png", "Alpha-B.png", "Alpha.png"]),
+            (png(), export(json!({"format": "png", "useArtboards": true, "artboards": [1]})), &["Alpha-A.png", "Alpha-B.png", "Alpha.png"]),
+            (svg(), export(json!({"format": "svg"})), &["Alpha-A.svg", "Alpha-B.svg", "Alpha.svg"]),
+            (svg(), export(json!({"format": "svg", "svg": {"useArtboards": false}})), &["Alpha-A.svg", "Alpha-B.svg", "Alpha.svg"]),
+            (png(), png(), &["Alpha-2-A.png", "Alpha-2-B.png", "Alpha-A.png", "Alpha-B.png"]),
+            (svg(), export(json!({"format": "svg", "svg": {"range": "all"}})), &["Alpha-2-A.svg", "Alpha-2-B.svg", "Alpha-A.svg", "Alpha-B.svg"]),
+        ] {
+            let dest = vectorcraft_testkit::TempDir::new("batch-single-beside-artboards");
+            let commands = json!([first, second]);
+            let params = json!({
+                "source": "datasets", "datasetFileNaming": "dataSetName", "destinationFolder": (dest.to_string_lossy()), "commands": commands
+            });
+            let result = s.execute("action.batch", &params).unwrap();
+            assert_eq!(result["failed"], 0, "{result}");
+            assert_eq!(file_names(&dest), want, "{commands}");
+        }
+    }
+
+    /// [`writes_one_file`] gives what each format's export writes for the same options.
+    #[test]
+    fn one_file_exports_are_told_from_artboard_exports_as_the_encoders_write_them() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 40, "height": 40, "artboards": 2})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        // One raster format stands for them all: they share an encoder, as EMF, WMF and PICT do.
+        for format in ["svg", "eps", "png", "dxf", "emf", "hpgl"] {
+            for params in [
+                json!({}),
+                json!({"useArtboards": true}),
+                json!({"useArtboards": false}),
+                json!({"artboard": 1}),
+                json!({"artboards": [1]}),
+                json!({"useArtboards": true, "artboards": [1]}),
+                json!({"useArtboards": true, "artboards": [0, 1]}),
+                json!({"useArtboards": true, "range": "all"}),
+            ] {
+                let files = super::super::encode::encode_all(&doc, format, &params).unwrap().files.len();
+                let step = json!({"command": "document.export", "params": params});
+                assert_eq!(writes_one_file(format, &step), files == 1, "{format} {params}: {files} files");
+            }
+        }
+    }
+
     #[test]
     fn batch_keeps_the_predicted_specimen_path_after_an_explicit_pdf_export() {
         let dest = vectorcraft_testkit::TempDir::new("batch-explicit-pdf");
@@ -3407,8 +3552,7 @@ mod tests {
     fn batch_reserves_numbered_step_paths_for_later_data_sets() {
         let dest = vectorcraft_testkit::TempDir::new("batch-numbered-step-reservations");
         let folder = dest.to_string_lossy();
-        let steps =
-            [json!({"command": "document.export", "params": {"format": "png"}}), json!({"command": "document.export", "params": {"format": "PNG"}})];
+        let steps = ["png", "PNG"].map(|format| json!({"command": "document.export", "params": {"format": format, "useArtboards": true}}));
         let run = Run {
             label: "Test",
             steps: &steps,
@@ -4103,6 +4247,36 @@ mod tests {
                 crate::font_specimen::COMMAND,
                 json!({"family": "Proof", "sequence": "A", "features": {"previewAlternate": 33}}),
                 "Use a preview weight from 400 to 900 and an alternate index from 0 to 32.",
+            ),
+            (
+                "document.exportFont",
+                json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewWidth": 74}}),
+                "Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.",
+            ),
+            (
+                crate::font_specimen::COMMAND,
+                json!({"family": "Proof", "sequence": "A", "features": {"previewSlant": 1}}),
+                "Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.",
+            ),
+            (
+                "document.exportFont",
+                json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewFeatures": ["liga"]}}),
+                "Choose distinct OpenType preview tags.",
+            ),
+            (
+                crate::font_specimen::COMMAND,
+                json!({"family": "Proof", "sequence": "A", "features": {"previewFeatures": ["smcp", "smcp"]}}),
+                "Choose distinct OpenType preview tags.",
+            ),
+            (
+                "document.exportFont",
+                json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"italicAngle": -12}}),
+                "Use an angle from -45 to 45 degrees for italic styles.",
+            ),
+            (
+                crate::font_specimen::COMMAND,
+                json!({"family": "Proof", "sequence": "A", "features": {"metadata": {"vendorUrl": "ftp://example.com"}}}),
+                "Use absolute HTTP or HTTPS URLs in font metadata.",
             ),
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "}), "Specify a nonempty path."),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": ""}), "Specify a nonempty path."),

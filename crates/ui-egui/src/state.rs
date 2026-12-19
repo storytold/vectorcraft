@@ -614,6 +614,9 @@ pub struct UiState {
     pub(crate) font_import_error: Option<String>,
     #[serde(skip)]
     pub(crate) scroll_to_font_import_error: bool,
+    /// How many PDF specimen exports the Create Font window has started, which numbers each one.
+    #[serde(skip)]
+    pub(crate) font_specimen_exports: u64,
     /// What each drawing's last saved font export left out, in English, by document UID; the
     /// Create Font panel translates each warning when it draws the active drawing's warnings.
     #[serde(skip)]
@@ -1690,6 +1693,7 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             scroll_to_font_import_error: false,
+            font_specimen_exports: 0,
             font_export_warnings: Default::default(),
             font_export_status: None,
             constrain_pie_angle: false,

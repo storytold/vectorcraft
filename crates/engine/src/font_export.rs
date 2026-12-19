@@ -1600,13 +1600,13 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
     check_font_option_syntax(&options, C)
 }
 
-/// Check the family name, kerning pair syntax and preview ranges without a glyph mapping.
+/// Check the family name, kerning pair syntax, preview settings, italic angle and metadata without a glyph mapping.
 pub(crate) fn check_font_option_syntax(options: &FontOptions<'_>, cmd: &str) -> crate::Result<()> {
     if let Some(family) = options.family {
         crate::font_design::validate_family(family).map_err(|e| bad(cmd, e))?;
     }
     crate::font_design::parse_pairs(options.pairs).map_err(|e| bad(cmd, e))?;
-    options.features.validate_preview().map_err(|e| bad(cmd, e))
+    options.features.validate_values().map_err(|e| bad(cmd, e))
 }
 
 /// Refuse a blank or non-text `path` that an `action.batch` step of `cmd` keeps, as the command does

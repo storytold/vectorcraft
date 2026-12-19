@@ -115,6 +115,10 @@ pub(crate) struct Studio {
     checked_format: Option<&'static str>,
     #[serde(skip)]
     specimen_sizes: Option<Vec<f64>>,
+    /// The number of the PDF specimen export whose sizes may still show. A later export or a settings change drops it,
+    /// so a save that finishes afterwards shows no notice.
+    #[serde(skip)]
+    specimen_export: Option<u64>,
     #[serde(skip)]
     kern_left: String,
     #[serde(skip)]
@@ -319,13 +323,23 @@ impl Studio {
         Ok(())
     }
 
+    /// Clears the size notice and drops the specimen export that may still report its sizes.
+    fn clear_specimen_notice(&mut self) {
+        self.specimen_sizes = None;
+        self.specimen_export = None;
+    }
+
     fn perform_action(&mut self, app: &mut VectorcraftApp, action: &str) {
         self.error.clear();
         self.suggestion = None;
         // Each export clears the previous size notice and save error before validation.
         if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf" | "web" | "ttc" | "otc") {
-            self.specimen_sizes = None;
+            self.clear_specimen_notice();
             app.ui.font_import_error = None;
+        }
+        if action == "pdf" {
+            app.ui.font_specimen_exports += 1;
+            self.specimen_export = Some(app.ui.font_specimen_exports);
         }
         if action == "import" {
             app.ui.font_import_error = self.build(app, action).err();
@@ -490,6 +504,7 @@ impl Studio {
         app.ui.font_import_error = None;
         let command = if ext == "pdf" { SPECIMEN_COMMAND } else { "document.exportFont" };
         let exporting = app.session.active().map(|st| st.uid);
+        let specimen_export = self.specimen_export;
         if app.files_host().files().browser_saves() {
             let mut specimen_sizes = None;
             let (bytes, warnings) = if ext == "png" {
@@ -517,7 +532,7 @@ impl Studio {
                 if matches!(picked, Picked::Saved { .. } | Picked::Downloaded(_))
                     && let Some(sizes) = specimen_sizes
                 {
-                    record_specimen_sizes(app, uid, sizes);
+                    record_specimen_sizes(app, uid, specimen_export, sizes);
                 }
                 show_export_warnings(app, exporting, warnings);
                 Ok(serde_json::Value::Null)
@@ -555,7 +570,7 @@ impl Studio {
                     if command == SPECIMEN_COMMAND
                         && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
                     {
-                        record_specimen_sizes(app, uid, sizes);
+                        record_specimen_sizes(app, uid, specimen_export, sizes);
                     }
                     let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
                     show_export_warnings(app, exporting, warnings.iter().filter_map(serde_json::Value::as_str));
@@ -655,9 +670,11 @@ fn show_in_panel(app: &mut VectorcraftApp, command: &str, error: &str) {
     }
 }
 
-fn record_specimen_sizes(app: &mut VectorcraftApp, uid: Option<u64>, sizes: Vec<f64>) {
+/// Shows the `sizes` that specimen export number `export` used, unless a later export or a settings change in the window
+/// dropped that export.
+fn record_specimen_sizes(app: &mut VectorcraftApp, uid: Option<u64>, export: Option<u64>, sizes: Vec<f64>) {
     let studio = app.ui.font_studio.as_mut().filter(|s| s.uid == uid).or_else(|| uid.and_then(|uid| app.ui.font_drafts.get_mut(&uid)));
-    if let Some(studio) = studio {
+    if let Some(studio) = studio.filter(|studio| studio.specimen_export == export) {
         studio.specimen_sizes = (sizes.len() < DEFAULT_SIZES.len()).then_some(sizes);
     }
 }
@@ -1182,7 +1199,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         s.spacing = None;
         s.mapped.clear();
         s.checked_format = None;
-        s.specimen_sizes = None;
+        s.clear_specimen_notice();
     }
     let lang = app.ui_language();
     let tr = |v: &'static str| crate::i18n::tr(lang, v);
@@ -1613,7 +1630,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 s.error.clear();
                 s.mapped.clear();
                 s.checked_format = None;
-                s.specimen_sizes = None;
+                s.clear_specimen_notice();
             }
             ui.horizontal(|ui| {
                 if ui.button(tr("Save Settings")).clicked() {
@@ -3492,7 +3509,7 @@ mod tests {
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
-        record_specimen_sizes(&mut panel.app(), uid, vec![72., 36., 24., 18.]);
+        record_specimen_sizes(&mut panel.app(), uid, None, vec![72., 36., 24., 18.]);
         panel.frame();
         assert!(panel.announces("The specimen uses 72, 36, 24 and 18 pt. 48 and 12 pt did not fit the sample."));
     }
@@ -3519,6 +3536,51 @@ mod tests {
             assert!(studio.specimen_sizes.is_none(), "{action} clears the size notice");
             picker.cancel();
             file_asks::poll(&mut app);
+        }
+        Ok(())
+    }
+
+    /// A specimen save that finishes after the settings changed or another export started shows no size notice.
+    #[test]
+    fn a_late_specimen_save_keeps_the_cleared_size_notice_hidden() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        for (browser, later) in [(true, "settings"), (true, "export"), (true, ""), (false, "settings"), (false, "")] {
+            let mut doc = Document::new(10000., 1000.);
+            doc.artboards[0].name = "A".into();
+            let layer = doc.layers[0].id;
+            let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 200., 9020., 800.)), Appearance::default_art());
+            doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+            let mut session = vectorcraft_engine::Session::new();
+            session.add_document(doc, None);
+            let mut app = VectorcraftApp::new(session, Default::default());
+            app.session.prefs.interface_language = "en".into();
+            let picker = if browser { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
+            let uid = app.session.active().map(|st| st.uid);
+            app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+            let mut panel = Panel::showing(app, show);
+            panel.room(egui::vec2(800., 1600.)).frame();
+            let ctx = panel.ctx().clone();
+            panel.click("PDF Specimen");
+            panel.frame();
+            assert_eq!(picker.requests().len(), 1, "PDF Specimen asks for a file");
+            match later {
+                "settings" => panel.click("Fit margins to visible outlines"),
+                "export" => {
+                    panel.click("TTF");
+                    assert_eq!(picker.requests().len(), 2, "TTF asks for a file while the specimen save waits");
+                    picker.cancel();
+                }
+                _ => {}
+            }
+            panel.frame();
+            let dir = vectorcraft_testkit::TempDir::new("font-specimen-late");
+            picker.answer_saved(&dir.join("Proof.pdf").to_string_lossy(), None);
+            crate::tests::picks::poll(&mut panel.app(), &ctx);
+            panel.frame();
+            let shown = panel.app().ui.font_studio.as_ref().is_some_and(|studio| studio.specimen_sizes.is_some());
+            assert_eq!(shown, later.is_empty(), "browser: {browser}, after the click: {later:?}");
         }
         Ok(())
     }
