@@ -10544,7 +10544,7 @@ the maximum. `rotateByTone: true` adds rotation from zero for white to `toneRota
 copy the color it reads. Direct copies and symbol copies both replace gradient paints and paint on type paths.
 `scaling: "none"` and `colorizer: "none"` are the defaults. The boundary is
 sampled over white using the document's color profiles. Release keeps the boundary's appearance.
-A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no filled area, and a supplied
+A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. A size within one part in a billion of a whole number of steps holds that many steps, so turning a Repeater does not change how many rings, stripes, tiles or spaced copies it counts. `object.repeater.make` rejects a boundary with no filled area, and a supplied
 `boundary: null` is invalid. These are VectorCraft's own rules and defaults.
 `object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns
 `{changed}`; duplicate IDs count once, and a call that changes nothing records no undo step. The panel edits only the displayed Repeater.
@@ -12692,6 +12692,22 @@ Group Selection drag that moved direct-selected anchors (`path.moveAnchors`), it
 objects selected whole by the same distance. Its journal entry records the `strokes`, `corners` and `patterns` it
 used, as a transform's does.
 
+Character strokes in a symbol's art already scale with the instance's transform. Other strokes, including type path
+strokes, keep their weight by default. With the preference `scaleSymbolArtStrokes` on (General › Scale Strokes in
+Symbol Instances, off by default) and strokes on, a scale by k also multiplies the instance's own art stroke scale
+by k. The instance uses that factor for the other stroke weights, dash lengths and dash offsets in drawing, bounds, hit testing,
+Break Link, Expand and the SVG, PDF, EPS and `.ai` exports. Other instances of the symbol and the symbol's art do not
+change, and a later scale that brings the instance's scale back to 1 clears it. `object.transform`, `object.scale`, `object.setBounds`,
+`object.transformEach`, `object.setLiveShape`, `artboard.setProps`, `addon.pathtools.shape.set` and
+`object.transformAgain` take `symbolArtStrokes?: bool` to choose it for one command (any value other than true or false
+is an error). When repeating a matrix transform or Transform Each, `object.transformAgain` reuses the recorded
+choice unless the caller supplies a boolean; a replayed step without the switch leaves the symbol's art strokes alone. `addon.arrange.swap`, `addon.arrange.replace`, `addon.arrange.size`,
+`addon.arrange.match` and `addon.arrange.sort` take the switch when resizing with `scaleStrokes` on.
+`addon.arrange.grid` and `addon.arrange.offset` validate the switch and move objects without resizing them.
+A journal entry that records `strokes` as true also records the `symbolArtStrokes` the command used.
+The native file saves the scale with the instance
+(`art_stroke_scale`).
+
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"strokes":true}}}
 {"name":"run_command","arguments":{"command":"object.transformEach","params":{"scaleH":50,"scaleV":50,"strokes":false}}}
@@ -13930,6 +13946,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   move with the art. `object.nudge` (the arrow keys) and `path.moveAnchors` (a Direct Selection drag of selected
   anchors, and a Direct Selection or Group Selection drag from an object while anchors are selected) take the same
   param, with the same default, for the objects they move whole.
+- `scaleSymbolArtStrokes` (General › Scale Strokes in Symbol Instances, off by default): with Scale Strokes & Effects
+  on, scaling a symbol instance also scales the path strokes in its symbol's art, including type path strokes, for
+  that instance only (see [Scale Strokes & Effects](#scale-strokes--effects)). Off, those strokes keep their weight.
+  Character strokes already scale with the instance's transform.
 - `transformAgainFollowsHistory` (General › Transform Again Follows Undo History, off by default): on, `edit.undo` and
   `edit.redo` also put back what `object.transformAgain` repeats (a transformation or a perspective move) as it was on
   the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
@@ -18302,6 +18322,12 @@ already are) adds no undo step and keeps redo.
 ```json
 {"name":"run_command","arguments":{"command":"text.reshapeArea","params":{"id":42,"anchors":[[0,2]],"dx":40,"dy":60}}}
 ```
+
+### Text Wrap around groups
+
+`text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
+Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
+For unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
 ### Vertical alignment
 
