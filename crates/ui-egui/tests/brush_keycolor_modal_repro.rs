@@ -5,11 +5,11 @@
 use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
+use craft_geom::Point;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 use vectorcraft_ui_egui::VectorcraftApp;
 
 const BRUSH: &str = "Original key-color fixture";

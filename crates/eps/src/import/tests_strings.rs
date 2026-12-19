@@ -6,8 +6,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Affine, Rect};
 
 use super::graphics::{GState, Out};
 use super::interp::Interp;

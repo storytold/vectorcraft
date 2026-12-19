@@ -4,8 +4,8 @@
 
 use std::path::PathBuf;
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_svg::{ImportOptions, base64_encode, import_with, import_with_report};
 
 fn svg(body: &str) -> String {

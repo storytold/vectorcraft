@@ -1,0 +1,115 @@
+//! How the Preferences window draws some of its rows: the decimals and step of each number row, the unit an integer
+//! row counts, the choices drawn as segments, the swatches of the accent colors, the labels that name a modifier key
+//! as the platform does, and the Automatic Render Threads box over Render Threads.
+
+use craft::theme::Rgba;
+use craft::ui::runtime::env::UnitKind;
+
+use crate::theme::Accent;
+
+/// The decimals each number row shows, and the step its arrow keys and the wheel take (`None`: the row's own).
+const NUMBERS: &[(&str, u8, Option<f64>)] = &[
+    ("constrainAngle", 1, None),
+    ("keyHoldDelay", 2, Some(0.05)),
+    ("selectionTolerance", 1, None),
+    ("snapToPointTolerance", 1, None),
+    ("hideCornerWidgetAbove", 0, None),
+    ("trackingIncrement", 0, None),
+    ("snappingTolerance", 1, None),
+];
+
+/// The decimals of a number row [`NUMBERS`] does not list.
+const DECIMALS: u8 = 3;
+
+/// The decimals the number row `key` shows and its step.
+pub(super) fn number(key: &str) -> (u8, Option<f64>) {
+    NUMBERS.iter().find(|n| n.0 == key).map_or((DECIMALS, None), |n| (n.1, n.2))
+}
+
+/// What the integer row `key` counts, shown after its field.
+pub(super) fn int_unit(key: &str) -> Option<UnitKind> {
+    match key {
+        "autosaveInterval" | "saveToFileInterval" => Some(UnitKind::Minutes),
+        _ => None,
+    }
+}
+
+/// The choices drawn as segments while their labels fit ([`SEGMENT_WIDTH`]).
+const SEGMENTED: &[&str] =
+    &["uiColorScheme", "uiToolIcons", "fontPreviewSize", "guideStyle", "gridStyle", "transparencyGridSize", "pdfTextAs", "pluginInstructionBudget"];
+
+/// The most character widths the labels of a segmented choice take together, a wide (East Asian) character counting
+/// as two: they then fit beside each other in the window at its least width. A longer choice is a drop-down.
+const SEGMENT_WIDTH: usize = 24;
+
+/// Whether the choice `key`, whose options read `labels` in the interface's language, is drawn as segments.
+pub(super) fn segmented<'l>(key: &str, labels: impl IntoIterator<Item = &'l str>) -> bool {
+    SEGMENTED.contains(&key) && labels.into_iter().map(width).sum::<usize>() <= SEGMENT_WIDTH
+}
+
+/// The width of `text` in characters, a wide character counting as two.
+fn width(text: &str) -> usize {
+    text.chars().map(|c| if wide(c) { 2 } else { 1 }).sum()
+}
+
+/// Whether `c` is drawn about twice as wide as a Latin letter: Hangul, CJK ideographs, kana and full-width forms.
+fn wide(c: char) -> bool {
+    matches!(u32::from(c), 0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xff60 | 0xffe0..=0xffe6)
+}
+
+/// User Interface › Accent Color: each accent's color, as panels at the `dark` or light brightness draw it.
+pub(super) fn accent_colors(dark: bool) -> Vec<(&'static str, Rgba)> {
+    Accent::ALL
+        .iter()
+        .map(|a| {
+            let [_, r, g, b] = a.seed_hex(dark).to_be_bytes();
+            (a.id(), Rgba::rgb(r, g, b))
+        })
+        .collect()
+}
+
+/// The label of the row `key` where it names a modifier key, Command on a Mac (`mac`) and Ctrl elsewhere; `None` for
+/// the other rows.
+pub(super) fn modifier_label(key: &str, mac: bool) -> Option<&'static str> {
+    Some(match (key, mac) {
+        ("ctrlClickSelectsBehind", true) => tl!("Command-Click to Select Objects Behind"),
+        ("ctrlClickSelectsBehind", false) => tl!("Ctrl-Click to Select Objects Behind"),
+        ("keepDrawingToolDuringSelectionHold", true) => tl!("Switch Selection Tools Keeps the Drawing Tool During a Command Hold"),
+        ("keepDrawingToolDuringSelectionHold", false) => tl!("Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold"),
+        ("ctrlWheelScrollsSideways", true) => tl!("Scroll Sideways with Command + Wheel"),
+        ("ctrlWheelScrollsSideways", false) => tl!("Scroll Sideways with Ctrl + Wheel"),
+        ("cmdRulerDragArtboardGuides", true) => tl!("Artboard Guides with Command + Ruler Drag"),
+        ("cmdRulerDragArtboardGuides", false) => tl!("Artboard Guides with Ctrl + Ruler Drag"),
+        _ => return None,
+    })
+}
+
+/// The row key of Performance › Automatic Render Threads, a box over Render Threads that is no preference of its own:
+/// on, Render Threads holds -1 and its field is dimmed.
+pub(super) const AUTO_THREADS_KEY: &str = "renderThreadsAutomatic";
+
+/// The English label of [`AUTO_THREADS_KEY`].
+pub(super) const AUTO_THREADS_LABEL: &str = "Automatic Render Threads";
+
+/// The Render Threads value of the Automatic box: the renderer's own count.
+pub(super) const AUTO_THREADS: i64 = -1;
+
+/// The most worker threads Render Threads takes.
+pub(super) const MAX_THREADS: i64 = vectorcraft_render::MAX_THREADS as i64;
+
+/// Reads the renderer's current automatic thread count.
+pub(super) fn automatic_threads() -> i64 {
+    i64::from(vectorcraft_render::automatic_default_threads())
+}
+
+/// The number rows [`NUMBERS`] lists.
+#[cfg(test)]
+pub(super) fn numbers() -> impl Iterator<Item = &'static str> {
+    NUMBERS.iter().map(|n| n.0)
+}
+
+/// The choices [`SEGMENTED`] lists.
+#[cfg(test)]
+pub(super) fn segmented_keys() -> impl Iterator<Item = &'static str> {
+    SEGMENTED.iter().copied()
+}

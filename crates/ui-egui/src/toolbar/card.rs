@@ -21,12 +21,14 @@ use vectorcraft_tools::tool_info;
 use crate::VectorcraftApp;
 use crate::icons;
 
-/// The tool cards of one pass: the two preferences they follow.
+/// The tool cards of one pass: the preferences they follow.
 pub(crate) struct Cards {
     /// General › Show Tool Cards, which shows only with Show Tool Tips on.
     on: bool,
     /// The Zoom tool zooms with a drag (its hint differs).
     animated_zoom: bool,
+    /// User Interface › Tool Icons: the set the card's icon comes from.
+    tool_icons: icons::ToolIcons,
 }
 
 impl Cards {
@@ -34,7 +36,11 @@ impl Cards {
     /// the rail holds the cards.
     pub(crate) fn new(app: &VectorcraftApp) -> Self {
         let prefs = &app.session.prefs;
-        Cards { on: prefs.show_tool_cards && prefs.show_tool_tips, animated_zoom: crate::canvas::animated_zoom(prefs) }
+        Cards {
+            on: prefs.show_tool_cards && prefs.show_tool_tips,
+            animated_zoom: crate::canvas::animated_zoom(prefs),
+            tool_icons: icons::ToolIcons::of(prefs),
+        }
     }
 }
 
@@ -47,17 +53,17 @@ impl ToolTips<String> for Cards {
         if let Some(info) = tool_info(tool)
             && let Some(description) = tool_description(info.id)
         {
-            card(ui, info, description, self.animated_zoom);
+            card(ui, info, description, self.animated_zoom, self.tool_icons);
         }
     }
 }
 
-/// The card: icon, name and shortcut; what the tool does; one line per action of its hint, its
+/// The card: icon (from `tool_icons`), name and shortcut; what the tool does; one line per action of its hint, its
 /// keys in bold. Every line wraps inside the card's width, long translated names included.
-fn card(ui: &mut Ui, tool: &ToolInfo, description: &'static str, animated_zoom: bool) {
+fn card(ui: &mut Ui, tool: &ToolInfo, description: &'static str, animated_zoom: bool, tool_icons: icons::ToolIcons) {
     let name = super::tip(ui.ctx(), tool);
     Row::new().show(ui, |ui, _| {
-        Icon::new(IconSpec::svg(IconId::new(icons::tool_icon(tool.icon)))).show(ui);
+        Icon::new(IconSpec::svg(IconId::new(tool_icons.tool_icon(tool.icon)))).show(ui);
         Text::new(name.clone()).role(TypeRole::BodyStrong).show(ui);
     });
     Text::new(tl!(description)).show(ui);

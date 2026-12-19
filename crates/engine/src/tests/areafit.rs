@@ -1,9 +1,9 @@
 //! Area type fitting: Auto Size (the frame's height follows the text), Shrink Text to Fit, and
 //! overflow reporting.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -123,7 +123,7 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     let mut t = text(&s, id);
     t.area.fit = AreaFit::None;
     t.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, grown.height() - 1.0), 0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, grown.height() - 1.0), 0.1)),
     };
     assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
     // Character changes resize it too.
@@ -185,9 +185,7 @@ fn auto_height_in_columns_and_by_hand() {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.glyphs.iter().any(|g| g.origin.x > 160.0), "text flows into the second column");
     t.area.fit = AreaFit::None;
-    t.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 300.0, two - 1.0), 0.1)),
-    };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 300.0, two - 1.0), 0.1)) };
     assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
     // Dragging the bottom edge sets the height by hand: Auto Size goes off.
     let b = frame(&s, id);
@@ -374,52 +372,6 @@ fn auto_height_in_columns_matches_the_full_search_when_lines_start_small() {
     }
 }
 
-/// Time typing at the start of a story of 5,000, 20,000 and 50,000 characters in Auto Size area
-/// type in 2 and 3 columns: 20 letters typed one at a time with the Type tool, with Auto Size as it
-/// runs and with `FULL_SEARCH` on (the columns laid out at every step of the bisection).
-/// Run with `cargo test --release -p vectorcraft-engine --lib auto_height_in_columns_typing_timing -- --ignored --nocapture`.
-#[test]
-#[ignore = "manual timing probe; wall-clock performance depends on machine load"]
-fn auto_height_in_columns_typing_timing() {
-    use crate::cmd::typecmd::{COLUMN_LAYOUTS, FULL_SEARCH};
-    const WORDS: &str = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame of this story. ";
-    let v = ViewInfo::default();
-    for n in [5_000, 20_000, 50_000] {
-        let story = format!("{}\n", WORDS.repeat(6).trim_end()).repeat(n / 600 + 1)[..n].to_string();
-        for cols in [2, 3] {
-            let mut row = format!("{n} characters in {cols} columns:");
-            for full in [false, true] {
-                FULL_SEARCH.with(|c| c.set(full));
-                let mut s = Session::new();
-                s.execute("file.new", &json!({"width": 4400, "height": 1200})).unwrap();
-                let area = json!({"width": 500, "height": 100, "fit": "autoHeight"});
-                let id = s.execute("text.create", &json!({"x": 20, "y": 20, "size": 9, "text": story, "area": area})).unwrap()["id"].clone();
-                s.execute("select.set", &json!({"ids": [id]})).unwrap();
-                s.execute("text.areaOptions", &json!({"columns": cols, "gutter": 12})).unwrap();
-                s.select_tool("type", v).unwrap();
-                for kind in [PointerKind::Down, PointerKind::Up] {
-                    s.pointer(&PointerEvent::new(kind, 21.0, 24.0), v).unwrap();
-                }
-                let layouts = COLUMN_LAYOUTS.with(std::cell::Cell::get);
-                let mut ms: Vec<f64> = "abcdefghijklmnopqrst"
-                    .chars()
-                    .map(|ch| {
-                        let start = std::time::Instant::now();
-                        s.tool_text(&ch.to_string(), v).unwrap();
-                        start.elapsed().as_secs_f64() * 1000.0
-                    })
-                    .collect();
-                let per_key = (COLUMN_LAYOUTS.with(std::cell::Cell::get) - layouts) as f64 / ms.len() as f64;
-                ms.sort_by(f64::total_cmp);
-                let how = if full { "every step laid out" } else { "Auto Size" };
-                row += &format!(" {how} {:.1} ms a keystroke ({per_key:.1} column layouts);", ms[ms.len() / 2]);
-            }
-            FULL_SEARCH.with(|c| c.set(false));
-            println!("{row}");
-        }
-    }
-}
-
 #[test]
 fn shrink_text_round_trips_through_the_native_format() {
     let mut s = session();
@@ -451,7 +403,7 @@ fn auto_height_follows_the_leading_model_and_character_alignment() {
     let mut t = text(&s, id);
     t.area.fit = AreaFit::None;
     t.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, mixed.height() - 1.0), 0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, mixed.height() - 1.0), 0.1)),
     };
     assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow, "tight");
 }

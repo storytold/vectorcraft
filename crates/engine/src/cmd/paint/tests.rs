@@ -6,12 +6,12 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
-use super::{live_paint_covered, painted, picked_colors, proxy_paint, same_in_proxy};
+use super::{live_paint_covered, painted, picked_paints, proxy_paint, same_in_proxy};
 use crate::{DocState, Session};
 
 thread_local! {
@@ -29,7 +29,7 @@ fn gathered() -> u64 {
     GATHERED.get()
 }
 
-/// `proxy_mixed_with` as it was when it found the selected objects by walking the whole document.
+/// Compare the proxy paints by finding the selected objects in a walk of the whole document.
 fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
     if st.selection.is_empty() {
         return (false, false);
@@ -38,30 +38,43 @@ fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -
         return (false, false);
     }
     let ids: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
-    let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
+    let mut selected = vec![];
     let covered = live_paint_covered(&st.doc, &st.selection.objects);
     st.doc.walk(|n| {
         if ids.contains(&n.id) {
             selected.push(n);
-            if !covered.contains(&n.id) {
-                painted(n, true, false, &mut fills);
-                painted(n, true, true, &mut strokes);
-            }
         }
     });
-    let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
+    let owner = |n| super::super::appearance::selected_appearance_owner(st, n);
+    let mut subjects = item.into_iter().flat_map(|_| st.appearance_selection());
+    let first = subjects.next();
+    let owners: HashSet<_> = first.into_iter().chain(subjects).map(|n| n.id).collect();
     let differ = |stroke: bool| {
-        let item = first.and_then(|f| f.appearance.item_of_kind(item, !stroke));
-        let set = if item.is_some() {
-            &selected
-        } else if stroke {
-            &strokes
-        } else {
-            &fills
-        };
-        let mut paints = set.iter().flat_map(|n| match picked_colors(n, if stroke || item.is_some() { &[] } else { points }) {
-            c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-            c => c.into_iter().map(Paint::solid).collect(),
+        let active = first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
+        let subjects = if active.is_some() && st.selection.target.is_some() { first.as_slice() } else { &selected };
+        let mut seen = HashSet::new();
+        let mut paints = subjects.iter().flat_map(|&n| {
+            if let Some((first, index)) = active {
+                let subject = owner(n);
+                if !owners.contains(&subject.id) || !seen.insert(std::ptr::from_ref(subject)) {
+                    return vec![];
+                }
+                if subject.appearance.items.iter().any(|row| row.is_fill() != stroke) {
+                    let row = super::aligned_row(first, &subject.appearance, index);
+                    return vec![proxy_paint(subject, stroke, Some(row))];
+                }
+            } else if covered.contains(&n.id) {
+                return vec![];
+            }
+            let mut contents = vec![];
+            painted(super::appearance_owner(&st.doc, n), true, stroke, &mut contents);
+            contents
+                .into_iter()
+                .flat_map(|child| match picked_paints(child, if stroke { &[] } else { points }) {
+                    c if c.is_empty() => vec![proxy_paint(child, stroke, None)],
+                    c => c,
+                })
+                .collect()
         });
         let Some(p0) = paints.next() else { return false };
         paints.any(|p| !same_in_proxy(&p0, &p))
@@ -165,6 +178,14 @@ fn the_question_marks_match_a_walk_of_the_document() {
         s.execute("select.all", &json!({})).unwrap();
         agree(s.active().unwrap(), &points, &format!("{what}: Select All"));
     };
+    // The child and group have different Fill colors at the same index. The group's active row
+    // belongs to the only effective Appearance target when both are selected.
+    s.execute("appearance.addFill", &json!({"id": g.0})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": g.0, "index": 0, "color": "#0000ff"})).unwrap();
+    let st = s.active_mut().unwrap();
+    st.selection.objects = vec![e, g];
+    assert!(!st.proxy_mixed_with(Some(0), &[]).0, "the covered child's color does not make the group's active Fill mixed");
+
     check(&mut s, "unique ids");
 
     // A second node with a's id and another fill, at the end of the tree.
@@ -179,6 +200,7 @@ fn the_question_marks_match_a_walk_of_the_document() {
     let st = s.active_mut().unwrap();
     st.selection.objects = vec![a];
     assert_eq!(st.proxy_mixed_with(None, &[]), (true, false), "the two places of a's id differ in fill");
+    assert_eq!(st.proxy_mixed_with(Some(0), &[]), (true, false), "the two places of a's id differ on the active Fill");
 }
 
 /// A document of `layers` layers, each with `groups` groups of `per_group` rectangles; every other
@@ -242,6 +264,58 @@ fn the_question_marks_read_only_the_selected_objects() {
     assert!(vectorcraft_doc::tree_walks() - walks <= 1, "one walk for a large selection");
 }
 
+/// How many times this thread read the groups around selected objects for their Live Paint faces
+/// and edges ([`DocState::live_paint_covered_kept`]).
+fn cover_reads() -> usize {
+    crate::doc_state::LIVE_PAINT_COVER_READS.with(Cell::get)
+}
+
+/// After an edit the selection keeps no record of what it holds, and the proxies, the Stroke panel
+/// and the "?" ask on every frame whether its objects lie in a Live Paint group. They read the
+/// objects' groups once for each version of the document and selection, not once for each question.
+/// A Live Paint group selected with one of its faces still counts the face with its group.
+#[test]
+fn live_paint_faces_are_looked_for_once_per_document_version() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let ids: Vec<NodeId> = (0..20).map(|i| rect(&mut s, 10.0 + 30.0 * f64::from(i), "#ff0000", "#000000")).collect();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert!(s.active().unwrap().selection_paints().is_none(), "the edit leaves the selection without a record");
+    let ask = |s: &Session| {
+        for _ in 0..3 {
+            s.proxy_paints();
+            s.shown_stroke();
+            s.proxy_mixed();
+            s.active().unwrap().stroke_mixed();
+        }
+    };
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "one read for this version of the document");
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "an edit reads them again, once");
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "another selection reads them again, once");
+
+    // A Live Paint group with one of its edges selected too: the edge counts with its group on every ask.
+    s.execute("livePaint.make", &json!({"ids": [ids[2].0, ids[3].0]})).unwrap();
+    let group = s.active().unwrap().selection.objects[0];
+    let edge = vectorcraft_tools::builder::edges(s.active().unwrap().doc.node(group).unwrap())[0].id;
+    s.execute("select.set", &json!({"ids": [group.0, edge.0]})).unwrap();
+    let st = s.active().unwrap();
+    let covered = live_paint_covered(&st.doc, &st.selection.objects);
+    assert!(covered.contains(&edge));
+    for _ in 0..2 {
+        assert_eq!(st.selection_live_paint_covered(&st.selection.objects), covered);
+    }
+}
+
 /// Random selections of a document with nested groups answer as a walk does.
 #[test]
 fn random_selections_match_a_walk_of_the_document() {
@@ -285,7 +359,7 @@ fn an_active_row_matches_only_the_targets_read() {
     assert!((s.proxy_opacity(false).unwrap() - 0.4).abs() < 1e-6, "the first object's fill opacity");
     assert!(stacks_matched() - before <= 1, "proxy_opacity matched {} stacks for {} targets", stacks_matched() - before, ids.len());
 
-    let row = ItemTarget::Item { index: fill, explicit: false, aligned: true };
+    let row = ItemTarget::active(fill);
     let before = stacks_matched();
     assert_eq!(first_edited(&s, row, None, &ids), Some((ids[0], row)));
     assert!(stacks_matched() - before <= 1, "first_edited matched {} stacks for {} targets", stacks_matched() - before, ids.len());
@@ -372,4 +446,36 @@ fn proxy_mixed_timing() {
             );
         }
     }
+}
+
+/// The unchanged-paint check reads complete picked mesh paints, and invalid picks fall back to the
+/// object's paint without indexing outside the mesh.
+#[test]
+fn proxy_shows_all_compares_picked_mesh_points() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mesh = rect(&mut s, 10.0, "#ff0000", "#000000");
+    s.execute("object.mesh.create", &json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    s.select_tool("directSelection", Default::default()).unwrap();
+    for index in [0, 1] {
+        s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": index, "color": "#ff0000"})).unwrap();
+    }
+    s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}]));
+    assert_eq!(s.fill_mesh_points(), vec![(mesh, vec![0, 1])]);
+    assert!(s.proxy_shows_all(false));
+    s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": 1, "color": "#0000ff"})).unwrap();
+    assert!(!s.proxy_shows_all(false));
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    for index in [0, 1] {
+        s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": index, "swatch": "Ink", "tint": 40})).unwrap();
+    }
+    assert!(s.proxy_shows_all(false), "matching linked points share the complete proxy paint");
+    let color = s.proxy_paints().0.color().unwrap();
+    s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": 1, "color": color.to_rgb()})).unwrap();
+    let NodeKind::Mesh(points) = &s.doc().unwrap().doc.node(mesh).unwrap().kind else { panic!("a gradient mesh") };
+    assert_eq!(points.points[0].paint().color(), points.points[1].paint().color());
+    assert!(!s.proxy_shows_all(false), "equal colors with different swatch links are different paints");
+    s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 999_999}]));
+    assert!(s.fill_mesh_points().is_empty());
+    assert!(s.proxy_shows_all(false), "invalid picks leave the proxy on the whole object's paint");
 }

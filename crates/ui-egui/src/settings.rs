@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{UiState, VectorcraftApp};
 
 /// What VectorCraft saves between runs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     /// The UI state with the engine preferences (`engine_prefs`).
@@ -60,4 +60,48 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     let prefs = app.session.prefs.to_json();
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };
     AppSettings { ui }
+}
+
+/// The UI state as the preferences file holds it. TOML has no null, so the action steps are
+/// rewritten without one ([`crate::panels::actions::prefs::without_nulls`]) and every other null is
+/// removed ([`keeps`]).
+impl Serialize for AppSettings {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Saved {
+            ui: Value,
+        }
+        let mut ui = serde_json::to_value(&self.ui).map_err(serde::ser::Error::custom)?;
+        if let Some(sets) = ui.get_mut("action_sets") {
+            crate::panels::actions::prefs::without_nulls(sets);
+        }
+        keeps(&mut ui);
+        Saved { ui }.serialize(s)
+    }
+}
+
+/// Whether `value` is null or holds a null at any depth.
+pub(crate) fn holds_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.values().any(holds_null),
+        Value::Array(items) => items.iter().any(holds_null),
+        _ => false,
+    }
+}
+
+/// Removes every null inside `value`, at every depth, and says whether what is left can be saved:
+/// false for a null and for an array with an element that cannot. An object entry that cannot be
+/// saved is removed whole, so it reads as its default, as a null did: removing only an array's null
+/// element would shift the elements after it. A non-finite number is a null in JSON, so it goes too.
+fn keeps(value: &mut Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Object(map) => {
+            map.retain(|_, v| keeps(v));
+            true
+        }
+        Value::Array(items) => items.iter_mut().all(keeps),
+        _ => true,
+    }
 }

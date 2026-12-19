@@ -47,10 +47,12 @@ fn owner_of(h: &Host, d: &Data) -> std::result::Result<Owner, HostError> {
 }
 
 /// The page item a handle's run, document uid and id (as [`id_parts`] gave it) name, which must
-/// still be in its document.
+/// still be in its document. A tracing the run traced again is followed to the object that
+/// replaced it, which keeps its tags, as its `PluginItem` is.
 fn resolve_item(h: &Host, run: f64, uid: f64, high: f64, low: f64) -> std::result::Result<Item, HostError> {
     let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     let id = id_of(high, low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    let id = super::tracing::follow(h, doc.uid, id);
     let alive = with_doc(h, doc, |_, st| st.doc.node(id).is_some_and(|n| typename(n).is_some()));
     if !alive {
         return Err(HostError::Error(STALE_ITEM.into()));
@@ -74,7 +76,7 @@ fn each(h: &Host, owner: Owner, mut f: impl FnMut(NodeId, &ObjectTag) -> Control
             Ok(())
         }),
         Owner::Doc(doc) => with_doc(h, doc, |_, st| {
-            let ids = page_items(h, st);
+            let ids = page_items(h, st)?;
             h.charge_call(ids.len() as u64)?;
             for id in ids.iter() {
                 if let Some(n) = st.doc.node(*id) {
@@ -111,7 +113,8 @@ fn doc_of_owner(owner: Owner) -> Doc {
 }
 
 fn tag_ref(h: &Host, doc: Doc, id: NodeId, tag: u64) -> Data {
-    let [high, low] = id_parts(id);
+    // A tracing traced again keeps the id of the first object of its chain, as its `PluginItem` does.
+    let [high, low] = id_parts(super::tracing::origin(h, doc.uid, id));
     let [tag_high, tag_low] = id_parts(NodeId(tag));
     host_ref("Tag", &[float(h.run), float(doc.uid), high, low, tag_high, tag_low])
 }
@@ -119,7 +122,7 @@ fn tag_ref(h: &Host, doc: Doc, id: NodeId, tag: u64) -> Data {
 /// `PageItem.tags`.
 pub(super) fn item_tags(h: &Host, a: &[Data]) -> Answer {
     let item = item_of(h, arg(a, 0))?;
-    let [high, low] = id_parts(item.id);
+    let [high, low] = id_parts(super::tracing::origin(h, item.doc.uid, item.id));
     Ok(host_ref("Tags", &[float(h.run), float(item.doc.uid), high, low]))
 }
 

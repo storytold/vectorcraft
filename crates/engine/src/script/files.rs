@@ -108,6 +108,9 @@ pub const MAX_MASK_STEPS: usize = 1 << 24;
 
 pub(crate) const ACCESS_DENIED: &str = "Script file access denied";
 pub(crate) const TOO_LARGE: &str = "Script file exceeds 8 MiB";
+/// The largest document `app.open` reads, checked before the file is read.
+pub(crate) const MAX_OPEN_BYTES: u64 = 256 << 20;
+pub(crate) const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
 pub(crate) const NOT_OPEN: &str = "Script file is not open";
 pub(crate) const UNDECODABLE: &str = "Script file cannot be decoded";
 pub(crate) const NOT_REGULAR: &str = "Script file is not a regular file";
@@ -124,7 +127,10 @@ pub(crate) const MASK_TOO_COSTLY: &str = "Script folder mask takes too many step
 pub(crate) const NOT_WRITABLE: &str = "Script file is not open for writing";
 pub(crate) const UNENCODABLE: &str = "Script file cannot encode the text";
 pub(crate) const WRITE_FAILED: &str = "Script file could not be written";
+pub(crate) const READ_ONLY: &str = "Script file is read-only";
+pub(crate) const OPEN_FOR_WRITING: &str = "Script file is open for writing";
 pub(crate) const NOT_EMPTY: &str = "Script folder is not empty";
+pub(crate) const NOT_FOLDER: &str = "Script folder is a file";
 pub(crate) const NAME_TAKEN: &str = "Script file name is already in use";
 pub(crate) const BAD_NAME: &str = "Script file name must be a name without a folder";
 #[cfg(not(unix))]
@@ -218,6 +224,9 @@ pub(crate) struct Setup {
     pub script: Option<String>,
     /// The script's text with the files it includes, whose SHA-256 the grants it keeps are for.
     pub source: String,
+    /// The SHA-256 the grants are for in place of `source`'s: for the run of a ScriptUI palette's
+    /// handler, the one of the script that showed the palette.
+    pub own: Option<String>,
     /// The folder that holds each script's data folder ([`crate::Session::attach_script_data`]).
     pub data_dir: Option<std::path::PathBuf>,
     /// The code the run's named engine kept from its earlier runs: the SHA-256 of each source
@@ -281,6 +290,9 @@ pub(crate) struct Disk {
     /// when they were last written to the grants file.
     kept: Vec<(std::path::PathBuf, bool, bool)>,
     recorded: usize,
+    /// While set, the gate of a command the script runs leaves out the files of the open documents
+    /// ([`Disk::gate`]): the command reads and writes only where the script's `File` objects may.
+    pub(crate) exact: bool,
     /// The write bits setting `readonly` cleared from each file in this run, by its device and
     /// inode, which a rename keeps, at most [`MAX_ENTRIES`] files: clearing `readonly` gives them back.
     #[cfg(unix)]
@@ -304,7 +316,7 @@ impl Disk {
         let start = scope.folder().map_or_else(|| home.clone(), |p| p.to_string_lossy().into_owned());
         let web = cfg!(target_arch = "wasm32");
         let script = setup.script.as_deref().filter(|_| !web).and_then(|p| std::fs::canonicalize(p).ok());
-        let own = vectorcraft_plugins::permissions::sha256_hex(setup.source.as_bytes());
+        let own = setup.own.unwrap_or_else(|| vectorcraft_plugins::permissions::sha256_hex(setup.source.as_bytes()));
         let script = script.map(|p| (p, own.clone()));
         let fenced = setup.data_dir.as_deref().filter(|_| !web).and_then(Path::parent).and_then(real_or_planned);
         let held = scope.roots().iter().map(|r| (r.clone(), false, true)).collect();
@@ -334,6 +346,7 @@ impl Disk {
             ran_too_much: setup.engine_code.1,
             kept: Vec::new(),
             recorded: 0,
+            exact: false,
             #[cfg(unix)]
             cleared: HashMap::new(),
         };
@@ -373,6 +386,11 @@ impl Disk {
         if self.saw(code_hash(units)) {
             self.withdraw();
         }
+    }
+
+    /// The SHA-256 the run's grants are for ([`Setup::own`]).
+    pub(crate) fn own(&self) -> &str {
+        &self.own
     }
 
     /// Adds the source with SHA-256 `hash` to what the run's code may run. → whether it was new.
@@ -466,9 +484,12 @@ impl Disk {
 
     /// The gate for a command the script runs: the places it reads and writes now, the files the
     /// person gave the open documents, `documents`, and the files it may only read because the documents open when
-    /// the run began link to them, `linked`.
+    /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
-        crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, linked, also: None }
+        // A save, export or open of a `File` the script names reads and writes as its `File` would.
+        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
+        let held = self.open.values().filter_map(|o| o.target.clone()).collect();
+        crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
     }
 
     /// The files written since this was last asked, to name in the report.
@@ -685,6 +706,57 @@ impl Disk {
             Err(ScriptRead::Failed(_)) => Err(WRITE_FAILED),
             Err(_) => Err(ACCESS_DENIED),
         }
+    }
+
+    /// The real path a save or export of the document to `path` writes, as a `File` opened for
+    /// writing would write it ([`Disk::target`]), or why it may not: a folder is not a file, a
+    /// read-only file is not written over, and neither is a file a `File` object holds open for
+    /// writing, whose bytes the run's end would write over the saved file.
+    pub(crate) fn save_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let real = self.target(path, true)?;
+        if self.open.values().any(|o| o.target.as_deref() == Some(real.as_path())) {
+            return Err(OPEN_FOR_WRITING);
+        }
+        match std::fs::metadata(&real) {
+            Ok(m) if !m.is_file() => Err(NOT_REGULAR),
+            Ok(m) if m.permissions().readonly() => Err(READ_ONLY),
+            _ => Ok(real),
+        }
+    }
+
+    /// The real path of the folder `path` that an export writes its files into, as a `File`
+    /// opened for writing there would reach it ([`Disk::target`]), or why it may not: a file is
+    /// not a folder. A root (`/`, `E:\`) has no name of its own: its real path must be inside a
+    /// folder the script may write to and the automation write roots in force.
+    pub(crate) fn folder_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let p = self.checked(path)?;
+        if p.file_name().is_none() {
+            let real = std::fs::canonicalize(p).map_err(|_| ACCESS_DENIED)?;
+            let writable = crate::file_access::check_write(&crate::cmd::findfiles::plain(real.clone()).to_string_lossy()).is_ok();
+            return if self.writes.allows(&real) && writable { Ok(real) } else { Err(ACCESS_DENIED) };
+        }
+        let real = self.target(path, true)?;
+        match std::fs::metadata(&real) {
+            Ok(m) if !m.is_dir() => Err(NOT_FOLDER),
+            _ => Ok(real),
+        }
+    }
+
+    /// The real path of the file `path` that opening it as a document reads, as a `File` reads it
+    /// ([`ScriptScope::locate`]), or why it may not: it is not there, it is not a regular file, or
+    /// the script may not read it.
+    pub(crate) fn open_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let p = self.checked(path)?;
+        let real = match self.scope.locate(p) {
+            Ok(real) => real,
+            Err(ScriptRead::Missing) => return Err(NOT_FOUND),
+            Err(ScriptRead::Refused | ScriptRead::TooLarge) => return Err(ACCESS_DENIED),
+            Err(ScriptRead::Failed(_)) => return Err(READ_FAILED),
+        };
+        if !std::fs::metadata(&real).map_err(|_| READ_FAILED)?.is_file() {
+            return Err(NOT_REGULAR);
+        }
+        Ok(real)
     }
 
     /// Counts `n` more bytes written in the run, which ends past [`MAX_RUN_BYTES`].
@@ -1310,7 +1382,7 @@ fn encode(s: &str) -> String {
 }
 
 /// `s` with its `%xx` escapes read as UTF-8 bytes; `s` as it is when they do not make UTF-8.
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -2008,7 +2080,7 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let temp_name = |n: u32| target.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let first = temp_name(0);
-    let temp_allowed = disk.target(&first.to_string_lossy(), false).is_ok_and(|t| t == first);
+    let temp_allowed = disk.target(&shown(&first), false).is_ok_and(|t| t == first);
     // A safe update writes only through a temporary file.
     if safely && !temp_allowed {
         return Ok(error(WRITE_FAILED));
@@ -2021,7 +2093,7 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         // The temporary file takes a name no file or link has, so only the sidecar is replaced; when
         // none of the names is free the sidecar is left as it is.
         // Each name is checked against the places the run may write before it is made.
-        let allowed = |t: &Path| disk.target(&t.to_string_lossy(), false).is_ok_and(|r| r == t);
+        let allowed = |t: &Path| disk.target(&shown(t), false).is_ok_and(|r| r == t);
         let new_file = |t: &Path| {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);

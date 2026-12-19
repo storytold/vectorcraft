@@ -1,10 +1,10 @@
 //! Colorized gray and bilevel image export, checked as pixels as well as markup.
 
+use craft_geom::Affine;
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::Affine;
-use vectorcraft_svg::{ExportOptions, ImageMode, Profile, base64_encode, export_full};
+use vectorcraft_svg::{ExportOptions, ImageMode, Profile, Styling, base64_encode, export_full};
 
 fn bilevel() -> Vec<u8> {
     let entries: [(u16, u16, u32); 9] =
@@ -153,7 +153,10 @@ fn gray_alpha_and_two_spot_tints_keep_distinct_colors() {
         im.xf = Affine::translate((10.0, 25.0)) * Affine::scale(10.0);
     }
     d.insert(d.default_layer(), 1, second).unwrap();
-    let svg = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None).svg;
+    let out = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None);
+    // Both tints are of one spot ink.
+    assert_eq!(out.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
+    let svg = out.svg;
     assert_eq!(svg.matches("<mask id=\"colorize-mask").count(), 2);
     assert!(svg.contains("#ff0000") && svg.contains("#ff8080"), "{svg}");
     let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, artboard: Some(0), ..Default::default() }, None);
@@ -176,7 +179,10 @@ fn gray_midtone_uses_process_cmyk_display_color() {
         assert!((i16::from(actual[i]) - i16::from(expected[i])).abs() <= 2, "{actual:?}, expected {expected:?}");
     }
     assert_eq!(white, [255; 4]);
-    assert!(out.warnings.is_empty());
+    assert_eq!(out.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
+    // SVG Tiny bakes the color into the image's pixels: still converted.
+    let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, artboard: Some(0), ..Default::default() }, None);
+    assert_eq!(tiny.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
 }
 
 #[test]
@@ -229,4 +235,195 @@ fn uncolorized_and_color_image_controls_keep_original_paths() {
     let out = export_full(&missing, &ExportOptions { artboard: Some(0), ..Default::default() }, None);
     assert!(!out.svg.contains("/original/gray.tiff") && !out.svg.contains("<image"));
     assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
+}
+
+/// An opaque colorized image hides what is below its white pixels in both profiles: its color over
+/// white is in its pixels, with no mask.
+#[test]
+fn an_opaque_colorized_image_covers_the_art_below() {
+    let mut d = document(bilevel(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for profile in [Profile::Svg11, Profile::Tiny12] {
+        let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+        assert!(!svg.contains("colorize-mask"), "{profile:?}: {svg}");
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(80, 40).unwrap();
+        // Green art below the image.
+        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let px = |x| {
+            let p = pixmap.pixel(x, 15).unwrap().demultiply();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        };
+        assert_eq!([px(15), px(45)], [[255, 0, 0, 255], [255, 255, 255, 255]], "{profile:?}");
+    }
+}
+
+/// An opaque colorized image in a CMYK color draws a midtone as the color at that tint, its inks
+/// scaled before the conversion to RGB.
+#[test]
+fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let mut d = document(bytes, Some(Paint::solid(color)));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    for profile in [Profile::Svg11, Profile::Tiny12] {
+        let out = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None);
+        let (actual, paper) = rendered(&out.svg);
+        let close = (0..3).all(|c| actual[c].abs_diff(expected[c]) <= 2);
+        assert!(close, "{profile:?}: {actual:?}, expected {expected:?}");
+        assert_eq!(paper, [255; 4]);
+        assert_eq!(out.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
+    }
+}
+
+/// Two opaque instances of one image, in a CMYK color and in the RGB color it converts to, write
+/// their own midtones: the samples are tints in each color's model, so they do not share pixels.
+#[test]
+fn opaque_images_in_colors_of_one_rgb_keep_their_own_midtones() {
+    let cmyk = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let [r, g, b] = cmyk.to_rgb();
+    let rgb = Color::Rgb { r, g, b };
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let mut d = document(bytes, Some(Paint::solid(cmyk)));
+    let first = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(first).unwrap().extras_mut().colorize_opaque = true;
+    let mut second = (*d.layers[0].children().unwrap()[0]).clone();
+    second.id = d.alloc_id();
+    second.extras_mut().colorize = Some(Box::new(Paint::solid(rgb)));
+    if let NodeKind::Image(im) = &mut second.kind {
+        im.xf = Affine::translate((50.0, 10.0)) * Affine::scale(20.0);
+    }
+    d.insert(d.default_layer(), 1, second).unwrap();
+    let to8 = |c: Color| c.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    let (want_cmyk, want_rgb) = (to8(cmyk), to8(rgb));
+    assert!((0..3).any(|c| want_cmyk[c].abs_diff(want_rgb[c]) > 4), "{want_cmyk:?} {want_rgb:?}");
+    let out = export_full(&d, &ExportOptions { images: ImageMode::Link, artboard: Some(0), ..Default::default() }, None);
+    // The midtone pixel of each written PNG, in document order.
+    let got: Vec<[u8; 3]> = out
+        .linked
+        .iter()
+        .map(|file| {
+            let p = image::load_from_memory(&file.bytes).unwrap().to_rgba8().get_pixel(0, 0).0;
+            [p[0], p[1], p[2]]
+        })
+        .collect();
+    assert_eq!(got.len(), 2, "one PNG for each color");
+    for (actual, expected) in got.iter().zip([want_cmyk, want_rgb]) {
+        assert!((0..3).all(|c| actual[c].abs_diff(expected[c]) <= 1), "{got:?}, expected {want_cmyk:?} and {want_rgb:?}");
+    }
+}
+
+/// A black-and-white colorized image (a 1-bit image mask) keeps hard pixels, as the renderer and
+/// PDF export draw it, without the Pixelated setting of its own: it asks for `crisp-edges`, which
+/// keeps them hard at any scale, after `pixelated` for viewers without it, both in a style (as
+/// attributes, viewers ignore those CSS values), and an `optimizeSpeed` attribute, which SVG Tiny
+/// has alone. One with grey pixels asks for nothing. The node's own setting stays a `pixelated`
+/// attribute (see `bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny`).
+#[test]
+fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
+    let gray = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    for (bytes, hard) in [(bilevel(), true), (gray, false)] {
+        let mut d = document(bytes, Some(Paint::solid(Color::rgb8(255, 0, 0))));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().pixelated = false;
+        for profile in [Profile::Svg11, Profile::Tiny12] {
+            let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+            let style = "style=\"image-rendering:pixelated;image-rendering:crisp-edges\"";
+            assert_eq!(svg.contains("image-rendering=\"optimizeSpeed\""), hard, "{profile:?}, hard {hard}: {svg}");
+            assert_eq!(svg.contains(style), hard && profile == Profile::Svg11, "{profile:?}, hard {hard}: {svg}");
+            assert!(!svg.contains("image-rendering=\"pixelated\""), "{profile:?}: {svg}");
+            assert_eq!(svg.matches("pixelated").count(), svg.matches(style).count(), "{profile:?}: {svg}");
+        }
+    }
+}
+
+/// A scale at which each 20-point pixel of the image is 50.6 device pixels, not a whole number.
+const FRACTIONAL: f32 = 2.53;
+
+/// The pixels across the image (10 to 50 points, 20 points down) drawn by the SVG renderer
+/// (resvg) at `scale`, the image's own edges left out: they are partly covered wherever they fall.
+fn across(svg: &str, scale: f32) -> Vec<[u8; 4]> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let (w, h) = ((80.0 * scale).ceil() as u32, (40.0 * scale).ceil() as u32);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+    pixmap.fill(resvg::tiny_skia::Color::WHITE);
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let (from, to, y) = ((10.0 * scale).ceil() as u32 + 1, (50.0 * scale).floor() as u32 - 1, (20.0 * scale) as u32);
+    (from..to)
+        .map(|x| {
+            let p = pixmap.pixel(x, y).unwrap().demultiply();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        })
+        .collect()
+}
+
+/// Drawn by the SVG renderer at a scale where each image pixel isn't a whole number of device
+/// pixels, the black-and-white image's pixels are each the ink or the white below, none partly
+/// covered, in both profiles and with each way of writing styles, alone or twice (the copies share
+/// one image, `<use>`); without the hard-pixel request, it is smoothed. The renderer ignores
+/// `pixelated` and `crisp-edges` written as attributes (CSS values), so
+/// `image-rendering="pixelated"`, as this image was written before, is smoothed too. In a style
+/// it draws both with nearest sampling, so it can't show the difference between them that
+/// browsers may make. The exported image opens with hard pixels (the Pixelated setting) again.
+#[test]
+fn a_black_and_white_colorized_image_keeps_hard_pixels_at_a_fractional_scale() {
+    let mut d = document(bilevel(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().pixelated = false;
+    // Twice, the copy on top of the first: written as one shared image.
+    let mut twice = d.clone();
+    let mut copy = (*twice.layers[0].children().unwrap()[0]).clone();
+    copy.id = twice.alloc_id();
+    twice.insert(twice.default_layer(), 1, copy).unwrap();
+    let partly = |px: &[[u8; 4]]| px.iter().filter(|p| ![[255, 0, 0, 255], [255, 255, 255, 255]].contains(*p)).count();
+    let svg11 = |styling| ExportOptions { profile: Profile::Svg11, styling, artboard: Some(0), ..Default::default() };
+    let options = [
+        svg11(Styling::PresentationAttributes),
+        svg11(Styling::InlineStyle),
+        svg11(Styling::StyleEntities),
+        svg11(Styling::InternalCss),
+        ExportOptions { profile: Profile::Tiny12, artboard: Some(0), ..Default::default() },
+    ];
+    for opts in options {
+        for (doc, shared) in [(&d, false), (&twice, true)] {
+            let what = format!("{:?}, {:?}, shared {shared}", opts.profile, opts.styling);
+            let svg = export_full(doc, &opts, None).svg;
+            assert_eq!(svg.contains("id=\"colorize-image"), shared, "{what}: {svg}");
+            let hard = across(&svg, FRACTIONAL);
+            assert_eq!(hard.len(), 98, "{what}");
+            assert!(hard.contains(&[255, 0, 0, 255]) && hard.contains(&[255, 255, 255, 255]), "{what}: {hard:?}");
+            assert_eq!(partly(&hard), 0, "{what}: {hard:?}\n{svg}");
+            let back = vectorcraft_svg::import(&svg).unwrap();
+            // The image itself, or in SVG 1.1 the opacity mask's image.
+            let mut images = vec![];
+            back.visit_images(|n, _| images.push(n.extras().pixelated));
+            assert!(!images.is_empty() && images.iter().all(|p| *p), "{what}: {images:?}");
+        }
+    }
+    let svg = export_full(&d, &svg11(Styling::PresentationAttributes), None).svg;
+    let request = " image-rendering=\"optimizeSpeed\" style=\"image-rendering:pixelated;image-rendering:crisp-edges\"";
+    let plain = svg.replace(request, "");
+    assert!(!plain.contains("image-rendering"), "{plain}");
+    assert!(partly(&across(&plain, FRACTIONAL)) >= 10, "smoothed without it");
+    let pixelated = svg.replace(request, " image-rendering=\"pixelated\"");
+    assert!(partly(&across(&pixelated, FRACTIONAL)) >= 10, "the renderer ignores pixelated as an attribute");
+}
+
+/// An opaque colorized image (an image in one ink) is not a mask: black and white, it is still
+/// written without `image-rendering`, as PDF export lets viewers smooth it.
+#[test]
+fn an_opaque_black_and_white_colorized_image_is_smoothed() {
+    let mut d = document(bilevel(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let id = d.layers[0].children().unwrap()[0].id;
+    let node = d.node_mut(id).unwrap();
+    node.extras_mut().pixelated = false;
+    node.extras_mut().colorize_opaque = true;
+    for profile in [Profile::Svg11, Profile::Tiny12] {
+        let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+        assert!(!svg.contains("image-rendering"), "{profile:?}: {svg}");
+    }
 }

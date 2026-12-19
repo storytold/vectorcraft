@@ -44,8 +44,17 @@ fn scope_label(scope: &str) -> Label {
     }
 }
 
+/// Whether Relink… can ask for a file: a file service that picks one, outside the web build. The web build's picks give
+/// a file's name and contents, not a path the dialog can relink to. Every place that offers Relink… checks this.
+pub(crate) fn can_ask(app: &VectorcraftApp) -> bool {
+    !crate::io::is_web(app) && crate::file_asks::can(app, craft::host::PickKind::Open)
+}
+
 /// Open the dialog on the images and placed documents `ids` (default: the selected ones).
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if crate::io::is_web(app) {
+        return Err("Relink needs the desktop app: the web build cannot pick a file to link to".into());
+    }
     let st = app.session.active().ok_or("no document open")?;
     let document = (st.uid, st.reverts);
     let ids = match p.get("ids").filter(|v| !v.is_null()) {
@@ -598,6 +607,8 @@ mod tests {
         let (mut app, dir) = setup("all", &["photo.png", "other.png"]);
         let (a, b, c) = (place(&mut app, &dir.join("photo.png")), place(&mut app, &dir.join("photo.png")), place(&mut app, &dir.join("other.png")));
         app.run("select.set", json!({"ids": [a]})).unwrap();
+        assert!(!crate::menus::enabled(&app, "ui.relinkDialog"), "Relink… is dimmed without a picker");
+        crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
         assert!(crate::menus::enabled(&app, "ui.relinkDialog"));
         app.run("ui.relinkDialog", json!({})).unwrap();
         let f = fields(&app);
@@ -614,6 +625,22 @@ mod tests {
         assert!(!crate::menus::enabled(&app, "ui.relinkDialog"));
         assert!(app.run("ui.relinkDialog", json!({})).is_err());
         assert!(app.run("ui.relinkDialog", json!({"ids": 3})).is_err(), "ids is a list");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The web build's picks give no path to relink to: Relink… is dimmed there and refuses to open, with a file
+    /// service and a selected image, while the desktop with the same service offers it.
+    #[test]
+    fn relink_is_dimmed_and_refused_in_the_web_build() {
+        let (mut app, dir) = setup("web", &["photo.png"]);
+        let a = place(&mut app, &dir.join("photo.png"));
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
+        assert!(crate::menus::enabled(&app, "ui.relinkDialog"), "the desktop offers Relink…");
+        app.services.download = Some(Box::new(|_, _| Ok(())));
+        assert!(!crate::menus::enabled(&app, "ui.relinkDialog"), "Relink… is dimmed in the web build");
+        assert!(app.run("ui.relinkDialog", json!({"ids": [a]})).is_err(), "Relink… refuses to open in the web build");
+        assert!(open_dialogs(&app).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

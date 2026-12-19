@@ -1,24 +1,30 @@
 //! Strokes on type: character strokes take their join, cap and dashes, and object strokes on type
 //! take every stroke option, as path strokes do.
 
+use craft_geom::{PathData, Point};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
 use vectorcraft_doc::{AppearanceItem, AreaFit, Dash, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{PathData, Point};
 
 use crate::tests_fontchange::fonts_steady;
 use crate::*;
 
 const SIZE: u32 = 200;
 
-/// 120 pt `text` with its baseline at (40, 150), on a white 200×200 page.
-fn render_text(text: &str, style: CharStyle, items: Vec<AppearanceItem>) -> Rendered {
+/// 120 pt `text` with its baseline at (40, 150), on a 200×200 page.
+fn text_doc(text: &str, style: CharStyle, items: Vec<AppearanceItem>) -> (Document, NodeId) {
     let mut d = Document::new(SIZE as f64, SIZE as f64);
     let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(40.0, 150.0), text, CharStyle { size: 120.0, ..style }))));
     n.appearance.items = items;
     n.id = d.alloc_id();
+    let id = n.id;
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
+    (d, id)
+}
+
+fn render_text(text: &str, style: CharStyle, items: Vec<AppearanceItem>) -> Rendered {
+    let (d, _) = text_doc(text, style, items);
     Renderer::new().render(&d, SIZE, SIZE, Affine::IDENTITY, &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
 }
 
@@ -42,6 +48,53 @@ fn ink(img: &Rendered) -> (u32, u32, u32, u32) {
 
 fn stroked(join: LineJoin) -> CharStyle {
     CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 16.0, stroke_join: join, ..Default::default() }
+}
+
+#[test]
+fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let mut outline = BezPath::new();
+    // An original H with a crossbar whose ends sit inside the two stems.
+    for rect in [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)] {
+        outline.extend(rect.to_path(0.1).iter());
+    }
+    let family = "Stroke Contour Test";
+    let info = FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: "StrokeContourTest-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        ..Default::default()
+    };
+    let font = build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap();
+    let _adding = crate::tests_fontchange::adding_fonts();
+    assert!(FontDb::global().add_font(font) > 0);
+    let fill = CharStyle { font_family: family.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
+    let (mut doc, id) = text_doc("H", fill.clone(), vec![]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut renderer = Renderer::new();
+    let plain = renderer.render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+    let geom = renderer.texts.used_in(renderer.stamp).next().unwrap().1.clone();
+    let fill_bytes = renderer.texts.bytes();
+    assert_eq!(fill_bytes, geom.bytes());
+
+    let character = render_text("H", CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 3.0, ..fill }, vec![]);
+    doc.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 3.0)));
+    let object = renderer.render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+    let reused = &renderer.texts.used_in(renderer.stamp).next().unwrap().1;
+    assert!(Arc::ptr_eq(&geom, reused), "adding an object stroke keeps the glyph layout");
+    assert!(geom.bytes() > fill_bytes, "normalized outlines add retained path data");
+    assert_eq!(renderer.texts.bytes(), geom.bytes(), "the reused geometry is charged after normalization");
+    renderer.render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+    assert_eq!(renderer.texts.bytes(), geom.bytes(), "a cache hit keeps the same charge");
+    assert_ne!(plain.pixel(60, 108), plain.pixel(0, 0), "the fixture covers the interior point");
+    for image in [&character, &object] {
+        // Interior at the buried crossbar end, and the outside of the left stem.
+        assert_eq!(image.pixel(60, 108), plain.pixel(60, 108));
+        assert!(dark(image, 50, 108), "the outer stroke still paints");
+    }
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid
-//! fills and strokes, and the spot colors they use as swatches.
+//! fills and strokes, and the spot colors they and the text use as swatches.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,6 +42,21 @@ pub(super) struct Builder {
     /// of the use it was worked out from (`None`: the file stores no color for it).
     spots: Vec<(String, Color, Option<f32>)>,
     spot_index: HashMap<String, usize>,
+    /// The bitmaps already stored in the document.
+    pub(super) bitmaps: super::bitmaps::Stored,
+    /// How many bitmaps were left out because they lay past the document's range or could not be
+    /// stored.
+    pub(super) bitmaps_left_out: usize,
+    /// How many text objects were left out because their matrices placed them nowhere or past the
+    /// document's range.
+    pub(super) text_left_out: usize,
+    /// A container was left clipping nothing because its bitmaps or text were left out.
+    pub(super) frames_emptied: bool,
+    /// Text stretched or skewed by its matrix carries an outline that keeps its width on the page,
+    /// which the type's stroke only approximates.
+    pub(super) text_strokes_approximated: bool,
+    /// Text with a damaged frame or size was kept as point type or at the default size.
+    pub(super) text_repaired: bool,
 }
 
 impl Builder {
@@ -59,6 +74,12 @@ impl Builder {
             rgb: 0,
             spots: Vec::new(),
             spot_index: HashMap::new(),
+            bitmaps: HashMap::new(),
+            bitmaps_left_out: 0,
+            text_left_out: 0,
+            frames_emptied: false,
+            text_strokes_approximated: false,
+            text_repaired: false,
         }
     }
 
@@ -72,6 +93,15 @@ impl Builder {
                 cd::Object::Shape(s) => {
                     for c in s.fill.iter().chain(s.outline.iter().map(|o| &o.color)) {
                         self.learn_spot(c);
+                    }
+                }
+                // A bitmap's colors become its pixels, so they add no swatch.
+                cd::Object::Image(_) => {}
+                cd::Object::Text(t) => {
+                    for r in t.paragraphs.iter().flat_map(|p| &p.runs) {
+                        for c in r.fill.iter().chain(r.outline.iter().map(|o| &o.color)) {
+                            self.learn_spot(c);
+                        }
                     }
                 }
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
@@ -103,7 +133,8 @@ impl Builder {
         Some(slot.1)
     }
 
-    fn note(&mut self, w: Warning) {
+    /// Adds warning `w` once.
+    pub(super) fn note(&mut self, w: Warning) {
         if !self.notes.contains(&w) {
             self.notes.push(w);
         }
@@ -123,6 +154,8 @@ impl Builder {
         for o in objects.iter().rev() {
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
+                cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
+                cd::Object::Text(t) => out.extend(self.text(t, to_doc).map(|n| with_flags(n, t.flags))),
                 cd::Object::Group { objects: kids, flags } => {
                     let children = self.objects_at(kids, to_doc, depth + 1);
                     if !children.is_empty() {
@@ -145,7 +178,12 @@ impl Builder {
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
+                    let dropped = self.bitmaps_left_out;
+                    let text_dropped = self.text_left_out;
                     children.extend(self.objects_at(objects, to_doc, depth + 1));
+                    if children.len() == 1 && (self.bitmaps_left_out > dropped || self.text_left_out > text_dropped) {
+                        self.frames_emptied = true;
+                    }
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
                     // A see-through container's fill knocks out the outline behind it, so the two
                     // parts do not add up their transparency where they overlap; the clipped
@@ -211,8 +249,10 @@ impl Builder {
         Some(Arc::new(n))
     }
 
-    /// The stroke of outline `o` on a shape placed by `matrix`.
-    fn stroke(&mut self, o: &cd::Outline, matrix: &cd::Matrix) -> StrokeLayer {
+    /// The stroke of outline `o`, with width and dash lengths in the drawing's points on the
+    /// page, scaled by `matrix` when the outline scales with the object. Callers drawing in
+    /// another space rescale those lengths.
+    pub(super) fn stroke(&mut self, o: &cd::Outline, matrix: &cd::Matrix) -> StrokeLayer {
         // The width of an outline scaled with the shape is multiplied by the square root of the
         // matrix's area factor (R50). For a matrix that scales x and y differently, that width is
         // VectorCraft's own value.
@@ -243,7 +283,8 @@ impl Builder {
         l
     }
 
-    fn paint(&mut self, c: &cd::Color) -> Paint {
+    /// Converts color `c` to paint, counts RGB and CMYK uses and records spot colors.
+    pub(super) fn paint(&mut self, c: &cd::Color) -> Paint {
         match c {
             cd::Color::Rgb([r, g, b]) => {
                 self.rgb += 1;
@@ -337,11 +378,11 @@ fn chord(at: Point, dir: kurbo::Vec2, rect: Rect) -> Option<(f64, f64)> {
     (lo.is_finite() && hi.is_finite() && hi - lo > 1e-9).then_some((lo, hi))
 }
 
-fn affine(m: &cd::Matrix) -> Affine {
+pub(super) fn affine(m: &cd::Matrix) -> Affine {
     Affine::new(m.0)
 }
 
-fn blend(b: cd::Blend) -> BlendMode {
+pub(super) fn blend(b: cd::Blend) -> BlendMode {
     match b {
         cd::Blend::Normal => BlendMode::Normal,
         cd::Blend::Multiply => BlendMode::Multiply,
@@ -452,6 +493,7 @@ mod tests {
                 master: vec![],
                 guides: vec![],
                 warnings: vec![],
+                left_out: Default::default(),
             };
             let doc = Builder::new().document(&d);
             let swatch = doc.swatches.iter().find(|s| s.name == "Red ink").unwrap();
@@ -494,6 +536,7 @@ mod tests {
             master: vec![],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         assert!(Document::new(612.0, 792.0).swatches.iter().any(|s| s.name == "Black" && !s.spot));
         let doc = Builder::new().document(&d);
@@ -535,6 +578,7 @@ mod tests {
             master: vec![master],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -571,6 +615,7 @@ mod tests {
             master: vec![master],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -644,6 +689,7 @@ mod tests {
                 master: vec![],
                 guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 90.0, hidden }],
                 warnings: vec![],
+                left_out: Default::default(),
             };
             let doc = Builder::new().document(&d);
             doc.layers
@@ -671,6 +717,7 @@ mod tests {
             master: vec![],
             guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 45.0, hidden: false }],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let mut b = Builder::new();
         let doc = b.document(&d);
@@ -744,6 +791,7 @@ mod tests {
             master: vec![],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let doc = Builder::new().document(&drawing(vec![vec![layer(cd::Flags::default(), objects)]]));
         let kids = doc.layers[0].children().unwrap();

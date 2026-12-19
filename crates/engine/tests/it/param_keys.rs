@@ -125,6 +125,18 @@ fn an_export_step_or_preset_with_a_key_no_longer_read_still_runs() {
     s.execute("document.export", &json!({"format": "pdf", "preset": "Old"})).unwrap();
 }
 
+#[test]
+fn a_pdf_settings_document_check_with_a_key_no_longer_read_still_replays() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = "document.pdfSettings";
+    let old = json!({"includeDocument": true, "noSuchOption": true});
+    let e = s.execute(id, &old).unwrap_err().to_string();
+    assert!(e.contains("`noSuchOption`"), "{e}");
+    let result = s.replay(id, &old).unwrap();
+    assert!(result["warnings"].is_array(), "{result}");
+}
+
 /// So does a save, or an Export for Screens, with a key that is no longer read, and an Export for
 /// Screens preset file that holds one in a row still loads and exports. `Session::execute`
 /// refuses the same options.
@@ -170,7 +182,8 @@ fn effect_params_no_longer_taken_still_replay_and_open() {
 }
 
 /// An effect's `color` that the effect can't read (a string `Color::from_hex` doesn't read, an
-/// `[r, g, b]` without three numbers, an object that isn't a color, `null`) is refused by
+/// `[r, g, b]` without three numbers, an object that isn't a color, `null`, a color with a component
+/// too large to store) is refused by
 /// `effect.apply`, `appearance.addEffect` and `effect.setParams` themselves, not only by the check,
 /// and the document and its undo history stay as they were. The forms the effect reads pass. A
 /// document saved with an unreadable color still opens with it.
@@ -186,7 +199,16 @@ fn an_effect_color_it_cannot_draw_is_refused() {
     };
     let before = state(&s);
     let why = "`color` must be a #rrggbb color";
-    for bad in [json!("not-a-color"), json!("#ff00"), json!([1, 0]), json!(["#ff0000", 0, 0]), json!({"gray": 50}), json!(null)] {
+    for bad in [
+        json!("not-a-color"),
+        json!("#ff00"),
+        json!([1, 0]),
+        json!(["#ff0000", 0, 0]),
+        json!({"gray": 50}),
+        json!(null),
+        json!([1e300, 0, 0]),
+        json!({"model": "rgb", "r": 0, "g": 1e300, "b": 0}),
+    ] {
         for (cmd, params) in [
             ("effect.setParams", json!({"index": 0, "params": {"color": bad}})),
             ("effect.apply", json!({"effect": "stylize.outerGlow", "params": {"color": bad}})),

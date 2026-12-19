@@ -5,7 +5,9 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Gap, LabelScheme, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked};
+use craft::ui::contract::{
+    Bind, Gap, LabelScheme, MemoKey, MemoProps, MemoView, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked,
+};
 use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
@@ -15,7 +17,7 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 use egui::{Response, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, WidthProfile};
+use vectorcraft_doc::{Node, NodeId, Unit, WidthProfile};
 use vectorcraft_engine::cmd::globaledit;
 
 use crate::VectorcraftApp;
@@ -43,9 +45,12 @@ fn panel_button<'a>(icon: &'static str, panel: &str, label: &'static str) -> Ico
 fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
         let shown = Some(n.opacity as f64 * 100.0);
+        let target = panels::selection_target(app);
         let out = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
-            .show(ui, |ui, _| NumberField::new(tl!("Opacity"), Bind::given(shown)).range(0.0..=100.0).unit("%").fixed_decimals(0).show(ui))
+            .show(ui, |ui, _| {
+                NumberField::new(tl!("Opacity"), Bind::given(shown)).range(0.0..=100.0).unit("%").fixed_decimals(0).edit_target(&target).show(ui)
+            })
             .inner;
         if let Some(out) = out {
             apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
@@ -137,16 +142,115 @@ fn width_profile_row(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Fill and Stroke rows, with the Control bar's widgets: the chips (a click opens the
 /// swatches, Shift-click the mixer), the Stroke link that opens the Stroke panel as a popover
 /// and the weight field with its presets. With nothing selected they set up the next object.
+///
+/// They show in a `MemoView` keyed on [`RowInputs`], so a frame that changes nothing they show replays them.
 pub(super) fn fill_stroke_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let inputs = RowInputs::of(app, ui.ctx());
+    let props = RowProps { app, inputs };
+    #[cfg(test)]
+    if super::document_sections::tests::shown_directly() {
+        let mut props = props;
+        let open = rows(&mut props, ui);
+        props.app.ui.properties_panel.stroke_popover_open = open;
+        return;
+    }
+    let open = MemoView::new("properties-fill-stroke", props, rows).shown_out_of_view().show(ui).unwrap_or(false);
+    app.ui.properties_panel.stroke_popover_open = open;
+}
+
+/// What the Fill and Stroke rows show: the app, read through [`RowInputs`].
+#[derive(MemoProps)]
+struct RowProps<'a> {
+    #[memo_props(covered_by = "inputs", reason = "the rows read the app only where RowInputs follows it")]
+    app: &'a mut VectorcraftApp,
+    inputs: RowInputs,
+}
+
+/// What can change the Fill and Stroke rows from outside them.
+#[derive(MemoProps)]
+struct RowInputs {
+    /// The fill and the stroke the chips show ([`panels::current_paints`]), as digests of their values.
+    paints: (u64, u64),
+    /// The active color conversions used by the chips.
+    color: u64,
+    /// Whether the selected objects' fills, and their strokes, differ ([`panels::mixed_paints`]).
+    mixed: (bool, bool),
+    /// The weight the field shows ([`stroke::shown_weight`]): `None` where the edited strokes differ.
+    weight: Option<f64>,
+    /// The weight field's edit target ([`stroke::edit_target`]) as [`stroke::target_key`] hashes it: the document, its
+    /// revision, the selection, the active Appearance row, the characters the Type tool edits and the paint new art
+    /// takes.
+    target: u64,
+    /// The index of the unit strokes show in (Preferences › Units › Stroke) in [`Unit::ALL`].
+    unit: usize,
+    /// Numbers without units are points (Preferences › Units).
+    bare_points: bool,
+    /// Whether the rows run in every pass ([`Live`]).
+    live: Live,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+}
+
+impl RowInputs {
+    /// The inputs of the rows now.
+    fn of(app: &VectorcraftApp, ctx: &egui::Context) -> Self {
+        let (fill, stroke_paint) = panels::current_paints(app);
+        let mixed = panels::mixed_paints(app, ctx);
+        let weight = stroke::shown_weight(app, panels::current_stroke(app).as_ref(), &panels::stroke_mixed(app, ctx));
+        let unit = app.session.stroke_unit();
+        // A chip's popover (Swatches, Color Mixer, Gradient) and the Stroke popover show whole panels, which read far more
+        // of the app than the rows do. An open preview or a gesture in progress changes what the rows show without a
+        // revision the key follows.
+        let popover = app.ui.paint_popover.is_some() || app.ui.properties_panel.stroke_popover_open;
+        let previewing = !app.edit_previews.is_empty() || !app.edit_scopes.is_empty() || app.session.in_interaction();
+        RowInputs {
+            paints: (stroke::paint_digest(&fill), stroke::paint_digest(&stroke_paint)),
+            color: panels::color_key(),
+            mixed,
+            weight,
+            target: stroke::target_key(&stroke::edit_target(app, ctx)),
+            unit: Unit::ALL.iter().position(|u| *u == unit).unwrap_or(usize::MAX),
+            bare_points: app.session.prefs.numbers_without_units_are_points,
+            live: Live(popover || previewing),
+            lang: crate::i18n::current(),
+        }
+    }
+}
+
+/// Whether the rows run in every pass: while a popover they open is open, or a preview or a gesture is in progress.
+/// Their key then changes in every pass, so the containers in the rows measure as they do shown directly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Live(bool);
+
+impl MemoProps for Live {
+    fn key(&self, key: &mut MemoKey) {
+        if self.0 {
+            key.changes_every_pass();
+        } else {
+            key.feed_hash(&0u8);
+        }
+    }
+}
+
+/// The rows of [`fill_stroke_rows`]. Returns whether the Stroke popover is open.
+fn rows(p: &mut RowProps<'_>, ui: &mut Ui) -> bool {
+    #[cfg(test)]
+    tests::count_run();
+    let app = &mut *p.app;
     let weight = stroke::shown_weight(app, panels::current_stroke(app).as_ref(), &panels::stroke_mixed(app, ui.ctx()));
     Row::new().show(ui, |ui, _| {
         panels::paint_chip(app, ui, false);
         Text::new(tl!("Fill")).show(ui);
     });
-    Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
-        panels::paint_chip(app, ui, true);
-        stroke::link_field(app, ui, tl!("Stroke"), weight);
-    });
+    let open = Row::new()
+        .labels(LabelScheme::Inspector)
+        .show(ui, |ui, _| {
+            panels::paint_chip(app, ui, true);
+            stroke::link_field(app, ui, tl!("Stroke"), weight)
+        })
+        .inner;
+    // A row whose body did not run leaves the popover as it was.
+    open.unwrap_or(app.ui.properties_panel.stroke_popover_open)
 }
 
 /// Start Global Edit (Stop Global Edit while it is on) with the Global Edit Options beside it, in
@@ -213,11 +317,16 @@ pub(crate) fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(all) = option_check(ui, tl!("All Artboards"), o.artboards.is_none()) {
                 changes.push(json!({ "artboards": if all { "all" } else { "1" } }));
             }
-            if let Some(range) = &o.artboards {
-                let typed = Field::new(tl!("Range:")).show(ui, |ui, _| TextField::new(tl!("Range:"), Bind::given(range.clone())).show(ui)).inner;
-                if let Some(range) = typed.and_then(|t| t.events.committed().cloned()) {
-                    changes.push(json!({ "artboards": range }));
-                }
+            // The Range row is always shown, and unavailable while All Artboards is on, so the options below it stay
+            // where they are when All Artboards changes.
+            let range = o.artboards.clone().unwrap_or_default();
+            let typed = Field::new(tl!("Range:"))
+                .show(ui, |ui, _| TextField::new(tl!("Range:"), Bind::given(range.clone())).enabled(o.artboards.is_some()).show(ui))
+                .inner;
+            if o.artboards.is_some()
+                && let Some(range) = typed.and_then(|t| t.events.committed().cloned())
+            {
+                changes.push(json!({ "artboards": range }));
             }
             if let Some(on) = option_check(ui, tl!("Include Objects On Canvas"), o.include_canvas) {
                 changes.push(json!({ "includeCanvas": on }));
@@ -256,4 +365,162 @@ pub(crate) fn global_edit_count(app: &mut VectorcraftApp) -> usize {
     let count = globaledit::match_count(&app.session);
     app.canvas.global_edit_count = Some((key, count));
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    thread_local! {
+        /// How many times this thread ran the Fill and Stroke rows.
+        static ROW_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count_run() {
+        ROW_RUNS.with(|n| n.set(n.get() + 1));
+    }
+
+    fn runs() -> u64 {
+        ROW_RUNS.with(std::cell::Cell::get)
+    }
+
+    /// A new document, with a rectangle selected when `selected`.
+    fn app(selected: bool) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        if selected {
+            let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+            app.run("select.set", json!({ "ids": [id] })).unwrap();
+        }
+        app
+    }
+
+    /// The whole Properties panel showing `app`, after the frames that settle it.
+    fn panel(app: VectorcraftApp) -> Panel {
+        let mut panel = Panel::new(app, super::super::show);
+        panel.room(egui::vec2(400.0, 1000.0));
+        for _ in 0..3 {
+            panel.frame();
+        }
+        panel
+    }
+
+    /// How many times the rows ran in each of `n` frames.
+    fn runs_per_frame(panel: &mut Panel, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                let at = runs();
+                panel.frame();
+                runs() - at
+            })
+            .collect()
+    }
+
+    /// The text the Stroke row's weight field shows.
+    fn weight(panel: &Panel) -> Option<String> {
+        panel.value_role("Weight", Role::SPIN_BUTTON)
+    }
+
+    /// Frames that change nothing the rows show replay them, with nothing selected and with an object selected.
+    #[test]
+    fn idle_frames_replay_the_fill_and_stroke_rows() {
+        for selected in [false, true] {
+            let mut panel = panel(app(selected));
+            assert!(weight(&panel).is_some(), "selected {selected}: the panel shows the weight field");
+            let per_frame = runs_per_frame(&mut panel, 10);
+            assert_eq!(per_frame, [0; 10], "selected {selected}: idle frames run the rows no more");
+        }
+    }
+
+    /// A change made outside the rows (a command run elsewhere, a preference, the selection) runs them again, and they
+    /// show it.
+    #[test]
+    fn the_rows_show_changes_made_outside_them() {
+        let mut panel = panel(app(false));
+        let start = weight(&panel);
+        panel.app().run("stroke.set", json!({"weight": 5})).unwrap();
+        panel.frame();
+        let five = weight(&panel);
+        assert_ne!(five, start, "a new weight for new art shows in the field");
+        assert!(five.as_deref().is_some_and(|w| w.starts_with('5')), "the field shows 5 pt: {five:?}");
+        panel.app().run("prefs.set", json!({"key": "unitsStroke", "value": "millimeters"})).unwrap();
+        panel.frame();
+        let mm = weight(&panel);
+        assert!(mm.as_deref().is_some_and(|w| w.contains("mm")), "the weight shows in the new stroke unit: {mm:?}");
+        let fill = panel.value("Fill");
+        panel.app().run("paint.setFill", json!({"color": "#12ab34"})).unwrap();
+        panel.frame();
+        assert_ne!(panel.value("Fill"), fill, "the Fill chip shows the new fill");
+        // Two objects whose strokes differ in weight leave the field blank.
+        let a = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+        let b = panel.app().run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+        panel.app().run("stroke.set", json!({"ids": [b], "weight": 2})).unwrap();
+        panel.app().run("select.set", json!({ "ids": [a, b] })).unwrap();
+        for _ in 0..2 {
+            panel.frame();
+        }
+        assert_ne!(weight(&panel), mm, "a selection whose weights differ does not show the last weight");
+        assert_eq!(runs_per_frame(&mut panel, 6)[3..], [0; 3], "after the changes, idle frames replay the rows again");
+    }
+
+    #[test]
+    fn a_new_color_profile_runs_the_fill_and_stroke_rows() {
+        use vectorcraft_color::cms::{self, Cms, ColorSettings};
+
+        let srgb = std::sync::Arc::new(Cms::default());
+        let p3 = std::sync::Arc::new(Cms::new(&ColorSettings { rgb: cms::DISPLAY_P3.into(), ..ColorSettings::default() }).unwrap());
+        let mut panel = cms::with_active(srgb, || panel(app(true)));
+        let before = runs();
+        cms::with_active(p3, || panel.frame());
+        assert!(runs() > before, "a new display conversion redraws the paint chips without a document edit");
+    }
+
+    /// While a chip's popover is open the rows run in every pass, and once it closes they replay again.
+    #[test]
+    fn the_rows_run_in_every_pass_while_a_chip_popover_is_open() {
+        let mut panel = panel(app(true));
+        panel.click("Fill");
+        assert!(panel.app().ui.paint_popover.is_some(), "a click on the Fill chip opens its popover");
+        let per_frame = runs_per_frame(&mut panel, 12);
+        assert_eq!(per_frame.len(), 12);
+        assert!(per_frame.iter().all(|n| *n > 0), "the rows run in each pass the popover is open: {per_frame:?}");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(panel.app().ui.paint_popover.is_none(), "Escape closes the popover");
+        assert_eq!(runs_per_frame(&mut panel, 6)[3..], [0; 3], "once the popover closes, idle frames replay the rows");
+    }
+
+    /// While the Stroke popover is open, the rows run in every pass and the popover keeps its own options.
+    /// Once it closes the rows replay again.
+    #[test]
+    fn the_rows_run_in_every_pass_while_the_stroke_popover_is_open() {
+        let mut panel = panel(app(true));
+        panel.click_role("Stroke", Role::LINK);
+        assert!(panel.app().ui.properties_panel.stroke_popover_open, "a click on the Stroke link opens its popover");
+        assert!(panel.shows("Dashed line"), "the popover shows the Stroke panel");
+        let per_frame = runs_per_frame(&mut panel, 3);
+        assert_eq!(per_frame.len(), 3);
+        assert!(per_frame.iter().all(|n| *n > 0), "the rows run in each pass the popover is open");
+        panel.app().ui.stroke_panel.hide_options = true;
+        panel.frame();
+        assert!(panel.shows("Dashed line"), "the popup keeps its options when the docked Stroke panel hides its own");
+        panel.click_role("Stroke", Role::LINK);
+        assert!(!panel.app().ui.properties_panel.stroke_popover_open, "a second click on the link closes the popover");
+        let per_frame = runs_per_frame(&mut panel, 20);
+        assert_eq!(per_frame[17..], [0; 3], "once the popover closes, idle frames replay the rows: {per_frame:?}");
+    }
+
+    /// While an edit is in progress (a tool's gesture, a scrubbed field), the rows run in every pass: a preview can
+    /// change what they show before the edit ends.
+    #[test]
+    fn the_rows_run_in_every_pass_during_an_edit() {
+        let mut panel = panel(app(true));
+        panel.app().session.begin_interaction("Test").unwrap();
+        let per_frame = runs_per_frame(&mut panel, 3);
+        assert_eq!(per_frame.len(), 3);
+        assert!(per_frame.iter().all(|n| *n > 0), "the rows run in each pass of the edit");
+        panel.app().session.cancel_interaction().unwrap();
+        assert_eq!(runs_per_frame(&mut panel, 6)[3..], [0; 3], "after the edit, idle frames replay the rows");
+    }
 }

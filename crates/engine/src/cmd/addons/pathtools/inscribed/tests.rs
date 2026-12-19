@@ -2,9 +2,9 @@
 //! under its fill rule, one circle per object as one undo step, the drawn circle inside where its
 //! curves bulge, and the errors that leave the document as it was.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_geom::Point;
 
 use super::COMMAND;
 use crate::Session;
@@ -176,7 +176,7 @@ fn the_drawn_circle_stays_inside_where_its_curves_bulge() {
         };
         for seg in path.to_bezpath().segments() {
             for i in 0..=200 {
-                let p = vectorcraft_geom::ParamCurve::eval(&seg, f64::from(i) / 200.0) - center;
+                let p = craft_geom::ParamCurve::eval(&seg, f64::from(i) / 200.0) - center;
                 let (u, v) = (p.x * cos + p.y * sin, -p.x * sin + p.y * cos);
                 assert!(u.abs().max(v.abs()) <= half, "{degrees}°: ({u}, {v}) is outside the square");
             }

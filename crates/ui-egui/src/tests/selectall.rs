@@ -2,7 +2,8 @@
 //! a focused text field selects its own text, the Type tool editing selects the text being edited,
 //! the Artboards panel selects every artboard after a click on one of its rows with the Artboard
 //! tool, and only otherwise are all the objects selected. The clipboard keys follow it too: Copy
-//! and Cut copy the text selected in a field or in a panel's label before the art.
+//! and Cut copy the text selected in a field or in a panel's label before the art. Tab while the
+//! Type tool edits types a tab and leaves the panels.
 
 use egui::accesskit::{Node, NodeId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -206,6 +207,51 @@ fn cmd_a_while_editing_type_selects_all_of_its_text() {
     assert!(names.contains(&json!("Z")), "{names:?}");
 }
 
+/// #10817: while the Type tool edits, Tab types a tab character and Shift+Tab does nothing; neither
+/// hides the panels. Once the edit ends, Tab hides them again.
+#[test]
+fn tab_while_editing_type_types_a_tab_and_keeps_the_panels() {
+    let mut a = App::new();
+    a.app.select_tool("type");
+    let view = a.app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        a.app.session.pointer(&PointerEvent::new(kind, 100.0, 200.0), view).unwrap();
+    }
+    a.frame(vec![]);
+    a.frame(vec![Event::Text("abc".into())]);
+    let text = |a: &App| {
+        let (id, _, _) = crate::panels::character::text_editing(&a.app).expect("the Type tool edits");
+        match &a.app.session.active().unwrap().doc.node(id).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+            _ => panic!("not text"),
+        }
+    };
+    assert_eq!(text(&a), "abc");
+    assert!(crate::panel_docking::panels_shown(&a.app));
+    // A press and its release, as a keyboard sends them.
+    let tap = |key, modifiers| [press(key, modifiers), Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }];
+    a.frame(tap(Key::Tab, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t", "Tab types a tab");
+    assert!(crate::panel_docking::panels_shown(&a.app), "Tab leaves the panels");
+    a.frame(tap(Key::Tab, Modifiers::SHIFT).to_vec());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t", "Shift+Tab types nothing");
+    assert!(crate::panel_docking::panels_shown(&a.app), "Shift+Tab leaves the panels");
+    // Two taps in one frame type two tabs.
+    a.frame([tap(Key::Tab, Modifiers::NONE), tap(Key::Tab, Modifiers::NONE)].concat());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t\t\t");
+    assert!(crate::panel_docking::panels_shown(&a.app));
+    // Escape ends the edit: Tab hides the panels again.
+    a.frame(tap(Key::Escape, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert!(crate::panels::character::text_editing(&a.app).is_none(), "the edit ended");
+    a.frame(tap(Key::Tab, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert!(!crate::panel_docking::panels_shown(&a.app), "Tab hides the panels outside an edit");
+}
+
 /// With the Artboard tool, Cmd+A after a click on an Artboards panel row selects every artboard
 /// and leaves the active artboard and the art as they are; so does the macOS menu bar's Select All.
 /// After a press on the canvas, with the panel closed, or with the Selection tool, Cmd+A selects
@@ -297,13 +343,11 @@ fn the_clipboard_keys_in_a_focused_field_edit_its_text() {
 
 /// The rectangle of the text `text` painted last in a frame's output.
 fn text_rect(out: &egui::FullOutput, text: &str) -> Rect {
-    out.shapes
-        .iter()
+    crate::tests_labels::text_shapes(out)
+        .into_iter()
         .rev()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
-            _ => None,
-        })
+        .find(|(shape, ..)| shape.galley.text() == text)
+        .map(|(shape, transform)| transform * shape.galley.rect.translate(shape.pos.to_vec2()))
         .unwrap_or_else(|| panic!("no {text:?} painted"))
 }
 
@@ -496,6 +540,131 @@ fn copy_then_cut_with_text_selected_in_another_window_copy_and_cut_the_art() {
     assert_eq!(objects(&a), 1, "Cut cut the selected object a frame later");
 }
 
+/// When Home covers the document and another window has selected label text, Copy in the main window
+/// leaves the pending artwork write alone. The main window has no selected label text to copy.
+#[test]
+fn copy_under_home_preserves_a_pending_write_when_no_label_copies() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.app.run("app.home", json!({})).unwrap();
+    a.frame(vec![]);
+    assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
+    select_label_text_in_another_window(&mut a);
+    // The key stage reads the main window's previous focus record. Give that window a pass to
+    // record the child window's label selection so it leaves the Copy event for the labels.
+    a.frame(vec![]);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is pending before the chord");
+
+    let (copy, after) = clipboard_chord(&mut a, Event::Copy);
+    assert!(copied(&copy).is_empty());
+    assert!(copied(&after).is_empty());
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is still pending");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the earlier copy reached the clipboard");
+}
+
+#[test]
+fn cut_left_to_labels_is_dropped_if_home_opens_before_the_next_pass() {
+    let mut a = App::new();
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    let st = a.app.session.active().unwrap();
+    let doc = st.doc.clone();
+    let undo = st.history.undo.len();
+    assert_eq!(a.selected(), 1);
+
+    let cut = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Cut]);
+    assert!(copied(&cut).is_empty());
+    assert!(std::sync::Arc::ptr_eq(&doc, &a.app.session.active().unwrap().doc), "Cut waits for the next pass");
+    a.app.run("app.home", json!({})).unwrap();
+    let after = a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let st = a.app.session.active().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&doc, &st.doc), "the queued Cut leaves the covered document intact");
+    assert_eq!(st.history.undo.len(), undo);
+    assert!(copied(&after).is_empty());
+    assert!(a.app.ui.home.is_some());
+}
+
+/// A Copy left to the labels of another window keeps an earlier copy's pending write until it copies something: when
+/// Home opens before it runs and holds it back, the earlier copy still reaches the clipboard.
+#[test]
+fn copy_held_back_by_home_before_the_next_pass_keeps_a_pending_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.frame(vec![]);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is pending before the chord");
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert!(copied(&copy).is_empty(), "no label of the main window copies");
+    a.app.run("app.home", json!({})).unwrap();
+    let after = a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert!(copied(&after).is_empty(), "the Home screen holds the Copy back");
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is still pending");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the earlier copy reached the clipboard");
+}
+
+/// A Copy left to the labels of another window that does not run because another document became active keeps the
+/// pending write of a copy made in that document before the next pass.
+#[test]
+fn copy_left_to_labels_that_does_not_run_keeps_a_newer_pending_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    a.frame(vec![]);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert!(copied(&copy).is_empty(), "no label of the main window copies");
+    a.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    super::sysclip::copy_rect(&mut a.app);
+    assert!(a.app.clipboard_publishing.is_pending(), "the copy in the new document is pending");
+    a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert!(a.app.clipboard_publishing.is_pending(), "the Copy left to the labels does not run and keeps the newer copy");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the newer copy reached the clipboard");
+}
+
+#[test]
+fn label_copy_under_home_supersedes_a_pending_artwork_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.app.run("app.home", json!({})).unwrap();
+    let out = show_document_info(&mut a);
+    let length = "120 pt";
+    select_label_text(&mut a, &out, length);
+    assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
+    assert!(a.app.clipboard_publishing.is_pending());
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert_eq!(copied(&copy), [length]);
+    // Publish the label output as the window host would before the next pass.
+    super::sysclip::copy_elsewhere(&board, vec![(vectorcraft_engine::cmd::clipboard::TEXT, length.as_bytes().to_vec())]);
+    a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let pending = a.app.clipboard_publishing.is_pending();
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert!(!pending, "the label copy cancels the earlier write");
+    assert_eq!(super::sysclip::writes(&board), 0);
+    assert_eq!(a.app.system_clipboard_text().as_deref(), Some(length));
+}
+
 /// #8432: with text selected in another window's label, a Cut that runs a pass later cuts the
 /// object selected when it was pressed, not the objects a Select All in the same frame selected.
 /// The objects Select All selected stay selected after it.
@@ -567,12 +736,11 @@ fn panel_text_copied_before_the_art_formats_are_written_stays_on_the_clipboard()
 /// The centre of the text `label` painted last (in the topmost layer) in a frame's output; with
 /// `title`, the first one painted (the menu bar's).
 fn text_at(out: &egui::FullOutput, label: &str, title: bool) -> Pos2 {
-    let mut shapes: Box<dyn Iterator<Item = _>> = if title { Box::new(out.shapes.iter()) } else { Box::new(out.shapes.iter().rev()) };
-    shapes
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text().trim() == label => Some(Rect::from_min_size(t.pos, t.galley.size()).center()),
-            _ => None,
-        })
+    let shapes = crate::tests_labels::text_shapes(out);
+    let label_matches = |(shape, _): &(&egui::epaint::TextShape, egui::emath::TSTransform)| shape.galley.text().trim() == label;
+    let found = if title { shapes.into_iter().find(label_matches) } else { shapes.into_iter().rev().find(label_matches) };
+    found
+        .map(|(shape, transform)| transform * Rect::from_min_size(shape.pos, shape.galley.size()).center())
         .unwrap_or_else(|| panic!("no {label:?} painted"))
 }
 

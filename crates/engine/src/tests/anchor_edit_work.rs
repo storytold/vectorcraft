@@ -1,15 +1,15 @@
 //! An edit of one anchor of a long selected path does not measure the path's segments
-//! ([`vectorcraft_geom::path::measured_segments`]) to check that it stays within the canvas, its
+//! ([`craft_geom::path::measured_segments`]) to check that it stays within the canvas, its
 //! undo step keeps the chunk of anchors it changed rather than a copy of every anchor, and an edit
 //! that leaves the anchor as it was records no undo step.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::path::measured_segments;
+use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::path::measured_segments;
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, SubPath, Vec2};
 
 use crate::*;
 
@@ -225,6 +225,7 @@ fn a_linked_handle_makes_the_anchor_smooth() {
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": 1}),
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": true, "independent": true}),
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": true, "independent": "no"}),
+        json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": true, "symmetric": true}),
         json!({"id": id.0, "anchor": 100, "which": "out", "x": 0, "y": 0, "link": true}),
         json!({"id": id.0, "anchor": 7, "which": "out", "x": 1.7e308, "y": 1.7e308, "link": true}),
         json!({"id": id.0, "anchor": 7, "which": "out", "x": 0, "y": -1e9, "link": true}),

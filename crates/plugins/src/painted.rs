@@ -18,10 +18,10 @@
 //! a spot swatch, and every swatch and pattern a paint names in the document ([`check_references`]).
 //! One fault refuses the whole result, naming the field.
 
+use craft_geom::{FillRule, PathData};
 use serde_json::{Map, Value};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, LineCap, LineJoin};
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::objects::{MAX_COORD, MAX_ITEMS, MAX_OBJECTS, MAX_STROKE_WIDTH, MITER_LIMIT, OutStroke, check_point, out_err};
 use crate::{Error, Result};

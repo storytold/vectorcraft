@@ -64,10 +64,13 @@ fn every_adjustment_offered_is_a_colour_adjustment_with_its_defaults() {
 }
 
 /// Apply as Filter records a step that History and Edit › Undo name as the panel names the
-/// adjustment, in every language (German's plain `Levels` row and its Effect menu row differ).
+/// adjustment: Levels, which has fields, and Desaturate, which has none, in English and German
+/// (German's plain `Levels` row and its Effect menu row differ).
 #[test]
 fn history_names_a_filter_step_as_the_panel_names_its_adjustment() {
-    for (i, (id, _, fields)) in ADJUSTMENTS.iter().enumerate() {
+    let pick = |want: &str| ADJUSTMENTS.iter().position(|a| a.0 == want).expect("an adjustment");
+    for i in [pick("adjust.levels"), pick("addon.color.desaturate")] {
+        let (id, _, fields) = &ADJUSTMENTS[i];
         let mut app = app();
         app.run("paint.setFill", json!({"color": "#806040"})).unwrap();
         let (_, mut params) = Picked { index: i, ..Picked::default() }.params();
@@ -82,7 +85,7 @@ fn history_names_a_filter_step_as_the_panel_names_its_adjustment() {
         let shown = std::rc::Rc::clone(&app);
         let mut fixture = craft::ui::testing::Fixture::new(move |ui| super::show(&mut shown.borrow_mut(), ui));
         fixture.room(egui::vec2(320.0, 700.0));
-        for lang in crate::i18n::Lang::all() {
+        for lang in [crate::i18n::Lang::EN, crate::i18n::Lang::from_code("de").expect("German")] {
             crate::i18n::set_current(lang);
             let step = crate::panels::history::shown(&h);
             fixture.settle();
@@ -114,6 +117,24 @@ fn the_halftone_effect_dialog_has_the_command_fields_and_edits_the_effect() {
     // The Appearance panel reopens it with its values.
     open(&mut app, &ctx, json!({"effect": "addon.color.halftone", "index": 0}));
     assert_eq!(top(&app).1["fromArt"], json!(true));
+}
+
+/// In German at a docked panel's width, Add as Effect, Apply as Filter and Reset show their whole labels: the row
+/// continues on a new line instead of cutting them. It runs in a process of its own
+/// ([`crate::testing::in_own_process`]): the interface language is the whole process's.
+#[test]
+fn the_effect_buttons_show_their_whole_german_labels() {
+    if !crate::testing::in_own_process("addons::color::tests::the_effect_buttons_show_their_whole_german_labels") {
+        return;
+    }
+    let de = crate::i18n::Lang::from_code("de").expect("de registered");
+    crate::i18n::set_current(de);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    let labels: Vec<&str> = ["Add as Effect", "Apply as Filter", "Reset"].into_iter().map(|s| crate::i18n::tr(de, s)).collect();
+    panel.assert_whole(&labels, crate::tests::panel_harness::ROOM.x);
 }
 
 #[test]

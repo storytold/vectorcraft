@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign};
+use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -76,15 +76,17 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// After a transform of `n` with `sc`: snap `n` and every object in it that is pixel-aligned to the
 /// pixel grid, the art of linked opacity masks included. Objects that are not pixel-aligned stay as
-/// they are.
-pub(crate) fn keep_pixel_aligned(n: &mut Node, sc: Scaling) {
+/// they are. Reports whether snapping moves geometry or rounds a painted stroke.
+pub(crate) fn keep_pixel_aligned(n: &mut Node, sc: Scaling) -> bool {
     let mut found = vec![];
     aligned_within(n, &mut vec![], &mut found);
+    let mut snapped = false;
     for at in found {
         if let Some(a) = node_at(n, &at) {
-            snap_object(a, sc);
+            snapped |= snap_object(a, sc);
         }
     }
+    snapped
 }
 
 /// One step from an object down to an object it holds: its child at an index, or the art of its
@@ -132,28 +134,43 @@ fn node_at<'a>(n: &'a mut Node, steps: &[Step]) -> Option<&'a mut Node> {
 /// After a transform of object `id` with `sc`: when `id` is a path of a pixel-aligned compound path
 /// (moved on its own, as with Group Selection), snap that compound path to the pixel grid again.
 /// The compound path holds the property, so [`keep_pixel_aligned`] on the path alone does nothing.
-pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) {
-    let Some(parent) = d.parent_of(id) else { return };
-    if let Some(n) = d.node_mut(parent)
-        && matches!(n.kind, NodeKind::Compound { .. })
-        && n.extras().pixel_aligned
-    {
-        snap_object(n, sc);
+pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) -> bool {
+    d.parent_of(id)
+        .and_then(|parent| d.node_mut(parent))
+        .is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned && snap_object(n, sc))
+}
+
+/// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
+/// path is read at the parent's place, without looking either object up by id.
+pub(crate) fn keep_compound_aligned_at(d: &mut Document, path: &[usize], sc: Scaling) -> bool {
+    if !in_aligned_compound(d, path) {
+        return false;
     }
+    path.split_last().and_then(|(_, up)| d.node_mut_at(up)).is_some_and(|n| snap_object(n, sc))
+}
+
+/// Whether the object at `path` in `d`'s tree is a path of a pixel-aligned compound path, which
+/// [`keep_compound_aligned_at`] snaps after a transform of the path.
+pub(crate) fn in_aligned_compound(d: &Document, path: &[usize]) -> bool {
+    path.split_last().is_some_and(|(_, up)| {
+        !up.is_empty() && d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned)
+    })
 }
 
 /// After any edit ([`Session::edit`]): snap each pixel-aligned object that the edit changed or added
 /// (its node in `doc` is not the one in `before`), with the pixel-aligned art of its linked opacity
-/// mask, to the pixel grid. Objects the edit did not touch are not visited.
-pub(crate) fn refresh(before: &Document, doc: &mut Document) {
+/// mask, to the pixel grid. Objects the edit did not touch are not visited. Reports whether
+/// snapping moves geometry, rounds a painted stroke or moves a symbol instance.
+pub(crate) fn refresh(before: &Document, doc: &mut Document) -> bool {
     let mut ids = vec![];
     changed_aligned(&before.layers, &doc.layers, &mut ids);
+    let mut snapped = false;
     for id in ids {
         if let Some(n) = doc.node_mut(id) {
-            keep_pixel_aligned(n, Scaling::default());
+            snapped |= keep_pixel_aligned(n, Scaling::default());
         }
     }
-    refresh_symbols(before, doc);
+    snapped | refresh_symbols(before, doc)
 }
 
 /// How far the linear part of an instance's transform may be from its symbol's natural size, as a
@@ -168,10 +185,11 @@ const ACTUAL_SIZE_TOLERANCE: f64 = 1e-9;
 /// pixel-aligned symbol in an object the edit changed or added, the art of opacity masks included.
 /// An instance in another symbol's art, the art on the symbol editing layer included, is placed by
 /// that symbol's instances and is left as it is. A document without pixel-aligned symbols is not walked.
-fn refresh_symbols(before: &Document, doc: &mut Document) {
+/// Reports whether a snap moved geometry or rounded a painted stroke.
+fn refresh_symbols(before: &Document, doc: &mut Document) -> bool {
     let aligned = doc.pixel_aligned_symbols();
     if aligned.is_empty() {
-        return;
+        return false;
     }
     let was = before.pixel_aligned_symbols();
     // The symbol whose editing mode this edit ended, if any.
@@ -179,6 +197,7 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
     let edited_now = doc.symbol_edit.as_ref().map(|e| e.symbol.as_str());
     let edit_ended = edited_before.filter(|b| edited_now != Some(*b)).map(str::to_owned);
     let mut every = false;
+    let mut snapped = false;
     for name in &aligned {
         let art_before = before.symbols.iter().find(|s| &s.name == name).map(|s| &s.art);
         let art_now = doc.symbols.iter().find(|s| &s.name == name).map(|s| &s.art);
@@ -188,7 +207,8 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
         };
         let size_changed = before.symbol_natural_xf(name) != doc.symbol_natural_xf(name);
         if !was.contains(name) || edit_ended.as_deref() == Some(name.as_str()) || art_changed || size_changed {
-            snap_symbol_art(doc, name);
+            let (_, art_snapped) = snap_symbol_art(doc, name);
+            snapped |= art_snapped;
             every = true;
         }
     }
@@ -198,10 +218,10 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
     if every {
         for layer in doc.layers.iter_mut() {
             if Some(layer.id) != editing && holds_instance(layer, &natural) {
-                snap_instances_in(Arc::make_mut(layer), &natural);
+                snapped |= snap_instances_in(Arc::make_mut(layer), &natural);
             }
         }
-        return;
+        return snapped;
     }
     let (mut ids, mut masked) = (vec![], vec![]);
     if let Some(layer) = editing {
@@ -212,29 +232,22 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
     }
     for id in ids {
         if let Some(n) = doc.node_mut(id) {
-            snap_instance(n, &natural);
+            snapped |= snap_instance(n, &natural);
         }
     }
     for id in masked {
         if let Some(m) = doc.node_mut(id).and_then(|n| n.extras_if_any()).and_then(|e| e.mask.as_mut()) {
-            snap_instances_in(Arc::make_mut(&mut m.art), &natural);
+            snapped |= snap_instances_in(Arc::make_mut(&mut m.art), &natural);
         }
     }
+    snapped
 }
 
 /// Among the objects of `after` that differ from their counterparts in `before` (or are new), in
 /// groups too: the instances of the symbols in `natural` (`ids`), and the objects whose opacity
 /// mask art holds such instances (`masked`).
 fn changed_instances(before: &[Arc<Node>], after: &[Arc<Node>], natural: &HashMap<String, Affine>, ids: &mut Vec<NodeId>, masked: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().mask.as_ref().is_some_and(|m| holds_instance(&m.art, natural)) {
             masked.push(a.id);
         }
@@ -258,46 +271,48 @@ fn holds_instance(n: &Node, natural: &HashMap<String, Affine>) -> bool {
 
 /// [`snap_instance`] on every instance of a symbol in `natural` in `n`, the art of its opacity
 /// masks included. Only what holds such an instance is copied for editing.
-fn snap_instances_in(n: &mut Node, natural: &HashMap<String, Affine>) {
-    snap_instance(n, natural);
+fn snap_instances_in(n: &mut Node, natural: &HashMap<String, Affine>) -> bool {
+    let mut snapped = snap_instance(n, natural);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && holds_instance(&m.art, natural)
     {
-        snap_instances_in(Arc::make_mut(&mut m.art), natural);
+        snapped |= snap_instances_in(Arc::make_mut(&mut m.art), natural);
     }
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if holds_instance(c, natural) {
-                snap_instances_in(Arc::make_mut(c), natural);
+                snapped |= snap_instances_in(Arc::make_mut(c), natural);
             }
         }
     }
+    snapped
 }
 
 /// Snap the art of pixel-aligned symbol `name` to the pixel grid as it is drawn at the symbol's
 /// natural size: each path and compound path in it snaps as a pixel-aligned object does
-/// ([`snap_object`]), measured from the symbol's origin. The art is stored again only when
-/// something in it moved, and the answer says whether it did.
-pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> bool {
+/// ([`snap_object`]), measured from the symbol's origin. Returns whether the stored art changed
+/// and whether snapping moved geometry or rounded a painted stroke.
+pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> (bool, bool) {
     let natural = doc.symbol_natural_xf(name);
     let det = natural.determinant();
     if !det.is_finite() || det.abs() < 1e-18 {
-        return false;
+        return (false, false);
     }
-    let Some(sym) = doc.symbols.iter_mut().find(|s| s.name == name) else { return false };
+    let Some(sym) = doc.symbols.iter_mut().find(|s| s.name == name) else { return (false, false) };
     // Instances draw the art's strokes at their stored width, and the art of unlinked opacity
     // masks, which `Node::transform` leaves alone, at the natural size too.
     let mut art = (*sym.art).clone();
     art.transform(natural, false);
     transform_unlinked_masks(&mut art, natural);
-    if !snap_art(&mut art) {
-        return false;
+    let mut snapped = false;
+    if !snap_art(&mut art, &mut snapped) {
+        return (false, false);
     }
     let inverse = natural.inverse();
     art.transform(inverse, false);
     transform_unlinked_masks(&mut art, inverse);
     sym.art = Arc::new(art);
-    true
+    (true, snapped)
 }
 
 /// Transform the art of every unlinked opacity mask in `n` by `xf`, in the art of other masks
@@ -332,34 +347,34 @@ fn holds_unlinked_mask(n: &Node, unlinked: bool) -> bool {
 
 /// Snap every path and compound path in `n` ([`can_align`]) with [`snap_object`], the art of
 /// opacity masks included (those of a compound path's paths too). Returns whether anything
-/// changed.
-fn snap_art(n: &mut Node) -> bool {
+/// changed and accumulates geometry and painted stroke changes in `snapped`.
+fn snap_art(n: &mut Node, snapped: &mut bool) -> bool {
     let mut moved = false;
     if can_align(n) {
         let was = n.clone();
-        snap_object(n, Scaling::default());
+        *snapped |= snap_object(n, Scaling::default());
         moved = *n != was;
         if let Some(children) = n.children_mut() {
             for c in children.iter_mut() {
                 if c.extras().mask.is_some() {
-                    moved |= snap_mask(Arc::make_mut(c));
+                    moved |= snap_mask(Arc::make_mut(c), snapped);
                 }
             }
         }
     } else if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
-            moved |= snap_art(Arc::make_mut(c));
+            moved |= snap_art(Arc::make_mut(c), snapped);
         }
     }
     // After the object itself, which a linked mask follows.
-    snap_mask(n) || moved
+    snap_mask(n, snapped) || moved
 }
 
 /// [`snap_art`] on the art of `n`'s opacity mask. Returns whether anything changed.
-fn snap_mask(n: &mut Node) -> bool {
+fn snap_mask(n: &mut Node, snapped: &mut bool) -> bool {
     let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) else { return false };
     let mut art = (*m.art).clone();
-    if !snap_art(&mut art) {
+    if !snap_art(&mut art, snapped) {
         return false;
     }
     m.art = Arc::new(art);
@@ -370,9 +385,9 @@ fn snap_mask(n: &mut Node) -> bool {
 /// symbol's natural size (`natural`, by symbol name), reflected across one axis or not. A scaled,
 /// rotated (a half turn included) or sheared instance stays where it is. The instance moves as any
 /// move moves it ([`Node::transform`]), so the art of a linked opacity mask moves with it.
-fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>) {
-    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return };
-    let Some(nat) = natural.get(symbol.as_str()) else { return };
+fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>) -> bool {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return false };
+    let Some(nat) = natural.get(symbol.as_str()) else { return false };
     let [a, b, c, d, e, f] = xf.as_coeffs();
     let [na, _, _, nd, _, _] = nat.as_coeffs();
     let near = |v: f64, to: f64| (v.abs() - to.abs()).abs() <= ACTUAL_SIZE_TOLERANCE * to.abs().max(1.0);
@@ -381,41 +396,75 @@ fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>) {
     // Flipped along both axes is a half turn, which counts as rotated.
     let half_turn = a * na < 0.0 && d * nd < 0.0;
     if !actual || half_turn || !e.is_finite() || !f.is_finite() {
-        return;
+        return false;
     }
     let (x, y) = (e.round(), f.round());
     if x == e && y == f {
-        return;
+        return false;
     }
     n.transform(Affine::translate((x - e, y - f)), Scaling::default());
     // Whole points exactly, which adding the offset to the old position need not give.
     if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
         *xf = Affine::new([a, b, c, d, x, y]);
     }
+    true
 }
 
 /// After a pass that moved what objects `ids` hold (Objects on Path placing its members): snap the
 /// pixel-aligned objects and the instances of pixel-aligned symbols in them to the pixel grid
-/// again.
-pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
+/// again. Reports whether snapping moves geometry, rounds a painted stroke or moves an instance.
+pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let natural = aligned_symbol_transforms(doc);
+    keep_aligned_in_with(doc, ids, &natural)
+}
+
+/// [`keep_aligned_in`] with the symbols' natural-size transforms from [`aligned_symbol_transforms`].
+pub(crate) fn keep_aligned_in_with(doc: &mut Document, ids: &[NodeId], natural: &HashMap<String, Affine>) -> bool {
+    let mut snapped = false;
     for id in ids {
         if doc.node(*id).is_some_and(holds_aligned)
             && let Some(n) = doc.node_mut(*id)
         {
-            keep_pixel_aligned(n, Scaling::default());
+            snapped |= keep_pixel_aligned(n, Scaling::default());
         }
     }
-    let aligned = doc.pixel_aligned_symbols();
-    if aligned.is_empty() {
-        return;
+    if natural.is_empty() {
+        return snapped;
     }
-    let natural: HashMap<String, Affine> = aligned.iter().map(|name| (name.clone(), doc.symbol_natural_xf(name))).collect();
     for id in ids {
-        if doc.node(*id).is_some_and(|n| holds_instance(n, &natural))
+        if doc.node(*id).is_some_and(|n| holds_instance(n, natural))
             && let Some(n) = doc.node_mut(*id)
         {
-            snap_instances_in(n, &natural);
+            snapped |= snap_instances_in(n, natural);
         }
+    }
+    snapped
+}
+
+/// The natural-size transform of each symbol aligned to the pixel grid, by name.
+pub(crate) fn aligned_symbol_transforms(doc: &Document) -> HashMap<String, Affine> {
+    doc.pixel_aligned_symbols()
+        .into_iter()
+        .map(|name| {
+            let xf = doc.symbol_natural_xf(&name);
+            (name, xf)
+        })
+        .collect()
+}
+
+/// Snap the natural-size instances of the symbols in `natural` that object `id` holds to the pixel
+/// grid again, except in a symbol's editing layer, whose instances the outer symbol places.
+pub(crate) fn keep_symbol_instances_aligned(doc: &mut Document, id: NodeId, natural: &HashMap<String, Affine>) {
+    if natural.is_empty() || doc.symbol_edit.as_ref().is_some_and(|e| doc.layer_of(id) == Some(e.layer)) {
+        return;
+    }
+    if doc.node(id).is_some_and(|n| holds_instance(n, natural))
+        && let Some(n) = doc.node_mut(id)
+    {
+        snap_instances_in(n, natural);
     }
 }
 
@@ -423,15 +472,7 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
 /// pixel-aligned or hold pixel-aligned art in a linked opacity mask. Inside such an object the
 /// walk stops: [`keep_pixel_aligned`] visits what it holds.
 fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<std::collections::HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().pixel_aligned || a.extras().mask.as_ref().is_some_and(|m| m.linked && holds_aligned(&m.art)) {
             out.push(a.id);
         } else if let Some(children) = a.children() {
@@ -459,10 +500,19 @@ pub(crate) fn resnap_with(d: &mut Document, id: NodeId, sc: Scaling) {
 
 /// After an edit of `n`'s strokes: when `n` is pixel-aligned, round its stroke weights and snap it to
 /// the pixel grid again, since a new weight or alignment can move where the stroke's edges fall.
-pub(crate) fn snap_if_aligned(n: &mut Node) {
-    if n.extras().pixel_aligned {
-        snap_object(n, Scaling::default());
-    }
+pub(crate) fn snap_if_aligned(n: &mut Node) -> bool {
+    n.extras().pixel_aligned && snap_object(n, Scaling::default())
+}
+
+/// Whether `n` holds pixel-aligned art or an instance of a pixel-aligned symbol. Size fitting uses
+/// this to decide whether to measure snapped bounds for candidate transforms.
+pub(crate) fn snaps_after_edit(n: &Node, symbols: &HashMap<String, Affine>) -> bool {
+    holds_aligned(n) || !symbols.is_empty() && holds_instance(n, symbols)
+}
+
+/// The pixel-aligned symbols of `d`, keyed by name, for [`snaps_after_edit`].
+pub(crate) fn aligned_symbols(d: &Document) -> HashMap<String, Affine> {
+    d.pixel_aligned_symbols().into_iter().map(|name| (name, Affine::IDENTITY)).collect()
 }
 
 /// Whether `n` or an object in it, or in the art of a linked opacity mask in it, is pixel-aligned.
@@ -473,38 +523,42 @@ fn holds_aligned(n: &Node) -> bool {
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_aligned(c)))
 }
 
-/// Snap pixel-aligned object `n` to the pixel grid: its stroke weights become whole points (at
-/// least 1), and its horizontal and vertical straight segments move to whole points, or to half
-/// points when a centered stroke has an odd weight, so that the stroke's edges fall on the grid.
+/// Snap pixel-aligned object `n` to the pixel grid: its stroke weights of 1 point or more become
+/// whole points ([`round_strokes`]), and its horizontal and vertical straight segments move to whole points, or to half
+/// points when a centered stroke has an odd weight, so that the edges of a whole-point stroke fall on the grid. A weight
+/// below 1 point is kept, and its painted edges fall between grid lines. Its segments snap to half points when another
+/// visible, painted, centered stroke on the object has an odd weight, and to whole points otherwise.
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
-/// whose anchors moved follow it ([`follow_snap`]).
-fn snap_object(n: &mut Node, sc: Scaling) {
-    let half = round_strokes(n);
+/// whose anchors moved follow it ([`follow_snap`]). Reports whether geometry or a painted stroke changed.
+fn snap_object(n: &mut Node, sc: Scaling) -> bool {
+    let (half, rounded) = round_strokes(n);
     let before = n.geometric_bounds();
     let mut moved = false;
     if let NodeKind::Compound { children, .. } = &mut n.kind {
-        // A path is copied for editing only when the snap moves it.
+        // Skip copying paths with no segments to snap.
         for c in children.iter_mut() {
-            if path_snaps(c, half) {
+            if has_segment_snap(c, half) {
                 let was = c.geometric_bounds();
                 let anchors = snaps_anchors(c);
                 let snapped = Arc::make_mut(c);
-                snap_path_node(snapped, half, sc);
-                if anchors {
-                    follow_snap(snapped, was, sc);
+                if snap_path_node(snapped, half, sc) {
+                    if anchors {
+                        follow_snap(snapped, was, sc);
+                    }
+                    moved = true;
                 }
-                moved = true;
             }
         }
     } else if snaps_anchors(n) {
         moved = snap_path_node(n, half, sc);
     } else {
         // A live shape is moved with `Node::transform`, which carries its gradients and mask along.
-        snap_path_node(n, half, sc);
+        return snap_path_node(n, half, sc) || rounded;
     }
     if moved {
         follow_snap(n, before, sc);
     }
+    moved || rounded
 }
 
 /// Whether a snap moves the anchors of path `n` itself (a plain path, or one with Live Corners)
@@ -535,37 +589,47 @@ fn follow_snap(n: &mut Node, before: Option<Rect>, sc: Scaling) {
     }
 }
 
-/// Round the stroke weights of `n` to whole points, at least 1 (strokes without weight stay
-/// without). Returns whether a visible, painted centered stroke has an odd weight.
-fn round_strokes(n: &mut Node) -> bool {
-    let rounds = |w: f64| if w > 0.0 { w.round().max(1.0) } else { w };
+/// Round the stroke weights of `n` of 1 point or more to whole points. A weight below 1 point
+/// keeps its value, and a stroke without weight stays without. Reports whether a visible, painted
+/// centered stroke has an odd weight and whether any visible, painted stroke was rounded.
+fn round_strokes(n: &mut Node) -> (bool, bool) {
+    let rounds = |w: f64| if w >= 1.0 { w.round() } else { w };
+    let mut rounded = false;
     let needs = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if rounds(st.width) != st.width));
     if needs {
         for item in &mut n.appearance.items {
             if let AppearanceItem::Stroke(st) = item {
-                st.width = rounds(st.width);
+                let width = rounds(st.width);
+                rounded |= st.visible && !st.paint.is_none() && width != st.width;
+                st.width = width;
             }
         }
     }
-    n.appearance.items.iter().any(|i| {
+    let half = n.appearance.items.iter().any(|i| {
         matches!(i, AppearanceItem::Stroke(st) if st.visible
             && !matches!(st.paint, Paint::None)
             && st.width > 0.0
             && st.width % 2.0 == 1.0
             && st.align == StrokeAlign::Center)
-    })
+    });
+    (half, rounded)
 }
 
 /// Snap path object `n`'s horizontal and vertical straight segments ([`snap_segments`]). A path
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
-/// stays a live shape. Returns whether it changed.
+/// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
 fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
     let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
-    if let LiveShape::Path { base, .. } = shape {
+    if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
+        let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
             return false;
+        }
+        if let Some(before) = before {
+            vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
         return true;
@@ -575,13 +639,20 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
         return false;
     }
     let (Some(from), Some(to)) = (path.bounds(), snapped.bounds()) else { return false };
-    n.transform(rect_to_rect(from, to), Scaling { keep_corners: true, patterns: sc.patterns, ..Scaling::default() });
+    // An interior edge can snap in the trial path without changing the live shape's bounds.
+    if from == to {
+        return false;
+    }
+    let xf = rect_to_rect(from, to);
+    if xf == Affine::IDENTITY {
+        return false;
+    }
+    n.transform(xf, Scaling { keep_corners: true, patterns: sc.patterns, ..Scaling::default() });
     true
 }
 
-/// Whether [`snap_path_node`] would change path object `n`: whether an anchor of the path it snaps
-/// moves. Another kind of object is not changed.
-fn path_snaps(n: &Node, half: bool) -> bool {
+/// Whether a segment would snap in the outline that [`snap_path_node`] works from.
+fn has_segment_snap(n: &Node, half: bool) -> bool {
     let NodeKind::Path { path, live, .. } = &n.kind else { return false };
     match live.as_deref() {
         Some(LiveShape::Path { base, .. }) => segment_moves(base, half).is_some(),

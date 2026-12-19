@@ -217,10 +217,12 @@ class Fixture:
             licence = fonts / "fonts" / family / "OFL.txt"
             licence.parent.mkdir(parents=True)
             licence.write_bytes(data)
-        # The existing cargo stub fails for every invocation. Only this producer fixture emits a GUI.
+        # The existing cargo stub fails for every invocation. Only this producer fixture emits a GUI, and
+        # only for a build in the nightly profile, where Cargo puts it (tagged releases keep `release`).
         (self.bin / "cargo").write_text(
             '#!/bin/sh\nset -eu\n'
-            'gui="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/vectorcraft"\n'
+            'case " $* " in *" --profile nightly "*) ;; *) echo "not a nightly-profile build: $*" >&2; exit 9 ;; esac\n'
+            'gui="$CARGO_TARGET_DIR/aarch64-apple-darwin/nightly/vectorcraft"\n'
             'mkdir -p "$(dirname "$gui")"\n'
             "printf \"#!/bin/sh\\necho 'VectorCraft %s (nightly-v1)'\\n\" \"$VECTORCRAFT_VERSION\" >\"$gui\"\n",
         )

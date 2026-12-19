@@ -9,9 +9,9 @@
 //! and `endAngle` places them a full ring's step apart from `startAngle` (one step past it for a
 //! single instance). The full ring's slot count is read back from that step, so dragging the
 //! splitter forward shows the hidden instances again.
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind, OrientedBox, RepeatKind, Selection};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::Handle;
 use crate::{Action, Cursor, Mods, ToolContext};

@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::SubPath;
+use craft_geom::SubPath;
 
 fn square(x: f64) -> PathData {
     PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)], true))
@@ -202,7 +202,7 @@ fn an_unchanged_path_stays_a_live_shape() {
         radii: [0.0; 4],
         radii_relative: false,
         kinds: Default::default(),
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
     };
     if let Some(NodeKind::Path { live: l, .. }) = d.node_mut(a).map(|n| &mut n.kind) {
         *l = Some(Box::new(live));
@@ -292,7 +292,7 @@ fn compound_guides_are_not_filter_targets() {
 #[test]
 fn new_objects_go_below_a_layers_ruler_guides() {
     let (mut d, _, layer) = doc();
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None });
     let gid = d.insert(Some(layer), usize::MAX, guide).unwrap();
     assert!(!filter_targets(&d, &[layer]).contains(&gid));
     let out = json!({"objects": [{"name": "N", "type": "path", "path": square(0.0)}]});

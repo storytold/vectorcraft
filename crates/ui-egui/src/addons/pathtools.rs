@@ -1,6 +1,6 @@
 //! Path Precision Tools in the interface: its submenu (Object › Plug-ins › Path Precision Tools),
 //! which selects its tools, opens its panels and runs Split / Add Points at Crossings, Set Corners… ([`set_corners`]), Divide into
-//! Dashes ([`dashes`]), Expand Dashes into Paths, Smooth Bridge ([`bridge`]), Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Add Bounding Rectangle…, Add Bounding Circle… and Add Inscribed Circle; the Anchor Inspector panel (the selected
+//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle… and Add Inscribed Circle; the Anchor Inspector panel (the selected
 //! anchor's position and handles as numbers, the add-on's anchor edits, the Corner Tool's values,
 //! [`corner`], and the Shared Edge Merge Tool's, [`shared_edge`]); the Parametric Shape panel
 //! ([`shape`]); its tools' options dialog (a double-click on the tool); and the Tangent Circle Tool's radius dialog
@@ -8,7 +8,6 @@
 //! dialog draws its circle with `shape.circleThroughPoints`. Canceling an Anchor Inspector field edit restores its
 //! opening value: an anchor edit is one undo step that the cancel takes back.
 
-pub mod bridge;
 pub mod corner;
 pub mod dashes;
 pub mod set_corners;
@@ -16,6 +15,7 @@ pub mod shape;
 pub mod shared_edge;
 pub mod tangent_circle;
 pub mod tangent_circle_radius;
+pub mod tangents;
 
 use craft::behavior::{ColumnWidth, EditEvents};
 use craft::menu::Node;
@@ -28,9 +28,9 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::addons::tangent_circle as tangent_circle_tool;
 use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, trim};
 
@@ -45,7 +45,7 @@ use crate::{VectorcraftApp, fields};
 pub const ID: &str = "anchorInspector";
 /// The tools' options dialog.
 pub const KIND: &str = "pathToolOptions";
-/// Common Tangents' command, whose menu item opens the command dialog with a Preview.
+/// Common Tangents' command, whose menu item opens its dialog ([`tangents`]).
 pub const COMMON_TANGENTS: &str = "addon.pathtools.commonTangents";
 /// The kinds of tangent Common Tangents' `tangents` picks, and their labels.
 pub const TANGENT_KINDS: &[(&str, &str)] = &[("All", "all"), ("External", "external"), ("Internal", "internal")];
@@ -55,12 +55,11 @@ pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
 /// Add Inscribed Circle's command, whose menu item runs it with no dialog.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
+pub const CENTERLINE: &str = "addon.pathtools.centerline";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
 /// The Anchor Inspector's anchor edits: X and Y, and each handle's length and angle, label and field side by side.
 const COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content, ColumnWidth::fill(1.0), ColumnWidth::Content, ColumnWidth::fill(1.0)];
-/// The close buttons, one share each.
-const CLOSE_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
 /// The buttons that run an add-on command on the selection, as (label, command).
 const ACTIONS: [(&str, &str); 4] = [
     ("Make Smooth", "addon.pathtools.smooth"),
@@ -122,9 +121,9 @@ pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'sta
 }
 
 /// Object › Plug-ins › Path Precision Tools.
-pub fn menu() -> Vec<Node> {
+pub fn menu(show_centerline: bool) -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
-    vec![
+    let mut items = vec![
         tool("Anchor Eraser Brush", anchor_eraser::ID),
         tool("Extend Path Tool", extend_path::ID),
         tool("Measure & Inspect Tool", measure_inspect::ID),
@@ -143,18 +142,25 @@ pub fn menu() -> Vec<Node> {
         cp("Split at Crossings", "addon.pathtools.crossings", json!({ "cut": true })),
         c("Divide into Dashes…", dashes::COMMAND),
         cp("Expand Dashes into Paths", "addon.pathtools.expandDashes", json!({})),
-        c("Smooth Bridge…", bridge::COMMAND),
         cp("Convert to Parametric Shape", "addon.pathtools.shape.convert", json!({})),
         c("Tangent Circle…", tangent_circle::COMMAND),
-        cp("Common Tangents…", COMMON_TANGENTS, json!({ "tangents": "all", "centerline": false })),
+        c("Common Tangents…", COMMON_TANGENTS),
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
-    ]
+    ];
+    if show_centerline {
+        items.push(cp(
+            "Centerline…",
+            CENTERLINE,
+            json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false }),
+        ));
+    }
+    items
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
-fn first_anchor(app: &VectorcraftApp) -> Option<(vectorcraft_geom::Anchor, usize)> {
+fn first_anchor(app: &VectorcraftApp) -> Option<(craft_geom::Anchor, usize)> {
     let st = app.session.active()?;
     let count = st.selection.anchors.values().map(|a| a.len()).sum();
     let (id, set) = st.selection.anchors.iter().find(|(_, a)| !a.is_empty())?;
@@ -171,7 +177,9 @@ fn polar(p: Point, h: Point) -> Option<(f64, f64)> {
 
 /// What the Anchor Inspector shows for the selection.
 pub(crate) fn readout(app: &VectorcraftApp) -> Readout {
-    let Some((a, count)) = first_anchor(app) else { return Readout { count: 0, anchor: None } };
+    let Some((a, count)) = first_anchor(app) else {
+        return Readout { count: 0, anchor: None };
+    };
     let origin = app.ruler_origin();
     let handles = [a.h_in, a.h_out].map(|h| polar(a.p, h));
     let anchor = AnchorReadout {
@@ -241,7 +249,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
             // A handle's length is a size: `50%` is half of it.
             let len = fields::size_field(ui, tl!("Length"), anchor.map(|a| a.lengths[i]), lengths);
             edits.push(length(ui, if i == 0 { "in-length" } else { "out-length" }, len, &|v| json!({ format!("{side}Length"): v })));
-            Text::new("∠").show(ui);
+            Text::new(tl!("Angle")).show(ui);
             let shown = anchor.and_then(|a| a.angles[i]).map(|v| in_turn_of(v, typed_angles[i]));
             let events = angle(ui, if i == 0 { "in-angle" } else { "out-angle" }, shown);
             typed_angles[i] = if events.ended().is_some() { None } else { events.value().copied().flatten().or(typed_angles[i]) };
@@ -264,9 +272,10 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
             points = v as u32;
         }
     });
-    // The label above and the three ways under it: beside the label they overflow a narrow dock.
+    // The label above and the three ways under it: beside the label they overflow a narrow dock. Each button keeps its
+    // label's width, and a button the line has no room for goes to the next line.
     Text::new(tl!("Close Path:")).show(ui);
-    let _ = Grid::new(&CLOSE_COLUMNS).show(ui, |ui, _| {
+    let _ = Row::new().wrap(true).show(ui, |ui, _| {
         for (mode, label) in CLOSE_MODES {
             if clicked(&Button::new(tl!(label)).enabled(selected).show(ui)) {
                 action = Some(("addon.pathtools.close", json!({ "mode": mode })));
@@ -296,7 +305,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Tools whose options the dialog edits.
 pub fn has_options(tool: &str) -> bool {
-    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID].contains(&tool)
+    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID, trim::ID].contains(&tool)
 }
 
 /// The dialog's values from a tool's options object.
@@ -322,6 +331,9 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
     if tool == extend_path::ID {
         let modes = EXTEND_MODES.iter().map(|(value, label)| ((*value).to_owned(), tl!(*label).into())).collect();
         return vec![Param::new("mode", tl!("Mode"), ParamKind::choice(modes, Some("straight".into())))];
+    }
+    if tool == trim::ID {
+        return vec![Param::new("join", tl!("Join"), ParamKind::bool(true))];
     }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;

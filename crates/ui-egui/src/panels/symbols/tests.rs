@@ -12,9 +12,10 @@ fn symbols(app: &mut VectorcraftApp) -> Vec<String> {
     list["symbols"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect()
 }
 
-/// Pixels of `img` that something paints opaquely, and those of them that are red.
-fn painted(img: &vectorcraft_render::Rendered) -> (usize, usize) {
-    let painted: Vec<&[u8; 4]> = img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
+/// Opaque art pixels of `img` apart from its white paper, and those of them that are red.
+fn painted(img: &vectorcraft_render::Rendered<Vec<u32>>) -> (usize, usize) {
+    let bytes: &[u8] = bytemuck::cast_slice(&img.pixels);
+    let painted: Vec<&[u8; 4]> = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[..3] != [255; 3]).collect();
     let red = painted.iter().filter(|p| p[0] > 150 && p[1] < 80 && p[2] < 80).count();
     (painted.len(), red)
 }
@@ -45,7 +46,7 @@ fn mapped_art_fills_its_box_in_the_box_s_proportions() {
     let img = render_art(&mut r, doc, "Wide", art, (40, 40)).expect("the art");
     let (painted, red) = painted(&img);
     assert!(red * 10 >= 40 * 40 * 9 && red == painted, "{painted} painted, {red} red");
-    assert!(render_art(&mut r, doc, "Wide", vectorcraft_geom::Rect::new(0.0, 0.0, 0.0, 10.0), (40, 40)).is_none());
+    assert!(render_art(&mut r, doc, "Wide", craft_geom::Rect::new(0.0, 0.0, 0.0, 10.0), (40, 40)).is_none());
 }
 
 /// A symbol that nests another (a library's included) shows the nested art in its
@@ -70,6 +71,50 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
         let (painted, red) = painted(&img);
         assert!(painted > 0 && red * 10 >= painted * 9, "the nested Dot paints it: {painted} painted, {red} red");
     }
+}
+
+/// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
+/// Gray fill keeps its color) gets a new thumbnail key, and its thumbnail shows the Gray fill as
+/// the CMYK page does.
+#[test]
+fn symbol_thumbnails_follow_the_document_color_mode() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let mut rgb = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let art = Node::path(rgb.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+    rgb.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+    let mut cmyk = rgb.clone();
+    cmyk.color_mode = ColorMode::Cmyk;
+    assert_ne!(Thumbs::of(&rgb).key("Plain"), Thumbs::of(&cmyk).key("Plain"));
+    let cmyk = Arc::new(cmyk);
+    let before = document_symbols(&cmyk, 1);
+    let lib = Arc::new(SymbolLibrary { name: "Plain".into(), doc: (*cmyk).clone() });
+    let library_before = library_symbols(&lib);
+    let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+    vectorcraft_color::cms::with_active(cms, || {
+        let after = document_symbols(&cmyk, 1);
+        let library_after = library_symbols(&lib);
+        assert_ne!(library_before.key("Plain"), library_after.key("Plain"), "library keys refresh too");
+        assert!(Rc::ptr_eq(&library_after, &library_symbols(&lib)), "idle library frames reuse keys");
+        assert_ne!(after.key("Plain"), before.key("Plain"), "profile changes refresh memoized keys");
+        assert!(Rc::ptr_eq(&after, &document_symbols(&cmyk, 1)), "idle frames reuse keys");
+        assert_eq!(after.key("Missing"), None, "missing symbols have no picture key");
+        assert_eq!(after.key("Plain"), document_symbols(&cmyk, 2).key("Plain"), "unrelated edits keep the picture");
+    });
+    let centre = |d: &Document| {
+        let img = render_thumb(&mut vectorcraft_render::Renderer::new(), d, "Plain", 20).expect("a thumbnail");
+        img.pixels[10 * 20 + 10].to_ne_bytes()
+    };
+    // The art drawn on a CMYK page.
+    let mut page = Document::new_with_mode(10.0, 10.0, ColorMode::Cmyk);
+    let layer = page.layers[0].id;
+    page.insert(Some(layer), 0, art).unwrap();
+    let want = vectorcraft_render::Renderer::new().render_region(&page, page.artboards[0].rect, 1.0, false).pixel(5, 5);
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+    assert!(near(centre(&cmyk), want), "{:?} vs the page's {want:?}", centre(&cmyk));
+    assert!(!near(centre(&rgb), want), "an RGB document shows the Gray fill another way");
 }
 
 /// `draw` in the panel harness over `app`, with the app's dialogs on the fixture's window, as the
@@ -253,7 +298,7 @@ fn checked_view(app: &VectorcraftApp) -> Vec<&'static str> {
     menu_states(app, &mut states);
     let checked = |view: &str| {
         let row = CommandRef::with_params("ui.panelView", json!({"panel": "symbols", "view": view}));
-        states.get(&row) == Some(&CommandState::new().checked(true))
+        states.get(&row).is_some_and(|s| s.is_enabled() && s.is_checked() == Some(true))
     };
     ["thumbnail", "smallList", "largeList"].into_iter().filter(|&view| checked(view)).collect()
 }
@@ -1173,6 +1218,127 @@ fn properties_and_symbols_panels_walk_the_selection_once_per_revision() {
     assert_eq!(scans(), before + 1);
 }
 
+/// The names of the symbols the selected instances are instances of, each once, found by walking
+/// every selected subtree on each call: what the cached list must match.
+fn walked_names(app: &VectorcraftApp) -> Vec<String> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let mut names = vec![];
+    for n in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+        n.walk(&mut |c| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+                names.push(symbol.clone());
+            }
+        });
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+thread_local! {
+    /// [`panel_and_bar_lookups`] of this thread.
+    static PANEL_AND_BAR_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The lookups by id that [`panel_and_bar`] has made on this thread, without those of the menus
+/// the harness's frames rebuild.
+fn panel_and_bar_lookups() -> u64 {
+    PANEL_AND_BAR_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// The Symbols panel and the symbol instances' controls of the Control bar.
+fn panel_and_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let before = vectorcraft_doc::path_lookups();
+    show(app, ui);
+    control_bar(app, ui);
+    PANEL_AND_BAR_LOOKUPS.with(|n| n.set(n.get() + vectorcraft_doc::path_lookups() - before));
+}
+
+/// The Symbols panel finds the names of the selected instances' symbols, and the Control bar the
+/// symbol they share, once per document revision: over idle frames with 1,024 instances selected,
+/// their draws look up at most one node per instance in all, and both follow a rename, Undo and a
+/// new selection.
+#[test]
+fn linked_symbol_names_are_found_once_per_revision() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    for (x, name) in [(10, "S"), (60, "T")] {
+        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("symbol.new", json!({"name": name})).unwrap();
+    }
+    // Two instances, doubled nine times.
+    for _ in 0..9 {
+        app.run("select.all", json!({})).unwrap();
+        app.run("edit.duplicate", json!({})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    let instances = app.session.active().map_or(0, |st| st.selection.objects.len()) as u64;
+    assert_eq!(instances, 1024);
+    let mut p = harness(app, panel_and_bar);
+    assert_eq!(linked_symbols(&mut p.app()), ["S", "T"]);
+    let before = panel_and_bar_lookups();
+    for _ in 0..10 {
+        p.frame();
+    }
+    let lookups = panel_and_bar_lookups() - before;
+    assert!(lookups <= instances, "10 idle frames looked up {lookups} nodes for {instances} selected instances");
+    let check = |p: &mut Panel, want: &[&str], shared: Option<&str>, what: &str| {
+        p.frame();
+        let mut app = p.app();
+        assert_eq!(linked_symbols(&mut app), want, "{what}");
+        assert_eq!(walked_names(&app), want, "{what}: a walk of the selection agrees");
+        assert_eq!(selected_shared_symbol(&mut app).as_deref(), shared, "{what}: the Control bar's symbol");
+        assert_eq!(app.session.active().and_then(shared_symbol).as_deref(), shared, "{what}: a walk of the selection agrees");
+    };
+    check(&mut p, &["S", "T"], Some(""), "two symbols' instances");
+    p.app().run("symbol.options", json!({"name": "S", "newName": "R"})).unwrap();
+    check(&mut p, &["R", "T"], Some(""), "after a rename");
+    p.app().run("edit.undo", json!({})).unwrap();
+    check(&mut p, &["S", "T"], Some(""), "after Undo");
+    let t = instance_of(&p.app(), "T").expect("a T instance");
+    p.app().run("select.set", json!({"ids": [t.0]})).unwrap();
+    check(&mut p, &["T"], Some("T"), "one T instance selected");
+    p.app().run("symbol.options", json!({"name": "T", "newName": "U"})).unwrap();
+    check(&mut p, &["U"], Some("U"), "the selected instance's symbol renamed");
+    let group = p.app().run("object.group", json!({})).unwrap()["id"].clone();
+    p.app().run("select.set", json!({"ids": [group]})).unwrap();
+    check(&mut p, &["U"], None, "the instance in a selected group");
+    p.app().run("select.none", json!({})).unwrap();
+    check(&mut p, &[], None, "nothing selected");
+}
+
+/// The Control bar's symbol does not walk a selected group for its instances while no reader has
+/// walked that document version, as a group never shows the symbol controls; instances alone
+/// selected are walked once, and a version already walked keeps its answer.
+#[test]
+fn the_control_bar_walks_only_a_selection_of_instances() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let inst = app.run("symbol.new", json!({"name": "S"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [inst]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let before = scans();
+    for _ in 0..3 {
+        assert_eq!(selected_shared_symbol(&mut app), None, "a selected group");
+    }
+    assert_eq!(scans(), before, "a selected group is not walked");
+    assert!(has_instances_selected(&mut app), "the panel's readers walk the group");
+    let lookups = vectorcraft_doc::path_lookups();
+    for _ in 0..3 {
+        assert_eq!(selected_shared_symbol(&mut app), None, "a walked group");
+    }
+    let lookups = vectorcraft_doc::path_lookups() - lookups;
+    assert!(lookups <= 1, "3 reads of a walked group's symbol looked up {lookups} nodes");
+    assert_eq!(scans(), before + 1, "one walk for the group");
+    app.run("select.set", json!({"ids": [inst]})).unwrap();
+    for _ in 0..3 {
+        assert_eq!(selected_shared_symbol(&mut app).as_deref(), Some("S"), "a selected instance");
+    }
+    assert_eq!(scans(), before + 2, "one walk for the instance");
+}
+
 /// The picture the panel's tile shows of an imported symbol frames the symbol's whole art.
 #[test]
 fn an_imported_symbols_thumbnail_frames_its_whole_art() {
@@ -1197,6 +1363,26 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     };
     let (inset_x, inset_y) = (w * 3 / 40, h * 3 / 40);
     assert!(orange(inset_x, inset_y) && orange(w - 1 - inset_x, h - 1 - inset_y), "{w} × {h}");
+}
+
+/// Both pictures of a symbol become images in the pixels they were rendered into.
+#[test]
+fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Wide"})).unwrap();
+    let doc = &*s.doc().unwrap().doc;
+    let art = vectorcraft_effects::graphic_bounds(doc, "Wide").expect("the art's bounds");
+    let pictures = SymbolPictures { doc, name: "Wide" };
+    for (what, key) in [
+        ("the symbol", SymbolThumb::Symbol { key: 1 }),
+        ("its art", SymbolThumb::Art { key: 1, w: 40, h: 30, art: [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits) }),
+    ] {
+        crate::canvas::clear_handed_over();
+        let ThumbRender::Ready(image) = pictures.render(&key, &ThumbRequest::for_cell(40.0, 1.0)) else { panic!("{what} renders at once") };
+        crate::canvas::assert_handed_over(&image, what);
+    }
 }
 
 /// A document with symbol "Leaf", whose instance stands where its rectangle was, and symbol
@@ -1258,7 +1444,7 @@ fn edit_symbol_from_the_panel_centers_the_art_on_the_active_artboard_or_the_view
     std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards.clear();
     // A view with no artboard to fit to is never fitted.
     if let Some(v) = app.view_mut() {
-        (v.fitted, v.center) = (false, vectorcraft_geom::Point::new(1000.0, 1000.0));
+        (v.fitted, v.center) = (false, craft_geom::Point::new(1000.0, 1000.0));
     }
     app.run("symbol.edit", json!({"name": "Dot"})).unwrap();
     assert_eq!(editing_art(&app), Some([985.0, 985.0, 1015.0, 1015.0]));
@@ -1506,7 +1692,7 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     assert!(row_enabled(&app), "a turned instance enables it");
     fire_menu_row(&mut app, "symbol.instance.resetTransform", None, Mods::NONE);
-    let close = |a: vectorcraft_geom::Affine, b: vectorcraft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9);
+    let close = |a: craft_geom::Affine, b: craft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9);
     assert!(close(xf(&app), master), "the menu row resets the instance: {:?} vs {master:?}", xf(&app));
     // The Control bar's Reset.
     let mut p = harness(app, symbol_bar);
@@ -1638,6 +1824,31 @@ fn alt_art_drop_on_a_symbol_redefines_that_symbol_in_one_step() {
     }
 }
 
+/// Art released with Alt and Shift held on a symbol's tile or row, in each view, redefines that
+/// symbol and stays ordinary art in its place, as Redefine Symbol with Shift leaves it, in one
+/// undo step.
+#[test]
+fn alt_shift_art_drop_on_a_symbol_redefines_it_and_keeps_the_art() {
+    for view in ["thumbnail", "smallList", "largeList"] {
+        let (app, shape, placed) = alt_drop_doc(view);
+        let leaf = symbol_art(&app, "Leaf");
+        let undo = undo_len(&app);
+        let mut p = harness(app, art_and_symbols);
+        p.drag("Art", "Leaf", Modifiers::ALT | Modifiers::SHIFT);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), ["Leaf", "Dot"], "{view}: no symbol added");
+        assert_eq!(undo_len(&app), undo + 1, "{view}: one undo step");
+        let doc = app.session.active().unwrap().doc.clone();
+        let ratio = doc.node(placed).and_then(|n| n.geometric_bounds()).map(|b| b.width() / b.height());
+        assert!(ratio.is_some_and(|r| (r - 2.0).abs() < 1e-6), "{view}: Leaf is the dropped art: {ratio:?}");
+        assert!(doc.node(shape).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })), "{view}: the art keeps its id as a path");
+        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: the art stays ordinary art, not a Leaf instance");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{view}: undo restores Leaf");
+        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: undo leaves the art");
+    }
+}
+
 /// An Alt drop that cannot redefine the symbol under the pointer changes nothing, makes no new
 /// symbol and adds no undo step: art holding an instance of the symbol, which the redefine
 /// refuses, a layer, and art released outside the list.
@@ -1655,4 +1866,50 @@ fn an_alt_art_drop_that_cannot_redefine_changes_nothing() {
         assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{case}: Leaf is unchanged");
         assert_eq!(undo_len(&app), undo, "{case}: no undo step");
     }
+}
+
+/// Both symbol previews put white beneath translucent inks, as the page does.
+/// Includes the first CMYK render's display conversion table setup.
+#[test]
+fn symbol_previews_put_paper_beneath_translucent_inks() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let mut mismatches = Vec::new();
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for opacity in [1.0, 0.5] {
+            let mut page = Document::new_with_mode(20.0, 20.0, mode);
+            let bounds = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+            let mut art = Node::path(
+                page.alloc_id(),
+                craft_geom::shapes::rectangle(bounds),
+                Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+            );
+            art.opacity = opacity;
+            page.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+            page.insert(Some(page.layers[0].id), 0, art).unwrap();
+            let want = vectorcraft_render::Renderer::new().render_region(&page, bounds, 1.0, true).pixel(10, 10);
+            let mut r = vectorcraft_render::Renderer::new();
+            let thumb = render_thumb(&mut r, &page, "Plain", 20).unwrap();
+            let mapped = render_art(&mut r, &page, "Plain", bounds, (20, 20)).unwrap();
+            if thumb.pixels[0].to_ne_bytes() != [255; 4] {
+                mismatches.push(format!("thumbnail margin, {mode:?}, opacity={opacity}: missing white paper"));
+            }
+            for (name, img) in [("thumbnail", thumb), ("mapped", mapped)] {
+                let got = img.pixels[10 * 20 + 10].to_ne_bytes();
+                if !got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1) {
+                    mismatches.push(format!("{name}, {mode:?}, opacity={opacity}: {got:?} vs {want:?}"));
+                }
+            }
+            for (name, missing) in [
+                ("missing thumbnail", render_thumb(&mut r, &page, "Missing", 20).unwrap()),
+                ("missing mapped art", render_art(&mut r, &page, "Missing", bounds, (20, 20)).unwrap()),
+            ] {
+                if missing.pixels[10 * 20 + 10].to_ne_bytes() != [255; 4] {
+                    mismatches.push(format!("{name}, {mode:?}: missing art should leave only paper"));
+                }
+            }
+            assert!(render_art(&mut r, &page, "Plain", craft_geom::Rect::ZERO, (20, 20)).is_none(), "empty bounds have no preview");
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
