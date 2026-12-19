@@ -579,7 +579,9 @@ impl<'a> SymbolBoxes<'a> {
         let estimate = || self.placement_bounds_estimate(name, ArtBox { reach: art.reach * k.max(1.0), ..art }, xf, Affine::IDENTITY, true);
         if self.quick.get() {
             let mut bounds = estimate();
-            if art.sliced && let Some(placed) = self.sliced_visual(name, xf) {
+            if art.sliced
+                && let Some(placed) = self.sliced_visual(name, xf)
+            {
                 let extra = art.reach * (k.max(1.0) - 1.0);
                 bounds = bounds.union(placed.inflate(extra, extra));
             }
@@ -1932,7 +1934,7 @@ mod tests {
         // once scaled 2 times across. Where the bar draws depends on the transform the holder's
         // instance adds to the panel's.
         let mut d = Document::new(200.0, 200.0);
-        let bar = rect(&mut d, Rect::new(10.0, 40.0, 70.0, 60.0), 0.0);
+        let bar = rect(&mut d, Rect::new(10.0, 40.0, 70.0, 60.0), 4.0);
         symbol(&mut d, "Bar", vec![bar]);
         let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
         let inner = instance(&mut d, "Bar", Affine::IDENTITY);
@@ -1942,8 +1944,8 @@ mod tests {
         symbol(&mut d, "Holder", vec![natural]);
         let wide = instance(&mut d, "Panel", Affine::scale_non_uniform(2.0, 1.0));
         symbol(&mut d, "Wide holder", vec![wide]);
-        // The holder scaled 2 times across scales the panel 2 times across: the bar draws from x
-        // −20 to 160, as in the test above.
+        // The holder scaled 2 times across scales the panel 2 times across: the bar's outline
+        // runs from x −20 to 160 before adding the stroke.
         let holder = instance(&mut d, "Holder", Affine::scale_non_uniform(2.0, 1.0));
         let quick = holder.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
         let drawn = Rect::new(-20.0, 40.0, 160.0, 60.0);
@@ -1959,8 +1961,9 @@ mod tests {
         }
         let mut scaled_strokes = holder;
         scaled_strokes.scale_art_strokes(2.0);
+        let exact = scaled_strokes.visual_bounds_with(&d.symbol_boxes()).unwrap();
         let quick = scaled_strokes.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
-        assert_eq!(quick.union(drawn), quick, "{quick:?} holds {drawn:?} with scaled strokes");
+        assert_eq!(quick.union(exact), quick, "{quick:?} holds {exact:?} with scaled strokes");
     }
 
     #[test]

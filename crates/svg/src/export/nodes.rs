@@ -1087,7 +1087,8 @@ impl Writer<'_> {
     /// how far brush art can paint past its brushed strokes (`16 × w + 8` for the widest brushed
     /// stroke `w`, as the canvas allows for it), and the most that one of its members or its
     /// symbol's art reaches past its own box, spread by its own effects. `art_reach` keeps each
-    /// symbol's art reach by name once measured, so art used many times is measured once. A live
+    /// symbol's art reach by name once measured, so art used many times is measured once. An
+    /// instance that enlarges its art strokes grows that reach by its stroke scale. A live
     /// object is measured as the art it is written as: expanded on its own, as [`Self::node`]
     /// expands it, so with the same limits. `None` when `n`, its members or its symbol's art hold
     /// type, or nest deeper than [`MAX_REACH_DEPTH`].
@@ -1158,6 +1159,7 @@ impl Writer<'_> {
                     r
                 }
             };
+            let art = if vectorcraft_doc::symbol_overrides::scales_art_strokes(n) { art * n.art_stroke_scale().max(1.0) } else { art };
             // The art's reach, measured in symbol space, as far as the instance can stretch it.
             let [xx, xy, yx, yy, _, _] = xf.as_coeffs();
             inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));

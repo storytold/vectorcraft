@@ -114,11 +114,11 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
-    /// As a symbol instance, how much the strokes in its symbol's art are scaled when it draws
-    /// them: their weights and dash lengths are multiplied by it ([`Node::art_stroke_scale`]).
-    /// Scaling the instance with Scale Strokes & Effects multiplies it by the transform's mean
-    /// scale while General › Scale Strokes in Symbol Instances is on. `None`: the art's strokes
-    /// keep their weight.
+    /// As a symbol instance, a multiplier for stroke weights, dash lengths and dash offsets in
+    /// the symbol's art ([`Node::art_stroke_scale`]). Character strokes scale with the instance's
+    /// transform alone. Scaling the instance with Scale Strokes & Effects multiplies this factor
+    /// by the transform's mean scale while General › Scale Strokes in Symbol Instances is on.
+    /// `None` uses a factor of 1.
     pub art_stroke_scale: Option<f64>,
     /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
     /// ordinary symbol staining so gradient paints follow direct copies too.

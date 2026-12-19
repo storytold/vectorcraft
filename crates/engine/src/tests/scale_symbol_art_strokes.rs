@@ -152,6 +152,16 @@ fn an_arrange_resize_replays_with_the_choice_it_ran_with() {
 }
 
 #[test]
+fn arrange_size_rejects_a_non_boolean_art_stroke_switch_without_editing() {
+    let mut s = session();
+    instance(&mut s);
+    let doc = serde_json::to_value(&*s.doc().unwrap().doc).unwrap();
+    let err = s.execute("addon.arrange.size", &json!({"width": 108, "scaleStrokes": true, "symbolArtStrokes": "false"})).unwrap_err();
+    assert!(err.to_string().contains("`symbolArtStrokes` must be true or false"), "{err}");
+    assert_eq!(serde_json::to_value(&*s.doc().unwrap().doc).unwrap(), doc);
+}
+
+#[test]
 fn a_native_file_and_an_svg_export_keep_the_scaled_strokes() {
     let mut s = session();
     run(&mut s, "prefs.set", json!({"key": "scaleSymbolArtStrokes", "value": true}));

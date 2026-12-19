@@ -12508,12 +12508,17 @@ used, as a transform's does.
 Character strokes in a symbol's art already scale with the instance's transform. Other strokes, including type path
 strokes, keep their weight by default. With the preference `scaleSymbolArtStrokes` on (General › Scale Strokes in
 Symbol Instances, off by default) and strokes on, a scale by k also multiplies the instance's own art stroke scale
-by k. The instance uses that factor for the other stroke weights and dash lengths in drawing, bounds, hit testing,
+by k. The instance uses that factor for the other stroke weights, dash lengths and dash offsets in drawing, bounds, hit testing,
 Break Link, Expand and the SVG, PDF, EPS and `.ai` exports. Other instances of the symbol and the symbol's art do not
 change, and a later scale that brings the instance's scale back to 1 clears it. `object.transform`, `object.scale`, `object.setBounds`,
-`object.transformEach`, `artboard.setProps` and `addon.pathtools.shape.set` take `symbolArtStrokes?: bool` to choose it
-for one command (any value other than true or false is an error). A journal entry that records `strokes` as true also
-records the `symbolArtStrokes` the command used. The native file saves the scale with the instance
+`object.transformEach`, `object.setLiveShape`, `artboard.setProps`, `addon.pathtools.shape.set` and
+`object.transformAgain` take `symbolArtStrokes?: bool` to choose it for one command (any value other than true or false
+is an error). When repeating a matrix transform or Transform Each, `object.transformAgain` reuses the recorded
+choice unless the caller supplies a boolean. `addon.arrange.swap`, `addon.arrange.replace`, `addon.arrange.size`,
+`addon.arrange.match` and `addon.arrange.sort` take the switch when resizing with `scaleStrokes` on.
+`addon.arrange.grid` and `addon.arrange.offset` validate the switch and move objects without resizing them.
+A journal entry that records `strokes` as true also records the `symbolArtStrokes` the command used.
+The native file saves the scale with the instance
 (`art_stroke_scale`).
 
 ```json
