@@ -312,7 +312,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let source = keyed(&presets[..], |(built_in, preset): &(bool, MaterialPreset)| (*built_in, preset.name.clone()))
         .with_text(|(_, preset)| Cow::Borrowed(preset.name.as_str()));
     let mut selection = app.three_d.library.selected.clone().map_or_else(Selection::default, Selection::single);
-    let grid = TileGrid::new(tl!("Materials")).select(SelectMode::Single).activate(ActivateOn::Click);
+    let grid = TileGrid::new(tl!("Materials")).select(SelectMode::Single).activate(ActivateOn::Click).max_rows(3);
     let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
         let Some((_, preset)) = presets.iter().find(|(builtin, preset)| *builtin == key.0 && preset.name == key.1) else {
             return Tile::new(key.1.clone());
@@ -414,4 +414,45 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     super::material_source::show(app, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::Services;
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn material_panel_applies_and_restores_a_saved_library_entry() {
+        let dir = vectorcraft_testkit::TempDir::new("material-panel-library");
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.session.material_library_dir = Some(dir.to_string_lossy().into_owned());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 2400.0));
+        panel.click("New Material");
+        let material = panel.app().run("material.get", json!({"name": "Material 1"})).unwrap();
+        panel.click("Apply");
+        let applied = panel.app().run("effect.list", json!({})).unwrap()["applied"].clone();
+        assert_eq!(applied[0]["effects"][0]["params"]["material"], material["surface"]);
+        panel.click("Add to Library");
+        let installed = panel.app().run("material.library.list", json!({})).unwrap();
+        assert_eq!(installed["materials"].as_array().unwrap().len(), 1);
+        panel.click("Delete");
+        assert!(panel.app().session.doc().unwrap().doc.materials.is_empty());
+        assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+        panel.click("Material 1");
+        panel.click("Add to Document");
+        let restored = panel.app().run("material.get", json!({"name": "Material 1"})).unwrap();
+        assert_eq!(restored["surface"], material["surface"]);
+        panel.click("Clear Material");
+        let cleared = panel.app().run("effect.list", json!({})).unwrap();
+        assert_eq!(cleared["applied"][0]["effects"][0]["params"]["material"], json!({"roughness": 1.0, "metallic": 0.0}));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+    }
 }

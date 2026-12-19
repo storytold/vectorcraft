@@ -245,6 +245,7 @@ fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
         let _ = TileGrid::new(tl!("AmbientCG results"))
             .select(SelectMode::Single)
             .activate(ActivateOn::Click)
+            .max_rows(3)
             .selection(Bind::bound(&mut selection))
             .show_items(ui, &source, &mut |key, _| {
                 let Some(material) = model.materials.iter().find(|material| material.id() == key) else { return Tile::new(key.clone()) };

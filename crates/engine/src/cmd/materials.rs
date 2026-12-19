@@ -24,7 +24,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "New Material",
             [],
             None,
-            "{name, surface?: {roughness, metallic, baseColor?, maps?, repeat?, rotation?, offset?}} save a surface in the document library as one undo step → {name}",
+            "{name, surface?: {roughness, metallic, baseColor?, maps?, repeat?, rotation?: degrees counterclockwise in texture coordinates, offset?}} save a surface in the document library as one undo step → {name}",
             has_doc,
             new
         ),
@@ -61,7 +61,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Import Material…",
             [],
             None,
-            "{path? | dataBase64? and name?: file name, materialName?} import a texture-set ZIP/folder/image, MaterialX document, glTF or GLB as an editable document material → {name, warnings}",
+            "{path: material file or texture folder, materialName?} or {dataBase64: file bytes, name: file name, materialName?} import a texture-set ZIP/folder/image, MaterialX document, glTF or GLB as an editable document material → {name, warnings}",
             has_doc,
             import
         ),
