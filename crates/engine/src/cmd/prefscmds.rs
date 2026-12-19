@@ -153,6 +153,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
+    p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -160,20 +161,24 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("runStartupScripts", "General", "Options", "Run Startup Scripts", bool),
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
     p!("showContourGradient", "General", "Gradients", "Show Contour Gradient Type", bool),
+    p!("radialRepeatCenterHandle", "General", "Repeat", "Show a Center Handle on Radial Repeats", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
+    p!("ungroupKeepsClippingMasks", "General", "Options", "Ungroup Keeps Clipping Masks", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),
     p!("scaleStrokes", "General", "Options", "Scale Strokes & Effects", bool),
     p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
+    p!("transformAgainFollowsHistory", "General", "Options", "Transform Again Follows Undo History", bool),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
+    p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
@@ -192,6 +197,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
+    p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
+    p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -242,6 +249,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("baselineShiftIncrement", "Type", "", "Baseline Shift", len(0.001, 1296.0, Type)),
     p!("showEastAsianOptions", "Type", "Language Options", "Show East Asian Options", bool),
     p!("showIndicOptions", "Type", "Language Options", "Show Indic Options", bool),
+    p!("warichuPreview", "Type", "Language Options", "Preview Warichu Settings as Values Change", bool),
     p!("typeSelectionByPathOnly", "Type", "Options", "Type Object Selection by Path Only", bool),
     p!("fontNamesInEnglish", "Type", "Options", "Show Font Names in English", bool),
     p!("autoSizeAreaType", "Type", "Options", "Auto Size New Area Type", bool),
@@ -295,10 +303,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
         ])
     ),
+    p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
+    p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
+    p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
@@ -359,6 +370,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
+    p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
         "pluginInstructionBudget",
@@ -378,6 +390,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("dark", "Dark"), ("mediumDark", "Medium Dark"), ("mediumLight", "Medium Light"), ("light", "Light")])
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
+    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -438,6 +451,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
     p!("recoveryOffForComplex", "File Handling", "Data Recovery", "Turn Off Data Recovery for Complex Documents", bool),
+    p!("saveToFileAutomatically", "File Handling", "Files", "Save Changes to File Automatically", bool),
+    p!("saveToFileInterval", "File Handling", "Files", "Save to File Every", int(1, 60)),
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use Fonts Embedded in Imported PDFs", bool),
@@ -707,7 +722,9 @@ impl Prefs {
     /// in force refuse: automation may only point them inside its roots ([`crate::file_access`]).
     /// → why each was refused. Nothing is refused without roots, nor a folder cleared or kept.
     fn keep_folders(&self, next: &mut Prefs) -> Vec<String> {
-        let Some(roots) = crate::file_access::current() else { return vec![] };
+        let Some(roots) = crate::file_access::current() else {
+            return vec![];
+        };
         let mut before = self.clone();
         let mut refused = vec![];
         for ((old, _), (new, access)) in before.folders_mut().into_iter().zip(next.folders_mut()) {
@@ -732,7 +749,9 @@ impl Prefs {
         }
         let saved = self.to_json();
         for (key, v) in values {
-            let (Some(check), Some(path)) = (folder_check(key), v.as_str()) else { continue };
+            let (Some(check), Some(path)) = (folder_check(key), v.as_str()) else {
+                continue;
+            };
             let path = path.trim();
             if path.is_empty() || saved[key.as_str()].as_str().is_some_and(|s| s.trim() == path) {
                 continue;
@@ -921,7 +940,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
             always,
             import
         ),
@@ -985,18 +1004,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// one this version reads.
 fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a preferences file: {e}"))?;
-    let Some(file) = v.as_object() else { return Err("not a preferences file: no JSON object".into()) };
+    let Some(file) = v.as_object() else {
+        return Err("not a preferences file: no JSON object".into());
+    };
     match file.get("format").and_then(Value::as_str) {
         Some(PREFS_FORMAT) => {}
         Some(format) => return Err(format!("not a preferences file (format `{format}`)")),
         None => return Err("not a preferences file: no `format`".into()),
     }
     match file.get("version").and_then(Value::as_u64) {
-        Some(v) if v > PREFS_VERSION => return Err(format!("the file was saved by a newer version of VectorCraft (version {v})")),
+        Some(v) if v > PREFS_VERSION => {
+            return Err(format!("the file was saved by a newer version of VectorCraft (version {v})"));
+        }
         Some(1..) => {}
         _ => return Err("not a preferences file: no `version`".into()),
     }
-    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else { return Err("not a preferences file: no `prefs`".into()) };
+    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else {
+        return Err("not a preferences file: no `prefs`".into());
+    };
     if prefs.is_empty() {
         return Err("the file holds no preferences".into());
     }
@@ -1052,7 +1077,9 @@ fn shown_prefs(prefs: &Prefs) -> Value {
     // The app trims a folder before it uses it.
     let hidden = |path: &str| !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err();
     for key in FOLDER_PREFS {
-        let Some(path) = all[key].as_str() else { continue };
+        let Some(path) = all[key].as_str() else {
+            continue;
+        };
         if hidden(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
             all[key] = Value::Null;
         }

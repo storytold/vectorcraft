@@ -11,7 +11,7 @@ use vectorcraft_doc::Node;
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
-use crate::{Frame, Renderer, blend_mode, fill_rule};
+use crate::{Frame, RasterizeBand, Renderer, blend_mode, fill_rule};
 
 /// How a group composites onto what is below it.
 pub(crate) struct Composite<'a> {
@@ -102,6 +102,10 @@ impl Renderer {
             // A masked group is drawn offscreen whatever the budget: its mask scales its pixels.
             if c.mask.is_some() || self.offscreen_fits(ctx, r, c.isolated) {
                 return self.group_offscreen(ctx, f, c, r, draw);
+            }
+            // A band's crop can change whether the group fits and blends with its backdrop.
+            if matches!(self.rasterize_band, Some(RasterizeBand::Drawing)) && !self.rasterize_band_fixed_grid {
+                self.rasterize_band = Some(RasterizeBand::WorkDenied);
             }
             self.stats.view_sized += 1;
         }

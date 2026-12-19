@@ -31,6 +31,9 @@ pub struct ObjectAttributes {
     /// (beside the generated `cls-N` classes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<String>,
+    /// An explicit SVG element id, kept separately from the name in Layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_id: Option<String>,
     /// Attributes in other applications' XML namespaces, in order, kept from SVG import to SVG
     /// export: what another tool notes on an object (a plotter's pen, a cutter's passes) survives
     /// a round trip through VectorCraft. Nothing in VectorCraft reads them. They are the object's,
@@ -56,6 +59,7 @@ impl Clone for ObjectAttributes {
             data: self.data.clone(),
             events: self.events.clone(),
             classes: self.classes.clone(),
+            svg_id: self.svg_id.clone(),
             foreign: self.foreign.clone(),
             tags: self.tags.clone(),
         }

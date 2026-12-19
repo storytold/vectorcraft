@@ -477,12 +477,13 @@ impl Node {
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
             NodeKind::Mesh(m) => m.bounds(),
-            // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
-            // copies out by the source's bounds measured without the document.
+            // Measure copies where the repeat draws them. Template also uses these symbol
+            // boxes to fit each named source by its own artwork.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
                 Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
-                Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
+                Some(symbols) if r.template_layout() => r.template_bounds(symbols, Affine::IDENTITY, 0.0),
+                Some(symbols) => r.copies_bounds(|| union(r.repeated()), symbols),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
             // The members drawn over the others are drawn where they are.
@@ -548,11 +549,24 @@ impl Node {
         members: impl Iterator<Item = (&'a Node, Option<Rect>)>,
         symbols: Option<&SymbolBoxes>,
     ) -> Option<Rect> {
-        let draws = self.appearance.fill_outset() > 0.0 || self.appearance.painted_strokes().next().is_some();
+        let draws = self.paints_past_members();
         members.fold(None, |acc, (c, b)| {
             let own = if draws { c.paints_of_container(&self.appearance, Some(b), symbols) } else { None };
             craft_geom::union_opt(craft_geom::union_opt(acc, b), own)
         })
+    }
+
+    /// Whether the fills and strokes of this group or layer can paint past its members' own boxes.
+    fn paints_past_members(&self) -> bool {
+        self.appearance.fill_outset() > 0.0 || self.appearance.painted_strokes().next().is_some()
+    }
+
+    /// The members of a group or layer whose visual box is the union of their visual boxes and
+    /// nothing else ([`Node::visual_of_measured_members`]): `None` with a clipping path, with paint
+    /// of its own that can reach past the members, and for other objects.
+    pub(crate) fn united_members(&self) -> Option<&[Arc<Node>]> {
+        let plain = matches!(self.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. });
+        (plain && !self.paints_past_members()).then(|| self.editing_children())
     }
 
     /// The box the paints of `appearance`, the appearance of a group or layer that holds this
@@ -631,6 +645,8 @@ impl Node {
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
     /// given. Type path strokes contribute only outside perspective, where the type path draws.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        #[cfg(any(test, feature = "visual-box-count"))]
+        crate::art_bounds::VISUAL_BOXES.with(|c| c.set(c.get() + 1));
         match &self.kind {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 // A clipping path that paints (see `clip_paint`) strokes over the clip edge.

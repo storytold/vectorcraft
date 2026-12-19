@@ -56,6 +56,7 @@ enum PickReply {
     Open,
     OpenWithPickerFailures,
     Save,
+    SaveWithFailures,
 }
 
 /// A replace question on the dialog host, and what proceeding runs.
@@ -141,7 +142,8 @@ pub(crate) fn ask(
     start(app, owner, |files| files.pick(request), PickReply::Open, None, then)
 }
 
-/// Like [`ask`], but delivers an unavailable picker as a localized `Picked::Failed` answer.
+/// Like [`ask`], but delivers picker failures without checking or activating the owning drawing.
+/// An unavailable picker produces a localized `Picked::Failed` answer.
 pub(crate) fn ask_with_picker_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -149,6 +151,18 @@ pub(crate) fn ask_with_picker_failures(
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
     start(app, owner, |files| files.pick(request), PickReply::OpenWithPickerFailures, None, then)
+}
+
+/// Like [`ask_with_picker_failures`], but a browser picker that reads the chosen file checks its size
+/// against `limit` bytes before reading it, and answers `Picked::Failed` for a larger file.
+pub(crate) fn ask_reading_at_most(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    limit: usize,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.pick_with_read_limit(request, limit), PickReply::OpenWithPickerFailures, None, then)
 }
 
 /// Like [`ask`], but drops a reply if its requester is gone, before choosing a document or reporting a picker error.
@@ -173,6 +187,18 @@ pub(crate) fn save(
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
     start(app, owner, |files| files.save(request, bytes), PickReply::Save, None, then)
+}
+
+/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed` regardless of the original
+/// document's state and without activating it, so the requester can show the error.
+pub(crate) fn save_with_failures(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    bytes: Vec<u8>,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.save(request, bytes), PickReply::SaveWithFailures, None, then)
 }
 
 /// Asks the file service with `ask` and files `then` for its answer.
@@ -362,7 +388,8 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             }
             picked => picked,
         };
-        if w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
+        let report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;

@@ -40,7 +40,11 @@ Overlap repeats part of the drawing on adjacent sheets to help you align them af
 
 The tiling controls belong to VectorCraft's **Print** dialog on Windows, macOS and Linux.
 **Setup…**, beside **Printer**, opens the system's printer settings, whose interface varies by
-platform. Set tiling in VectorCraft's **Scaling** list. Keep the printer's paper settings consistent
+platform. On Windows it shows the printer driver's own dialog, and the jobs you print through the driver
+on that printer for the rest of the session use the print quality, media type and other options
+chosen there. The copies, collation, paper size, orientation and scaling still come from
+VectorCraft's **Print** dialog. Turn off the driver's pages per sheet, binding and poster options:
+VectorCraft leaves out their standard settings, but some drivers can still apply them. A job sent with **Send PDF directly (bypass driver)** does not use them. Set tiling in VectorCraft's **Scaling** list. Keep the printer's paper settings consistent
 with **Media**. In the web app, printing goes through the browser's print dialog; **PDF File**
 downloads the PDF.
 

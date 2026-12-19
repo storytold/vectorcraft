@@ -239,17 +239,17 @@ impl LoadOptions {
     }
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
-    /// `.ai` with Illustrator private data opens on its trim boxes by default,
-    /// with the bleed around them. An explicit crop-box request uses its crop box.
+    /// `.ai` with Illustrator private data opens on its trim boxes by default, with the bleed
+    /// around them. A PDF with the VectorCraft attachment and PDF-form editing data uses
+    /// its crop box, as does an explicit crop-box request.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
-            crop: if is_ai { CropTo::Trim } else { self.crop },
+            crop: self.page_crop(opened, editor_document),
             password: self.password.clone(),
             text_as: self.text_as,
             layers: self.layers,
@@ -257,6 +257,20 @@ impl LoadOptions {
             embedded_fonts: self.embedded_fonts,
             ..Default::default()
         })
+    }
+
+    /// The page box used for these import options. `editor_document` identifies a PDF-compatible
+    /// AI document. The Import PDF dialog uses the default options to pick its initial box.
+    pub fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
+        if !self.explicit_crop_box
+            && self.crop == CropTo::Crop
+            && opened.has_illustrator_data()
+            && (editor_document || !opened.has_editing_file() || opened.has_ai_private_data())
+        {
+            CropTo::Trim
+        } else {
+            self.crop
+        }
     }
 }
 
@@ -374,7 +388,7 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     let bounding = o.crop == CropTo::Bounding;
     // A PDF-compatible `.ai` that names no box opens on its trim boxes ([`LoadOptions::import_options`]);
     // an explicit crop-box request keeps its crop boxes.
-    let crop = if !o.explicit_crop_box && o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
+    let crop = o.page_crop(&opened, matches!(super::extension(name).as_str(), "ai" | "ait"));
     let mut doc = Document::new(1.0, 1.0);
     let board = doc.artboards.first().cloned().ok_or_else(|| err("a new document has no artboard"))?;
     doc.artboards.clear();

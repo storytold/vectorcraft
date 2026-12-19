@@ -117,7 +117,8 @@ pub(super) fn duplicate(app: &mut VectorcraftApp, names: &[String]) {
 /// The colour group the selection points at: the last selected group, or the group of the last
 /// selected swatch.
 fn target_group(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
-    group_of(&app.session.active()?.doc, sel.last()?)
+    let doc = &app.session.active()?.doc;
+    sel.last().and_then(|name| group_of(doc, name)).or_else(|| super::open_group_name(app).map(str::to_owned))
 }
 
 /// New Swatch from the active paint (a color goes into the selected color group), for a click

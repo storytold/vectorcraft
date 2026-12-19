@@ -52,9 +52,9 @@ fn near_the_lobe_cutoff_raster_and_writer_agree_at_every_scale() {
         assert_eq!(on, off, "the trim setting does not change the thin band below the cutoff");
     }
     with_trim_inner_lobes(true, || {
-        assert!(matches!(for_writer(&path, &st).shape, WrittenShape::Stroke { .. }));
+        assert!(matches!(for_writer(&path, craft_geom::FillRule::NonZero, &st).shape, WrittenShape::Stroke { .. }));
         let wide = StrokeLayer::new(Paint::solid(Color::BLACK), 0.3);
-        assert!(matches!(for_writer(&path, &wide).shape, WrittenShape::Fill(_)));
+        assert!(matches!(for_writer(&path, craft_geom::FillRule::NonZero, &wide).shape, WrittenShape::Fill(_)));
         let empty = with_trim_inner_lobes(false, || raster_stroke_outline(&BezPath::new(), &st, width, 0.25));
         assert_eq!(raster_stroke_outline(&BezPath::new(), &st, width, 0.25), empty);
     });

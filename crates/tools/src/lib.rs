@@ -9,6 +9,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
+pub mod angle_ticks;
 pub mod bbox;
 pub mod blendwidget;
 pub mod builder;
@@ -58,11 +59,13 @@ pub mod typewidget;
 pub mod value_box;
 pub mod xform;
 
-use craft_geom::{BezPath, Point, Rect, Vec2};
+use std::collections::BTreeSet;
+
+use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, NodeId, Selection, Unit};
+use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
@@ -191,6 +194,10 @@ pub trait Tool: Send {
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
         None
     }
+    /// Move the pending selection restoration along with a Type or Eyedropper text range.
+    fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        None
+    }
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
@@ -315,6 +322,8 @@ pub trait Tool: Send {
         None
     }
     fn notify(&mut self, _cx: &ToolContext, _what: &str) {}
+    /// A command the tool ran returned an object ID.
+    fn drew(&mut self, _cx: &ToolContext, _id: NodeId) {}
     /// The pointer stopped hovering for the tool while it holds no press: it left the canvas (for a
     /// panel or out of the window), went under a floating panel, menu, popup or dialog, or a press
     /// started panning, zooming or turning the view. Drop what shows only for the hover (the
@@ -364,6 +373,11 @@ pub trait Tool: Send {
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
+    /// The meshes and envelopes whose points the drag under way names by index, from its press on.
+    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    fn dragged_meshes(&self) -> Vec<NodeId> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
@@ -493,6 +507,51 @@ pub(crate) fn previews_at(n: usize) -> bool {
     n <= PREVIEW_ALL_UNTIL || n.is_multiple_of(n / PREVIEW_ALL_UNTIL)
 }
 
+/// The selection before drawing and the subpaths its point and segment picks refer to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawingSelection {
+    selection: Selection,
+    subpaths: Vec<(NodeId, Vec<SubPath>)>,
+}
+
+impl DrawingSelection {
+    fn new(doc: &Document, selection: Selection) -> Self {
+        let ids: BTreeSet<_> =
+            selection.anchors.keys().chain(selection.segments.keys()).copied().chain(selection.key_anchor.map(|(id, _)| id)).collect();
+        let subpaths = ids.into_iter().filter_map(|id| Some((id, doc.node(id)?.path_data()?.subpaths.clone()))).collect();
+        Self { selection, subpaths }
+    }
+
+    /// Return the saved selection with picks cleared on paths whose subpaths changed or disappeared.
+    pub fn into_selection(self, doc: &Document) -> Selection {
+        let mut selection = self.selection;
+        for (id, subpaths) in self.subpaths {
+            if doc.node(id).and_then(|n| n.path_data()).is_none_or(|path| path.subpaths != subpaths) {
+                selection.select_path_whole(id);
+            }
+        }
+        selection
+    }
+}
+
+/// With Select Newly Drawn Objects off ([`ToolContext::select_new_art`]), the action that selects
+/// `before` again once the tool has finished `made`, the new object it drew ([`Action::Reselect`]).
+/// Keep the current selection if the preference is on or it includes another object, a type path,
+/// a segment, an anchor other than `tool_anchor` on `made`, or a guide or Layers target absent from `before`.
+pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection, made: NodeId, tool_anchor: Option<AnchorRef>) -> Option<Action> {
+    if cx.select_new_art
+        || cx.selection.objects != [made]
+        || cx.selection.is_type_paths()
+        || !cx.selection.segments.is_empty()
+        || cx.selection.anchors.iter().any(|(&id, anchors)| anchors.iter().any(|&anchor| id != made || Some(anchor) != tool_anchor))
+        || cx.selection.guides.iter().any(|id| !before.selection.guides.contains(id))
+        || cx.selection.target.is_some_and(|id| before.selection.target != Some(id))
+    {
+        return None;
+    }
+    Some(Action::Reselect(Box::new(before)))
+}
+
 pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
     Value::Array(ids.iter().map(|i| Value::from(i.0)).collect())
 }
@@ -509,6 +568,30 @@ pub(crate) mod testutil {
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
         (d, id)
+    }
+
+    /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
+    /// spine that leaves the first key to the right and comes down to `key`, which turns `key` a
+    /// quarter turn about its center. Returns the transform from where the key is stored to where
+    /// it is drawn.
+    pub fn add_turned_blend_key(d: &mut Document, key: Node) -> craft_geom::Affine {
+        use std::sync::Arc;
+        use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, NodeKind};
+        let (l, blend, first, key_id) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), key.id);
+        let first = Node::path(first, shapes::rectangle(Rect::new(-210.0, -110.0, -190.0, -90.0)), Appearance::default_art());
+        let spine = craft_geom::SubPath::polyline(&[Point::new(-200.0, -100.0), Point::new(100.0, -100.0), Point::new(100.0, 100.0)], false);
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(craft_geom::PathData::single(spine)),
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
+        let keys = vec![Arc::new(first), Arc::new(key)];
+        d.insert(Some(l), usize::MAX, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+        let m = vectorcraft_doc::hit::drawn_transform(d, key_id);
+        assert!((m * Point::new(130.0, 100.0)).distance(Point::new(100.0, 130.0)) < 1e-6, "a quarter turn about (100, 100)");
+        m
     }
 
     /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
@@ -769,7 +852,7 @@ pub(crate) mod testutil {
     /// one pixel right on screen is one point up the page.
     pub fn turned_view(deg: f64) -> Option<ScreenFrame> {
         let (sn, cs) = deg.to_radians().sin_cos();
-        Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0) })
+        Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0), bars: (0.0, 0.0) })
     }
 
     pub fn cx<'a>(d: &'a Document, s: &'a Selection, p: &'a PaintDefaults) -> ToolContext<'a> {
@@ -779,6 +862,7 @@ pub(crate) mod testutil {
             revision: (0, 0),
             deferred_text_preview: false,
             selection: s,
+            cancel_selection: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             isolation: None,
@@ -800,6 +884,7 @@ pub(crate) mod testutil {
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
             shape_widgets: true,
+            radial_repeat_center: false,
             fill_active: true,
             gradient_stop: None,
             tool_paints: false,
@@ -820,6 +905,8 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            select_new_art: true,
+            select_width_edited_paths: false,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
@@ -828,6 +915,7 @@ pub(crate) mod testutil {
             type_path_only: false,
             double_click_isolate: true,
             double_click_adds_anchor: false,
+            paintbrush_click_dot: false,
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,
@@ -845,10 +933,13 @@ pub(crate) mod testutil {
             measurement_labels: true,
             transform_tools_guides: true,
             spacing_guides: true,
+            drawing_spacing_guides: false,
             distance_guides: true,
+            rotation_angle_ticks: false,
             snap_to_last_location: false,
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
+            type_path_angle_ticks: false,
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
@@ -873,6 +964,28 @@ pub(crate) mod testutil {
 
     pub fn changing_layout_inputs() -> std::sync::RwLockWriteGuard<'static, ()> {
         LAYOUT_INPUTS.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    thread_local! {
+        /// What [`hold_outside_inputs`] holds on this thread.
+        pub static HELD_OUTSIDE_INPUTS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Lets the outside inputs of this thread's measurements change again once dropped.
+    pub struct HeldOutsideInputs(());
+
+    impl Drop for HeldOutsideInputs {
+        fn drop(&mut self) {
+            HELD_OUTSIDE_INPUTS.set(None);
+        }
+    }
+
+    /// Holds [`crate::select::outside_inputs`] as they are on this thread, for tests that count what
+    /// a [`crate::select::PreviewMemo`] keeps: tests run in parallel, and a font change or a placed
+    /// file read in another one must not drop it.
+    pub fn hold_outside_inputs() -> HeldOutsideInputs {
+        HELD_OUTSIDE_INPUTS.set(Some(crate::select::outside_inputs()));
+        HeldOutsideInputs(())
     }
 }
 

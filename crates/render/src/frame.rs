@@ -90,6 +90,8 @@ pub(crate) struct GeomEntry {
     pub(crate) node: Arc<Node>,
     pub(crate) bounds: Option<Rect>,
     pub(crate) path: Option<Arc<BezPath>>,
+    /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
+    pub(crate) raster_ppi: u64,
     pub(crate) stamp: u64,
 }
 
@@ -159,6 +161,9 @@ pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sy
 pub struct FrameStats {
     pub drawn: usize,
     pub culled: usize,
+    /// How many times the frame looked up or measured the cull bounds of an object
+    /// (`Renderer::bounds_with_patch`).
+    pub(crate) bounds_looked_up: usize,
     /// Contour gradients drawn with their first stop when rasterization could not proceed.
     /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,

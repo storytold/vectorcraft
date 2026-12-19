@@ -222,6 +222,160 @@ pub(super) fn art_over(doc: &Document, rect: craft_geom::Rect, renderer: &mut ve
     art_over_regions(doc, &[rect], renderer, ArtboardCrop::Artwork)
 }
 
+/// The source artwork over any of the selected SVG artboards.
+pub(super) fn art_over_any(doc: &Document, regions: &[craft_geom::Rect]) -> Document {
+    art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Artwork)
+}
+
+/// The source artwork whose prepared raster effects can reach any selected region.
+/// An empty region list includes the whole document.
+pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    if regions.is_empty() {
+        return Cow::Borrowed(doc);
+    }
+    let crop = ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc) };
+    Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
+}
+
+/// `doc` without the symbols and patterns whose names nothing else in it holds: not its artwork,
+/// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
+/// appears as a whole string in the document's saved form, so instances, inline graphics, symbol
+/// overrides, graphic styles and brushes all keep what they name. `None` when it keeps every one,
+/// or when the document can't be written out to look.
+pub(super) fn without_unused_resources(doc: &Document) -> Option<Document> {
+    let quoted = |name: &str| serde_json::to_string(name).unwrap_or_default();
+    let mut rest = doc.clone();
+    let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
+    let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
+    let mut text = serde_json::to_string(&rest).ok()?;
+    let mut kept = HashSet::new();
+    // Each round looks for the names left in what the previous round kept.
+    loop {
+        let (named_symbols, other_symbols): (Vec<_>, Vec<_>) = symbols.into_iter().partition(|s| text.contains(&quoted(&s.name)));
+        let (named_patterns, other_patterns): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|p| text.contains(&quoted(&p.name)));
+        (symbols, patterns) = (other_symbols, other_patterns);
+        if named_symbols.is_empty() && named_patterns.is_empty() {
+            break;
+        }
+        text = serde_json::to_string(&(&named_symbols, &named_patterns)).ok()?;
+        kept.extend(named_symbols.iter().map(|s| (true, s.name.clone())).chain(named_patterns.iter().map(|p| (false, p.name.clone()))));
+    }
+    if symbols.is_empty() && patterns.is_empty() {
+        return None;
+    }
+    rest.symbols = doc.symbols.iter().filter(|s| kept.contains(&(true, s.name.clone()))).cloned().collect();
+    rest.patterns = doc.patterns.iter().filter(|p| kept.contains(&(false, p.name.clone()))).cloned().collect();
+    Some(rest)
+}
+
+/// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
+/// the symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
+/// drawing around it. An empty region list checks the whole document.
+pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
+    band_fallback_over(doc, regions, None, |artwork| {
+        let _ = crate::cmd::rasterfx::flatten_raster_effects(artwork);
+    })
+}
+
+/// Whether `prepare` draws a Rasterize image at the resolution of the drawing around it when it
+/// is given the artwork of `doc` that reaches any of `regions`, with only the symbols and
+/// patterns that artwork uses. Its fallbacks are not added to the thread's count. An empty region
+/// list gives it the whole document. When that artwork is `drew_fallback`, a document whose
+/// preparation already drew one, the answer is yes without preparing it again.
+fn band_fallback_over(doc: &Document, regions: &[craft_geom::Rect], drew_fallback: Option<&Document>, prepare: impl FnOnce(&Document)) -> bool {
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    if drew_fallback.is_some_and(|d| d.layers == artwork.layers && d.symbols == artwork.symbols && d.patterns == artwork.patterns) {
+        return true;
+    }
+    vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        let before = vectorcraft_render::rasterize_band_fallbacks();
+        without_lobe_fallback(|| prepare(artwork));
+        vectorcraft_render::rasterize_band_fallbacks() != before
+    })
+}
+
+/// Runs `prepare`, which prepares the raster effects of `prepared`, without adding its Rasterize
+/// band fallbacks to the thread's count, and returns its result with
+/// [`RASTERIZE_BAND_FALLBACK`](crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK) when it drew one and
+/// `check`, given the art of `written` that its files hold ([`band_fallback_over`]), draws one too.
+/// `written` is the art before preparation that the files can show and `regions` the areas they
+/// show. When that art is all of `prepared`, `check` does not run. When `shared` returns the
+/// flattener's lowest resolution (the flattener draws overlapping objects into one image, with one
+/// work allowance), `check` is given the art over [`with_overlapping_art`]'s areas instead.
+/// Writers that prepare the raster effects of more art than they write use it to warn only about
+/// the art they write.
+pub(super) fn with_band_warning_over<R>(
+    prepared: &Document,
+    written: &Document,
+    regions: &[craft_geom::Rect],
+    prepare: impl FnOnce() -> R,
+    shared: impl FnOnce(&R) -> Option<f64>,
+    check: impl FnOnce(&Document),
+) -> (R, Option<&'static str>) {
+    let (out, drew) = vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        let before = vectorcraft_render::rasterize_band_fallbacks();
+        let out = prepare();
+        (out, vectorcraft_render::rasterize_band_fallbacks() != before)
+    });
+    let written_drew = drew && {
+        let regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
+        band_fallback_over(written, &regions, Some(prepared), check)
+    };
+    (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
+}
+
+/// `regions` followed by one box per region, grown until the art reaching that region and its
+/// box draws nothing outside the box. Measures whole objects with a 1 pt antialiasing margin;
+/// groups and layers with their own appearance count whole. Each area reaches one flattener pixel
+/// further at `ppi`, as the flattener's images do. An empty list means the whole document when
+/// any region does not settle after 16 rounds, or when `regions` is empty.
+fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) -> Vec<craft_geom::Rect> {
+    // Matches the flattener's antialiasing margin.
+    const ANTIALIASING_MARGIN: f64 = 1.0;
+    let mut areas = regions.to_vec();
+    let symbols = doc.symbol_boxes();
+    let bounds = doc.layers.iter().filter(|l| l.visible).filter_map(|l| vectorcraft_render::drawn_bounds_with(&symbols, l)).reduce(|a, b| a.union(b));
+    let Some(bounds) = bounds else { return areas };
+    let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
+    let mut objects: Vec<_> = doc.layers.iter().map(AsRef::as_ref).collect();
+    let mut boxes = vec![];
+    while let Some(node) = objects.pop() {
+        if !node.visible {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::Layer { .. }) && !vectorcraft_render::effects::has_container_appearance(node) {
+            objects.extend(node.children().into_iter().flatten().map(AsRef::as_ref));
+        } else if let Some(bounds) = vectorcraft_render::drawn_bounds_with(&symbols, node) {
+            boxes.push(bounds.inflate(ANTIALIASING_MARGIN, ANTIALIASING_MARGIN));
+        }
+    }
+    for region in regions {
+        let mut grown = vec![region.inflate(margin, margin)];
+        let mut settled = false;
+        for _ in 0..16 {
+            let drawn = boxes.iter().copied().filter(|b| grown.iter().any(|r| b.overlaps(*r))).reduce(|a, b| a.union(b));
+            let Some(drawn) = drawn else {
+                settled = true;
+                break;
+            };
+            let drawn = drawn.inflate(margin, margin);
+            if grown.len() > 1 && grown.last().is_some_and(|last| last.contains_rect(drawn)) {
+                settled = true;
+                break;
+            }
+            grown.truncate(1);
+            grown.push(drawn);
+        }
+        if !settled {
+            return vec![];
+        }
+        areas.push(grown.last().copied().unwrap_or(*region));
+    }
+    areas
+}
+
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid
 /// preparing objects outside its output regions. An empty region list means the whole document.
 pub(super) fn trim_export_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
@@ -244,12 +398,7 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if regions.is_empty() || !trims_inner_lobes() {
         return Cow::Borrowed(doc);
     }
-    let crop = if prepare_raster_effects {
-        ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc) }
-    } else {
-        ArtboardCrop::Artwork
-    };
-    Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
+    if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
 /// Keep artwork that reaches any requested export region.

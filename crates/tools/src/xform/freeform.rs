@@ -33,8 +33,8 @@ const RING_MIN: f64 = 16.0;
 /// A press becomes a drag after this much movement, screen pixels.
 const DRAG_START: f64 = 3.0;
 
-/// The freeform gradient behind the active proxy of the first selected object that has one: its
-/// points in document coordinates and the length spreads are fractions of there.
+/// The freeform annotator uses the first editable gradient in selection order if it is freeform.
+/// It stores points in document coordinates and a scale for converting spreads to document units.
 pub(super) struct Annotator {
     /// The object it paints.
     pub id: NodeId,
@@ -45,8 +45,10 @@ pub(super) struct Annotator {
 
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        let (id, item, (freeform, scale)) = super::gradient::first_paint(cx, |n, item| n.proxy_freeform(!cx.fill_active, item))?;
-        Some(Self { id, item, freeform, scale })
+        let stroke = !cx.fill_active;
+        let (n, item) = super::gradient::annotatable_gradient_source(cx.doc, cx.selection, stroke, super::gradient::paint_item(cx))?;
+        let (freeform, scale) = n.proxy_freeform(stroke, item)?;
+        Some(Self { id: n.id, item, freeform, scale })
     }
 
     /// The point under `p` (the topmost chip where chips overlap).
@@ -170,13 +172,20 @@ impl Gesture {
 }
 
 /// `params` aimed at the paint behind the active proxy.
-fn on_proxy(cx: &ToolContext, mut params: Value) -> Value {
+fn on_proxy(cx: &ToolContext, id: NodeId, item: Option<usize>, mut params: Value) -> Value {
     params["stroke"] = json!(!cx.fill_active);
-    if cx.selection.is_type_paths()
-        && let Some(a) = Annotator::of(cx)
-    {
-        params["typePath"] = json!(a.id.0);
-        params["item"] = json!(a.item);
+    if cx.selection.is_type_paths() {
+        params["typePath"] = json!(id.0);
+        params["item"] = json!(item);
+    } else if cx.selection.symbol_part.is_none() {
+        let direct_member = cx.selection.target == Some(id) && cx.doc.node(id).is_some_and(|n| cx.doc.appearance_owner(n).id != id);
+        if cx.selection.objects.len() > 1 || direct_member {
+            params["ids"] = json!([id.0]);
+            params["item"] = json!(item);
+            if direct_member && item.is_none() {
+                params["target"] = json!("contents");
+            }
+        }
     }
     params
 }
@@ -194,7 +203,8 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
     }
 }
 
-/// Is `p` on selected art (where a click adds a point)?
+/// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
+/// path of a selected member (where a click adds a point)?
 fn on_art(cx: &ToolContext, p: Point) -> bool {
     super::gradient::selected_paint_at(cx, p).is_some()
 }
@@ -340,11 +350,7 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
         // Checked above.
         _ => return out,
     };
-    let mut params = on_proxy(cx, params);
-    if cx.selection.is_type_paths() {
-        params["typePath"] = json!(g.id.0);
-        params["item"] = json!(g.item);
-    }
+    let params = on_proxy(cx, g.id, g.item, params);
     out.push(Action::Preview(cmd.into(), params));
     out
 }
@@ -372,12 +378,14 @@ pub(super) fn release(cx: &ToolContext, a: Option<&Annotator>, g: Gesture, lines
         Grab::Spread { .. } => vec![],
         Grab::Line(h) => {
             lines.open = false;
-            vec![Action::Exec("paint.freeform.splitLine".into(), on_proxy(cx, json!({ "line": h.line, "segment": h.segment, "t": h.t })))]
+            let params = on_proxy(cx, g.id, g.item, json!({ "line": h.line, "segment": h.segment, "t": h.t }));
+            vec![Action::Exec("paint.freeform.splitLine".into(), params)]
         }
         Grab::Add => {
             let join = a.is_some_and(|a| a.line_open(cx, lines).is_some());
             lines.open = mode == FreeformMode::Lines;
-            vec![Action::Exec("paint.freeform.addPoint".into(), on_proxy(cx, json!({ "at": [g.at.x, g.at.y], "line": join })))]
+            let params = on_proxy(cx, g.id, g.item, json!({ "at": [g.at.x, g.at.y], "line": join }));
+            vec![Action::Exec("paint.freeform.addPoint".into(), params)]
         }
         Grab::Clear => {
             lines.open = false;
@@ -433,7 +441,7 @@ pub(super) fn key(cx: &ToolContext, a: &Annotator, lines: &mut Lines, key: ToolK
         lines.open = false;
         return vec![];
     }
-    vec![Action::Exec("paint.freeform.deletePoint".into(), on_proxy(cx, json!({ "index": a.selected(cx) })))]
+    vec![Action::Exec("paint.freeform.deletePoint".into(), on_proxy(cx, a.id, a.item, json!({ "index": a.selected(cx) })))]
 }
 
 pub(super) fn cursor(cx: &ToolContext, a: &Annotator, g: Option<&Gesture>, p: Point) -> Cursor {

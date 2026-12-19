@@ -43,7 +43,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints", "easeArcEnds"],
+                &[
+                    "disableAutoAddDelete",
+                    "interpolateControlPoints",
+                    "deleteKeepsPathsJoined",
+                    "doubleClickAddsAnchorPoints",
+                    "easeArcEnds",
+                    "paintbrushClickDrawsDot",
+                ],
             ),
             section(
                 "Objects and Transform",
@@ -54,13 +61,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "scaleCorners",
                     "scaleStrokes",
                     "trimInnerStrokeLobes",
+                    "transformAgainFollowsHistory",
                     "doubleClickToIsolate",
+                    "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
                 ],
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
+            section("Repeat", &["radialRepeatCenterHandle"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -69,6 +79,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreciseCursors",
                     "displayPrintSize",
                     "boundingBoxWhileMovingAndDrawing",
+                    "wholeInkPercents",
                     "showToolTips",
                     "showToolCards",
                     "showHomeScreen",
@@ -107,6 +118,8 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "selectNewlyDrawnObjects",
+                    "selectWidthEditedPaths",
                     "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
@@ -134,7 +147,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Fonts", &["fontNamesInEnglish", "fontPreview", "fontPreviewSize", "fontSamplesOnWhite", "recentFontsCount", "fontsFolder"]),
             section("Glyphs", &["missingGlyphProtection", "showCharacterAlternates"]),
             section("Text Highlights", &["highlightAlternateGlyphs", "highlightSubstitutedFonts"]),
-            section("Language Options", &["showEastAsianOptions", "showIndicOptions"]),
+            section("Language Options", &["showEastAsianOptions", "warichuPreview", "showIndicOptions"]),
             section("Align to Glyph Bounds", &["alignGlyphBoundsPoint", "alignGlyphBoundsArea", "typeGlyphBounds"]),
         ],
     },
@@ -168,7 +181,17 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("", &["__smartGuides"]),
             section(
                 "Guides",
-                &["alignmentGuides", "transformToolsGuides", "spacingGuides", "distanceGuides", "constructionGuides", "constructionAngles"],
+                &[
+                    "alignmentGuides",
+                    "transformToolsGuides",
+                    "spacingGuides",
+                    "drawingSpacingGuides",
+                    "distanceGuides",
+                    "constructionGuides",
+                    "constructionAngles",
+                    "typePathAngleTicks",
+                    "rotationAngleTicks",
+                ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
             section(
@@ -182,14 +205,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
     Page {
         id: "User Interface",
         sections: &[
-            section("Appearance", &["uiBrightness", "uiColorScheme", "uiAccent"]),
+            section("Appearance", &["uiBrightness", "uiColorScheme", "uiContrast", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "uiToolIcons", "__taskBar"]),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
@@ -209,7 +232,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
+            section(
+                "Saving",
+                &[
+                    "backgroundSave",
+                    "backgroundExport",
+                    "exportForScreensExtended",
+                    "useCompression",
+                    "hostSaveInPlace",
+                    "saveToFileAutomatically",
+                    "saveToFileInterval",
+                ],
+            ),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
@@ -240,6 +274,8 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("autosaveInterval", "autosave"),
     ("recoveryFolder", "autosave"),
     ("recoveryOffForComplex", "autosave"),
+    ("saveToFileAutomatically", "autosave"),
+    ("saveToFileInterval", "autosave"),
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
     ("renderThreads", "CPU cores"),
