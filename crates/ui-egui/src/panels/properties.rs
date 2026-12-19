@@ -14,6 +14,7 @@ use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
 use super::{first_selected, section};
 use crate::VectorcraftApp;
+use crate::i18n::LangExt as _;
 
 /// Run-only state of the Properties panel.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +40,18 @@ pub struct PropertiesUi {
     stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+}
+
+impl PropertiesUi {
+    /// Focus, edits and nested controls need a real body pass while they are active.
+    pub(crate) fn memo_pending(&self) -> bool {
+        self.focus_selection.is_some() || self.tool_draft.is_some() || self.global_edit_open || self.more_options_open || self.stroke_popover_open
+    }
+
+    /// The panel remeasures the edited sections when the interaction ends.
+    pub(crate) fn memo_measure_pending(&self) -> bool {
+        self.measure_pending
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -325,17 +338,50 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
-/// moves with every command run, the document and its revision, the tool, whether a text is being edited, isolation
-/// mode and the Quick Actions the user arranged.
+/// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    crate::menus::model::state_key(app, None).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     app.session.tool_wants_text().hash(&mut h);
-    app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
-    app.ui.quick_actions.hash(&mut h);
+    app.session.tool_composing().hash(&mut h);
+    app.session.active().map(|st| (st.uid, st.reverts, st.revision, st.isolation)).hash(&mut h);
+    if let Some(ctx) = &app.ui_ctx {
+        crate::dock::inputs::selection(app, ctx).hash(&mut h);
+    }
+    crate::i18n::current().code().hash(&mut h);
+    vectorcraft_text::layout_inputs().hash(&mut h);
+    app.any_dialog_open().hash(&mut h);
+    if app.ui.quick_actions.is_empty() {
+        // These checks can change whether a default is listed. Their published values
+        // avoid reclassifying the selected artwork after unrelated shell commands.
+        for id in [
+            "object.repeat.options",
+            "type.createOutlines",
+            "ui.retype",
+            "type.retype",
+            "object.lock",
+            "object.isolate",
+            "object.clippingMask.make",
+            "object.path.offsetPath",
+            "object.path.simplify",
+            "object.arrange.bringToFront",
+            "object.group",
+            "object.ungroup",
+        ] {
+            app.menus.states.get(&CommandRef::new(id)).map(|state| state.is_enabled()).hash(&mut h);
+        }
+    } else {
+        // Arranged menu items may have dynamic labels and additional selection requirements.
+        crate::menus::model::state_key(app, None).hash(&mut h);
+        if let Some(ctx) = &app.ui_ctx {
+            crate::dock::inputs::text_context(app, ctx).hash(&mut h);
+        } else {
+            super::character::text_editing(app).hash(&mut h);
+        }
+        app.ui.quick_actions.hash(&mut h);
+    }
+    app.session.prefs.ungroup_keeps_clipping_masks.hash(&mut h);
     h.finish()
 }
 
@@ -347,17 +393,43 @@ thread_local! {
     pub(crate) static SECTION_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Refresh the derived action list before the dock decides whether it can replay.
+pub(crate) fn prepare_memo(app: &mut VectorcraftApp) {
+    if app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty()) {
+        refresh_quick_actions(app);
+    }
+}
+
+/// The key [`prepare_memo`] refreshes the Quick Actions on, while they show: a key that differs from the one the
+/// cache was built for means the panel lists other actions.
+pub(crate) fn quick_actions_version(app: &VectorcraftApp) -> Option<u64> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| quick_actions_key(app))
+}
+
+/// The displayed definitions and command states. The cache's refresh key is internal to Properties.
+pub(crate) fn memo_quick_actions(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| {
+        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.as_slice()).unwrap_or_default();
+        let state = |run: &CommandRef| app.menus.states.get(run).cloned();
+        (actions.iter().map(|action| (action.clone(), state(&action.run))).collect::<Vec<_>>(), state(&CommandRef::new("select.globalEdit")))
+    })
+}
+
 /// [`quick_actions::shown`], listed again only when [`quick_actions_key`] changed.
 fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<quick_actions::Shown> {
+    refresh_quick_actions(app);
+    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.clone()).unwrap_or_default()
+}
+
+fn refresh_quick_actions(app: &mut VectorcraftApp) {
     let key = quick_actions_key(app);
-    if let Some((kept, actions)) = &app.ui.properties_panel.quick_actions
-        && *kept == key
-    {
-        return actions.clone();
+    if app.ui.properties_panel.quick_actions.as_ref().is_some_and(|(kept, _)| *kept == key) {
+        return;
     }
     let actions = quick_actions::shown(app);
-    app.ui.properties_panel.quick_actions = Some((key, actions.clone()));
-    actions
+    app.ui.properties_panel.quick_actions = Some((key, actions));
 }
 
 /// The ellipsis button that shows the panel `panel` for the section's further options.
@@ -385,6 +457,10 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
             kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))),
         )
     });
+    // With Ungroup Keeps Clipping Masks on, Ungroup is offered only when a selected object it acts on is a group
+    // that is neither a clip group nor a clipping path.
+    let ungroups =
+        has_group && (!app.session.prefs.ungroup_keeps_clipping_masks || vectorcraft_engine::cmd::selection_has_ungroup_target(&app.session));
     let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
@@ -403,7 +479,7 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
-    add(has_group, tl!("Ungroup"), "object.ungroup");
+    add(ungroups, tl!("Ungroup"), "object.ungroup");
     add(n_sel == 1 && has_group, tl!("Isolate Group"), "object.isolate");
     add(is_live, tl!("Expand Shape"), "object.expandShape");
     // A dynamic symbol instance with appearance changes of its own: Reset shows the symbol's again.
@@ -420,7 +496,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
         .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))));
     // A type selection's own Quick Actions: Create Outlines, Retype and Find and Replace…
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>).
-    let retype = has_type && (crate::menus::enabled(app, "ui.retype") || crate::menus::enabled(app, "type.retype"));
+    // Retype also accepts outlined paths and placed images through its registered command's selection check.
+    let retype = crate::menus::enabled(app, "type.retype") || (has_type && crate::menus::enabled(app, "ui.retype"));
     add(has_type && crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
     add(retype, tl!("Retype"), "ui.retype");
     add(has_type, tl!("Find and Replace…"), "ui.findAndReplace");

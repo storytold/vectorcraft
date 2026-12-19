@@ -16,6 +16,7 @@ pub mod encode;
 mod freeform;
 mod fx;
 mod group;
+mod guard;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
@@ -24,6 +25,7 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
+pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -106,6 +108,27 @@ struct FlatLayerBounds {
     children: Option<Arc<[Rect]>>,
 }
 
+/// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
+/// member's entry is `None` until it has been measured; hidden members, sublayers, guides and
+/// templates stay `None`. `stamp` is the frame the boxes were last used in.
+struct WideLayerBoxes {
+    layer: Arc<Node>,
+    boxes: Arc<[Option<Option<Rect>>]>,
+    stamp: u64,
+}
+
+/// The state of a Rasterize image drawn in bands ([`RenderOptions::rasterize_bands`]).
+#[derive(Clone, Copy)]
+enum RasterizeBand {
+    /// The bands are being drawn.
+    Drawing,
+    /// A band met an incomplete opacity mask or could not be drawn: the content draws at the frame's resolution.
+    Rejected,
+    /// A band exceeds a rendering budget. The content draws at the frame's resolution and its
+    /// raster stays out of caches for later frames.
+    WorkDenied,
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -132,6 +155,16 @@ pub struct Renderer {
     /// `outline_plain` keeps its copies.
     outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
+    /// The cull bounds of the members of wide layers, by layer id and the bits of the layer mode
+    /// they were measured in ([`LayerMode`](placed_document::LayerMode); see
+    /// [`Self::wide_layer_boxes`]): a frame culls the members against them without looking up
+    /// each member in `geom`, and an edit keeps the boxes of the members it does not replace.
+    /// A layer's boxes are dropped when `geom` drops the layer's bounds for any reason other
+    /// than age.
+    wide_layers: PtrMap<(NodeId, usize), Vec<WideLayerBoxes>>,
+    /// Counts the times boxes were dropped from `wide_layers`, so that boxes measured across one
+    /// are not kept.
+    wide_layers_dropped: u64,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -158,6 +191,9 @@ pub struct Renderer {
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
     layout_fonts: u64,
+    /// The bits of the document raster effects resolution ([`Document::raster_ppi`]) that `geom`'s
+    /// bounds were measured at (see [`Self::check_symbols`]); 0 before the first check.
+    raster_ppi: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,
@@ -203,6 +239,10 @@ pub struct Renderer {
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
+    /// While a stroke of a shape cut to the guard band is drawn: the band without the stroke reach
+    /// and the flattening tolerance (document units) that its outlines, heads, clips and gradient
+    /// slices are cut with ([`guard`]).
+    band: Option<(Rect, f64)>,
     /// The contexts kept for the next frames, with the threads they draw on, the last used last: a
     /// frame of the size of one reuses it instead of making a context and its threads. Two are
     /// kept, so a view's frames and the parts of them drawn again ([`changed`]) each keep theirs.
@@ -309,6 +349,16 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// The status of a Rasterize band draw in progress.
+    rasterize_band: Option<RasterizeBand>,
+    /// The current band draws into a nested Rasterize image on its fixed grid.
+    rasterize_band_fixed_grid: bool,
+    /// Symbol nodes charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_symbol_nodes: u64,
+    /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_stack_work: u64,
+    /// Source pixels reserved for Rasterize band plans in this frame.
+    banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).

@@ -21,8 +21,14 @@ pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
-/// with the Artboard tool selects artboards, and every other command runs as its menu item does.
+/// with the Artboard tool selects artboards, Paste types in an open value box, and every other command runs as its menu
+/// item does.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
+    // ([`crate::canvas::value_box::paste_command`]).
+    if crate::canvas::value_box::paste_command(app, ctx, fired) {
+        return;
+    }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
     // field that has the keys, as Cmd+A does: it goes to the field as the framework's edit command. The Type tool's
     // text is selected by the app's own Select All.
@@ -144,6 +150,10 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    // While the Home screen covers the document, a key that acts on the document does nothing.
+    if crate::menus::hidden_by_home(app, &command.id) {
+        return;
+    }
     if command.id == "select.all" && crate::panels::artboards::selects_all(app, ctx) {
         // With the Artboard tool, Select All's keys after a click on an Artboards panel row select every artboard
         // instead of the art.
@@ -254,6 +264,7 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// does with that tool or ends what is on, wherever it was taken. A click, another key, a change of document, tool
 /// or angle, or loss of window focus starts the count again. With Escape Deselects on, a plain Escape that ends
 /// none of these deselects. An active tool edit keeps both the rotation and selection when Escape reaches the window.
+/// While Home covers the document, Escape exits Presentation Mode or, when unmodified, a full screen mode.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let pass = take_rotation_escape(app, ctx);
     window_escape(app, ctx, pass.first);
@@ -280,6 +291,12 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
         let _ = app.run("view.presentation", json!({}));
         return;
     }
+    if crate::menus::home_covers_document(app) {
+        if matches!(app.ui.screen_mode, 1 | 2) && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none()) {
+            let _ = app.run("view.screenMode", json!({ "mode": 0 }));
+        }
+        return;
+    }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
     let view = app.view_info();
     if app.session.tool_claims_key(ToolKey::Escape, view) {
@@ -291,13 +308,16 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
 }
 
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
-/// on to the main window: Escape ends one thing as there ([`escape`]), Enter is the canvas's tool's (in
-/// Presentation Mode it opens nothing), and a Copy or Cut that the window's labels copy nothing for runs on the art
-/// ([`leave_to_labels`]).
+/// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
+/// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
+/// can run on the art ([`leave_to_labels`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
     escape(app, ctx);
-    if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit)) && app.ui.screen_mode != 3 {
+    if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit))
+        && app.ui.screen_mode != 3
+        && !crate::menus::home_covers_document(app)
+    {
         let view = app.view_info();
         crate::canvas::tool_enter(app, vectorcraft_tools::Mods::default(), view);
     }

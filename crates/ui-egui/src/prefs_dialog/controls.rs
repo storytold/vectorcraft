@@ -29,7 +29,7 @@ pub(super) fn number(key: &str) -> (u8, Option<f64>) {
 /// What the integer row `key` counts, shown after its field.
 pub(super) fn int_unit(key: &str) -> Option<UnitKind> {
     match key {
-        "autosaveInterval" => Some(UnitKind::Minutes),
+        "autosaveInterval" | "saveToFileInterval" => Some(UnitKind::Minutes),
         _ => None,
     }
 }

@@ -155,6 +155,20 @@ pub struct RenderOptions {
     /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
     /// stroke that paints), and the art does not. Off, everything draws.
     pub shadows_only: bool,
+    /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
+    /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
+    /// in bands, except while interacting or dragging. Each row of the output raster must read at
+    /// most 8.4 million image pixels. Up to 32 bands draw at most 128 million pixels in total,
+    /// with each band at most 32,768 pixels on a side. Each drawing of the export has its own symbol
+    /// and image-stack allowances, as does each pattern tile. When this is off, past a limit, or
+    /// when a band meets an incomplete opacity mask or is denied work, the image uses the drawing's
+    /// resolution and the allowances it had before its bands. A completed banded image charges the
+    /// drawing for one draw. Repeated and discarded bands can spend one extra allowance of each
+    /// kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
+    /// Skipped or discarded eligible bands increment [`crate::rasterize_band_fallbacks`] so the
+    /// export can warn when the image uses the drawing's resolution.
+    /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
+    pub rasterize_bands: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -245,6 +259,7 @@ impl Default for RenderOptions {
             rich_black: false,
             solid_dashes: false,
             shadows_only: false,
+            rasterize_bands: false,
         }
     }
 }

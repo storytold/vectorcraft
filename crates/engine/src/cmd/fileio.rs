@@ -79,8 +79,8 @@ use serde_json::{Value, json};
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
 pub(crate) use batch::{
-    KEEP_NEW_ART_PAINTS, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file,
-    skipped_restoration,
+    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,
+    restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -88,9 +88,9 @@ pub use encode::{
     note_texts,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::include_artboard_fill;
 pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
+pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over};
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
@@ -108,7 +108,7 @@ pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
-pub(crate) use mesh3d::{TEXTURE_SIZE, TEXTURE_SIZES, image_maps, mesh_file_names, mesh_files, textures};
+pub(crate) use mesh3d::{TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, image_maps, mesh_file_names, mesh_files, textures};
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
 pub(crate) use native::preview_png;

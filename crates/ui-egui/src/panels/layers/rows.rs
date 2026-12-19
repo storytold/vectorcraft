@@ -314,7 +314,9 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         LayersEvent::HostDrop { payload, target: RowId::Node(target), position, copy, .. } => {
             art_drop(st, &payload, target, position, copy).into_iter().collect()
         }
-        LayersEvent::Rename { layer: RowId::Node(id), text, .. } => vec![("layer.setProps".into(), json!({"ids": [id.0], "name": text}))],
+        LayersEvent::Rename { row: LayerRowKey::Layer(RowId::Node(id)), text, .. } => {
+            vec![("layer.setProps".into(), json!({"ids": [id.0], "name": text}))]
+        }
         LayersEvent::Activate { row: LayerRowKey::Layer(RowId::Node(id)), on: ActivateOn::Row | ActivateOn::Thumbnail(_), .. } => {
             vec![("ui.layerOptions".into(), json!({"ids": [id.0]}))]
         }

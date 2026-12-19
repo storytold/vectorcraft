@@ -1844,6 +1844,113 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
     }
 }
 
+/// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
+/// the panel its open binding names, so the binding follows the pick.
+#[test]
+fn a_tab_picked_in_an_open_flyout_is_the_panel_it_draws() {
+    for auto_collapse in [false, true] {
+        let mut h = Harness::new();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn");
+        h.click(tab.center());
+        h.frames(2);
+        assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: in front");
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: drawn");
+    }
+}
+
+/// "Opacity:" and "Characters" in the Appearance panel's flyout open their panel's popover and it stays open: the
+/// flyout also draws its body in a pass that shows no rows, which must not put the popover away.
+#[test]
+fn the_appearance_flyout_links_keep_their_popover_open() {
+    for (link, panel) in [("Opacity:", "transparency"), ("Characters", "character")] {
+        let mut h = Harness::new();
+        let text = h.app.run("text.create", json!({"x": 10, "y": 50, "text": "Hi"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [text]})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(link))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{link} is drawn"));
+        h.click(at);
+        h.frames(5);
+        assert_eq!(h.app.ui.transient_panel.as_deref(), Some(panel), "{link}: the popover stays open");
+    }
+}
+
+/// Hiding the panels puts the Appearance flyout's popovers away: reopening it, as its shortcut does, with no press
+/// that would dismiss one, must not draw them again.
+#[test]
+fn a_popover_does_not_come_back_when_the_hidden_appearance_flyout_shows_again() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel, None, "{label}: hiding the panels closes the flyout");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(2);
+        h.app.run("window.panel", json!({"panel": "appearance"})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "{label}: the flyout opens again");
+        assert!(!open(&h), "{label}: without its popover");
+    }
+}
+
+/// The Appearance body replays, without running, while the pointer is elsewhere: that is not the panel hidden, and
+/// its popover is still open when the pointer comes back.
+#[test]
+fn a_popover_survives_the_pointer_leaving_the_appearance_flyout_and_returning() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        let away = h.canvas().center();
+        h.frame(vec![Event::PointerMoved(away)]);
+        h.frames(10);
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frames(3);
+        assert!(open(&h), "{label}: still open");
+    }
+}
+
 /// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
 /// glyph, on the screen and within the row's bounds.
 fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
@@ -2035,4 +2142,176 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
     let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
     assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
+}
+
+thread_local! {
+    /// How many times this thread built a panel's menu rows and ran a group's header.
+    static DOCK_RUNS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn count_dock_run(at: usize) {
+    DOCK_RUNS.with(|runs| {
+        let mut now = runs.get();
+        if let Some(n) = now.get_mut(at) {
+            *n += 1;
+        }
+        runs.set(now);
+    });
+}
+
+pub(super) fn count_panel_rows() {
+    count_dock_run(0);
+}
+
+pub(super) fn count_group_header() {
+    count_dock_run(1);
+}
+
+/// The menu rows built and the group headers run on this thread so far.
+fn dock_runs() -> [u64; 2] {
+    DOCK_RUNS.with(std::cell::Cell::get)
+}
+
+/// What `frames` runs of the docked columns: the menu rows built and the group headers run.
+fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] {
+    let before = dock_runs();
+    frames(h);
+    let after = dock_runs();
+    [after[0] - before[0], after[1] - before[1]]
+}
+
+/// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
+/// settle.
+fn settled() -> Harness {
+    let mut h = Harness::new();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
+    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
+    vectorcraft_text::FontDb::global().family_list();
+    h.frames(10);
+    h
+}
+
+/// How each docked column took part in the last pass: whether it ran, for each column shown as a memoized view.
+fn column_runs(h: &Harness) -> Vec<bool> {
+    use craft::ui::testing::{MemoRun, last_pass_memo_runs};
+    last_pass_memo_runs(&h.ctx).into_iter().filter(|(name, _, _)| name.contains("ColumnView<")).map(|(_, _, run)| run == MemoRun::Ran).collect()
+}
+
+/// While no panel changes, idle passes and pointer moves over the canvas replay the Properties column and the closed
+/// icon column: neither runs, the group's header does not run and the panel's menu rows are not built.
+#[test]
+fn idle_passes_and_canvas_moves_replay_the_docked_columns() {
+    let mut h = settled();
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(10)), [0, 0], "idle passes replay the docked columns");
+    assert_eq!(column_runs(&h), [false, false], "the Properties column and the icon column replay in an idle pass");
+    let canvas = h.canvas();
+    let moves = dock_runs_in(&mut h, |h| {
+        for k in 0..10 {
+            h.frame(vec![Event::PointerMoved(canvas.center() + vec2(k as f32 * 7.0, k as f32 * 3.0))]);
+            assert_eq!(column_runs(h), [false, false], "move {k} over the canvas replays both docked columns");
+        }
+    });
+    assert_eq!(moves, [0, 0], "pointer moves over the canvas replay the docked columns");
+}
+
+/// A change made with no input at the dock still shows in the next pass: a command that draws and selects a
+/// rectangle runs the Properties column, which shows the rectangle's width. A click in the dock runs the column in the
+/// passes of its press and release and in the pass after, and the column replays again after that.
+#[test]
+fn a_change_without_input_runs_the_columns_that_show_it() {
+    let mut h = settled();
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 137, "height": 41})).unwrap();
+    let edit = dock_runs_in(&mut h, |h| h.frames(1));
+    assert!(edit[1] > 0, "the edit runs the Properties column's header: {edit:?}");
+    assert!(painted_text(&h, |t| t.starts_with("137")).is_some(), "the Properties panel shows the new rectangle's width");
+    h.frames(10);
+    let tab = h.tab("properties").expect("the Properties tab is drawn");
+    let click = dock_runs_in(&mut h, |h| h.click(tab.center()));
+    assert!(click[1] >= 3, "the press, the release and the pass after run the column: {click:?}");
+    let canvas = h.canvas().center();
+    h.frame(vec![Event::PointerMoved(canvas)]);
+    h.frames(2);
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again once the click is over");
+}
+
+/// A replayed column paints the text and places of the last pass that ran it: the docked columns beside the canvas
+/// show what they showed. The bars above and below them are not in the columns.
+#[test]
+fn a_replayed_docked_column_paints_what_its_last_run_painted() {
+    let mut h = settled();
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 137, "height": 41})).unwrap();
+    let texts = |h: &Harness| {
+        let canvas = h.canvas();
+        crate::tests_labels::painted_shapes(&h.shapes)
+            .into_iter()
+            .filter_map(|(shape, transform, _)| match shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), transform * t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            })
+            .filter(|(_, rect)| {
+                let beside = rect.min.x >= canvas.right() || rect.max.x <= canvas.left();
+                beside && rect.min.y >= canvas.top() && rect.max.y <= canvas.bottom()
+            })
+            .collect::<Vec<_>>()
+    };
+    // The frames that follow the edit run the columns until what they show settles.
+    let mut ran = None;
+    for _ in 0..20 {
+        if dock_runs_in(&mut h, |h| h.frames(1)) != [0, 0] {
+            ran = Some(texts(&h));
+        }
+    }
+    let ran = ran.expect("the edit ran the docked columns");
+    assert!(ran.iter().any(|(text, _)| text.starts_with("137")), "the run shows the rectangle's width");
+    for _ in 0..3 {
+        assert_eq!(dock_runs_in(&mut h, |h| h.frames(1)), [0, 0], "the pass replays the docked columns");
+        assert_eq!(texts(&h), ran, "the replayed columns paint the text of their last run, in the same places");
+    }
+}
+
+/// A right click on an icon of the closed icon column opens the icon's menu in the passes after it, with no further
+/// input, while the column otherwise replays.
+#[test]
+fn a_right_click_on_a_replayed_icon_column_opens_the_icon_menu() {
+    let mut h = settled();
+    h.frames(5);
+    assert_eq!(column_runs(&h), [false, false], "both docked columns replay before the click");
+    let icon = h.icon("color").expect("the Color icon is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: icon, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(icon), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    let rows = h.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem).count();
+    assert!(rows > 0, "the icon's menu is open");
+}
+
+/// While the Properties column replays, it still asks for a pass at the Recently Added font list's recheck time. When
+/// that time passes and no shown body reads the list again, the column runs once and then replays again.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_passed_recently_added_deadline_runs_the_column_once() {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    let mut h = settled();
+    let now = SystemTime::now();
+    let generation = vectorcraft_text::FontDb::global().generation();
+    h.app.ui.font_filters.sets.push("recently-added".into());
+    h.app.canvas.recently_added = Some((generation, now, Arc::from(vec!["Test Family".into()]), Some(now + Duration::from_secs(1234))));
+    h.frames(10);
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays before the recheck time");
+    // The replayed column still asks for a pass at the recheck time.
+    let before = dock_runs();
+    h.time += 0.05;
+    let input = egui::RawInput { time: Some(h.time), screen_rect: Some(h.screen), ..Default::default() };
+    let out = crate::testing::app_frame(&mut h.app, &h.ctx, input);
+    assert_eq!(dock_runs(), before, "the frame replays the column");
+    let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+    // An idle frame with nothing due asks for no pass (`Duration::MAX`). The time left only shrinks while the test runs.
+    assert!(delay <= Duration::from_secs(1234), "a pass is asked for by the recheck time: {delay:?}");
+    // The clock passes the same recheck time: the time is in the column's version too, so a changed one would run it.
+    crate::font_menu::ADDED_CLOCK_AHEAD.set(Duration::from_secs(1235));
+    let passed = dock_runs_in(&mut h, |h| h.frames(1));
+    assert!(passed[1] > 0, "the passed recheck time runs the Properties column: {passed:?}");
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again after that run");
 }
