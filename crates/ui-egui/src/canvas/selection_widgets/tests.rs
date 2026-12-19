@@ -343,14 +343,16 @@ fn radial_center_handle_accepts_presses_around_the_shown_center_and_keeps_its_pa
     let beside_center = centre + Vec2::new(5.0, 0.0);
     assert!(shape.hit(beside_center), "the offset press is within the center handle's disc");
     assert!(holes.iter().all(|(c, r)| c.distance(beside_center) > *r), "the offset press is outside every hole");
-    let held = app.session.with_tool_context(info, |cx| {
+    let (drag, held) = app.session.with_tool_context(info, |cx| {
         let (_, shown_center) = select::shown_centers(cx)[0];
         let shown_center = v.to_screen(shown_center);
         assert!(holes.iter().any(|(c, r)| c.distance(shown_center) < 0.01 && c.distance(centre) <= *r));
         assert!(!center_handle.hit.hit(centre), "a press at the midpoint goes to the shown center point");
         assert!(repeat_radial::RadialDrag::hit(cx, v.to_doc(shown_center), Mods::default()).is_none());
-        assert!(repeat_radial::RadialDrag::hit(cx, v.to_doc(beside_center), Mods::default()).is_some());
-        Layout::of(cx, &v, ALL, None, Some(repeat_radial::RadialPart::Center))
+        let drag = repeat_radial::RadialDrag::hit(cx, v.to_doc(beside_center), Mods::default());
+        assert!(drag.is_some(), "the press takes the center handle");
+        let held = Layout::of(cx, &v, ALL, None, drag.as_ref());
+        (drag, held)
     });
     // Every available control stays declared under its own key while a drag holds one.
     assert_eq!(widgets(&held, Widget::Radial), held.radial.as_ref().unwrap().handles.len());
@@ -361,7 +363,7 @@ fn radial_center_handle_accepts_presses_around_the_shown_center_and_keeps_its_pa
     let (v, info) = (view(&app), app.view_info());
     let free = layout(&mut app, ALL);
     assert!(widgets(&free, Widget::Radial) < free.radial.as_ref().unwrap().handles.len(), "a control refuses a new press");
-    let held = app.session.with_tool_context(info, |cx| Layout::of(cx, &v, ALL, None, Some(repeat_radial::RadialPart::Center)));
+    let held = app.session.with_tool_context(info, |cx| Layout::of(cx, &v, ALL, None, drag.as_ref()));
     assert_eq!(widgets(&held, Widget::Radial), held.radial.as_ref().unwrap().handles.len());
     let (centre, _) = free.radial.as_ref().unwrap().circle.unwrap();
     let free_center = free.items.iter().find(on_centre(centre)).expect("the free center handle has a part");
@@ -369,24 +371,32 @@ fn radial_center_handle_accepts_presses_around_the_shown_center_and_keeps_its_pa
     assert_eq!(free_center.index, held_center.index, "the center handle keeps its key until release");
 }
 
-#[test]
-fn held_radial_center_keeps_its_part_when_the_preference_is_turned_off() {
-    use repeat_radial::RadialPart;
+/// The drag a press on handle `n` of the selected radial repeat begins.
+fn radial_press(app: &mut VectorcraftApp, n: usize) -> repeat_radial::RadialDrag {
+    let at = layout(app, ALL).radial.unwrap().handles[n].0;
+    let (v, info) = (view(app), app.view_info());
+    app.session.with_tool_context(info, |cx| repeat_radial::RadialDrag::hit(cx, v.to_doc(at), Mods::default())).expect("the press takes the handle")
+}
 
+#[test]
+fn radial_center_stays_as_the_press_found_it_when_the_preference_changes_during_a_drag() {
+    let is_center = |item: &Item| item.widget == Widget::Radial && item.index == radial_index(repeat_radial::RadialPart::Center);
     let mut app = app();
     app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
     app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap();
-    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
-    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": false})).unwrap();
-
-    let (v, info) = (view(&app), app.view_info());
-    let (held, free) =
-        app.session.with_tool_context(info, |cx| (Layout::of(cx, &v, ALL, None, Some(RadialPart::Center)), Layout::of(cx, &v, ALL, None, None)));
-    let (centre, _) = held.radial.as_ref().unwrap().circle.unwrap();
-    let on_centre =
-        |item: &Item| item.widget == Widget::Radial && matches!(&item.hit, HitShape::Circle { center, .. } if center.distance(centre) < 0.5);
-    assert!(held.items.iter().any(on_centre), "the held center handle keeps its part");
-    assert_eq!(widgets(&held, Widget::Radial), widgets(&free, Widget::Radial) + 1);
+    for shown in [true, false] {
+        for n in 0..if shown { 4 } else { 3 } {
+            app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": shown})).unwrap();
+            let drag = radial_press(&mut app, n);
+            app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": !shown})).unwrap();
+            let (v, info) = (view(&app), app.view_info());
+            let held = app.session.with_tool_context(info, |cx| Layout::of(cx, &v, ALL, None, Some(&drag)));
+            assert_eq!(held.items.iter().any(is_center), shown, "handle {n} held, center shown at the press: {shown}");
+            assert_eq!(held.radial.as_ref().unwrap().handles.len(), if shown { 4 } else { 3 }, "handle {n}");
+            // The release lets the preference decide again.
+            assert_eq!(layout(&mut app, ALL).items.iter().any(is_center), !shown);
+        }
+    }
 }
 
 #[test]
@@ -397,11 +407,11 @@ fn radial_center_keeps_its_key_at_zero_radius_during_a_radius_drag() {
     app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
     app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap();
     app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
+    let drag = radial_press(&mut app, 1);
     app.run("object.repeat.options", json!({"radius": 0})).unwrap();
 
     let (v, info) = (view(&app), app.view_info());
-    let (held, free) =
-        app.session.with_tool_context(info, |cx| (Layout::of(cx, &v, ALL, None, Some(RadialPart::Radius)), Layout::of(cx, &v, ALL, None, None)));
+    let (held, free) = app.session.with_tool_context(info, |cx| (Layout::of(cx, &v, ALL, None, Some(&drag)), Layout::of(cx, &v, ALL, None, None)));
     let is_center = |item: &Item| item.widget == Widget::Radial && item.index == radial_index(RadialPart::Center);
     assert!(held.items.iter().any(is_center));
     assert!(!free.items.iter().any(is_center));

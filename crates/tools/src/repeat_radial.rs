@@ -330,9 +330,9 @@ impl RadialDrag {
         Some(Self { handles, part, start: p, from, last: None, turn: handles.splitter_turn(), bearing: handles.bearing(p) })
     }
 
-    /// The control the drag moves.
-    pub fn part(&self) -> RadialPart {
-        self.part
+    /// Whether the center was a control when the press began the drag ([`RadialHandles::with_center`]).
+    pub fn center_handle(&self) -> bool {
+        self.handles.center_handle
     }
 
     /// Whether the drag has changed the repeat (and so previews it).
