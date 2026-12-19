@@ -16105,7 +16105,8 @@ only during the picture read and the text still matches, Paste accepts the pictu
 supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
 Different, empty or missing text can reveal a new copy. Identical text can hide one. If the text transfer fails,
 Paste can report a read error instead of a clipboard change.
-On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
+On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image).
+A picture or file pasted into the page while a modal dialog or a menu is open does not change the document. A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
 

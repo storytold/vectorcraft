@@ -640,6 +640,45 @@ fn on_the_web_a_paste_refused_while_a_run_holds_the_documents_is_not_pasted_late
     assert!(kept.is_empty(), "a later Paste pasted the refused content: {kept:?}");
 }
 
+/// A picture pasted while the progress window of a run that holds the documents is open is refused, and the status bar
+/// says why. Read once the run has ended, it is still not pasted.
+#[test]
+fn on_the_web_a_paste_behind_a_holding_runs_progress_window_says_the_plugin_is_busy() {
+    use crate::tests_sysclip::blue_png;
+    use vectorcraft_engine::cmd::clipboard::{Flavour, PNG};
+
+    let (mut app, fake) = web_app();
+    hold(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let window_frame = |app: &mut VectorcraftApp| {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() });
+    };
+    for _ in 0..3 {
+        window_frame(&mut app);
+    }
+    assert!(app.dialog_has_keys() && plugin_runs::holds_documents(&app), "the run's window is open");
+    let before = app.session.doc().unwrap().doc.clone();
+    let picture = || Flavour { mime: PNG, data: blue_png() };
+    let behind = VectorcraftApp::paste_origin(&ctx);
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, behind);
+    assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string());
+    assert_eq!(app.session.doc().unwrap().doc, before, "the refused paste changes nothing");
+    fake.ready(0);
+    for _ in 0..2 {
+        plugin_runs::poll(&mut app);
+        fake.serve(0);
+    }
+    plugin_runs::poll(&mut app);
+    for _ in 0..3 {
+        window_frame(&mut app);
+    }
+    assert!(!app.dialog_has_keys() && !plugin_runs::holds_documents(&app), "the run ended");
+    let before = app.session.doc().unwrap().doc.clone();
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, behind);
+    assert_eq!(app.session.doc().unwrap().doc, before, "a paste that came behind the window pastes nothing");
+}
+
 /// The frame's pump of the dialogs' answers, for a [`web_app`].
 fn pump(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap();
