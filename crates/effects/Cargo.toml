@@ -34,6 +34,6 @@ craft-raster3d = { workspace = true, features = ["parallel"] }
 proptest = { workspace = true }
 vectorcraft-color = { workspace = true }
 # A face built in code from the bundled Source Sans 3 (no font file is committed).
-vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # Test live-effect plug-ins written in WebAssembly text.
 wat = { workspace = true }
