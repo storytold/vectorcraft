@@ -36,6 +36,9 @@ use vectorcraft_doc::{
 };
 
 mod names;
+mod page_size;
+
+pub use page_size::recover_ai_page_sizes;
 
 /// The unique names of paragraph sheets. Names have a per-sheet byte bound; `MAX_SHEETS` also
 /// bounds the total retained name bytes. The first sheet is always the stable built-in Normal.
@@ -585,6 +588,8 @@ pub(super) struct Story {
     anchor: (f64, f64),
     /// Where each of the first frame's lines starts, from the anchor.
     lines: Vec<(f64, f64)>,
+    /// Advance of a line consisting of one glyph run, in the frame's own coordinates.
+    line_widths: Vec<Option<f64>>,
     /// The frames the story flows through, in order.
     frames: Vec<FrameKind>,
     /// `(characters, paragraph)` in order.
@@ -1059,6 +1064,7 @@ impl Texts {
             vec![],
             0.0,
         );
+        let mut line_widths = vec![];
         if let Some(f) = view.get("2").and_then(|l| find_node(l, "F")) {
             // Vertical type on a path turns its glyphs across the path: their matrices don't give
             // the spacing.
@@ -1080,6 +1086,17 @@ impl Texts {
                 let so = seg.get("0").and_then(|o| o.get("0")).and_then(Val::nums).unwrap_or_else(|| vec![0.0, 0.0]);
                 if let (Some(ox), Some(oy), Some(sx)) = (off.first(), off.get(1), so.first()) {
                     lines.push((ox + sx, *oy));
+                    // The line box is the available room. The glyph box is the occupied width.
+                    let mut glyphs = Vec::new();
+                    find_nodes(l, "G", &mut glyphs);
+                    let width = match glyphs.as_slice() {
+                        [g] => g.get("1").and_then(Val::nums).and_then(|r| match r.as_slice() {
+                            [x0, _, x1, _] if x1 > x0 => Some(x1 - x0),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    line_widths.push(width);
                 }
             }
         }
@@ -1105,7 +1122,7 @@ impl Texts {
         for (_, p) in &mut paras {
             tabs_left_out |= p.tabs_truncated | spend_tabs(&mut p.tabs, &mut budget);
         }
-        Some(Story { text, anchor, lines, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
+        Some(Story { text, anchor, lines, line_widths, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
     }
 
     /// A paragraph run is a direct sheet index or a dictionary of its own attributes (key 5)
@@ -1745,12 +1762,18 @@ impl Story {
     /// `to_doc`) whose first line the file lays out higher or lower than it is laid out here, as its
     /// page draws it: its first baseline is fixed where the file has it. The font's ascent below the
     /// frame's top, the first baseline here, isn't where the app that wrote the file puts it for
-    /// every font. A first baseline its frame `frame` keeps (other than Ascent) stays as it is.
+    /// every font. An explicit baseline stays as it is, except for an em box
+    /// whose font metrics disagree with the stored layout (notably stretched characters).
     /// Whether it was.
     pub(super) fn place_first_line(&self, node: &mut Node, frame: usize, template: (f64, f64), to_doc: Affine) -> bool {
         // Closer than this (points of the document) and the line is where the file has it.
         const SAME: f64 = 0.5;
-        if matches!(self.frames.get(frame), Some(FrameKind::Area(_, AreaFrame { first_baseline: Some(_), .. }, _))) {
+        if let Some(FrameKind::Area(_, AreaFrame { first_baseline: Some((kind, min)), .. }, _)) = self.frames.get(frame)
+            && (*kind != vectorcraft_doc::FirstBaseline::EmBoxHeight
+                || *min > 0.0
+                || self.vertical
+                || self.line_widths.first().is_none_or(Option::is_none))
+        {
             return false;
         }
         let NodeKind::Text(t) = &mut node.kind else { return false };
@@ -1766,6 +1789,27 @@ impl Story {
         vectorcraft_text::fit_first_line(db, &mut probe);
         let laid = vectorcraft_text::layout(db, &probe);
         let Some(first) = laid.lines.first().filter(|l| l.region == 0) else { return false };
+        // The every-line composer can balance CJK rows that were originally filled one at
+        // a time. Change the composer only when the new layout reproduces every source row.
+        if !t.vertical
+            && self.line_widths.len() > 1
+            && self.line_widths.iter().all(Option::is_some)
+            && matches!(self.frames.as_slice(), [FrameKind::Area(..)])
+            && self.text.chars().any(|c| matches!(c, '\u{3000}'..='\u{9fff}'))
+        {
+            let scale = art_scale(to_doc) * self.own_scale(frame).unwrap_or(1.0);
+            let matches = |layout: &vectorcraft_text::TextLayout| {
+                !layout.overflow
+                    && layout.lines.len() == self.line_widths.len()
+                    && layout.lines.iter().zip(&self.line_widths).all(|(l, w)| w.is_some_and(|w| (l.x1 - l.x0 - w * scale).abs() <= SAME))
+            };
+            if !matches(&laid) {
+                probe.edit_paras(None, |p| p.composer = vectorcraft_doc::Composer::SingleLine);
+                if matches(&vectorcraft_text::layout(db, &probe)) {
+                    t.edit_paras(None, |p| p.composer = vectorcraft_doc::Composer::SingleLine);
+                }
+            }
+        }
         // Where the first baseline goes in the layout's line space. Vertical type's line space is a
         // quarter turn from the document (a line's height is how far left of the frame's right edge
         // its column is), and the file's line is the column's centre line, the middle of the line
@@ -3133,6 +3177,7 @@ mod tests {
         Story {
             text: text.to_string(),
             anchor: (0.0, 0.0),
+            line_widths: Vec::new(),
             lines: ys.iter().map(|y| (0.0, *y)).collect(),
             frames: vec![FrameKind::Point([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])],
             paras,
@@ -3794,6 +3839,36 @@ mod tests {
         assert_eq!(placed("/10 << /0 6 /1 0 >>"), (true, vectorcraft_doc::FirstBaseline::Fixed));
         // Another frame of the thread keeping one doesn't count for the first.
         assert_eq!(placed_in(&["", "/10 << /0 2 /1 0 >>"]), (true, vectorcraft_doc::FirstBaseline::Fixed));
+    }
+
+    #[test]
+    fn recorded_em_box_uses_the_saved_baseline_even_for_stretched_type() {
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let mut s = story("Title\r", &[], &Para::default());
+        s.frames = vec![area_frame("/10 << /0 5 /1 0 >>")];
+        s.runs[0].1.v_scale = 1.25;
+        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+        let db = vectorcraft_text::FontDb::global();
+        let NodeKind::Text(t) = &node.kind else { panic!("area type") };
+        let original = vectorcraft_text::layout(db, t);
+        let first = &original.lines[0];
+        let wanted = first.baseline - 2.0;
+        s.lines = vec![(first.x0, wanted)];
+        s.line_widths = vec![Some(first.x1 - first.x0)];
+        assert!(s.place_first_line(&mut node, 0, template, to_doc));
+        let NodeKind::Text(t) = &node.kind else { panic!("area type") };
+        assert!((vectorcraft_text::layout(db, t).lines[0].baseline - wanted).abs() < 1e-6);
+    }
+
+    #[test]
+    fn full_width_page_rows_need_complete_matching_widths() {
+        let mut s = story("甲乙丙。\r丁戊\r", &[], &Para::default());
+        s.frames = vec![area_frame("")];
+        let em = s.runs[0].1.size;
+        s.line_widths = vec![Some(3.0 * em), Some(em), Some(2.0 * em)];
+        assert_eq!(page_size::source_rows(&s).unwrap(), ["甲乙丙", "。", "丁戊"]);
+        s.line_widths[1] = Some(2.0 * em);
+        assert!(page_size::source_rows(&s).is_none());
     }
 
     #[test]
