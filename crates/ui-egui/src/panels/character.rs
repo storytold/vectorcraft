@@ -400,7 +400,7 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
 /// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
 /// where the new text has the same value.
-fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
+pub(crate) fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
     // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
     // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
@@ -498,10 +498,17 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
     run_on_text(app, "text.setRangeStyle", params).ok();
 }
 
+/// [`caret_kerning_with`], with the kerning the layout gives a pair that Metrics or Optical kerns.
+#[cfg(test)]
+fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
+    caret_kerning_with(app, true)
+}
+
 /// The kerning at the caret, in 1/1000 em, using the layout the canvas draws: the pair before it,
 /// or at the start of a line the space before the character after it. While a field's gesture previews, the pair is the
-/// one [`set_kerning`] sets, in the frame the preview moved it to.
-fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
+/// one [`set_kerning`] sets, in the frame the preview moved it to. Without `auto`, a pair that Metrics or Optical kerns
+/// gives 0 in place of the kerning the layout gives it, and the text is not laid out.
+fn caret_kerning_with(app: &mut VectorcraftApp, auto: bool) -> Option<(f64, bool)> {
     let state = app.session.active()?;
     let range_doc = field_range_doc(app, state);
     let (id, a, b) = editing_in(app, range_doc)?;
@@ -518,6 +525,9 @@ fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
     }
     if let Some(v) = style.kerning {
         return Some((v, false));
+    }
+    if !auto {
+        return Some((0.0, true));
     }
     let key = (state.uid, state.revision, id, a);
     // PLAN: assumed app.canvas.caret_kerning: Option<((u64, u64, NodeId, usize), f64)> (ty.S18).
@@ -1416,9 +1426,20 @@ fn axis_values(app: &VectorcraftApp) -> (Option<Vec<AxisSetting>>, Vec<[u8; 4]>)
 
 /// The character attributes the controls show, `None` where the selection differs.
 pub(crate) fn values(app: &mut VectorcraftApp) -> CharacterValues {
+    values_with(app, true)
+}
+
+/// [`values`] without the kerning Metrics or Optical gives the pair at the caret (`auto_kerning`, which no control
+/// shows): reading them does not lay out the text.
+pub(crate) fn shown_values(app: &mut VectorcraftApp) -> CharacterValues {
+    values_with(app, false)
+}
+
+/// [`values`], with `auto_kerning` read from the text's layout when `auto` is set.
+fn values_with(app: &mut VectorcraftApp, auto: bool) -> CharacterValues {
     let single = |v: Option<f64>| v.map(|v| v as f32);
     let mode = shared(app, |s| (s.optical_kerning, s.kerning));
-    let at_caret = caret_kerning(app);
+    let at_caret = caret_kerning_with(app, auto);
     let optical = mode.is_some_and(|(optical, _)| optical);
     let (kerning, auto_kerning) = match at_caret {
         Some((v, true)) => (Some(if optical { Kerning::Optical } else { Kerning::Metrics }), Some(v as f32)),
@@ -1584,8 +1605,13 @@ fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterCha
 /// The controls over the selected type, with the row groups `rows`: the Character panel shows
 /// [`rows`], Properties a shorter set. Nothing shows without type.
 pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows) {
-    let Some((current, _)) = text_style(app) else { return };
     let values = values(app);
+    controls_showing(app, ui, rows, values);
+}
+
+/// [`controls`] showing `values`, which the caller read with [`values`] or [`shown_values`] from `app` as it is.
+pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows, values: CharacterValues) {
+    let Some((current, _)) = text_style(app) else { return };
     let styles = vectorcraft_text::FontDb::global().styles(&current.font_family);
     let face = face_axes(app);
     let languages: Option<Vec<(String, String)>> =

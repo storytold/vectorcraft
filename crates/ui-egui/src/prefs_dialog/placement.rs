@@ -208,7 +208,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "User Interface",
         sections: &[
-            section("Appearance", &["uiBrightness", "uiColorScheme", "uiAccent"]),
+            section("Appearance", &["uiBrightness", "uiColorScheme", "uiContrast", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "uiToolIcons", "__taskBar"]),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
