@@ -634,7 +634,7 @@ mod tests {
     #[cfg(not(embedded_fonts))]
     #[test]
     fn the_build_folder_holds_every_listed_file() {
-        let dir = Path::new(env!("OUT_DIR")).join(list::BUILD_DIR);
+        let dir = std::env::var_os("OUT_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("OUT_DIR"))).join(list::BUILD_DIR);
         let id = std::fs::read_to_string(dir.join(list::ID_FILE)).unwrap();
         let marked_id = format!("{}{}", list::ID_MARKER, id.trim());
         if cfg!(font_folder_packaged) {
