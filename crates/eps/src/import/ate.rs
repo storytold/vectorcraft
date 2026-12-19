@@ -1500,12 +1500,12 @@ fn has_glyph_positions(f: &Val, effect: PathEffect) -> bool {
     })
 }
 
-/// The most points [`turn_under`] measures a path on, counted as the path is flattened. Type on a
+/// The most points [`turn_under`] retains, counted as the path is flattened. Type on a
 /// path in the files read so far runs along a few curves, which flatten within
 /// [`TURN_TOLERANCE`] into a few hundred points (a circle 10,000 pt across takes about 530), so
 /// 16,384 leaves room for paths far longer and more detailed than those, while a path made to
 /// flatten into millions of points (a huge number of segments, or a curve whose points lie very far
-/// apart) makes no more points than this. Each segment's length is measured as the text engine
+/// apart) retains no more points than this. Each segment's length is measured as the text engine
 /// measures it to lay the type out, with one extra pass to locate brackets in a coarse outline.
 const MAX_TURN_POINTS: usize = 16_384;
 
@@ -1532,6 +1532,8 @@ struct Outline {
     breaks: Vec<usize>,
     /// Curves retained in the detailed outline and segments at coarse brackets, for actual tangents.
     curves: Vec<CurveMeasure>,
+    /// The turn accumulated before thinning the coarse control polygon.
+    coarse_turn: Option<f64>,
     closed: bool,
 }
 
@@ -1732,8 +1734,10 @@ fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed:
     let count = elements.iter().flat_map(points_of).flatten().count() + elements.iter().filter(|el| matches!(el, PathEl::ClosePath)).count();
     // Reserve up to four points for each bracket segment; thin the remaining polygon.
     let every = count.div_ceil(MAX_TURN_POINTS - 9).max(1);
-    let (corner_near, near) = bracket_tolerances(length, (brackets[1] - brackets[0]) * length);
-    let whole = closed && (brackets[1] - brackets[0]) * length >= length - corner_near;
+    let span = TurnSpan::new(brackets, length, closed);
+    let near = span.near;
+    let whole = span.whole;
+    let mut turns = TurnSum::new(span);
     let distance = |fraction: f64| if closed { (fraction * length).rem_euclid(length) } else { fraction * length };
     let [from, to] = brackets.map(distance);
     let from = if closed && from >= length - near { 0.0 } else { from };
@@ -1770,12 +1774,16 @@ fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed:
         };
         let polygon: f64 = corners.iter().flatten().fold((0.0, prev), |(sum, q), p| (sum + (*p - q).hypot(), *p)).0;
         let mut walked = 0.0;
+        let share = |walked: f64| if polygon > 0.0 && polygon.is_finite() { walked / polygon } else { 1.0 };
         for p in corners.into_iter().flatten() {
-            walked += (p - prev).hypot();
+            let direction = p - prev;
+            // Count each control-polygon turn before thinning, so skipped internal loops
+            // cannot disappear even when the brackets' actual segments are retained.
+            turns.push(direction, start + length * share(walked));
+            walked += direction.hypot();
             prev = p;
             if curve.is_some() || index % every == 0 || index + 1 == count {
-                let share = if polygon > 0.0 && polygon.is_finite() { walked / polygon } else { 1.0 };
-                out.push_coarse_point(p, start + length * share, &mut at_break);
+                out.push_coarse_point(p, start + length * share(walked), &mut at_break);
             }
             index += 1;
         }
@@ -1785,6 +1793,7 @@ fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed:
         start += length;
         from = el.end_point().or(from);
     }
+    out.coarse_turn = Some(turns.finish());
     out
 }
 
@@ -1797,44 +1806,23 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
     let outline = turn_outline(path, [from, to]);
     let Outline { directions, along, breaks, closed, .. } = &outline;
     let closed = *closed;
-    let real_steps =
-        || directions.iter().skip(1).zip(along).enumerate().filter(|(i, _)| breaks.binary_search(&(i + 1)).is_err()).map(|(_, (d, at))| (*d, *at));
-    // These curve chords are computed without subtracting far-away coordinates. A long
-    // lead-in or a translation must preserve the small real steps of a later bend.
-    let steps: Vec<(kurbo::Vec2, f64)> = real_steps().filter(|(d, _)| has_turn_direction(*d)).collect();
     let length = along.last().copied().unwrap_or(0.0);
     if !(length.is_finite() && length > 1e-9) {
         return 0.0;
     }
-    let (from, to) = (from * length, to * length);
-    // A corner where the stretch starts or ends is one the type doesn't run round, except where a
-    // closed path's whole length is the stretch: it starts and ends at that corner, and counts it once.
-    // The brackets are placed by the segments' lengths ([`length_fraction`]) and the outline is
-    // measured by the same lengths of the same segments ([`arc_length`], to [`ARC_ACCURACY`]), so a
-    // corner within twice that of a bracket is at it.
-    let (near, boundary_near) = bracket_tolerances(length, to - from);
-    let whole = closed && to - from >= length - near;
-    let laps = if closed { 2 } else { 1 };
-    let mut total = 0.0;
-    for lap in 0..laps {
-        for (i, (d, start)) in steps.iter().enumerate() {
-            let at = start + if lap > 0 { length } else { 0.0 };
-            // The turn into step `i`, where it starts; round a closed path, from the last step.
-            let before = if i > 0 {
-                steps.get(i - 1)
-            } else if closed {
-                steps.last()
-            } else {
-                None
-            };
-            if let Some((b, _)) = before
-                && (at > from + near || (whole && at >= from - near))
-                && at < to - near
-            {
-                total += b.cross(*d).atan2(b.dot(*d));
+    let span = TurnSpan::new([from, to], length, closed);
+    let TurnSpan { from, to, near, whole, .. } = span;
+    // Detailed chords are computed from derivatives, and coarse turns are accumulated
+    // before thinning. Neither needs a second allocation or a wraparound point list.
+    let mut total = outline.coarse_turn.unwrap_or_else(|| {
+        let mut turns = TurnSum::new(span);
+        for (index, (direction, at)) in directions.iter().skip(1).zip(along).enumerate() {
+            if breaks.binary_search(&(index + 1)).is_err() {
+                turns.push(*direction, *at);
             }
         }
-    }
+        turns.finish()
+    });
     if !whole {
         // Chord joins wholly inside the span approximate the turn, but its two clipped
         // ends can lie inside a curve, even in a single chord. Correct the direction at
@@ -1844,27 +1832,86 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
         let inside_end = (to - near).max((from + to) * 0.5);
         let on_path = |at: f64| if closed { at.rem_euclid(length) } else { at };
         let start_at = on_path(from);
-        let start_at = if closed && start_at >= length - boundary_near { 0.0 } else { start_at };
+        let start_at = if closed && start_at >= length - near { 0.0 } else { start_at };
         let end_at = on_path(to);
-        let end_at = if closed && end_at <= boundary_near { length } else { end_at };
-        if let Some((tangent, chord)) = boundary_directions(&outline, start_at, on_path(inside_start), true, true, boundary_near) {
+        let end_at = if closed && end_at <= near { length } else { end_at };
+        if let Some((tangent, chord)) = boundary_directions(&outline, start_at, on_path(inside_start), true, true, near) {
             total += tangent.cross(chord).atan2(tangent.dot(chord));
         }
-        if let Some((tangent, chord)) = boundary_directions(&outline, end_at, on_path(inside_end), false, inside_start == inside_end, boundary_near) {
+        if let Some((tangent, chord)) = boundary_directions(&outline, end_at, on_path(inside_end), false, inside_start == inside_end, near) {
             total += chord.cross(tangent).atan2(chord.dot(tangent));
         }
     }
     if total.is_finite() { total } else { 0.0 }
 }
 
-/// The corner tolerance allows for arc-length approximation, but must leave the
-/// middle of even a very short bracket span available. Curve boundaries use the
-/// measured arc tolerance and rounding of cumulative distances, without the much
-/// larger approximation tolerance of a distant long segment.
-fn bracket_tolerances(length: f64, span: f64) -> (f64, f64) {
-    let corner = (2.0 * ARC_ACCURACY + length * 1e-9).min(span.max(0.0) * 0.25);
-    let boundary = (2.0 * ARC_ACCURACY + length * f64::EPSILON * 8.0).min(corner);
-    (corner, boundary)
+/// The brackets in the same cumulative distances used to measure the chords.
+#[derive(Clone, Copy)]
+struct TurnSpan {
+    from: f64,
+    to: f64,
+    length: f64,
+    near: f64,
+    closed: bool,
+    whole: bool,
+}
+
+impl TurnSpan {
+    fn new([from, to]: [f64; 2], length: f64, closed: bool) -> Self {
+        // Only a full lap counts a corner at its start. A nearly complete lap is
+        // still partial, even if the gap is within the corner-matching tolerance.
+        let whole = closed && to >= from + 1.0;
+        let (from, to) = (from * length, to * length);
+        // The brackets and corners use the same segment lengths. Match their
+        // local measurement and cumulative-distance rounding, independent of
+        // the approximation tolerance of a remote long segment.
+        let near = (2.0 * ARC_ACCURACY + length * f64::EPSILON * 8.0).min((to - from).max(0.0) * 0.25);
+        Self { from, to, length, near, closed, whole }
+    }
+
+    fn includes(self, at: f64) -> bool {
+        let inside = |at| (at > self.from + self.near || (self.whole && at >= self.from - self.near)) && at < self.to - self.near;
+        inside(at) || (self.closed && inside(at + self.length))
+    }
+}
+
+/// Sum chord turns in path order, retaining only the first and previous
+/// directions. Moving between subpaths supplies no artificial connecting chord.
+struct TurnSum {
+    span: TurnSpan,
+    first: Option<(kurbo::Vec2, f64)>,
+    previous: Option<kurbo::Vec2>,
+    total: f64,
+}
+
+impl TurnSum {
+    fn new(span: TurnSpan) -> Self {
+        Self { span, first: None, previous: None, total: 0.0 }
+    }
+
+    fn push(&mut self, direction: kurbo::Vec2, at: f64) {
+        if !has_turn_direction(direction) {
+            return;
+        }
+        if let Some(previous) = self.previous {
+            if self.span.includes(at) {
+                self.total += previous.cross(direction).atan2(previous.dot(direction));
+            }
+        } else {
+            self.first = Some((direction, at));
+        }
+        self.previous = Some(direction);
+    }
+
+    fn finish(mut self) -> f64 {
+        if self.span.closed
+            && let (Some((first, at)), Some(last)) = (self.first, self.previous)
+            && self.span.includes(at)
+        {
+            self.total += last.cross(first).atan2(last.dot(first));
+        }
+        self.total
+    }
 }
 
 /// Stationary steps cannot supply a direction. The cutoff is independent of path extent.
@@ -3752,6 +3799,56 @@ mod tests {
         let length = lead + curve_length + (MAX_TURN_POINTS - 1) as f64;
         let expected = (curve.p3 - curve.p2).atan2() - (curve.p1 - curve.p0).atan2();
         assert!((turn_under(&path, lead / length, (lead + curve_length) / length) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn coarse_thinning_preserves_a_loop_strictly_inside_the_brackets() {
+        let linear_cubic = |path: &mut BezPath, a: Point, b: Point| {
+            path.curve_to(a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b);
+        };
+        let points = [Point::new(-100.0, 0.0), Point::ZERO, Point::new(30.0, 30.0), Point::new(-30.0, 30.0), Point::ZERO, Point::new(100.0, 0.0)];
+        let mut path = BezPath::new();
+        path.move_to(points[0]);
+        for pair in points.windows(2) {
+            linear_cubic(&mut path, pair[0], pair[1]);
+        }
+        let initial_length: f64 = path.segments().map(arc_length).sum();
+        let full_turn = std::f64::consts::TAU;
+        assert!((turn_under(&path, 50.0 / initial_length, (initial_length - 50.0) / initial_length) - full_turn).abs() < 1e-9);
+        for i in 1..=(4 * MAX_TURN_POINTS - 5) {
+            linear_cubic(&mut path, Point::new(99.0 + i as f64, 0.0), Point::new(100.0 + i as f64, 0.0));
+        }
+        let length: f64 = path.segments().map(arc_length).sum();
+        let brackets = [50.0 / length, (initial_length - 50.0) / length];
+        assert!(turn_outline(&path, brackets).points.len() <= MAX_TURN_POINTS);
+        assert!((turn_under(&path, brackets[0], brackets[1]) - full_turn).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_nearly_complete_lap_does_not_count_its_start_corner() {
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to((100.0, 100.0));
+        path.line_to((0.0, 100.0));
+        path.line_to((100.0, 0.0));
+        path.close_path();
+        let length: f64 = path.segments().map(arc_length).sum();
+        assert!(turn_under(&path, 0.0, 1.0).abs() < 1e-9);
+        assert!((turn_under(&path, 0.0, (length - 1e-4) / length) - 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_corner_inside_the_span_survives_a_very_long_lead_in() {
+        for lead in [100.0, 5e8] {
+            let mut path = BezPath::new();
+            path.move_to(Point::ZERO);
+            path.line_to((lead, 0.0));
+            path.line_to((lead, 100.0));
+            let length = lead + 100.0;
+            let expected = std::f64::consts::FRAC_PI_2;
+            assert!((turn_under(&path, (lead - 0.25) / length, 1.0) - expected).abs() < 1e-9);
+            assert_eq!(turn_under(&path, lead / length, 1.0), 0.0);
+        }
     }
 
     #[test]
