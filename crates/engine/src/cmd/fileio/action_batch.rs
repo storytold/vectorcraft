@@ -628,12 +628,12 @@ fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &
             return Ok(());
         }
         let written = written.borrow();
-        let same = |(at, ..): &(std::path::PathBuf, String, bool)| same_file(path, at);
-        let earlier = |file: &(std::path::PathBuf, String, bool)| (!file.2 || file.1 != pass) && same(file);
-        // The file's group first. When nothing in it is this file, a name the folder takes for it
-        // outside the group (such as another Unicode form of the name) is looked for among all files.
+        let earlier = |file: &(std::path::PathBuf, String, bool)| (!file.2 || file.1 != pass) && same_file(path, &file.0);
+        // The file's group first, then all files: a name outside the group (such as a hard link or
+        // another Unicode form of the name) may open this file too, also when a save step of this
+        // pass wrote it under this name before.
         let group = written.get(&written_key(path)).map_or(&[][..], Vec::as_slice);
-        let replaces = group.iter().any(earlier) || (!group.iter().any(same) && written.values().flatten().any(earlier));
+        let replaces = group.iter().any(earlier) || written.values().flatten().any(earlier);
         if replaces {
             let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
             return Err(format!("the save would replace {name}, which an earlier step of this batch wrote"));
@@ -2456,6 +2456,50 @@ mod tests {
         let error = r["processed"][1]["error"].as_str().unwrap_or_default();
         assert!(error.contains("the save would replace Alpha-Notes.vectorcraft"), "{error}");
         assert!(!dest.join("Alpha.vectorcraft").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_redirected_save_checks_an_export_that_wrote_its_earlier_file_under_another_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// Gives a folder mode 0o755 again when dropped, also when an assertion fails, so the test
+        /// folder can be removed.
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let src = tmp("save-after-linked-export-src");
+        let dest = tmp("save-after-linked-export");
+        write_svg(&src, "a.svg", "red");
+        // One file under two names, in a folder that takes no new file: each step writes into it.
+        std::fs::write(dest.join("a.svg"), b"old").unwrap();
+        std::fs::hard_link(dest.join("a.svg"), dest.join("a.pdf")).unwrap();
+        let _unlock = Unlock(dest.clone());
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(dest.join("probe"), b"").is_ok() {
+            return; // An account that may write anyway (root) replaces each name with its own file.
+        }
+        let mut s = with_data_sets(&[]);
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(), "stopOnError": false,
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "file.saveAs", "params": {"format": "svg"}},
+                        {"command": "document.export", "params": {"format": "pdf"}},
+                        {"command": "file.saveAs", "params": {"format": "svg"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("action step 3 (`file.saveAs`) failed: the save would replace a.svg"), "{error}");
+        assert!(std::fs::read(dest.join("a.pdf")).unwrap().starts_with(b"%PDF"), "the export is kept");
     }
 
     /// Whether the folder `dir` opens a name in another case as the same file.
