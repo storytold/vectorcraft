@@ -1,3 +1,7 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use super::members::{Members, many};
 use super::{
     Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
     Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx, effects, fx, group,
@@ -22,7 +26,7 @@ type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 /// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
 /// art its effects make from a placed document in it is the crossed box then. Placed documents are
 /// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
-fn geom_key(a: &Node) -> usize {
+pub(super) fn geom_key(a: &Node) -> usize {
     let at = std::ptr::from_ref(a) as usize;
     match a.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => at,
@@ -70,13 +74,15 @@ impl Renderer {
     /// Cached cull bounds of a node (containers union their cached children), symbol instances
     /// measured by their art box from `symbols`.
     pub(crate) fn bounds_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(symbols, a, None)
+        self.bounds_with_patch(symbols, a, None, None)
     }
 
     /// `a` as it is drawn and measured in Outline view (`outline`): without its own effects, which
     /// Outline view does not draw, so it shows its original paths. Kept with `a` while `a` is drawn
-    /// ([`Renderer::outline_plain`]). `None` when `outline` is false or `a` has no effects of its own.
-    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>) -> Option<Arc<Node>> {
+    /// ([`Renderer::outline_plain`]), and with `within` while the large group or layer `a` is
+    /// measured in is drawn, as its bounds are ([`Self::bounds_with_patch`]). `None` when `outline`
+    /// is false or `a` has no effects of its own.
+    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>, within: Option<&Rc<Cell<u64>>>) -> Option<Arc<Node>> {
         if !outline || !fx::has_own_effects(a) {
             return None;
         }
@@ -86,10 +92,13 @@ impl Renderer {
             && Arc::ptr_eq(&e.0, a)
         {
             e.2 = stamp;
+            if within.is_some() {
+                e.3 = within.cloned();
+            }
             return Some(e.1.clone());
         }
         let plain = Arc::new(fx::without_own_effects(a)?);
-        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp));
+        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp, within.cloned()));
         Some(plain)
     }
 
@@ -122,17 +131,25 @@ impl Renderer {
     }
 
     pub(crate) fn frame_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f))
+        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f), None)
     }
 
-    fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>) -> Option<Rect> {
+    /// [`Self::bounds_of`], in patch frame `patch`. With `within`, `a` is measured as a member of the
+    /// large group or layer last drawn in that frame ([`Members::drawn`]).
+    pub(super) fn bounds_with_patch(
+        &mut self,
+        symbols: &SymbolBoxes,
+        a: &Arc<Node>,
+        patch: Option<&Frame<'_>>,
+        within: Option<&Rc<Cell<u64>>>,
+    ) -> Option<Rect> {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
         // In Outline view an object is measured without its effects, as it is drawn there.
         let outline = LayerMode::now().is_some_and(|m| m.outline);
-        if let Some(plain) = self.plain_in(outline, a) {
-            return self.bounds_with_patch(symbols, &plain, patch);
+        if let Some(plain) = self.plain_in(outline, a, within) {
+            return self.bounds_with_patch(symbols, &plain, patch, within);
         }
         // Undo may restore a layer that still has cached parent geometry. Rebuild its
         // child boxes once if this is the sole large layer and it has not been checked yet.
@@ -150,6 +167,9 @@ impl Renderer {
             && Arc::ptr_eq(&e.node, a)
         {
             e.stamp = self.stamp;
+            if within.is_some() {
+                e.within = within.cloned();
+            }
             return e.bounds;
         }
         // The full renderer can reuse its 3D art. A cold scratch renderer may otherwise
@@ -157,31 +177,13 @@ impl Renderer {
         if patch.is_some_and(|f| needs_three_d_bounds(symbols, a) && f.reject_patch()) {
             return None;
         }
+        let mut members = None;
         let b = match &a.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
-                let mut boxes = collect_flat.then(|| Vec::with_capacity(children.len()));
-                let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
-                for c in children {
-                    if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
-                        let _mode = enter_layer(c);
-                        let bounds = self.bounds_with_patch(symbols, c, patch);
-                        acc = craft_geom::union_opt(acc, bounds);
-                        if let Some(boxes_so_far) = &mut boxes {
-                            if let Some(b) = bounds.filter(kurbo::Rect::is_finite)
-                                && flat_layer_path(c)
-                            {
-                                boxes_so_far.push(b);
-                            } else {
-                                boxes = None;
-                            }
-                        }
-                        if patch.is_some_and(Frame::patch_rejected) {
-                            return None;
-                        }
-                    }
-                }
+                members = many(a).filter(|_| !self.keeps_flat_boxes(a)).map(|_| Rc::new(Members::new(self.stamp)));
+                let mut acc = self.measure_members(symbols, children, source, members.as_deref(), patch)?;
                 // A group with a Pathfinder effect also takes in the effect's result, which can draw past
                 // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
                 // and a placed document's file art can reach past its box.
@@ -197,8 +199,17 @@ impl Renderer {
                     }
                 }
                 if collect_flat {
-                    self.flat_layer_bounds =
-                        Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes.filter(|b| b.len() == children.len()).map(Arc::from) });
+                    // When every member is a visible plain path, the boxes measured for [`Members`] go
+                    // to the flat layer instead, which keeps no `Members` ([`Self::keeps_flat_boxes`]).
+                    let boxes: Option<Arc<[Rect]>> = members
+                        .as_deref()
+                        .map(Members::boxes)
+                        .filter(|b| b.iter().all(kurbo::Rect::is_finite) && children.iter().all(|c| flat_layer_path(c)))
+                        .map(Arc::from);
+                    if boxes.is_some() {
+                        members = None;
+                    }
+                    self.flat_layer_bounds = Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes });
                 }
                 acc
             }
@@ -223,7 +234,7 @@ impl Renderer {
                 let mut acc: Option<Rect> = None;
                 for c in children.iter().filter(|c| c.visible) {
                     let _mode = enter_layer(c);
-                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch, None));
                     if patch.is_some_and(Frame::patch_rejected) {
                         return None;
                     }
@@ -261,7 +272,7 @@ impl Renderer {
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp, members, within: within.cloned() });
         b
     }
 
@@ -279,7 +290,8 @@ impl Renderer {
         for c in items.iter().filter(|c| c.visible) {
             let _mode = enter_layer(c);
             // Members use cached bounds; generated pieces stay outside the geometry cache.
-            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            let b =
+                if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch, None) } else { brush_fx::cull_bounds(symbols, c) };
             acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
                 return None;
@@ -521,8 +533,8 @@ impl Renderer {
             Some(k) => k.path.clone(),
             None => Arc::new(a.stroke_path()?),
         };
-        let bounds = self.bounds_of(symbols, a);
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path: Some(p.clone()), stamp: self.stamp });
+        self.bounds_of(symbols, a);
+        self.geom.entry(key).and_modify(|e| e.path = Some(p.clone()));
         Some(p)
     }
 
@@ -556,10 +568,8 @@ impl Renderer {
         }
         match bounds {
             Some(b) => {
-                let pad = f.px * 2.0;
                 // Level of detail: leaves smaller than a quarter pixel are invisible.
-                let culled =
-                    !rects_overlap(b.inflate(pad, pad), f.visible) || (!a.is_container() && b.width() < f.px * 0.25 && b.height() < f.px * 0.25);
+                let culled = !f.in_view(b) || (!a.is_container() && b.width() < f.px * 0.25 && b.height() < f.px * 0.25);
                 self.stats.culled += culled as usize;
                 culled
             }
@@ -570,7 +580,7 @@ impl Renderer {
     pub(crate) fn draw_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         // Outline view draws an object's paths without its effects. An object left out is not copied.
         if !crate::node_checks::left_out(f.opts, f.doc, a)
-            && let Some(plain) = self.plain_in(self.outline_for(f, a), a)
+            && let Some(plain) = self.plain_in(self.outline_for(f, a), a, None)
         {
             return self.draw_arc(ctx, f, &plain);
         }
@@ -635,7 +645,7 @@ impl Renderer {
 
     /// Draw an `Arc` regardless of its visibility and bounds, applying its opacity mask.
     pub(crate) fn draw_forced_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a, None) {
             return self.draw_forced_arc(ctx, f, &plain);
         }
         if !self.draw_masked_arc(ctx, f, a, true) {
@@ -925,7 +935,9 @@ impl Renderer {
                         }
                     }
                 } else {
-                    self.draw_children(ctx, f, children, knockout);
+                    let members = self.boxed_members(f, n);
+                    let boxes = members.as_deref().map(Members::boxes).unwrap_or_default();
+                    self.draw_members(ctx, f, children, boxes, knockout);
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
@@ -948,7 +960,12 @@ impl Renderer {
                 }
                 // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
                 let piece = n.warp_piece_image();
-                for c in children {
+                let members = self.boxed_members(f, n);
+                let boxes = members.as_deref().map(Members::boxes).unwrap_or_default();
+                for (i, c) in children.iter().enumerate() {
+                    if boxes.get(i).is_some_and(|b| !self.looks_at(f, b)) {
+                        continue;
+                    }
                     let outer = self.in_warp_piece;
                     self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
                     // A clipping path only bounds what the type draws (a color glyph's clip box),
@@ -999,11 +1016,13 @@ impl Renderer {
                     let blends = self.blends_through(n);
                     let bounds = if blends { Some(region.0.bounding_box()) } else { None };
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
+                    let members = self.boxed_members(f, n);
+                    let boxes = members.as_deref().and_then(|m| m.boxes().get(1..)).unwrap_or_default();
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
                             r.draw_arc(c, fr, fill);
                         }
-                        r.draw_children(c, fr, rest, knockout)
+                        r.draw_members(c, fr, rest, boxes, knockout)
                     });
                     if let Some(stroke) = &stroke {
                         self.draw_arc(ctx, f, stroke);
@@ -1129,7 +1148,7 @@ impl Renderer {
     /// same from frame to frame while the art does. When `a` is a live object,
     /// [`Self::draw_content`] draws its evaluation from the live cache ([`Self::live_root`]).
     pub(crate) fn draw_kept_node(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a, None) {
             return self.draw_kept_node(ctx, f, &plain);
         }
         let live = vectorcraft_doc::live::is_drawn_live(a).then(|| a.clone());
@@ -1236,7 +1255,7 @@ impl Renderer {
         if crate::node_checks::left_out(f.opts, f.doc, c) {
             return;
         }
-        if let Some(plain) = self.plain_in(self.outline_for(f, c), c) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, c), c, None) {
             return self.draw_outline_member(ctx, f, &plain);
         }
         // A layer is measured in the mode its Layer Options draw it in, as in [`Self::skipped`].
@@ -1249,9 +1268,8 @@ impl Renderer {
         }
         match bounds {
             Some(b) => {
-                let pad = f.px * 2.0;
-                if !rects_overlap(b.inflate(pad, pad), f.visible) {
-                    self.stats.culled += c.count();
+                if !f.in_view(b) {
+                    self.stats.culled += 1;
                     return;
                 }
             }
@@ -1265,6 +1283,12 @@ impl Renderer {
 
     /// The children of a group: as the elements of a knockout group when `knockout`.
     pub(super) fn draw_children(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], knockout: bool) {
+        self.draw_members(ctx, f, children, &[], knockout);
+    }
+
+    /// [`Self::draw_children`], looking only at those in view by their `boxes` ([`Members`]), except
+    /// in a knockout group and around the isolated container. Without boxes, each is looked at.
+    fn draw_members(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], boxes: &[Rect], knockout: bool) {
         if knockout {
             self.draw_knockout(ctx, f, children);
         } else if let Some((_, path)) = self.isolation_path(f) {
@@ -1286,8 +1310,10 @@ impl Renderer {
                 self.dimmed(ctx, f, &mut |r, c, fr| rest.iter().for_each(|n| r.draw_arc(c, fr, n)));
             }
         } else {
-            for c in children.iter().take_while(|_| !f.patch_rejected()) {
-                self.draw_arc(ctx, f, c);
+            for (i, c) in children.iter().enumerate().take_while(|_| !f.patch_rejected()) {
+                if boxes.get(i).is_none_or(|b| self.looks_at(f, b)) {
+                    self.draw_arc(ctx, f, c);
+                }
             }
         }
     }

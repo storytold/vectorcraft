@@ -15,6 +15,7 @@ mod cmykblend;
 mod colorize;
 mod colrglyphs;
 mod container;
+mod culling;
 mod curvedstrokeedges;
 mod dither;
 pub(super) mod fontchange;

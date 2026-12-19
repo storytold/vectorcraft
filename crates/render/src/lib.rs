@@ -81,6 +81,11 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 /// was last drawn in, with any stroke lobe fallback.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
+/// An object with effects of its own, the copy without them that Outline view draws and measures
+/// ([`Renderer::plain_in`]), the frame it was last used in, and the last frame that drew the large
+/// group or layer it was measured in, if any ([`GeomEntry::within`]).
+type OutlinePlain = (Arc<Node>, Arc<Node>, u64, Option<std::rc::Rc<std::cell::Cell<u64>>>);
+
 /// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
@@ -136,13 +141,13 @@ pub struct Renderer {
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
     /// Objects with effects as Outline view draws and measures them, without those effects, by the
-    /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
-    /// it was last used in. The copy is kept, so `geom` and the other caches keep what they made
+    /// address of the object (see [`Self::plain_in`]): the object, its copy and when they were last
+    /// used ([`OutlinePlain`]). The copy is kept, so `geom` and the other caches keep what they made
     /// for it.
-    outline_plain: PtrMap<usize, (Arc<Node>, Arc<Node>, u64)>,
+    outline_plain: PtrMap<usize, OutlinePlain>,
     /// Live objects as Outline view evaluates them, their sources without their own effects (see
-    /// [`Self::sources_plain_in`]), or `None` for one whose sources have none, kept as
-    /// `outline_plain` keeps its copies.
+    /// [`Self::sources_plain_in`]), or `None` for one whose sources have none, kept while the
+    /// object is drawn.
     outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
