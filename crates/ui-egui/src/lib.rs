@@ -432,14 +432,14 @@ impl VectorcraftApp {
     /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
     /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal, true)
+        self.dialog_open(OpenFilter::Modal, true, false)
     }
 
     /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
     /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
     /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Asks, false)
+        self.dialog_open(OpenFilter::Asks, false, false)
     }
 
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
@@ -452,17 +452,27 @@ impl VectorcraftApp {
     /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
     /// it is true.
     pub(crate) fn dialog_has_keys(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal, false)
+        self.dialog_open(OpenFilter::Modal, false, false)
+    }
+
+    /// A delivered menu-bar command may run before the menu's popup leaves the last-pass overlay stack.
+    /// Actual modal layers, pending app modals and other popups still have the keys.
+    pub(crate) fn dialog_has_keys_for_menu_pick(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal, false, true)
     }
 
     /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
-    /// panel body shows in (an icon column's flyout) is left out.
-    fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
+    /// panel body shows in (an icon column's flyout) is left out. `menu_pick` leaves out the menu bar's own popup family.
+    fn dialog_open(&self, filter: OpenFilter, flyouts: bool, menu_pick: bool) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
         let popup = |ctx: &egui::Context| {
             overlay::top(ctx)
                 .and_then(|id| overlay::entry(ctx, id))
-                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
+                .is_some_and(|e| {
+                    e.rank == overlay::Rank::Popup
+                        && (flyouts || !panel_docking::panel_layer(self, e.id))
+                        && !(menu_pick && craft::ui::menu::bar::owns_popup(ctx, e.id))
+                })
         };
         self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))

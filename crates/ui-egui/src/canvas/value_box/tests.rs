@@ -1511,6 +1511,53 @@ fn a_menu_paste_cancels_an_unfinished_keyboard_paste() {
     }
 }
 
+/// A numeric text field in Properties keeps Paste while a drawing tool's value box is open.
+#[test]
+fn paste_fired_with_a_properties_text_field_focused_leaves_the_value_box_alone() {
+    use egui::accesskit::Role;
+
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let out = step(&mut app, &ctx, vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("the window's accessible controls").nodes;
+    let field = nodes
+        .iter()
+        .find(|(_, n)| matches!(n.role(), Role::TextInput | Role::SpinButton) && n.label() == Some("Keyboard Increment"))
+        .and_then(|(_, n)| n.bounds())
+        .expect("the Properties panel's Keyboard Increment field");
+    let at = pos2(((field.x0 + field.x1) / 2.0) as f32, ((field.y0 + field.y1) / 2.0) as f32);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
+        step(&mut app, &ctx, events);
+    }
+    assert!(WindowHost::of(&ctx).typing(), "the Properties field has the keys");
+    assert!(!app.dialog_has_keys(), "the field is in the docked panel");
+    assert!(app.session.tool_value_box_open(), "the drawing box remains open");
+    let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+    assert!(!paste_command(&mut app, &ctx, &fired), "the Properties field keeps Paste");
+    click_edit_menu(&mut app, &ctx);
+    assert!(craft::ui::menu::bar::is_open(&ctx), "the Edit menu is open");
+    assert!(!keys_on_canvas(&app, &ctx), "the menu was opened from the Properties field");
+    assert!(!paste_command(&mut app, &ctx, &fired), "the menu's Paste still does not belong to the value box");
+    assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3");
+}
+
+/// Automation invoking the same menu row while Edit is open also types in the canvas value box.
+#[test]
+fn automation_menu_paste_with_the_edit_menu_open_reaches_the_value_box() {
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    click_edit_menu(&mut app, &ctx);
+    assert!(craft::ui::menu::bar::is_open(&ctx), "the Edit menu is open");
+    let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["handledBy"], "valueBox", "{reply}");
+    assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "25");
+    assert_eq!(objects(&app), before);
+}
+
 /// While a panel control that takes no text has the keys, Paste from its key or from an automation client types nothing
 /// in the open box: the canvas does not have the keys.
 #[test]
