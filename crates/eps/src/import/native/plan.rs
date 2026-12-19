@@ -806,11 +806,14 @@ fn compare_page_type(
     }
     // Completed original path-box transactions spend their available occurrences first. The connected allocation can then
     // reserve direct words across every counted holder, including glyph-only regions.
-    let mut allocation_unchecked =
-        reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
-    let (threaded_unchecked, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut unknown_held, &mut takes, &order, &mut budget);
-    allocation_unchecked |= threaded_unchecked;
-    allocation_unchecked |= reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
+    let allocation_unchecked = if count.is_some() {
+        let unlimited = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
+        let (threaded, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut unknown_held, &mut takes, &order, &mut budget);
+        let remaining = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
+        unlimited || threaded || remaining
+    } else {
+        false
+    };
     for slot in seen_slots {
         if let Content::Made(_, _, seen) = &mut content[slot] {
             *seen = true;
@@ -1621,12 +1624,18 @@ fn match_page_object<'a>(
         let mut result = ThreadReservation::Matched;
         for (word, at) in priority.into_iter().chain(remaining) {
             *budget = budget.checked_sub(by.len())?;
-            let eligible: Vec<_> = by.iter().copied().filter(|page| !unlimited || page.permissive(at)).collect();
-            let direct = reserve_direct(word, at, &eligible, takes, uncertain, &mut undo, budget)?;
+            let filtered;
+            let eligible = if unlimited {
+                filtered = by.iter().copied().filter(|page| page.permissive(at)).collect::<Vec<_>>();
+                filtered.as_slice()
+            } else {
+                by
+            };
+            let direct = reserve_direct(word, at, eligible, takes, uncertain, &mut undo, budget)?;
             if direct == ThreadReservation::Matched {
                 continue;
             }
-            let joined = joined_by_two(word, at, &eligible, takes, uncertain, &mut undo, budget)?;
+            let joined = joined_by_two(word, at, eligible, takes, uncertain, &mut undo, budget)?;
             if joined == ThreadReservation::Matched {
                 continue;
             }
