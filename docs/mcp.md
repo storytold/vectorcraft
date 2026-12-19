@@ -13303,7 +13303,9 @@ that takes no params and runs what a click on the button runs: `align.horizontal
 `align.horizontalRight`, `align.horizontalVerticalCenter`, `align.verticalTop`, `align.verticalCenter`,
 `align.verticalBottom`, `align.distributeVerticalTop`, `align.distributeVerticalCenter`,
 `align.distributeVerticalBottom`, `align.distributeHorizontalLeft`, `align.distributeHorizontalCenter`,
-`align.distributeHorizontalRight`, `align.distributeVerticalSpace` and `align.distributeHorizontalSpace`. The Align
+`align.distributeHorizontalRight`, `align.distributeVerticalSpace` and `align.distributeHorizontalSpace`, and the
+outside-edge buttons `align.horizontalOutsideLeft`, `align.horizontalOutsideRight`, `align.verticalOutsideTop` and
+`align.verticalOutsideBottom` (see Align to outside edges). The Align
 commands send `to: "key"` while the selection has a key, else `"artboard"` for one selected object without selected
 anchor points, else the Align To choice. The Distribute commands send `to: "key"` while the selection has a key, else
 the Align To choice, and while there is a key object or a key guide they send the panel's Distribute Spacing value as
@@ -13670,6 +13672,25 @@ supplies its usual reference. Edge alignment, equal gaps, and direct anchor alig
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOpticalCenters","value":true}}}
 {"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"center","vertical":"center","to":"artboard"}}}
+```
+
+## Align to outside edges
+
+`object.align` and `artboard.align` take four outside-edge values. `horizontal: "outsideLeft"` moves each object
+until its right edge is on the left edge of what it aligns to, and `"outsideRight"` until its left edge is on the
+right edge. `vertical: "outsideTop"` puts each bottom edge on the top edge, and `"outsideBottom"` each top edge on
+the bottom edge. The reference is the same as for the other values. For `object.align` it is the key object, the
+bounds the selection had before the move, or the artboard, so with a key object the other objects end up touching
+it from outside. For `artboard.align` it is the bounds of the artboards together or, with `to: "artboard"`, the
+reference artboard, which stays where it is. Selected anchor points have no size and go to that edge, and so do the
+selected ruler guides that `object.align` moves with the other values. The General preference `alignOutsideEdges`
+(Show Outside Edge Align Buttons, off by default) adds the four buttons to the Align panel, the Control bar and the
+Properties panel. It only shows or hides the buttons: the commands and their UI commands work either way. This
+alignment is VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOutsideEdges","value":true}}}
+{"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"outsideRight","to":"key"}}}
 ```
 
 ## Align to Glyph Bounds
