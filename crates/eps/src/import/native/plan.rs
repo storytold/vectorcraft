@@ -735,7 +735,7 @@ fn compare_page_type(
         } else { None };
         let two = parts[0] != parts[1] && count.is_some();
         if threaded || two {
-            takes.entry(slot).or_insert_with(Takes::default);
+            takes.entry(slot).or_default();
         }
         for &index in &order {
             let (rects, words, held) = &mut objects[index];
@@ -1165,7 +1165,7 @@ fn competing_capacities(demands: &mut [WordDemand<'_>], word: &str, spelled: &[S
                 let text = spelled.get(slot)?;
                 *budget = budget.checked_sub(text.len().saturating_add(word.len()).max(1))?;
                 if record_usage {
-                    let positions: Vec<_> = text.match_indices(word).take(needed[&slot]).map(|(start, _)| start + word.len()).collect();
+                    let positions: Vec<_> = text.match_indices(word).take(*needed.get(&slot)?).map(|(start, _)| start + word.len()).collect();
                     entry.insert(positions.len());
                     ends.insert(slot, positions);
                 } else {
