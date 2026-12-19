@@ -683,6 +683,21 @@ fn splits_vowel_pair(first: char, second: char) -> bool {
     )
 }
 
+/// Whether a Gurmukhi, Malayalam or Sinhala vowel sign drawn before its base moves in front of `base`:
+/// a letter or digit of its script, or a character the shaper takes for a letter.
+fn moves_before(sign: char, base: char) -> bool {
+    let in_block = u32::from(sign) & !0x7f == u32::from(base) & !0x7f;
+    match base {
+        '0'..='9' | '-' | '×' | '\u{2010}'..='\u{2014}' | DOTTED_CIRCLE => true,
+        // The Universal shaper, which sets Sinhala, does not take these for letters.
+        '\u{2015}' | '\u{2022}' | '\u{25fb}'..='\u{25fe}' => u32::from(sign) < 0xd80,
+        // Ek onkar, the Malayalam avagraha and the dot reph do not take a vowel sign.
+        '\u{a74}' | '\u{d3d}' | '\u{d4e}' => false,
+        '\u{a66}'..='\u{a6f}' | '\u{d66}'..='\u{d6f}' | '\u{de6}'..='\u{def}' => in_block,
+        _ => in_block && base.is_alphabetic() && !unicode_normalization::char::is_combining_mark(base) && !splits_vowel_pair(base, sign),
+    }
+}
+
 /// The Indic and Universal shapers' preprocessing: a dotted circle, mapped or not, separates the pairs
 /// of `splits_vowel_pair`, and ra and virama from the letter I. A vowel sign drawn before its base then
 /// moves in front of the circle.
@@ -705,10 +720,10 @@ fn insert_dotted_circles(shaper: ShaperNormalization, chars: &[char], mapped: &i
         let Some((&second, after)) = tail.split_first().filter(|&(&second, _)| !split_off && splits_vowel_pair(first, second)) else { continue };
         let parts = shaper.decompose(second, mapped).unwrap_or_else(|| vec![second]);
         let moved = usize::from(drawn_before_base(parts[0]));
-        let followed_by_mark = after.first().is_some_and(|&ch| unicode_normalization::char::is_combining_mark(ch));
+        let moved_before_base = after.first().is_some_and(|&ch| moves_before(second, ch));
         // The circle follows a vowel sign that moved, so a ligature can end before it. In shaped
         // characters the sign can also belong to the base after it.
-        if moved == parts.len() && (after.is_empty() || reading == Reading::Shaped && !followed_by_mark) {
+        if moved == parts.len() && (after.is_empty() || reading == Reading::Shaped && moved_before_base) {
             continue;
         }
         out.extend_from_slice(&parts[..moved]);
@@ -3274,6 +3289,38 @@ mod tests {
             assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
             assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
             assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_vowel_signs_only_before_characters_they_move_in_front_of() -> Result<(), String> {
+        for (block, vowel, sign) in [(0xa00, '\u{a72}', '\u{a3f}'), (0xd00, '\u{d0e}', '\u{d46}'), (0xd80, '\u{d91}', '\u{dd9}')] {
+            let in_script = (block..block + 0x80)
+                .filter_map(char::from_u32)
+                // The Malayalam dot reph moves within its syllable on its own.
+                .filter(|&ch| ch.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(ch) && ch != '\u{d4e}');
+            let (mut kept, mut changed) = (0, 0);
+            for after in in_script.chain("09-!?/(×‐—―•◻◼◽◾◌।".chars()) {
+                let mut glyphs = sample();
+                let drawing = glyphs[&'A'].clone();
+                glyphs.glyphs.extend([vowel, sign, after, DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+                let mut features = Features::default();
+                let typed = match suggested_input(&mut glyphs, &mut features, &format!("{vowel}{sign}{after}"))? {
+                    None => {
+                        kept += 1;
+                        format!("{vowel}{after}{sign}")
+                    }
+                    Some(shaped) => {
+                        changed += 1;
+                        assert_eq!(shaped, format!("{vowel}{sign}◌{after}"));
+                        assert_eq!(suggested_input(&mut glyphs, &mut features, &shaped)?, None, "{shaped}");
+                        format!("{vowel}{sign}{after}")
+                    }
+                };
+                assert!(forms_ligature(&glyphs, &typed, 'A')?, "{typed} as {}", features.ligatures);
+            }
+            assert!(kept > 40 && changed > 4, "{kept} {changed}");
         }
         Ok(())
     }
