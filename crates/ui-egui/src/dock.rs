@@ -240,6 +240,56 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     }
 }
 
+/// Whether panel `id`'s body shows in a `MemoView` keyed on [`BodyInputs`] ([`memoized`]).
+pub(crate) fn is_memoized(id: &str) -> bool {
+    MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id)
+}
+
+/// A version that differs in every pass: what the dock gets for a column that runs in every pass while it stays keyed,
+/// so its contents keep their places and sizes from one pass to the next.
+pub(crate) fn every_pass(ctx: &egui::Context) -> u64 {
+    let mut key = MemoKey::new();
+    key.feed_hash(&("every pass", ctx.cumulative_pass_nr()));
+    let key = key.finish();
+    (key as u64) ^ ((key >> 64) as u64)
+}
+
+/// The version of what panel `id`'s body shows, for a body that [`memoized`] keys on [`BodyInputs`] ([`is_memoized`]):
+/// the key of those inputs, the Character and Paragraph panels' empty state and the display-size button in the panel's
+/// header. In the passes in which the body runs whatever its key (a live preview or drag, moving Properties geometry,
+/// or an Appearance popover that closes when its body stops running) it is [`every_pass`], so the dock runs the column
+/// holding it. Before a Recently Added font list is due to be read again, it asks for a pass at the time it is due.
+pub(crate) fn body_version(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> u64 {
+    if id == "appearance" && (app.ui.appearance_panel.popup_row.is_some() || app.ui.appearance_panel.swatches_for.is_some()) {
+        return every_pass(ctx);
+    }
+    // A replayed body does not read the Recently Added fonts again: draw a pass when the list it last read may change.
+    // The inputs of both panels hold whether that instant passed ([`inputs::panel`]), so the version changes once then.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "character" | "properties")
+        && let Some((at, false)) = crate::font_menu::recently_added_recheck(app)
+    {
+        ctx.request_repaint_after(at.duration_since(std::time::SystemTime::now()).unwrap_or_default());
+    }
+    if id == "properties" && app.session.interaction_joined_by_tool() && !app.session.tool_waiting() && GestureGeometry::generation(app, ctx).1 {
+        return every_pass(ctx);
+    }
+    let inputs = BodyInputs::of(app, ctx, id);
+    if inputs.live == Live::EveryPass {
+        return every_pass(ctx);
+    }
+    let mut key = MemoKey::new();
+    inputs.key(&mut key);
+    key.feed_hash(&(id, empty_state_only(app, ctx, id), crate::panel_docking::size_button(app, id)));
+    // The Quick Actions the body lists come from a cache that [`panels::properties::prepare_memo`] refreshes only
+    // when the body runs.
+    if id == "properties" {
+        key.feed_hash(&panels::properties::quick_actions_version(app));
+    }
+    let key = key.finish();
+    (key as u64) ^ ((key >> 64) as u64)
+}
+
 /// What a panel body shows: the app, read through [`BodyInputs`].
 #[derive(MemoProps)]
 struct BodyProps<'a> {

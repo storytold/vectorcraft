@@ -405,6 +405,20 @@ impl Panel {
         self.after();
     }
 
+    /// A screen reader's `SetValue` carrying `text` for the control named `name`, which keeps the keyboard focus where
+    /// it is.
+    pub(crate) fn set_text(&mut self, name: &str, text: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: Some(egui::accesskit::ActionData::Value(text.into())),
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        self.after();
+    }
+
     /// Turns the wheel by `dy` points over `at`.
     pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);

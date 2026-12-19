@@ -22,6 +22,7 @@ fn extras_are_written_flat_in_order() {
         e.perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 1.0)));
         e.live_paint_gaps = Some(Box::default());
         e.colorize_opaque = true;
+        e.colorize_clear_on_screen = true;
         e.compound_shape = true;
         e.shape_mode = crate::ShapeMode::Exclude;
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
@@ -73,6 +74,7 @@ fn extras_are_written_flat_in_order() {
         "perspective",
         "live_paint_gaps",
         "colorize_opaque",
+        "colorize_clear_on_screen",
         "compound_shape",
         "shape_mode",
         "envelope_edit_margin",
@@ -83,6 +85,7 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(keys, order);
     assert_eq!(v["shape_mode"], "exclude");
     assert_eq!(v["colorize_opaque"], true);
+    assert_eq!(v["colorize_clear_on_screen"], true);
     assert_eq!(v["pixel_aligned"], true);
     assert_eq!(v["warp_piece"], true);
     assert_eq!(v["clip_pieces"], true);
@@ -1521,6 +1524,48 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+/// A copy of a node is equal to it until any one field changes, and copies that share their
+/// children are compared without reading the children.
+#[test]
+fn nodes_are_equal_until_a_field_changes_and_shared_children_are_not_read() {
+    let child = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art()));
+    let group = Node::group(NodeId(1), vec![child]);
+    let compared = || NODES_COMPARED.with(std::cell::Cell::get);
+    let before = compared();
+    assert_eq!(group, group.clone());
+    assert_eq!(compared(), before + 1, "the group, not its shared child");
+    let mut unshared = group.clone();
+    if let Some(children) = unshared.children_mut() {
+        children[0] = Arc::new(Node::clone(&children[0]));
+    }
+    let before = compared();
+    assert_eq!(group, unshared);
+    assert_eq!(compared(), before + 2, "the group and its child");
+
+    type Change = fn(&mut Node);
+    let changes: [(&str, Change); 14] = [
+        ("id", |n| n.id = NodeId(9)),
+        ("name", |n| n.name = Some("n".into())),
+        ("visible", |n| n.visible = !n.visible),
+        ("locked", |n| n.locked = !n.locked),
+        ("opacity", |n| n.opacity = 0.5),
+        ("blend", |n| n.blend = BlendMode::Multiply),
+        ("isolate", |n| n.isolate = !n.isolate),
+        ("knockout", |n| n.knockout = Knockout::On),
+        ("knockout_shape", |n| n.knockout_shape = !n.knockout_shape),
+        ("appearance", |n| n.appearance = Appearance::default_art().into()),
+        ("kind", |n| n.children_mut().unwrap().clear()),
+        ("a child", |n| Arc::make_mut(&mut n.children_mut().unwrap()[0]).opacity = 0.5),
+        ("bbox_angle", |n| n.bbox_angle = 30.0),
+        ("extras", |n| n.extras_mut().pixel_aligned = true),
+    ];
+    for (field, change) in changes {
+        let mut changed = group.clone();
+        change(&mut changed);
+        assert_ne!(group, changed, "{field}");
+    }
 }
 
 #[test]
