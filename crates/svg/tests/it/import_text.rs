@@ -1,9 +1,9 @@
 //! SVG `<text>` import fidelity: placement in the tree, type on a path, per-character positions,
 //! paints and the style cascade.
 
+use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -226,7 +226,10 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
 #[test]
 fn a_use_inside_the_text_it_shows_opens() {
     let d = open(r##"<text id="t" y="50" font-size="20">HI<use href="#t" font-size="100"/><tspan><use href="#t"/></tspan></text>"##);
-    assert!(texts(&d).iter().all(|t| close(t.first_style().size, 20.0, 1e-9)), "{:?}", texts(&d));
+    let t = texts(&d);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].plain_text(), "HI");
+    assert!(close(t[0].first_style().size, 20.0, 1e-9), "{t:?}");
 }
 
 /// Past 1 MiB of text built for `<use>` elements, the rest show their text with its own properties.
@@ -246,20 +249,26 @@ fn uses_of_a_long_text_stop_taking_their_properties_past_the_limit() {
 /// the whole path again.
 #[test]
 fn uses_of_a_text_on_a_long_path_stop_taking_their_properties_past_the_limit() {
-    let d = format!("M0 0{}", "h1".repeat(350_000));
-    let uses: String = (1..=4).map(|i| format!(r##"<use href="#t" font-size="{}"/>"##, i * 10)).collect();
+    // Stay under the per-path command cap. Eleven distinct styles fit within the aggregate
+    // budget, and the twelfth takes it over.
+    let d = format!("M0 0{}", "h1".repeat(90_000));
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#t" font-size="{}"/>"##, i * 10)).collect();
     let body = format!(r##"<defs><path id="p" d="{d}"/><text id="t"><textPath href="#p">HI</textPath></text></defs>{uses}"##);
     let (d, w) = import_with_report(&svg(&body)).unwrap();
-    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
-    assert_eq!(sizes.len(), 4, "{sizes:?}");
-    assert!(close(sizes[0], 10.0, 1e-9) && close(sizes[1], 20.0, 1e-9), "{sizes:?}");
-    assert!(close(sizes[2], 12.0, 1e-9) && close(sizes[3], 12.0, 1e-9), "{sizes:?}");
+    let text = texts(&d);
+    assert_eq!(text.len(), 13, "{w:?}");
+    let sizes: Vec<f64> = text.iter().map(|t| t.first_style().size).collect();
+    assert!(text.iter().all(|t| matches!(t.kind, TextKind::OnPath { .. })), "{w:?}");
+    assert!(sizes[..11].iter().enumerate().all(|(i, &size)| close(size, ((i + 1) * 10) as f64, 1e-9)), "{sizes:?}");
+    assert!(sizes[11..].iter().all(|&size| close(size, 12.0, 1e-9)), "{sizes:?}");
     assert_eq!(w.iter().filter(|w| w.contains("KiB of text and text paths shown through <use> elements")).count(), 1, "{w:?}");
-    // The same text on a short path is within the limit however many `<use>` elements show it.
+    // These 300 uses of the same text on a short path fit within the budget.
     let uses: String = (1..=300).map(|i| format!(r##"<use href="#t" font-size="{i}"/>"##)).collect();
     let body = format!(r##"<defs><path id="p" d="M0 20L150 20"/><text id="t"><textPath href="#p">HI</textPath></text></defs>{uses}"##);
     let (d, w) = import_with_report(&svg(&body)).unwrap();
-    assert!(texts(&d).iter().enumerate().all(|(i, t)| close(t.first_style().size, (i + 1) as f64, 1e-9)), "{w:?}");
+    let text = texts(&d);
+    assert_eq!(text.len(), 300, "{w:?}");
+    assert!(text.iter().enumerate().all(|(i, t)| close(t.first_style().size, (i + 1) as f64, 1e-9)), "{w:?}");
     assert!(!w.iter().any(|w| w.contains("shown through <use> elements")), "{w:?}");
 }
 
@@ -297,6 +306,72 @@ fn text_path_becomes_type_on_a_path() {
     let width: f64 = layout(FontDb::global(), t[2]).glyphs.iter().map(|g| g.advance).sum();
     assert!(*start < 0.5 && close(first.x + width / 2.0, 110.0, 0.5), "{start} {first:?} {width}");
     assert_eq!(t[2].para.justify, Justify::Left);
+}
+
+#[test]
+fn text_path_arcs_correct_small_radii_for_inline_and_referenced_paths() {
+    let source = r##"<defs><path id="p" d="M50 150 A0.000001 0.000001 0 0 1 , 150 150" transform="translate(0 20)"/></defs>
+        <text><textPath path="M50 150 A0.000001 0.000001 0 0 , 1 150 150">Inline</textPath></text>
+        <text><textPath href="#p">Referenced</textPath></text>"##;
+    let doc = open(source);
+    let text = texts(&doc);
+    assert_eq!(text.len(), 2);
+    for (object, y) in text.into_iter().zip([150.0, 170.0]) {
+        let TextKind::OnPath { path, .. } = &object.kind else { panic!("expected editable text on an arc") };
+        let bounds = object.xf.transform_rect_bbox(path.bounds().unwrap());
+        assert!(close(bounds.y1, y, 1e-9) && close(bounds.height(), 50.0, 1e-9), "{bounds:?}");
+    }
+}
+
+#[test]
+fn invalid_text_path_arcs_keep_text_with_a_warning() {
+    for source in [
+        r#"<text><textPath path="M0 100 L100 100 A10">Text</textPath></text>"#,
+        r##"<defs><path id="p" d="M0 100 L100 100 A10"/></defs><text><textPath href="#p">Text</textPath></text>"##,
+    ] {
+        let (doc, warnings) = import_with_report(&svg(source)).unwrap();
+        let text = only_text(&doc);
+        assert!(matches!(text.kind, TextKind::Point), "{source}");
+        assert_eq!(text.plain_text(), "Text");
+        assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
+    }
+}
+
+#[test]
+fn large_text_paths_without_arcs_stay_editable_on_the_path() {
+    let data = format!("M0 100{}", "h1".repeat(350_000));
+    let source = format!(r#"<text><textPath path="{data}">Text</textPath></text>"#);
+    let (doc, warnings) = import_with_report(&svg(&source)).unwrap();
+    let text = only_text(&doc);
+    let TextKind::OnPath { path, .. } = &text.kind else { panic!("expected editable text on a path: {warnings:?}") };
+    assert_eq!(path.subpaths[0].segment_count(), 350_000);
+    assert_eq!(text.plain_text(), "Text");
+}
+
+#[test]
+fn oversized_text_paths_keep_text_with_a_warning() {
+    let data = format!("M0 100 A10 10 0 0 1 20 100 {}", "h1 ".repeat(100_000));
+    for source in [
+        format!(r#"<text><textPath path="{data}">Text</textPath></text>"#),
+        format!(r##"<defs><path id="p" d="{data}"/></defs><text><textPath href="#p">Text</textPath></text>"##),
+    ] {
+        let (doc, warnings) = import_with_report(&svg(&source)).unwrap();
+        let text = only_text(&doc);
+        assert!(matches!(text.kind, TextKind::Point));
+        assert_eq!(text.plain_text(), "Text");
+        assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
+    }
+}
+
+#[test]
+fn a_text_path_transform_that_overflows_keeps_text_with_a_warning() {
+    let source = r##"<defs><path id="p" d="M0 100 A10 10 0 0 1 20 100" transform="scale(1e308)"/></defs>
+        <text><textPath href="#p">Text</textPath></text>"##;
+    let (doc, warnings) = import_with_report(&svg(source)).unwrap();
+    let text = only_text(&doc);
+    assert!(matches!(text.kind, TextKind::Point));
+    assert_eq!(text.plain_text(), "Text");
+    assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
 }
 
 #[test]
@@ -453,8 +528,8 @@ fn text_on_an_open_path_starts_before_the_path() {
 }
 
 /// The unit vector along a glyph's baseline.
-fn baseline_dir(angle: f64) -> vectorcraft_geom::Vec2 {
-    vectorcraft_geom::Vec2::new(angle.cos(), angle.sin())
+fn baseline_dir(angle: f64) -> craft_geom::Vec2 {
+    craft_geom::Vec2::new(angle.cos(), angle.sin())
 }
 
 #[test]
@@ -1066,6 +1141,21 @@ fn absolutely_placed_characters_one_object_cannot_place_import_as_a_group() {
     }
 }
 
+/// The kerning that puts an absolutely placed character on its x turns off the pair kerning of the
+/// character before it, which changes the width of that character's own chunk: that chunk still
+/// sits on its x.
+#[test]
+fn absolutely_placed_characters_sit_on_their_x_when_kerning_turns_pair_kerning_off() {
+    let body = r#"<text x="100 160 220 280" y="80" direction="rtl" font-size="20">אbcd</text>"#;
+    let (d, w) = import_with_report(&svg(body)).unwrap();
+    assert!(!w.iter().any(|w| w.contains("point type objects")), "{body}: {w:?}");
+    only_text(&d);
+    for (ch, x) in [('א', 100.0), ('b', 160.0), ('c', 220.0), ('d', 280.0)] {
+        let (left, right, _) = char_edges(&d, ch);
+        assert!(close(right, x, 0.05), "{body}: {ch} spans {left}..{right}, not ending at {x}");
+    }
+}
+
 #[test]
 fn a_small_line_gap_in_tiny_type_keeps_its_leading() {
     // 0.0085 against an auto leading of 0.006 differs by less than 0.01 but is not a whole multiple of it.
@@ -1121,6 +1211,25 @@ fn weights_spacing_and_decoration() {
     assert!(close(style('a').tracking, 100.0, 1e-9));
     assert!(close(style(' ').kerning.unwrap(), 200.0, 1e-9), "word spacing kerns spaces");
     assert_eq!(style('a').kerning, None);
+}
+
+/// Font-size keywords scale `medium` (12), `larger` and `smaller` scale the parent's size by 1.2,
+/// and `bolder` and `lighter` step from the parent's weight as CSS's relative-weight table says.
+#[test]
+fn font_size_keywords_and_relative_weights_follow_the_parent() {
+    let d = open(
+        r#"<text y="20">a<tspan font-size="x-large">b</tspan><tspan font-size="10">c<tspan font-size="larger">d</tspan><tspan font-size="smaller">e</tspan></tspan><tspan font-weight="500">f<tspan font-weight="bolder">g</tspan></tspan><tspan font-weight="600">h<tspan font-weight="bolder">i</tspan></tspan><tspan font-weight="700">j<tspan font-weight="lighter">k</tspan></tspan><tspan font-weight="900">l<tspan font-weight="lighter">m</tspan></tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let style = |c: char| t.runs.iter().find(|r| r.text.contains(c)).unwrap().style.clone();
+    let size = |c: char| style(c).size;
+    assert!(close(size('b'), 18.0, 1e-9), "x-large is 3/2 of medium: {}", size('b'));
+    assert!(close(size('d'), 12.0, 1e-9), "larger than 10: {}", size('d'));
+    assert!(close(size('e'), 10.0 / 1.2, 1e-9), "smaller than 10: {}", size('e'));
+    assert_eq!(style('g').font_style, "Bold", "bolder than 500 is 700");
+    assert_eq!(style('i').font_style, "Black", "bolder than 600 is 900");
+    assert_eq!(style('k').font_style, "Regular", "lighter than 700 is 400");
+    assert_eq!(style('m').font_style, "Bold", "lighter than 900 is 700");
 }
 
 /// `font-variation-settings` becomes the characters' Variable Font settings, inherited as CSS
@@ -1232,6 +1341,7 @@ fn vertical_writing_mode_runs_down_a_path() {
     let b = path.bounds().unwrap();
     assert!(close(b.x0, b.x1, 1e-9) && close(b.y0, 20.0, 1e-9) && b.height() > 20.0, "{b:?}");
     let o = glyph_origins(t);
+    assert_eq!(o.len(), 4, "{o:?}");
     assert!(o.windows(2).all(|w| w[1].y > w[0].y), "glyphs step down: {o:?}");
     // The em box is centred on the column.
     let lay = layout(FontDb::global(), t);
@@ -1439,7 +1549,7 @@ fn gradients_on_scaled_text_stay_in_place() {
 /// The start of a type-on-a-path object's path and a point a little way along it, in document
 /// space.
 fn path_start(t: &TextObject) -> (Point, Point) {
-    use vectorcraft_geom::kurbo::{ParamCurve, PathEl};
+    use craft_geom::kurbo::{ParamCurve, PathEl};
     let TextKind::OnPath { path, .. } = &t.kind else { panic!("{:?}", t.kind) };
     let mut bp = path.to_bezpath();
     bp.apply_affine(t.xf);

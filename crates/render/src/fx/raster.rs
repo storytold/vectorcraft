@@ -1,5 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Ink, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -22,8 +22,12 @@ pub(super) fn silhouette(pm: &vello_cpu::Pixmap, colored: bool) -> Vec<u8> {
     if colored { pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect() } else { pm.data().iter().map(|p| p.a).collect() }
 }
 
-pub(super) fn pcolor(ink: Ink, c: &vectorcraft_doc::color::Color) -> peniko::Color {
-    let [r, g, b] = ink.rgb(c);
+pub(super) fn effect_rgb(f: &Frame, color: vectorcraft_doc::color::Color) -> [f32; 3] {
+    f.ink.rgb(&crate::proof::effect_color(f.doc, f.opts, color))
+}
+
+pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> peniko::Color {
+    let [r, g, b] = effect_rgb(f, color);
     peniko::Color::new([r, g, b, 1.0])
 }
 
@@ -42,13 +46,186 @@ pub(super) fn image_size(r: &effects::Rasterize, rect: Rect, line: f64) -> Optio
     let cell = r.cell(line);
     let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
     let side = f64::from(crate::MAX_RASTER_SIDE);
-    (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= PIXEL_BUDGET).then_some((cols as u16, rows as u16))
+    (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= rasterize_budget()).then_some((cols as u16, rows as u16))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RASTERIZE_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+    pub(super) static FILTER_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+}
+
+pub(super) fn rasterize_budget() -> f64 {
+    #[cfg(test)]
+    {
+        RASTERIZE_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        PIXEL_BUDGET
+    }
+}
+
+thread_local! {
+    static BAND_WORK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RASTERIZE_BAND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts frame-dependent Rasterize fallbacks that prevent caching the resulting raster.
+pub(crate) fn band_work_fallbacks() -> u64 {
+    BAND_WORK_FALLBACKS.get()
+}
+
+pub(crate) fn restore_band_work_fallbacks(before: u64) {
+    BAND_WORK_FALLBACKS.set(before);
+}
+
+pub(crate) fn note_band_work_fallback(fell_back: bool) {
+    BAND_WORK_FALLBACKS.set(BAND_WORK_FALLBACKS.get().wrapping_add(u64::from(fell_back)));
+}
+
+/// Rasterize images drawn at frame resolution on this thread after eligible bands are skipped
+/// or discarded. The count includes replays and pattern tiles drawn with their own renderer.
+pub fn rasterize_band_fallbacks() -> u64 {
+    RASTERIZE_BAND_FALLBACKS.get()
+}
+
+/// Lets `draw` read its fallback count without contributing to the enclosing draw's count.
+pub fn without_rasterize_band_fallbacks<R>(draw: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_rasterize_band_fallbacks(self.0);
+        }
+    }
+    let _restore = Restore(rasterize_band_fallbacks());
+    draw()
+}
+
+pub(crate) fn add_rasterize_band_fallbacks(count: u64) {
+    RASTERIZE_BAND_FALLBACKS.set(rasterize_band_fallbacks().wrapping_add(count));
+}
+
+pub(crate) fn restore_rasterize_band_fallbacks(before: u64) {
+    RASTERIZE_BAND_FALLBACKS.set(before);
+}
+
+/// Most pixels of a Rasterize image that frames drawing for output ([`draws_in_bands`]) draw on
+/// the image's own grid, a band at a time ([`image_bands`]), when it holds more than
+/// [`PIXEL_BUDGET`]: Object › Rasterize's limit. The bands together draw at most twice as many.
+pub(super) const BANDED_PIXELS: f64 = 64.0e6;
+
+/// Maximum source pixels planned for Rasterize bands in a frame or ink pass.
+const FRAME_BANDED_PIXELS: u64 = 256_000_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
+}
+
+pub(super) fn frame_banded_pixel_budget() -> u64 {
+    #[cfg(test)]
+    {
+        FRAME_BANDED_PIXEL_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        FRAME_BANDED_PIXELS
+    }
+}
+
+/// Maximum number of bands drawn for one Rasterize image.
+const MAX_BANDS: usize = 32;
+
+/// Whether frames drawn with `opts` draw a Rasterize image over [`PIXEL_BUDGET`] pixels on its own
+/// grid in bands ([`crate::RenderOptions::rasterize_bands`]), not while interacting or dragging.
+pub(crate) fn draws_in_bands(opts: &crate::RenderOptions) -> bool {
+    opts.rasterize_bands && !opts.interacting && !opts.dragging
+}
+
+/// The request for a cached raster in a banded draw. It can contain several Rasterize images,
+/// each with its own grid and crop. An identical request reuses the planned charge. A different
+/// request redraws the raster so each image plans its bands for the current crop.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BandRasterRequest {
+    view: Affine,
+    output: Affine,
+    px: f64,
+    visible: Rect,
+    screen: Rect,
+}
+
+impl BandRasterRequest {
+    pub(super) fn new(f: &Frame, screen: Rect) -> Option<Self> {
+        draws_in_bands(f.opts).then_some(Self { view: f.view, output: f.output, px: f.px, visible: f.visible, screen })
+    }
+}
+
+/// The bands in which a raster `w` × `h` pixels lying in the document as `to_doc` says reads the
+/// image of a Rasterize over `rect` (whole pixels of the image, `cell` wide): for each, the rows of
+/// the raster it decides and the part of the image those rows read, at most `budget` pixels and
+/// [`crate::MAX_RASTER_SIDE`] a side. Rows that read none of the image
+/// are in no band. `None` when the image holds more than [`BANDED_PIXELS`] pixels or is wider than
+/// [`crate::MAX_RASTER_SIDE`], when one row of the raster reads more of it than a band holds, or
+/// when the plan needs more than [`MAX_BANDS`] bands (32) or draws more than twice
+/// [`BANDED_PIXELS`] pixels across all bands.
+pub(super) fn image_bands(rect: Rect, cell: f64, to_doc: Affine, (w, h): (usize, usize), budget: f64) -> Option<Vec<(std::ops::Range<usize>, Rect)>> {
+    let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
+    let side = f64::from(crate::MAX_RASTER_SIDE);
+    if !(cols >= 1.0 && rows >= 1.0 && cols * rows <= BANDED_PIXELS && cols <= side) {
+        return None;
+    }
+    // The part of the image that rows y0..y1 of the raster read, and its pixels (infinitely many
+    // when it is wider or taller than the renderer draws).
+    let part = |y0: usize, y1: usize| {
+        let b = to_doc.transform_rect_bbox(Rect::new(0.0, y0 as f64, w as f64, y1 as f64));
+        let (c0, c1) = (((b.x0 - rect.x0) / cell).floor().clamp(0.0, cols), ((b.x1 - rect.x0) / cell).ceil().clamp(0.0, cols));
+        let (r0, r1) = (((b.y0 - rect.y0) / cell).floor().clamp(0.0, rows), ((b.y1 - rect.y0) / cell).ceil().clamp(0.0, rows));
+        if c1 <= c0 || r1 <= r0 {
+            return (Rect::ZERO, 0.0);
+        }
+        let (n, m) = ((c1 - c0).max(0.0), (r1 - r0).max(0.0));
+        let pixels = if (n * m).is_finite() && n <= side && m <= side { n * m } else { f64::INFINITY };
+        (Rect::new(rect.x0 + c0 * cell, rect.y0 + r0 * cell, rect.x0 + c1 * cell, rect.y0 + r1 * cell), pixels)
+    };
+    let (mut bands, mut drawn) = (vec![], 0.0);
+    let mut y = 0;
+    while y < h {
+        let fits = |n: usize| part(y, y + n).1 <= budget;
+        if !fits(1) {
+            return None;
+        }
+        // The most rows from `y` that fit: doubled while they fit, then grown by halving steps.
+        let mut n = 1;
+        while y + n < h && fits((2 * n).min(h - y)) {
+            n = (2 * n).min(h - y);
+        }
+        let mut step = n / 2;
+        while step > 0 {
+            if y + n + step <= h && fits(n + step) {
+                n += step;
+            }
+            step /= 2;
+        }
+        let (at, pixels) = part(y, y + n);
+        if pixels >= 1.0 {
+            drawn += pixels;
+            if bands.len() == MAX_BANDS || drawn > 2.0 * BANDED_PIXELS {
+                return None;
+            }
+            bands.push((y..y + n, at));
+        }
+        y += n;
+    }
+    Some(bands)
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many times a Rasterize has drawn the content before it on this thread.
     pub(crate) static RASTERIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many of those draws used the frame's resolution.
+    pub(super) static RASTERIZED_FROM_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Document Raster Effects Settings › Resolution of `doc`, in ppi (1 to 2400; 72 when it isn't a
@@ -70,6 +247,22 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
 }
 
+/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize.
+/// The effects run in screen colors using a source that may be blended in both ink planes.
+/// The finished raster is converted into the destination plane.
+pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
+    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap);
+    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+}
+
+/// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
+/// ([`bitmap_plane`]).
+pub(super) fn separate_bitmap(plane: Option<super::Ink>, pixels: &mut [u8]) {
+    if let Some(plane) = plane {
+        plane.separate(pixels);
+    }
+}
+
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
@@ -86,15 +279,47 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
 pub(crate) struct PixelEntry {
     pub(super) node: Drawn,
     pub(super) linear: [u64; 4],
-    pub(super) anchor: vectorcraft_geom::Point,
+    pub(super) anchor: craft_geom::Point,
     pub(super) rel: (f64, f64),
     pub(super) k: f64,
     pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,
-    /// For a raster of the content's whole reach at full size, `None`: it draws after a pan too.
-    /// For one cropped to the view, or made at a lower resolution, the view and the rect it was
-    /// made for: it draws only there, so dragging other art over the object keeps it (a wide blur,
-    /// or any blur zoomed in, reaches past the pixel budget).
+    /// For a raster of the content's whole reach at full size, or at a lower resolution with its
+    /// pans kept in [`Self::pan`], `None`: it draws after a pan too. For one cropped to the view,
+    /// or another raster made at a lower resolution (of an image kept for one placement, or kept
+    /// by a drag), the view and the rect it was made for: it draws only there, so dragging other
+    /// art over the object keeps it (a wide blur, or any blur zoomed in, reaches past the pixel
+    /// budget).
     pub(super) view: Option<ViewCrop>,
+    /// For a raster a drag's frame kept of content cropped to the view, the device pixels (against
+    /// the anchor's view position) whose pixels the effects decided with all they look at: the
+    /// drag's later frames move the raster with its object while what they show of it lies within
+    /// ([`Renderer::move_pixel_content`]). `None` for other rasters.
+    pub(super) valid: Option<Rect>,
+    /// For a raster of the content's whole reach made at a lower resolution than the view's, the
+    /// pans of the view and output it was made through, and the output's linear coefficients. While
+    /// the output's linear coefficients stay the same, it draws on whole pixels when both grids pan
+    /// by whole pixels ([`panned_exactly_whole`]), its rounded origin matches a fresh render's
+    /// floored origin, its scale is bit-identical to a fresh render's, and its size matches a fresh
+    /// render's. After other pans it draws resampled at the pan's offset only when the frame that
+    /// made it did not require exact pans and the drawing frame is a top-level screen view
+    /// (`exact_pans` off, which every frame of a supersampled render sets,
+    /// `image_mips` on, `precise` and `skip_templates` off), the output moved with the view
+    /// ([`panned_together`]) and a fresh raster would also be made at a lower resolution. Its
+    /// pixels then keep the sampling phase the raster was made at, which a fresh render of the
+    /// panned view does not share, and lie between the pixels it draws after the whole-pixel pans
+    /// on either side. `None` for other rasters.
+    pub(super) pan: Option<(Vec2, Vec2, [u64; 4])>,
+    /// Whether the frame that made this raster was exact ([`Frame::exact_pans`]). Such a raster is
+    /// drawn again after whole-pixel pans only, never resampled at a fractional offset.
+    pub(super) exact_pans: bool,
+    /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
+    /// the view, sampling phase and rect they were made for, and their top-left against the
+    /// anchor's view position: a frame they serve copies them ([`Renderer::draw_kept`]). Copies
+    /// that alone exceed the cache budget are not made. When the cache exceeds its budget,
+    /// [`Renderer::trim_fx_rasters`] goes through the frames least recently drawn first, and
+    /// replaces a frame's whole rasters with their view copies before it evicts that frame's
+    /// entries.
+    pub(super) shown: Option<(ViewCrop, std::sync::Arc<vello_cpu::Pixmap>, (f64, f64))>,
     pub(super) made: Made,
     /// What the content read when the raster was made, with the channels the effects ran on and,
     /// under De-Interlace, the raster resolution.
@@ -107,17 +332,94 @@ pub(crate) struct PixelEntry {
     /// ([`crate::paint::decode_failures`]): each frame that draws the raster counts them
     /// again ([`crate::paint::add_decode_failures`]).
     pub(super) failed: u64,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
+    pub(super) lobe_fallback: bool,
+    /// How many Rasterize band fallbacks each draw of this raster reports.
+    pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request the raster was made for: a hit needs the same one.
+    pub(super) band_request: Option<BandRasterRequest>,
+    /// Source pixels the request plans for Rasterize bands.
+    pub(super) banded_pixels: u64,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
+    pub(super) contour_fallbacks: usize,
     pub(crate) stamp: u64,
 }
 
 impl PixelEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.made.bytes()
+        raster_bytes(&self.image) + self.shown.as_ref().map_or(0, |(_, copy, _)| raster_bytes(copy)) + self.made.bytes()
     }
+
+    /// For a raster of the whole content at a lower resolution, whether it draws in frame `f`,
+    /// whose own raster of the content would be made at scale `k`, `w` × `h` pixels, with its
+    /// top-left at (`x0`, `y0`) device pixels, under the rules of [`Self::pan`]. Offscreen input
+    /// frames, previews, region output and exports draw it only after whole-pixel pans.
+    pub(super) fn draws_after_pan(&self, f: &Frame, k: f64, (w, h): (f64, f64), (x0, y0): (f64, f64)) -> bool {
+        let (view, output) = (f.view, f.output);
+        let Some((pan, output_pan, output_linear)) = self.pan else { return false };
+        if output_linear != linear_key(output) {
+            return false;
+        }
+        if !on_grid(pan, output_pan, view, output) {
+            return k < 1.0
+                && f.opts.image_mips
+                && !f.opts.precise
+                && !f.opts.skip_templates
+                && !f.exact_pans
+                && !self.exact_pans
+                && panned_together(pan, output_pan, view, output);
+        }
+        let p = view * self.anchor;
+        self.k.to_bits() == k.to_bits()
+            && f64::from(self.image.width()) == w
+            && f64::from(self.image.height()) == h
+            && (p.x + self.rel.0).round() == x0
+            && (p.y + self.rel.1).round() == y0
+    }
+
+    /// The device position of its top-left in a frame through `view` onto `output` that draws
+    /// it: on the nearest whole pixel, except for a raster of the whole content at a lower
+    /// resolution after a pan by part of a pixel ([`on_grid`]).
+    pub(super) fn top_left(&self, view: Affine, output: Affine) -> (f64, f64) {
+        let p = view * self.anchor;
+        let (x, y) = (p.x + self.rel.0, p.y + self.rel.1);
+        if self.pan.is_none_or(|(pan, output_pan, _)| on_grid(pan, output_pan, view, output)) { (x.round(), y.round()) } else { (x, y) }
+    }
+}
+
+/// Have `view` and `output` both panned by whole device pixels from a view whose pan was `pan` and
+/// an output whose pan was `output_pan` ([`panned_exactly_whole`])?
+fn on_grid(pan: Vec2, output_pan: Vec2, view: Affine, output: Affine) -> bool {
+    panned_exactly_whole(pan, view) && panned_exactly_whole(output_pan, output)
+}
+
+/// Is `view` panned by whole device pixels from a view whose pan was `pan`?
+pub(super) fn panned_whole(pan: Vec2, view: Affine) -> bool {
+    let d = view.translation() - pan;
+    (d - Vec2::new(d.x.round(), d.y.round())).hypot() < 1e-6
+}
+
+/// Is `view` panned by whole device pixels from `pan`, allowing floating-point rounding
+/// with a tolerance between 1e-9 and 1e-6 device pixels per axis and a combined error
+/// below 1e-6 device pixels, as required by [`panned_whole`]?
+pub(super) fn panned_exactly_whole(pan: Vec2, view: Affine) -> bool {
+    let at = view.translation();
+    let whole = |a: f64, b: f64| {
+        let d = b - a;
+        (d - d.round()).abs() <= (f64::EPSILON * 64.0 * (a.abs() + b.abs())).clamp(1e-9, 1e-6)
+    };
+    panned_whole(pan, view) && whole(pan.x, at.x) && whole(pan.y, at.y)
+}
+
+/// Have `view` and `output` moved by the same document offset from a view whose pan was `pan`
+/// and an output whose pan was `output_pan`, each with the zoom and rotation it has now?
+fn panned_together(pan: Vec2, output_pan: Vec2, view: Affine, output: Affine) -> bool {
+    let then = output.with_translation(output_pan) * view.with_translation(pan).inverse();
+    let now = output * view.inverse();
+    (then.translation() - now.translation()).hypot() < 1e-6
 }
 
 /// The four linear coefficients of `view` (zoom and rotation, not the pan), as cache keys.
@@ -128,27 +430,53 @@ pub(crate) fn linear_key(view: Affine) -> [u64; 4] {
 
 /// The pan of the view a raster was cropped for, or made at a lower resolution than the view's, and
 /// the device-pixel rect it was made for in that view: the frame's, or around it the margin of
-/// [`pan_margin`] ([`PixelEntry::view`], [`ShadowEntry::view`]).
+/// [`pan_margin`] ([`PixelEntry::view`], [`ShadowEntry::view`]). Resampled view copies also record
+/// the subpixel phase of the source placement.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ViewCrop {
     pan: Vec2,
     screen: Rect,
+    phase: Option<(f64, f64)>,
 }
 
 impl ViewCrop {
     pub(super) fn of(view: Affine, screen: Rect) -> Self {
-        Self { pan: view.translation(), screen }
+        Self { pan: view.translation(), screen, phase: None }
+    }
+
+    /// The view crop of a copy sampled with its source placed at `at` device pixels.
+    pub(super) fn sampled(view: Affine, screen: Rect, at: (f64, f64)) -> Self {
+        Self { phase: Some((at.0.rem_euclid(1.0), at.1.rem_euclid(1.0))), ..Self::of(view, screen) }
+    }
+
+    /// Whether an exact-pan frame can draw this crop: an unsampled crop or a copy sampled with
+    /// its source on whole pixels, including copies kept alone after trimming.
+    pub(super) fn allows_exact_pans(&self) -> bool {
+        self.phase.is_none_or(|phase| phase == (0.0, 0.0))
     }
 
     /// Does the raster draw in a frame through `view` (of the same zoom and rotation) onto
     /// `screen`? When the view is panned by whole pixels and the frame's rect, panned back, lies
     /// within the one the raster was made for: the same pixels in the same places, as when a frame
-    /// is drawn again only in a part of it.
-    pub(super) fn serves(&self, view: Affine, screen: Rect) -> bool {
+    /// is drawn again only in a part of it. Resampled copies require an exact whole-pixel delta,
+    /// except that outside exact-pan frames (`exact_pans`) a copy sampled on whole pixels takes a
+    /// delta that is whole up to rounding ([`panned_exactly_whole`]): a frame draws a copy only at
+    /// the sampling phase it was made at, before and after cache trimming.
+    pub(super) fn serves(&self, view: Affine, screen: Rect, exact_pans: bool) -> bool {
         let d = view.translation() - self.pan;
         let whole = Vec2::new(d.x.round(), d.y.round());
         let s = screen - whole;
-        (d - whole).hypot() < 1e-6 && s.x0 >= self.screen.x0 && s.y0 >= self.screen.y0 && s.x1 <= self.screen.x1 && s.y1 <= self.screen.y1
+        let phase_kept = match self.phase {
+            None => true,
+            Some((0.0, 0.0)) if !exact_pans => panned_exactly_whole(self.pan, view),
+            Some(_) => d == whole,
+        };
+        phase_kept
+            && panned_whole(self.pan, view)
+            && s.x0 >= self.screen.x0
+            && s.y0 >= self.screen.y0
+            && s.x1 <= self.screen.x1
+            && s.y1 <= self.screen.y1
     }
 
     /// The rect the raster was made for, in the device pixels of a frame through `view` that it
@@ -196,7 +524,11 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// [`PIXEL_BUDGET`]. At a high zoom the spread of a wide blur is tens of thousands of pixels a
 /// side, whatever the size of the view (#1706). `None`: nothing to draw.
 pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    filter_region_within(reach, screen, blur, PIXEL_BUDGET)
+    #[cfg(test)]
+    let budget = FILTER_PIXEL_BUDGET.get();
+    #[cfg(not(test))]
+    let budget = PIXEL_BUDGET;
+    filter_region_within(reach, screen, blur, budget)
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].

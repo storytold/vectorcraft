@@ -11,10 +11,11 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::dialog::FieldRefusal;
+use craft::ui::form::SliderFieldLayout;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind, ParamRows};
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::LengthUnits;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
@@ -48,7 +49,7 @@ pub(crate) fn pages(effect: &str, place: Place) -> Vec<(&'static str, &'static s
         pages.push(("object", tl!("Object")));
     }
     pages.push(("rotation", tl!("Rotation")));
-    if place == Place::Panel && effect != CLASSIC_EXTRUDE {
+    if place == Place::Panel {
         pages.push(("materials", tl!("Materials")));
     }
     pages.push(("lighting", tl!("Lighting")));
@@ -130,14 +131,22 @@ fn set_value(fields: &mut DialogFields, key: &str, value: &Value) {
     }
 }
 
-/// A select over `titles`: the index picked this pass. `at` is the shown entry (none shows a placeholder).
+/// Store scalar settings in the form their rows and dependent controls read, even from another page.
+/// Structured custom values keep their JSON form for engine validation; null restores the default.
+fn set_dialog_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_value(fields, key, &value);
+    Ok(())
+}
+
+/// A select over `titles`: the index chosen this pass, not one only highlighted. `at` is the shown entry (none shows a
+/// placeholder).
 fn pick(ui: &mut egui::Ui, label: &str, titles: &[String], at: Option<usize>, default: Option<usize>) -> Option<usize> {
     let entries: Vec<Entry<usize>> = titles.iter().enumerate().map(|(i, t)| Entry::new(i, t.clone())).collect();
     let mut bind = Bind::given(at.unwrap_or(usize::MAX));
     if let Some(d) = default {
         bind = bind.reset(d);
     }
-    Select::new(label.to_owned(), bind, &entries).id_salt(label).show(ui).value().copied()
+    Select::new(label.to_owned(), bind, &entries).id_salt(label).show(ui).events.committed().copied()
 }
 
 /// A select row of JSON `options` (value, title) for `key`.
@@ -153,6 +162,28 @@ fn select_row(key: &str, label: &'static str, options: Vec<(Value, String)>, def
         }
         ui.response()
     })
+}
+
+/// The Cap row of a solid: Solid or Hollow, kept as the JSON Boolean the effect stores.
+pub(super) fn cap_row() -> Param {
+    select_row("cap", c3("Cap"), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
+        |fields, key, value| {
+            let solid = value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+            fields.set(key, solid);
+            Ok(())
+        },
+    )
+}
+
+/// Automation's write of `key` on a page that has no row for it: an on/off setting takes a Boolean, as its own
+/// row does. `null` clears a setting, except Cap, whose row refuses it.
+fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let default = fields.text("__effect").and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
+    let clears = value.is_null() && key != "cap";
+    if default.is_some_and(|d| d.is_boolean()) && !value.is_boolean() && !clears {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    set_dialog_field(fields, key, value)
 }
 
 /// The built-in choices of `effect`'s `key`, as a choice row's options.
@@ -189,15 +220,21 @@ impl Rows<'_> {
         self.range(key, label, range, decimals, UnitKind::Degrees)
     }
 
+    /// A Rotation X, Y or Z row: a typed angle keeps a thousandth of a degree, and the arrow keys, wheel and scrub
+    /// step by `step` degrees.
+    fn rotation(&self, key: &str, label: &'static str, range: (f64, f64), step: f64) -> Param {
+        self.degrees(key, label, range, ROTATION_DECIMALS).arrow_step(step)
+    }
+
     fn percent(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
         self.range(key, label, range, 1, UnitKind::Percent)
     }
 
-    /// A length in points, shown in the general unit.
+    /// A length in points, shown in the general unit as [`length_units`](super::three_d_classic::length_units) says.
     fn length(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
-        // Stored in points; a pixel is a point, as the rulers count it.
-        let lengths = LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(self.unit), 72.0);
-        self.range(key, label, range, 1, UnitKind::Pixels).length(crate::fields::bare_points(lengths, self.bare_points))
+        let lengths = super::three_d_classic::length_units(self.unit, self.bare_points);
+        let row = Param::new(key, label, ParamKind::range(range.0, range.1, self.default_number(key), SliderScale::Linear)).resettable();
+        super::three_d_classic::as_length(row, lengths)
     }
 
     fn flag(&self, key: &str, label: &'static str) -> Param {
@@ -225,7 +262,13 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     let mut out = vec![];
     match page {
         "object" => out.extend(object_rows(data, &rows, effect, place)),
-        "materials" => out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone())))),
+        "materials" => {
+            if defaults.get(vectorcraft_effects::MATERIAL).is_some() {
+                out.push(Param::section(tl!("Properties")));
+                out.push(super::three_d_materials::properties_row());
+            }
+            out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone()))));
+        }
         "lighting" if classic => out.extend(super::three_d_classic::surface_params(data, fields, effect)),
         "lighting" => out.extend(lighting_rows(data, fields, &rows, place, effect)),
         _ if effect == REVOLVE => out.extend(revolve_rows(&rows, effect, place)),
@@ -240,7 +283,7 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
                 .filter(|(k, v)| !out.iter().any(|row| row.key == *k || field_value(v).is_some_and(|v| row.accepts(k, &v))))
                 .map(|(k, _)| k)
                 .collect();
-            page_row(pages).companions(free)
+            page_row(pages).companions(free).on_set(set_from_tabs)
         }
         Place::Panel => page_row(pages),
     };
@@ -255,14 +298,12 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
         CLASSIC_REVOLVE => return super::three_d_classic::revolve_params(data, &DialogFields::new(), effect),
         _ => {}
     }
-    let solid = [Value::Bool(true), Value::Bool(false)];
-    let cap = select_row("cap", c3("Cap"), vec![(solid[0].clone(), c3("Solid").into()), (solid[1].clone(), c3("Hollow").into())], json!(true));
     let mut out = vec![
         Param::section(tl!("Object")),
         rows.length("depth", tl!("Depth"), (0.0, 2000.0)),
         rows.degrees("twist", tl!("Twist"), (0.0, 360.0), 1),
         rows.percent("taper", tl!("Taper"), (1.0, 100.0)),
-        cap,
+        cap_row(),
     ];
     if effect == INFLATE {
         out.push(rows.percent("volume", tl!("Volume"), (0.0, 100.0)));
@@ -313,6 +354,7 @@ fn bevel_heading() -> Param {
         shown.output.response
     })
     .companions(keys)
+    .on_set(set_dialog_field)
     .full_width()
 }
 
@@ -396,6 +438,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         row.output
     })
     .companions([BEVEL_NAME, BEVEL_PROFILE, "__editBevels"])
+    .on_set(set_dialog_field)
 }
 
 /// Extrude & Bevel's bevel settings (every parameter named `bevel…`) with their defaults.
@@ -418,6 +461,9 @@ fn differs_from(fields: &DialogFields, defaults: &serde_json::Map<String, Value>
     })
 }
 
+/// The decimals the Rotation X, Y and Z rows keep: a thousandth of a degree, so a typed 35.264° stays as typed.
+const ROTATION_DECIMALS: u32 = 3;
+
 /// Revolve's Rotation page: shape, view and the advanced settings.
 fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let mut advanced = vec![rows.plain("segments", tl!("Segments"), (8.0, 128.0), 0)];
@@ -435,9 +481,10 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
         cap,
         Param::section(tl!("View")),
-        rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
-        rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
-        rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),
+        presets_row(),
+        rows.rotation("rotationX", tl!("Rotation X"), (-360.0, 360.0), 0.1),
+        rows.rotation("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 0.1),
+        rows.rotation("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 0.1),
         rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
@@ -455,7 +502,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.degrees(key, name, (-180.0, 180.0), 2));
+        out.push(rows.rotation(key, name, (-180.0, 180.0), 0.01));
     }
     out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
     out
@@ -463,6 +510,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
 
 /// The rotation presets by name, then Custom for angles none of them has.
 fn presets_row() -> Param {
+    const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
     let names = [
         tl!("Front"),
         tl!("Back"),
@@ -482,19 +530,23 @@ fn presets_row() -> Param {
         tl!("Isometric Bottom"),
     ];
     Param::custom("__rotationPreset", tl!("Presets"), move |ui, fields, _| {
-        let angles = ["rotationX", "rotationY", "rotationZ"].map(|k| fields.number(k).unwrap_or(0.0));
-        let current = ROTATION_PRESETS.iter().position(|(_, a)| a.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005));
+        let current = if ROTATION_KEYS.iter().any(|key| fields.is_mixed(key)) {
+            None
+        } else {
+            let angles = ROTATION_KEYS.map(|key| fields.number(key).unwrap_or(0.0));
+            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005))
+        };
         let mut titles: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         titles.push(tl!("Custom").to_string());
         let at = current.unwrap_or(names.len());
         if let Some((_, angles)) = pick(ui, tl!("Presets"), &titles, Some(at), None).and_then(|i| ROTATION_PRESETS.get(i)) {
-            for (key, angle) in ["rotationX", "rotationY", "rotationZ"].into_iter().zip(angles) {
+            for (key, angle) in ROTATION_KEYS.into_iter().zip(angles) {
                 fields.set(key, *angle);
             }
         }
         ui.response()
     })
-    .companions(["rotationX", "rotationY", "rotationZ"])
+    .companions(ROTATION_KEYS)
 }
 
 /// The Lighting page of the effects that shade (the classic ones have `three_d_classic::surface_params`).
@@ -564,7 +616,7 @@ pub(crate) fn reset_all_button(effect: &str, fields: &DialogFields) -> Option<(S
         let tip =
             if effect == REVOLVE { tl!("Reset all Revolve settings to their defaults.") } else { tl!("Reset all 3D settings to their defaults.") };
         let enabled = differs_from(fields, &reset_defaults(effect));
-        (RESET_ALL.to_owned(), FooterButton::new(tl!("Reset all"), DialogRole::Other).enabled(enabled).tooltip(tip))
+        (RESET_ALL.to_owned(), FooterButton::new(tl!("Reset all"), DialogRole::Other).enabled(enabled).tooltip(tip).stays_open(true))
     })
 }
 
@@ -731,7 +783,10 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 Stack::new().show(ui, |ui, _| light_list(ui, fields, cx, place, classic));
                 let mut selected = selected_light(fields);
                 let before = light_record(&selected);
-                let out = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).show(ui);
+                // The light's rows share the page's label column, and in the dialog their sliders stand under their
+                // captions as the page's do, so their controls start where the page's do.
+                let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
+                let out = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders).show(ui);
                 cx.gesture(&out.events);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);

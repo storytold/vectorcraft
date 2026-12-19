@@ -175,3 +175,12 @@ pub(super) const RECENT_FONT_IDS: [&str; crate::MAX_RECENT_FONTS] = [
     "type.recentFont14",
     "type.recentFont15",
 ];
+
+/// The disabled row Type → Recent Fonts shows while no font has been used.
+pub(crate) const NO_RECENT_FONTS: &str = "No Recent Fonts";
+
+/// The recent font a `type.recentFontN` slot names (none past Preferences › Type › Number of Recent Fonts).
+pub(super) fn recent_font_slot<'a>(app: &'a VectorcraftApp, id: &str) -> Option<&'a String> {
+    let n: usize = id.strip_prefix("type.recentFont")?.parse().ok()?;
+    app.recent_fonts().get(n.checked_sub(1)?)
+}

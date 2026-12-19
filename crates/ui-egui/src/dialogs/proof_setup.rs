@@ -30,7 +30,7 @@ use vectorcraft_color::cms::{self, Intent, ProfileKind, ProofTarget};
 use vectorcraft_engine::cmd::colormgmt::proof_file::{self, EXT};
 use vectorcraft_render::proof;
 
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask, ask_while};
 use crate::menus::Node;
@@ -88,7 +88,8 @@ pub fn open(app: &mut VectorcraftApp) {
         ("simulatePaper", FieldValue::Bool(s.simulate_paper)),
         ("simulateBlack", FieldValue::Bool(s.simulate_black)),
     ]);
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, build);
+    let canvas = preview_canvas(app);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, canvas));
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     match open_held_with(app, dialog, |app, result: &ParamResult| confirm(app, &result.fields), options) {
         Some(id) => app.ui.proof_setup = Some(Open { id, opening: Arc::new(()), before, shown: None, sent: None }),
@@ -114,13 +115,13 @@ fn rgb_device(device: &str) -> bool {
     device.starts_with("rgb:")
 }
 
-/// The dialog over the host's values, made again every pass.
-fn build(fields: &mut DialogFields) -> ParamDialog<'_> {
+/// The dialog over the host's values, made again every pass, previewing on `canvas`.
+fn build(fields: &mut DialogFields, canvas: Option<egui::Id>) -> ParamDialog<'_> {
     let footer = vec![
-        (SAVE.to_string(), FooterButton::new(tl!("Save…").to_string(), DialogRole::Other)),
-        (LOAD_BUTTON.to_string(), FooterButton::new(tl!("Load…").to_string(), DialogRole::Other)),
+        (SAVE.to_string(), FooterButton::new(tl!("Save…").to_string(), DialogRole::Other).stays_open(true)),
+        (LOAD_BUTTON.to_string(), FooterButton::new(tl!("Load…").to_string(), DialogRole::Other).stays_open(true)),
     ];
-    ParamDialog::new(KIND, tl!("Proof Setup").to_string(), rows(fields)).values(Bind::bound(fields)).previews(true).extra_buttons(footer)
+    ParamDialog::new(KIND, tl!("Proof Setup").to_string(), rows(fields)).values(Bind::bound(fields)).previews_on(true, canvas).extra_buttons(footer)
 }
 
 /// The rows for the values `fields` hold now.
@@ -136,7 +137,7 @@ fn rows(fields: &DialogFields) -> Vec<Param> {
     // Paper and black ink are a printing press's: an RGB device has neither.
     let cmyk: Vec<String> = devices.iter().filter(|(id, _)| !rgb_device(id)).map(|(id, _)| id.clone()).collect();
     let preserve = if rgb { tl!("Preserve RGB Numbers") } else { tl!("Preserve CMYK Numbers") };
-    let intents = Intent::ALL.iter().map(|i| (i.id().to_string(), i.label().to_string().into())).collect();
+    let intents = Intent::ALL.iter().map(|i| (i.id().to_string(), crate::panels::separations::intent_label(*i).to_string().into())).collect();
     // Simulate Paper Color shows the press black too, so its box shows checked while paper is on.
     let black = Param::new("simulateBlack", tl!("Simulate Black Ink").to_string(), ParamKind::bool(false));
     let black =
@@ -298,7 +299,7 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     if let Some(o) = p.as_object_mut() {
         o.remove("proof");
     }
-    if app.host.files().browser_saves() {
+    if app.files_host().files().browser_saves() {
         match proof_file::draft_bytes(&p) {
             Ok(bytes) => {
                 crate::file_asks::save(app, request, bytes, Owner::Free, |app, picked| {
@@ -871,7 +872,9 @@ mod tests {
     fn saving_a_browser_proof_setup_gives_the_file_service_the_draft_bytes() {
         let _view = DefaultProofView::new();
         let (mut app, ctx) = app();
-        let files = scripted(&mut app, ScriptedFiles::held().in_browser());
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        // The web shell installs its browser file service in the window's context only.
+        crate::tests_picks::install_window_files(&mut app, files.clone());
         app.run("ui.proofSetupDialog", json!({})).unwrap();
         for (k, v) in [("intent", json!("saturation")), ("preview", json!(false))] {
             set(&mut app, &ctx, k, v);
@@ -992,5 +995,25 @@ mod tests {
             assert_eq!(&t.id(), id);
             assert!(rgb_device(id) == matches!(t, ProofTarget::Rgb(_)));
         }
+    }
+
+    /// The Rendering intent menu names the intents in the interface language.
+    #[test]
+    fn intent_choices_are_named_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        use craft::ui::patterns::form_dialogs::ParamKind;
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("dialogs::proof_setup::tests::intent_choices_are_named_in_the_interface_language") {
+            return;
+        }
+        let cs = crate::i18n::Lang::from_code("cs").expect("cs registered");
+        crate::i18n::set_current(cs);
+        let rows = rows(&DialogFields::new());
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let Some(ParamKind::Choice { options, .. }) = rows.iter().find(|p| p.key == "intent").map(|p| &p.kind) else { panic!("no intent row") };
+        let named = |id: &str| options.iter().find(|(value, _)| value == id).map(|(_, label)| label.as_str().to_string());
+        let relative = Intent::RelativeColorimetric;
+        assert_eq!(named(relative.id()).as_deref(), Some(crate::i18n::tr(cs, relative.label())));
+        assert_ne!(named(relative.id()).as_deref(), Some(relative.label()), "the catalog names the intent");
     }
 }

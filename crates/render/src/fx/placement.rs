@@ -1,9 +1,9 @@
 //! Stored gradient fits for geometry edits on the renderer's ordinary shape/container paths.
 
+use craft_geom::{BezPath, Rect, Shape};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind};
 use vectorcraft_effects::{self as effects, GeomContext};
-use vectorcraft_geom::{BezPath, Rect, Shape};
 
 use super::bounds::{apply_carrying, effected_path_carrying, item_effects, node_bezpath};
 use super::predicates::has_non_container_art_fx;

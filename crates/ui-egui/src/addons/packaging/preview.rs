@@ -36,9 +36,10 @@ use craft::ui::runtime::focus::{ActivateKeys, KeepKeys, KeyUse};
 use craft::ui::runtime::keys;
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx, SurfaceKind};
 use craft::ui::value_drag::SliderScale;
+use craft_geom::{Point, Rect as DRect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect as DRect};
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_three_d::fold::raster::{self, Camera, Image, MAX_PIXELS, MAX_SIDE, Print};
 use vectorcraft_three_d::fold::{Blank, Folded, fold, pick};
 
@@ -184,6 +185,8 @@ fn wrapped(angle: f64) -> f64 {
 struct PrintKey {
     uid: u64,
     revision: u64,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
     fold_lines: bool,
     region: [u64; 4],
     width: u32,
@@ -371,6 +374,7 @@ impl View {
         let pkey = PrintKey {
             uid: key.0,
             revision: key.1,
+            trim: trim_key(),
             fold_lines,
             region: [region.x0.to_bits(), region.y0.to_bits(), region.x1.to_bits(), region.y1.to_bits()],
             width,
@@ -420,7 +424,7 @@ impl View {
         // A render of an older revision is of no use once this one is wanted.
         queue.reprioritize(|_, _| None);
         queue.submit(key, Priority::VISIBLE, move |_| {
-            let img = vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts);
+            let img = with_trim_inner_lobes(key.trim & 1 != 0, || vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts));
             Print::new(region, img.width, img.height, img.pixels)
         });
         self.pending = Some(key);
@@ -430,9 +434,9 @@ impl View {
     }
 
     /// The print to draw for `want`: the one shown when it is of the same document, blank region and
-    /// Show Fold Lines setting (an older revision while the new one renders), else none.
+    /// Show Fold Lines and stroke trimming settings, including an older revision while the new one renders.
     fn print_for(&self, want: &PrintKey) -> Option<(PrintKey, Arc<Print>)> {
-        let same = |k: &PrintKey| (k.uid, k.fold_lines, k.region) == (want.uid, want.fold_lines, want.region);
+        let same = |k: &PrintKey| (k.uid, k.fold_lines, k.region, k.trim & 1) == (want.uid, want.fold_lines, want.region, want.trim & 1);
         self.print.as_ref().filter(|(k, _)| same(k)).map(|(k, p)| (*k, p.clone()))
     }
 
@@ -562,13 +566,13 @@ fn toolbar(ui: &mut Ui, words: &FoldPreviewWords, doc: &vectorcraft_engine::doc:
         .collect();
     Row::new().wrap(true).show(ui, |ui, _| {
         let current = set.view().map_or("", |v| v.1);
-        if let Some(&id) = Select::new(words.view.clone(), Bind::given(current), &views).show(ui).value()
+        if let Some(&id) = Select::new(words.view.clone(), Bind::given(current), &views).show(ui).events.committed()
             && let Some(&(_, _, x, y)) = VIEWS.iter().find(|v| v.1 == id)
         {
             (set.rotate_x, set.rotate_y, set.pan) = (x, y, [0.0; 2]);
         }
         let inside = Select::new(words.inside.clone(), Bind::given(set.inside.clone()), &insides).placeholder(set.inside.clone()).show(ui);
-        if let Some(name) = inside.value() {
+        if let Some(name) = inside.events.committed() {
             set.inside.clone_from(name);
         }
         Checkbox::new(Bind::bound(&mut set.show_fold_lines)).label(words.show_fold_lines.clone()).show(ui);

@@ -172,7 +172,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         })
         .show(ui, |ui, _| {
-            Stack::new().label(tl!("CSS Properties")).fill().surface(SurfaceKind::Well).scroll(Scroll::both()).show(ui, |ui, _| {
+            // The code scrolls both ways; an empty state scrolls only down, so its notice wraps at the well's width.
+            let scroll = if shown.rules > 0 { Scroll::both() } else { Scroll::vertical() };
+            Stack::new().label(tl!("CSS Properties")).fill().surface(SurfaceKind::Well).scroll(scroll).show(ui, |ui, _| {
                 let globe = NoticeIcon::Custom(IconSpec::svg(IconId::new("globe")));
                 if shown.rules > 0 {
                     SelectableText::spans(tl!("CSS code"), spans(&shown.text)).mono().multiline().show(ui);
@@ -218,26 +220,37 @@ pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let mut q = p.clone();
     let path = q.as_object_mut().and_then(|o| o.remove("path")).and_then(|v| v.as_str().map(str::to_string));
     let r = app.session.execute("css.export", &q).map_err(|e| e.to_string())?;
-    // PLAN: assumed `io::target_path(app, path, ext, then)` as files-w9 (decide files-2) gives it.
-    io::target_path(app, path, "css", move |app, path| write_export(app, &r, &path))
+    let picked = path.is_none();
+    io::target_path(app, path, "css", move |app, path| {
+        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        write_export(app, r, path, approved)
+    })
 }
 
-/// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it.
-fn write_export(app: &mut VectorcraftApp, r: &Value, path: &str) -> Result<Value, String> {
-    io::write_to(&mut app.services, path, r["data"].as_str().unwrap_or_default().as_bytes())?;
-    let folder = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf);
+/// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it, after
+/// asking whether to replace existing output files except the file confirmed by the save panel ([`io::ReplaceAsk`]).
+fn write_export(app: &mut VectorcraftApp, r: Value, path: String, approved: bool) -> Result<Value, String> {
+    let folder = std::path::Path::new(&path).parent();
+    let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
+    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
+    let mut batch = io::export::OutputBatch::default();
+    batch.push(&path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();
     for im in r["images"].as_array().into_iter().flatten() {
         let (Some(name), Some(data)) = (im["name"].as_str(), im["dataBase64"].as_str()) else { continue };
         let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
-        let at = folder.as_ref().map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
-        io::write_to(&mut app.services, &at, &bytes)?;
+        let at = beside(name);
+        batch.push(&at, &bytes)?;
         images.push(at);
     }
+    batch.write(app, asking, Box::new(move |app| report_export(app, r, path, images)))
+}
+
+fn report_export(app: &mut VectorcraftApp, r: Value, path: String, images: Vec<String>) -> Result<Value, String> {
     // The status bar shows the warnings as Export As shows them.
-    let warnings = io::notes_of(r);
+    let warnings = io::notes_of(&r);
     let status = match warnings.first() {
-        Some(first) => io::exported_with_notes(path, warnings.len(), first),
+        Some(first) => io::exported_with_notes(&path, warnings.len(), first),
         None => format!("Exported {path}"),
     };
     io::show_with_notes(app, status, warnings);
@@ -285,17 +298,18 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let panel = &app.ui.css_properties_panel;
     let selection = app.session.active().map(|st| !st.selection.is_empty());
     let (has_doc, selected) = (selection.is_some(), selection == Some(true));
-    states.set(CommandRef::new(COPY_SELECTED), CommandState::new().enabled(selected));
-    states.set(CommandRef::new(EXPORT_SELECTED), CommandState::new().enabled(selected));
-    states.set(CommandRef::new(EXPORT_ALL), CommandState::new().enabled(has_doc));
-    states.set(CommandRef::new(GENERATE), CommandState::new().enabled(has_doc).checked(panel.all));
+    states.set(CommandRef::new(COPY_SELECTED), CommandState::new().enabled(selected).title(tl!("Copy Selected Style")));
+    states.set(CommandRef::new(EXPORT_SELECTED), CommandState::new().enabled(selected).title(tl!("Export Selected CSS…")));
+    states.set(CommandRef::new(EXPORT_ALL), CommandState::new().enabled(has_doc).title(tl!("Export All…")));
+    states.set(CommandRef::new(GENERATE), CommandState::new().enabled(has_doc).checked(panel.all).title(tl!("Generate CSS")));
     for units in CssUnits::ALL {
-        states.set(units_ref(units), CommandState::new().checked(panel.options.units == units));
+        states.set(units_ref(units), CommandState::new().checked(panel.options.units == units).title(units.name()));
     }
     let mut options = panel.options.clone();
-    for name in FLAGS {
+    let labels = [tl!("Absolute Position"), tl!("Width and Height"), tl!("Unnamed Objects"), tl!("Rasterize Unsupported Art")];
+    for (name, label) in FLAGS.into_iter().zip(labels) {
         let on = flag_mut(&mut options, name).is_some_and(|on| *on);
-        states.set(option_ref(name), CommandState::new().checked(on));
+        states.set(option_ref(name), CommandState::new().checked(on).title(label));
     }
 }
 

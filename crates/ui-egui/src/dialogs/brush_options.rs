@@ -3,8 +3,9 @@
 //! Tilt, Bearing or Rotation with its Variation, over live previews of the nib and of a stroke
 //! (light, heavy, light pressure). Bristle Brush Options: Name (a new bristle brush name that is too
 //! long is refused at OK), Shape and the bristle sliders. Scatter, Art and Pattern Brush Options: see
-//! [`super::brush_art_options`]. OK runs `brush.options` (strokes painted with the brush update);
-//! a name another brush has, or a new bristle brush name that is too long, keeps the dialog open.
+//! [`super::brush_art_options`]. A changed OK runs `brush.options` (strokes painted with the brush update);
+//! accepting unchanged settings closes without an Undo step.
+//! A name another brush has, or a new bristle brush name that is too long, keeps the dialog open.
 //!
 //! Fields: `__brush` (the brush's name), `__type` (`calligraphic` | `bristle` | `scatter` | `art` |
 //! `pattern`), `name`.
@@ -40,7 +41,7 @@ use craft::ui::text::NumberField;
 use egui::{Color32, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{AppearanceItem, Document, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, NodeId};
 
 use super::{brush_art_options, form, host};
 use crate::VectorcraftApp;
@@ -183,6 +184,7 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
         initial.set(OPENED, FieldValue::Json(Value::Object(opened)));
         initial.set(KEYS, FieldValue::Json(json!(keys)));
     }
+    let unchanged = (!object && !flag(&initial, CREATE)).then(|| (string(&initial, "name"), string(&initial, "__brush"), params(&initial)));
     // The canvas of the current window: the Key Color dropper samples there while the dialog is open.
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, KIND, initial, move |fields| {
@@ -201,6 +203,15 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
                 }
                 None if !object => return Err(tl!("Return to the original drawing to edit its brush").into()),
                 _ => {}
+            }
+            if let Some((opened_name, brush, opened_params)) = &unchanged {
+                let name = string(&result.fields, "name");
+                // The command ignores an empty name and trims a supplied rename.
+                let same_name = name == *opened_name || name.trim().is_empty() || name.trim() == brush;
+                if same_name && params(&result.fields) == *opened_params {
+                    // A deleted brush still reports its normal error instead of accepting a stale dialog.
+                    return app.run("brush.get", json!({"name": brush})).map(|_| ());
+                }
             }
             ok(app, result)
         })
@@ -260,8 +271,8 @@ pub fn available(app: &VectorcraftApp) -> bool {
 /// The brush Brush Options opens on without a name: the selected path's brush, else the current one.
 fn target(app: &VectorcraftApp) -> Option<String> {
     let st = app.session.active()?;
-    let selected = st.selection.subjects().first().and_then(|id| st.doc.node(*id)).and_then(|n| n.appearance.stroke()?.brush.clone());
-    selected.or_else(|| vectorcraft_brush::current(&st.doc))
+    let selected = st.selection.objects.first().and_then(|id| vectorcraft_engine::cmd::drawn_brush(&st.doc, *id));
+    selected.map(str::to_string).or_else(|| vectorcraft_brush::current(&st.doc))
 }
 
 /// The brush that the first brushed stroke of path `id` paints with, in library `lib`.
@@ -273,36 +284,27 @@ fn stroke_brush<'a>(app: &VectorcraftApp, lib: &'a [Brush], id: NodeId) -> Optio
     })
 }
 
-/// Can Options of Selected Object open: does a selected path or compound path (or one in a
-/// selected group, but not a path inside a compound path, as `brush.objectOptions` takes them)
-/// paint with a brush, are all their brushes of one type, and can a path set options of its own
-/// for that type? These are the selections `brush.objectOptions` takes.
+/// Can Options of Selected Object open: does an object that `brush.objectOptions` takes for the
+/// selection ([`vectorcraft_engine::cmd::brush_targets`]) paint with a brush, are all their brushes
+/// of one type, and can a path set options of its own for that type?
 pub fn object_available(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
-    let ids = st.selection.subjects();
+    let ids = &st.selection.objects;
     if ids.is_empty() {
         return false;
     }
     let lib = vectorcraft_brush::library(&st.doc);
     let doc = &st.doc;
-    // The brush of every brushed stroke of the paths the command sets.
+    // The brush of every brushed stroke of the objects the command sets.
     let mut brushes: Vec<&Brush> = vec![];
-    for id in ids {
-        let Some(n) = doc.node(*id) else { continue };
-        n.walk(&mut |c| {
-            let own = matches!(c.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
-            let in_compound = doc.parent_of(c.id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            if !own || in_compound {
-                return;
+    for n in vectorcraft_engine::cmd::brush_targets(doc, ids).into_iter().filter_map(|id| doc.node(id)) {
+        for i in &n.appearance.items {
+            if let AppearanceItem::Stroke(s) = i
+                && let Some(b) = s.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name))
+            {
+                brushes.push(b);
             }
-            for i in &c.appearance.items {
-                if let AppearanceItem::Stroke(s) = i
-                    && let Some(b) = s.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name))
-                {
-                    brushes.push(b);
-                }
-            }
-        });
+        }
     }
     let Some(first) = brushes.first() else { return false };
     !first.kind.stroke_option_keys().is_empty() && brushes.iter().all(|b| b.kind.type_id() == first.kind.type_id())
@@ -505,7 +507,10 @@ fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>, unit: UnitKind) -> V
     match ty {
         "bristle" => rows.extend(bristle_rows(doc, unit)),
         "calligraphic" => rows.extend(calligraphic_rows(doc)),
-        _ => rows.extend(brush_art_options::rows(ty, object)),
+        _ => {
+            rows.extend(brush_art_options::rows(ty, object));
+            rows.push(preview_row(doc, ty));
+        }
     }
     rows
 }
@@ -568,8 +573,10 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
             if let Some(picked) = Select::new(name.clone(), Bind::given(mode.clone()), &entries).id_salt("mode").show(ui).events.committed() {
                 edits.push((mode_id.clone(), FieldValue::Text(picked.clone())));
             }
-            Field::new(tl!("Variation:")).id_salt("variation").show(ui, |ui, _| {
-                let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(clamped(d, &variation_id, (0.0, max)))))
+            let spread = clamped(d, &variation_id, (0.0, max));
+            let field = Field::new(tl!("Variation:")).id_salt("variation");
+            super::variation::zero_variation_help(field, mode != Variation::Fixed.id(), spread).show(ui, |ui, _| {
+                let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(spread)))
                     .range(0.0..=max)
                     .unit(suffix)
                     .fixed_decimals(decimals as _)
@@ -590,15 +597,27 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
     .full_width()
 }
 
-/// The previews: for a Calligraphic brush the nib, and for both types a stroke painted with the brush
-/// the fields describe (light, heavy, light pressure), with the resources of `doc`.
-fn preview_row(doc: Option<Arc<Document>>, ty: &'static str) -> Param {
+/// Preview the stroke painted with the current brush settings and the resources of `doc`.
+/// A Calligraphic brush also shows its nib.
+fn preview_row(doc: Option<Arc<Document>>, ty: &str) -> Param {
+    let ty = ty.to_owned();
     Param::custom("preview", "", move |ui, d, _| {
         let nib = (ty == "calligraphic").then(|| calligraphic(d));
-        let def = match &nib {
+        let mut def = match &nib {
             Some(c) => serde_json::to_value(c).unwrap_or_default(),
+            None if ty != "bristle" => brush_art_options::edited_def(d),
             None => params(d),
         };
+        let sampling = doc.is_some() && flag(d, "keyColorPick") && string(d, "colorization") == "hueShift";
+        if sampling && let Some(def) = def.as_object_mut() {
+            // The eyedropper picks source colors. Scatter jitter normally recolors the art after colorization.
+            def.insert("colorization".into(), json!(vectorcraft_brush::Colorization::None));
+            if ty == "scatter" {
+                for field in ["hue_jitter", "saturation_jitter", "brightness_jitter"] {
+                    def.remove(field);
+                }
+            }
+        }
         let (doc, extent) = (doc.as_deref(), PictureSize::Sample(ThumbSize::Large));
         Row::new()
             .show(ui, |ui, _| {
@@ -606,23 +625,43 @@ fn preview_row(doc: Option<Arc<Document>>, ty: &'static str) -> Param {
                     Picture::painter("", ThumbAspect::new(10, 7), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
                 }
                 let wide = if nib.is_some() { ThumbAspect::new(34, 10) } else { ThumbAspect::new(48, 10) };
-                Picture::painter("", wide, |cx, rect| stroke_preview(cx, rect, doc, ty, def.clone())).extent(extent).show(ui);
+                let preview =
+                    Picture::painter(tl!("Brush Preview"), wide, |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone())).extent(extent).show(ui);
+                if sampling && let Some(doc) = doc {
+                    let sample = ui
+                        .interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::Crosshair);
+                    sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
+                    if sample.clicked() {
+                        let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
+                        let def = preview_definition(&ty, def.clone());
+                        if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
+                            d.set("keyColor", FieldValue::Json(json!(color)));
+                            d.set("keyColorPick", false);
+                        }
+                    }
+                }
             })
             .output
     })
+    .companions(["keyColor", "keyColorPick"])
     .full_width()
 }
 
 /// A stroke painted with the brush the fields describe (type `ty`, definition fields `def`), with
 /// the resources (the patterns, symbols… its art uses) of `doc`.
 pub(super) fn stroke_preview(cx: &ContentPainterCx, rect: Rect, doc: Option<&Document>, ty: &str, def: Value) {
+    crate::panels::brushes::paint_definition(cx, rect, doc, &preview_definition(ty, def));
+}
+
+fn preview_definition(ty: &str, def: Value) -> Value {
     let mut def = match def {
         Value::Object(o) => o,
         _ => Map::new(),
     };
     def.insert("name".into(), json!("preview"));
     def.insert("type".into(), json!(ty));
-    crate::panels::brushes::paint_definition(cx, rect, doc, &Value::Object(def));
+    Value::Object(def)
 }
 
 /// The nib preview's paper, white like the brush previews'.

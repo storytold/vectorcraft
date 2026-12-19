@@ -532,12 +532,15 @@ fn the_view_is_folded_and_drawn_again_only_when_something_changes() {
 
 #[test]
 fn a_print_of_another_blank_or_setting_is_not_drawn_while_the_new_one_renders() {
-    let key = PrintKey { uid: 1, revision: 5, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1 };
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+    let key = PrintKey { uid: 1, revision: 5, trim: 0, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1 };
+    let region = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
     let print = vectorcraft_three_d::fold::raster::Print::new(region, 1, 1, vec![255; 4]).expect("a print");
     let view = View { print: Some((key, Arc::new(print))), ..Default::default() };
     assert!(view.print_for(&PrintKey { revision: 6, ..key }).is_some(), "a newer revision of the same blank keeps the last print");
-    for other in [PrintKey { uid: 2, ..key }, PrintKey { fold_lines: true, ..key }, PrintKey { region: [0, 0, 20, 10], ..key }] {
+    assert!(view.print_for(&PrintKey { trim: 2, ..key }).is_some(), "the same effective trim setting keeps the last print");
+    for other in
+        [PrintKey { uid: 2, ..key }, PrintKey { fold_lines: true, ..key }, PrintKey { trim: 1, ..key }, PrintKey { region: [0, 0, 20, 10], ..key }]
+    {
         assert!(view.print_for(&other).is_none(), "{other:?}");
     }
 }
@@ -564,4 +567,38 @@ fn the_status_line_reports_open_joints_crossing_panels_and_other_blanks() {
     assert_eq!(status(1, Some((&Blank::default(), &f)), false).len(), 1);
     // With no fold there is the one line that says why.
     assert_eq!(status(0, None, false).len(), 1);
+}
+
+/// View and Inside: an entry highlighted with the arrow keys changes no setting, Escape leaves the settings as they
+/// were, and Enter applies the entry.
+#[test]
+fn a_highlighted_view_or_inside_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (mut app, _) = app();
+    app.run("ui.foldPreview", json!({"view": "front", "inside": ""})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(vec2(520.0, 440.0));
+    let settings = |panel: &Panel| panel.app().ui.fold_preview.clone();
+    for name in ["View", "Inside"] {
+        let before = settings(&panel);
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(settings(&panel), before, "a highlighted {name} entry changes no setting");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(settings(&panel), before, "Escape leaves the {name} setting as it was");
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_ne!(settings(&panel), before, "Enter applies the {name} entry");
+    }
+    let set = settings(&panel);
+    assert_eq!((set.rotate_x, set.rotate_y), (0.0, 180.0), "the entry after Front is Back");
+    assert!(!set.inside.is_empty(), "the entry after White is a swatch");
 }

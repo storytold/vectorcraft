@@ -1,4 +1,22 @@
+use std::collections::HashSet;
+
+use crate::{BatchStepGroups, History, HistoryEntry, interaction::BatchUndoStep, swatch_state::Delivery};
+
 use super::{Arc, BatchSteps, Document, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
+
+impl UndoGroup {
+    fn has_undo_step(&self, history: &History) -> bool {
+        self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
+    }
+
+    pub(crate) fn keeps_history_move(&self, id: &str, history: &History) -> bool {
+        match id {
+            "edit.undo" => history.redo.last().is_some_and(|e| !e.group_redo),
+            "edit.redo" => !self.has_undo_step(history),
+            _ => false,
+        }
+    }
+}
 
 impl Session {
     // ---------- undo groups (scrubbed numeric fields) ----------
@@ -6,7 +24,7 @@ impl Session {
     /// Open an undo group in the active document: until [`Session::end_undo_group`], the edits
     /// made there (commands, committed interactions) are one undo step. A scrubbed numeric field
     /// applies each value it passes as its own command, as a typed value is applied; the drag is
-    /// one step.
+    /// one step. Its paints and default-paint marks are captured when the group begins; art marks accompany the first edit.
     pub fn begin_undo_group(&mut self) {
         self.begin_named_undo_group(None);
     }
@@ -14,11 +32,26 @@ impl Session {
     /// [`Session::begin_undo_group`] with the undo step named `label` (else after its first edit).
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
         let paint = self.paint.clone();
+        let gradient_marks = self.gradient_marks();
         if let Some(st) = self.active_mut()
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
-            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, isolation });
+            let isolation_changes = st.isolation_changes;
+            st.undo_group = Some(UndoGroup {
+                first: None,
+                redo: vec![],
+                earlier_redo: vec![],
+                undone_target: None,
+                reselect_changed: false,
+                journal: vec![],
+                steps: vec![],
+                label,
+                paint,
+                gradient_marks,
+                isolation,
+                isolation_changes,
+            });
         }
     }
 
@@ -26,15 +59,29 @@ impl Session {
     /// group's name in each document that the top-level command just run opened or created (its
     /// [`DocState::uid`] is not in `open`). The group takes the edits after that command: the
     /// command's own edits there stay its undo step, and a canceled group keeps them, as the journal
-    /// entry that made the document stays.
+    /// entry that made the document stays. Paints and gradient marks are captured when each group opens.
     pub(super) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
         let Some(label) = &self.explicit_undo_group else { return };
         let paint = self.paint.clone();
+        let gradient_marks = self.gradient_marks();
         for st in &mut self.docs {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
                 let isolation = st.isolation;
-                st.undo_group =
-                    Some(UndoGroup { first: None, journal: vec![], steps: vec![], label: label.clone(), paint: paint.clone(), isolation });
+                let isolation_changes = st.isolation_changes;
+                st.undo_group = Some(UndoGroup {
+                    first: None,
+                    redo: vec![],
+                    earlier_redo: vec![],
+                    undone_target: None,
+                    reselect_changed: false,
+                    journal: vec![],
+                    steps: vec![],
+                    label: label.clone(),
+                    paint: paint.clone(),
+                    gradient_marks,
+                    isolation,
+                    isolation_changes,
+                });
             }
         }
     }
@@ -49,12 +96,14 @@ impl Session {
     /// each group they opened and edited, and the group of the document with [`DocState::uid`] `doc`
     /// when they started in it and it is still the active one. A cancel drops them. The last entry of a command that changed the
     /// active document keeps the index of the document it left active. A `command.batch` entry also
-    /// keeps, in each group, the steps that belong to it ([`Session::batch_steps`]).
+    /// keeps, in each group, the steps that belong to it ([`Session::batch_steps`]), including
+    /// selections in documents the batch left.
     pub(super) fn journal_in_undo_groups(&mut self, doc: Option<u64>, grouped: &[(u64, *const Document)], from: usize) {
         let to = self.journal.len();
         let active = self.active().map(|d| d.uid);
         let switched = if active == doc { None } else { self.active };
-        let batch = self.batch_steps.take().filter(|_| to > from && self.journal.get(to - 1).is_some_and(|(id, _)| id == "command.batch"));
+        let last = self.journal.since(from).last();
+        let batch = self.batch_steps.take().filter(|_| last.is_some_and(|(id, _)| id == "command.batch"));
         for st in &mut self.docs {
             let Some(g) = &mut st.undo_group else { continue };
             let started = doc == Some(st.uid) && active == doc;
@@ -63,15 +112,32 @@ impl Session {
                 Some(&(_, d)) => !std::ptr::eq(d, Arc::as_ptr(&st.doc)),
                 None => g.first.is_some(),
             };
-            if started || edited {
+            let owns_command = started || edited;
+            let own_steps = batch.as_ref().map(|steps| {
+                steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, step)| match step {
+                        BatchStepGroups::Command { documents, switched } if owns_command && documents.contains(&st.uid) => {
+                            Some((i, BatchUndoStep::Command(*switched)))
+                        }
+                        BatchStepGroups::Selection(Some(uid)) if *uid == st.uid => Some((i, BatchUndoStep::Selection)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if owns_command || own_steps.as_ref().is_some_and(|steps| !steps.is_empty()) {
+                // A group that only owns selection steps takes just the batch entry.
+                let from = if owns_command { from } else { to - 1 };
                 // A committed interaction inside the command noted its entry already.
                 let noted = g.journal.partition_point(|&(n, _)| n < from);
                 g.journal.truncate(noted);
-                g.journal.extend((from..to).map(|n| (n, switched.filter(|_| n + 1 == to))));
+                let keep_last = started && last.is_some_and(|(id, _)| g.keeps_history_move(id, &st.history));
+                let end = if keep_last { to - 1 } else { to };
+                g.journal.extend((from..end).map(|n| (n, switched.filter(|_| n + 1 == to))));
                 g.steps.retain(|&(n, _)| n < from);
-                if let Some(steps) = &batch {
-                    let own = steps.iter().enumerate().filter(|(_, (uids, _))| uids.contains(&st.uid));
-                    g.steps.push((to - 1, own.map(|(i, &(_, switched))| (i, switched)).collect()));
+                if let Some(steps) = own_steps {
+                    g.steps.push((to - 1, steps));
                 }
             }
         }
@@ -82,20 +148,55 @@ impl Session {
     /// documents opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
         self.explicit_undo_group = None;
-        self.close_undo_groups(cancel, None);
+        self.close_undo_groups(cancel, None, None);
     }
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the
     /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
-    /// journal entries and batch steps of theirs that a cancel renumbers.
-    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>) {
+    /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
+    /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
+    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
+        // The selected gradient stops, midpoints and freeform points and the paints each canceled group began with.
+        let mut marks = vec![];
+        let mut kept = self.gradient_marks();
+        let paint_before = self.paint.clone();
+        let mut paints_restored = false;
+        let tool_paints = self.tool_paints(false) || self.tool_paints(true);
+        let new_art_basic = self.prefs.new_art_basic;
+        let mut swatches_restored = vec![];
+        let active = self.active().map(|st| st.uid);
+        let mut restored_item = None;
+        let held = self.held_interaction.as_ref().map(|h| h.uid);
+        let mut held_first = None;
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
             }
-            let Some(g) = st.undo_group.take() else { continue };
+            let Some(mut g) = st.undo_group.take() else { continue };
+            let group_step = g.has_undo_step(&st.history);
+            if cancel {
+                if group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo) {
+                    if held == Some(st.uid) {
+                        held_first = g.journal.iter().map(|&(n, _)| n).min();
+                    }
+                    journal.extend(g.journal);
+                    steps.extend(g.steps);
+                }
+                st.history.redo.retain(|e| !e.group_redo);
+                g.earlier_redo.extend(g.redo.into_iter().filter(|e| !e.group_redo));
+                if !g.earlier_redo.is_empty() {
+                    let mut seen: HashSet<_> = st.history.redo.iter().map(HistoryEntry::serial).collect();
+                    g.earlier_redo.retain(|e| seen.insert(e.serial()));
+                    g.earlier_redo.append(&mut st.history.redo);
+                    st.history.redo = g.earlier_redo;
+                }
+            } else {
+                for step in &mut st.history.redo {
+                    step.group_redo = false;
+                }
+            }
             // Redo of a group that changed document color mode restores the new-art colors the
             // whole group left, not the ones right after the conversion.
             if !cancel
@@ -109,32 +210,92 @@ impl Session {
             }
             // Only while the group's step is still the newest one.
             if cancel
-                && let Some(first) = g.first
-                && st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &first))
+                && group_step
                 && let Some(e) = st.history.undo.pop()
             {
+                if active == Some(st.uid)
+                    && e.appearance_item_changed
+                    && let Some(item) = e.appearance_item
+                {
+                    restored_item = Some(scope_item.clone().unwrap_or(item));
+                }
+                kept = kept.without_art_in(st.uid);
+                let canceled_paint = st.interaction.as_ref().and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
+                if let Some(m) = e.gradient_marks {
+                    // Restoring tentative defaults also restores their saved stop and midpoint marks.
+                    marks.push((st.uid, m, g.paint, canceled_paint.is_some() || e.color_mode_paints.is_some()));
+                }
+                if let Some(paint) = canceled_paint {
+                    self.paint = paint;
+                    paints_restored = true;
+                }
                 if let Some((before, _)) = e.color_mode_paints {
                     self.paint = before;
+                    paints_restored = true;
                 }
                 let undone = std::mem::replace(&mut st.doc, e.doc);
+                // The restored document no longer belongs to the open preview's snapshot.
+                // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
+                if active == Some(st.uid)
+                    && let Some(changed) = st.interaction.as_mut().and_then(|it| it.active_appearance_item.take())
+                    && self.active_appearance_item == changed.after
+                {
+                    self.active_appearance_item = changed.before;
+                }
+                if st.discard_interaction().is_some() {
+                    self.pending_paint = None;
+                }
                 st.selection = Arc::unwrap_or_clone(e.selection);
+                st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
-                st.restore_isolation(g.isolation, &undone);
+                st.restore_isolation(g.isolation, &undone, g.isolation_changes);
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
+                st.note_history_restore(undone.peek_next_id());
+                swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
-                // The journal drops only the canceled groups' own entries and keeps the ones made in other documents meanwhile.
-                journal.extend(g.journal);
-                steps.extend(g.steps);
+            }
+            if cancel {
+                restore_reselect_target(st, g.undone_target, g.reselect_changed);
             }
         }
+        for (uid, edits) in swatches_restored {
+            self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
+        }
+        let restore_gradient_row = restored_item.is_none();
+        if let Some(item) = restored_item {
+            self.restore_appearance_item(item);
+        }
+        // Clear current marks on all restored art and on changed default paints before applying any saved marks.
+        if paints_restored {
+            kept = kept.matching_defaults(&paint_before, &self.paint);
+        }
+        self.put_gradient_marks(kept);
+        for (uid, m, paint, group_paints_restored) in marks {
+            let m = if group_paints_restored { m.matching_defaults(&paint, &self.paint) } else { m };
+            self.apply_restored_gradient_marks(uid, m, group_paints_restored, restore_gradient_row);
+        }
+        self.remove_undo_group_journal(journal, &steps, held_first);
+        // The shared budget, which waits while an undo group is open, applies again once none is.
+        if self.depth == 0 {
+            self.trim_histories();
+        }
+        // A canceled group's Assign Profile is undone with it.
+        if cancel {
+            self.sync_front_profiles();
+        }
+    }
+
+    /// Remove canceled entries and steps, keeping the parts of shared batches that still ran. `held_first` is the first
+    /// canceled entry of the document of the interaction set aside for the command that cancels the groups.
+    fn remove_undo_group_journal(&mut self, mut journal: Vec<(usize, Option<usize>)>, steps: &[BatchSteps], held_first: Option<usize>) {
         // A batch that edited two of the documents is in both groups.
         journal.sort_unstable();
         journal.dedup_by_key(|&mut (n, _)| n);
         // A batch with steps outside the canceled groups keeps those steps.
         let mut rewritten: Vec<(usize, Vec<Option<usize>>)> = vec![];
-        journal.retain(|&(n, _)| match self.keep_batch_steps(n, &steps) {
+        journal.retain(|&(n, _)| match self.keep_batch_steps(n, steps) {
             Some(kept) => {
                 rewritten.push((n, kept));
                 false
@@ -149,8 +310,16 @@ impl Session {
             }
         }
         let gone: Vec<usize> = journal.into_iter().filter(|(_, index)| index.is_none()).map(|(n, _)| n).collect();
-        self.journal.remove(&gone);
         let below = |n: usize| gone.partition_point(|&m| m < n);
+        // The preview of an interaction set aside for the command that cancels the groups acted on what its document's
+        // removed, replaced or rewritten entries made, so its entry is left out of the journal. Entries of other
+        // documents taken out before it only move it.
+        if let Some(held) = &mut self.held_interaction
+            && let Some(start) = held.journal_start
+        {
+            held.journal_start = if held_first.is_some_and(|n| n < start) { None } else { Some(start - below(start)) };
+        }
+        self.journal.remove(&gone);
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
             g.journal.retain(|(n, _)| gone.binary_search(n).is_err());
             for (n, _) in &mut g.journal {
@@ -164,28 +333,21 @@ impl Session {
                 *n -= below(*n);
             }
         }
-        // The shared budget, which waits while an undo group is open, applies again once none is.
-        if self.depth == 0 {
-            self.trim_histories();
-        }
-        // A canceled group's Assign Profile is undone with it.
-        if cancel {
-            self.sync_front_profiles();
-        }
     }
 
-    /// When journal entry `n` is a `command.batch` with `steps` noted in canceled undo groups and
-    /// other steps that are not `document.activate`: rewrite its `commands` without the noted steps
-    /// (a noted step that changed the active document becomes that change) → each step's number in
-    /// the rewritten `commands`, `None` for a noted step. `None` leaves the entry to be dropped as a
-    /// whole.
+    /// Rewrite a `command.batch` journal entry `n` without the `steps` noted in canceled undo
+    /// groups. Keep the batch if steps besides activations survive, or if only selection
+    /// steps were removed and at least one step survives. A noted step that changed the
+    /// active document becomes that switch. Return each step's number in the rewritten commands,
+    /// or `None` for a removed step. An empty batch is dropped as a whole.
     fn keep_batch_steps(&mut self, n: usize, steps: &[BatchSteps]) -> Option<Vec<Option<usize>>> {
-        let noted: Vec<(usize, Option<usize>)> = steps.iter().filter(|(e, _)| *e == n).flat_map(|(_, s)| s.iter().copied()).collect();
+        let noted: Vec<_> = steps.iter().filter(|(e, _)| *e == n).flat_map(|(_, s)| s.iter().copied()).collect();
         let (id, entry) = self.journal.get(n).filter(|(id, _)| id == "command.batch" && steps.iter().any(|(e, _)| *e == n))?;
         let commands = entry.get("commands").and_then(Value::as_array)?;
         let kept = |i: usize| !noted.iter().any(|&(s, _)| s == i);
         let activate = |c: &Value| c.get("command").and_then(Value::as_str) == Some("document.activate");
-        if commands.iter().enumerate().all(|(i, c)| !kept(i) || activate(c)) {
+        let only_selections = !noted.is_empty() && noted.iter().all(|(_, step)| matches!(step, BatchUndoStep::Selection));
+        if !only_selections && commands.iter().enumerate().all(|(i, c)| !kept(i) || activate(c)) {
             return None;
         }
         let (mut rewritten, mut numbers) = (Vec::with_capacity(commands.len()), Vec::with_capacity(commands.len()));
@@ -195,10 +357,13 @@ impl Session {
                 rewritten.push(c.clone());
             } else {
                 numbers.push(None);
-                if let Some(index) = noted.iter().find(|&&(s, _)| s == i).and_then(|&(_, index)| index) {
+                if let Some((_, BatchUndoStep::Command(Some(index)))) = noted.iter().find(|&&(s, _)| s == i) {
                     rewritten.push(serde_json::json!({ "command": "document.activate", "params": { "index": index } }));
                 }
             }
+        }
+        if rewritten.is_empty() {
+            return None;
         }
         let (id, mut entry) = (id.clone(), entry.clone());
         if let Some(o) = entry.as_object_mut() {
@@ -206,13 +371,6 @@ impl Session {
         }
         self.journal.replace(n, (id, entry));
         Some(numbers)
-    }
-
-    /// [`Session::end_undo_group`] for the open document with [`DocState::uid`] `uid` only (it may
-    /// have closed since): its open undo group closes, and undo groups open in other documents stay
-    /// open.
-    fn end_document_undo_group(&mut self, uid: u64, cancel: bool) {
-        self.close_undo_groups(cancel, Some(uid));
     }
 
     /// Make the edits that follow in the active document one undo step, until
@@ -231,66 +389,255 @@ impl Session {
             .as_ref()
             .and_then(|g| g.first.as_ref())
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)).and_then(|e| e.color_mode_paints.clone()));
+        let swatch_edits = st
+            .undo_group
+            .as_ref()
+            .and_then(|g| g.first.as_ref())
+            .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
+            .map_or(0, |e| e.swatch_edits.len());
+        let row_metadata = st
+            .undo_group
+            .as_ref()
+            .and_then(|g| g.first.as_ref())
+            .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
+            .map(|e| (e.appearance_item.clone(), e.appearance_item_changed));
+        let row_remaps = st.history.undo.last().map_or(0, |e| e.appearance_item_remaps);
         let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
+        let isolation_changes = st.isolation_changes;
         if joined.is_none() {
             self.begin_undo_group();
         }
-        Some(UndoScope { uid, journal, joined, isolation, paint, color_mode_paints })
+        let appearance_item = self.active_appearance_item.clone();
+        Some(UndoScope {
+            uid,
+            appearance_item,
+            row_metadata,
+            row_remaps,
+            journal,
+            joined,
+            isolation,
+            isolation_changes,
+            paint,
+            color_mode_paints,
+            swatch_edits,
+        })
+    }
+
+    /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm
+    /// each command reproduced its original document effects. Any error or rejected effect restores
+    /// the documents, histories, journal and paint editing state, leaving the original scope open.
+    /// Other command kinds are refused because they may have effects outside this checkpoint.
+    /// With entries to replay, the scope's document must still be active. A joined scope refuses
+    /// rollback when its journal tail contains steps outside its enclosing group or switches tabs.
+    /// Returns true after every replay is accepted; false leaves the original scope open.
+    pub fn replay_paint_scope(
+        &mut self,
+        scope: UndoScope,
+        entries: &[crate::journal::JournalEntry],
+        mut accept: impl FnMut(usize, &Document, &Document) -> bool,
+    ) -> bool {
+        if entries.iter().any(|(id, _)| {
+            !matches!(
+                id.as_str(),
+                "paint.setFill"
+                    | "paint.setStroke"
+                    | "paint.swap"
+                    | "paint.default"
+                    | "paint.toggleActive"
+                    | "stroke.set"
+                    | "stroke.setAdvanced"
+                    | "stroke.weightUp"
+                    | "stroke.weightDown"
+            )
+        }) {
+            return false;
+        }
+        // A paint split needs the whole tail removed. An undo group can own only some steps
+        // of a batch even when its journal lists the batch entry.
+        if scope.joined.is_some()
+            && self
+                .docs
+                .iter()
+                .find(|st| st.uid == scope.uid)
+                .and_then(|st| st.undo_group.as_ref())
+                .is_none_or(|group| !self.undo_group_owns_tail(group, scope.journal))
+        {
+            return false;
+        }
+        if entries.is_empty() {
+            self.end_undo_scope(scope, true);
+            return true;
+        }
+        if self.active().is_none_or(|st| st.uid != scope.uid) {
+            return false;
+        }
+        let docs = self.docs.clone();
+        let journal = self.journal.clone();
+        let paint = self.paint.clone();
+        let remembered = (self.fill_active, self.last_solid, self.last_gradient.clone(), self.recent_colors.clone());
+        let pending_paint = self.pending_paint.clone();
+        let item = self.active_appearance_item.clone();
+        let marks = self.gradient_marks();
+        let menu = self.menu.clone();
+        let start = scope.journal;
+        self.end_undo_scope(scope, true);
+        // Entries left after rollback belong to other documents, or rollback could not take
+        // the scope back. Matching command text cannot establish which edits were removed.
+        let success = self.journal.since(start).is_empty()
+            && entries.iter().enumerate().all(|(i, (command, params))| {
+                let Some(before) = self.active().map(|st| st.doc.clone()) else { return false };
+                self.replay(command, params).is_ok() && self.active().is_some_and(|st| accept(i, &before, &st.doc))
+            });
+        if !success {
+            self.docs = docs;
+            self.journal = journal;
+            self.active_appearance_item = item;
+            self.put_gradient_marks(marks);
+            self.menu = menu;
+            self.histories_seen = None;
+            self.sync_front_profiles();
+        }
+        self.paint = paint;
+        self.pending_paint = pending_paint;
+        (self.fill_active, self.last_solid, self.last_gradient, self.recent_colors) = remembered;
+        success
+    }
+
+    fn undo_group_owns_tail(&self, group: &UndoGroup, start: usize) -> bool {
+        if start < self.journal.first_kept() {
+            return false;
+        }
+        self.journal.since(start).iter().enumerate().all(|(offset, (command, params))| {
+            let entry = start + offset;
+            let Ok(index) = group.journal.binary_search_by_key(&entry, |(n, _)| *n) else { return false };
+            if group.journal[index].1.is_some() {
+                return false;
+            }
+            if command != "command.batch" {
+                return true;
+            }
+            // A committed preview can package single-document edits into a batch without step groups.
+            let Ok(index) = group.steps.binary_search_by_key(&entry, |(n, _)| *n) else { return true };
+            let steps = &group.steps[index].1;
+            params["commands"].as_array().is_some_and(|commands| commands.len() == steps.len())
+                && steps.iter().all(|(_, step)| !matches!(step, BatchUndoStep::Command(Some(_))))
+        })
     }
 
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
     /// documents stay open. The undo group the scope opened closes as [`Session::end_undo_group`]
     /// closes it. A scope that joined an open group leaves the group open; with `cancel`, it puts the
-    /// document and its selection back as they were when the scope began and cuts the journal back to
-    /// where the scope began (only while the group's step is still the newest one), and an undo step
-    /// that the scope's first edit recorded goes too. The open undo groups drop the cut entries.
+    /// document and its selection back as they were when the scope began (only while the group's
+    /// step is still the newest one). The journal drops the scope's entries and steps, and an
+    /// undo step that the scope's first edit recorded goes too.
     pub fn end_undo_scope(&mut self, scope: UndoScope, cancel: bool) {
         let Some((doc, selection, first)) = scope.joined else {
-            self.end_document_undo_group(scope.uid, cancel);
+            self.close_undo_groups(cancel, Some(scope.uid), Some(scope.appearance_item));
             return;
         };
         let menu = self.menu.clone();
+        let tool_paints = self.tool_paints(false) || self.tool_paints(true);
+        let new_art_basic = self.prefs.new_art_basic;
+        let active = self.active().map(|st| st.uid);
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
         let newest = g.first.as_ref().is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f)));
         if !cancel || !newest {
             return;
         }
+        let rows_changed = st
+            .history
+            .undo
+            .last()
+            .is_some_and(|e| if first.is_some() { e.appearance_item_remaps != scope.row_remaps } else { e.appearance_item_changed });
         let colors_changed = st.history.undo.last().and_then(|e| e.color_mode_paints.as_ref()) != scope.color_mode_paints.as_ref();
+        if first.as_ref().is_some_and(|f| !g.first.as_ref().is_some_and(|now| Arc::ptr_eq(now, f))) {
+            return;
+        }
+        let swatch_edits =
+            st.history.undo.last_mut().map(|e| e.swatch_edits.split_off(scope.swatch_edits.min(e.swatch_edits.len()))).unwrap_or_default();
         match &first {
             // The scope's first edit recorded the group's step.
             None => {
                 st.history.undo.pop();
+                // The scope restores its own redo stack. The outer group can still restore earlier steps.
+                st.history.redo = std::mem::take(&mut g.redo);
                 g.first = None;
             }
             Some(f) if g.first.as_ref().is_some_and(|now| Arc::ptr_eq(now, f)) => {
                 if let Some(e) = st.history.undo.last_mut() {
+                    if let Some((item, changed)) = scope.row_metadata {
+                        e.appearance_item = item;
+                        e.appearance_item_changed = changed;
+                        e.appearance_item_remaps = scope.row_remaps;
+                    }
                     e.color_mode_paints = scope.color_mode_paints;
                     e.recost_paints();
                 }
             }
             Some(_) => return,
         }
+        let journal = g.journal.split_off(g.journal.partition_point(|&(n, _)| n < scope.journal));
+        let steps = g.steps.split_off(g.steps.partition_point(|&(n, _)| n < scope.journal));
         let undone = std::mem::replace(&mut st.doc, doc);
+        // A joined scope restores its own baseline, just as a canceled group does.
+        let interaction = st.discard_interaction();
+        let discarded_preview = interaction.is_some();
+        let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
+        let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
-        st.restore_isolation(scope.isolation, &undone);
+        st.selections = st.selections.wrapping_add(1);
+        st.restore_isolation(scope.isolation, &undone, scope.isolation_changes);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
+        if !Arc::ptr_eq(&undone, &st.doc) {
+            st.note_history_restore(undone.peek_next_id());
+        }
         st.revision += 1;
+        if discarded_preview {
+            self.pending_paint = None;
+        }
+        if active == Some(scope.uid)
+            && let Some(changed) = preview_item
+            && self.active_appearance_item == changed.after
+        {
+            self.active_appearance_item = changed.before;
+        }
+        self.deliver_swatch_changes(scope.uid, &swatch_edits, Delivery::Undo);
+        if rows_changed && active == Some(scope.uid) {
+            self.restore_appearance_item(scope.appearance_item);
+        }
         if colors_changed {
             self.paint = scope.paint;
+        } else if let Some(paint) = canceled_paint {
+            self.paint = paint;
         }
-        self.journal.truncate(scope.journal);
-        // The next commands take the cut entries' numbers, so no open undo group keeps them.
-        for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
-            g.journal.retain(|&(n, _)| n < scope.journal);
-            g.steps.retain(|&(n, _)| n < scope.journal);
-        }
+        let held_first = journal.first().map(|&(n, _)| n).filter(|_| self.held_interaction.as_ref().is_some_and(|h| h.uid == scope.uid));
+        self.remove_undo_group_journal(journal, &steps, held_first);
         // A canceled scope's Assign Profile is undone with it.
         self.sync_front_profiles();
+    }
+}
+
+/// Reconciles the Reselect target with the document and history after cancellation.
+fn restore_reselect_target(st: &mut crate::DocState, target: Option<crate::NodeId>, reselect_changed: bool) {
+    let Some(last) = &mut st.last_selection_cmd else { return };
+    if reselect_changed {
+        last.target = last.target.or(last.undone_target.take()).or(target).filter(|id| st.doc.node(*id).is_some());
+        return;
+    }
+    if let Some(target) = target
+        && last.target.is_none()
+        && last.undone_target.is_none()
+    {
+        if st.doc.node(target).is_some() {
+            last.target = Some(target);
+        } else if st.history.undo.iter().chain(&st.history.redo).any(|entry| entry.doc.node(target).is_some()) {
+            last.undone_target = Some(target);
+        }
     }
 }

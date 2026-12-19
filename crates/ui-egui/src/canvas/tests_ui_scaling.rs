@@ -2,9 +2,9 @@
 //! a document point covers the same device pixels at every UI Scaling. The Navigator's view box and
 //! tiled panes have their own tests (`panels::navigator`, `canvas::panes`).
 
+use craft_geom::{Affine, Point};
 use egui::{Pos2, vec2};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Affine, Point};
 
 use super::*;
 
@@ -29,7 +29,7 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, (native, ui_zoom): (f32,
 /// A 512 × 512 pt document shown at `native` device pixels a point and UI Scaling `ui_zoom`, with a
 /// controlled render worker, and the receiver of the frames it is asked to render. Display Print
 /// Size at 100% Zoom is off, so 100% is one document point per screen point.
-fn shown(native: f32, ui_zoom: f32) -> (VectorcraftApp, egui::Context, std::sync::mpsc::Receiver<crate::render_worker::Job>) {
+fn shown(native: f32, ui_zoom: f32) -> (VectorcraftApp, egui::Context, crate::render_worker::Jobs) {
     let ctx = crate::testing::ui_context();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
@@ -49,8 +49,8 @@ fn shown(native: f32, ui_zoom: f32) -> (VectorcraftApp, egui::Context, std::sync
 }
 
 /// The view matrix of the last frame the canvas asked the worker to render.
-fn rendered(jobs: &std::sync::mpsc::Receiver<crate::render_worker::Job>) -> Affine {
-    jobs.try_iter().last().expect("a frame was rendered").view
+fn rendered(jobs: &crate::render_worker::Jobs) -> Affine {
+    jobs.try_recv().expect("a frame was rendered").view
 }
 
 /// The device pixels between two document points in the frame `view` renders.
@@ -87,10 +87,21 @@ fn pixel_preview_compares_a_document_pixel_with_a_device_pixel() {
             app.ui.view.pixel_preview = true;
             app.run("view.setZoom", json!({"zoom": zoom * 100.0})).unwrap();
             frame(&mut app, &ctx, (native, ui_zoom), vec![]);
-            let job = jobs.try_iter().last().expect("a frame was rendered");
+            let job = jobs.try_recv().expect("a frame was rendered");
             assert_eq!(job.key.pixel.is_some(), pixels, "{native} device pixels a point at {zoom}, UI Scaling {ui_zoom}×");
         }
     }
+}
+
+/// Painted tool cursors keep their size under UI Scaling unless Scale Cursor Proportional to UI
+/// is on.
+#[test]
+fn tool_cursors_follow_ui_scaling_only_with_the_cursor_preference() {
+    let mut prefs = vectorcraft_engine::Prefs { ui_scaling: 2.0, ..vectorcraft_engine::Prefs::default() };
+    assert!(!prefs.scale_cursor_with_ui, "the preference starts off");
+    assert!(!crate::app::root_env(&prefs, 1.0, None).cursor_follows_zoom, "off: the cursor keeps its size at 200%");
+    prefs.scale_cursor_with_ui = true;
+    assert!(crate::app::root_env(&prefs, 1.0, None).cursor_follows_zoom, "on: the cursor grows with the interface");
 }
 
 #[test]

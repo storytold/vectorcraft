@@ -18,7 +18,8 @@
 
 use craft::ui::contract::{Props as _, ShowContainer as _};
 use craft::ui::runtime::windows::WindowHost;
-use craft::ui::shell::DocumentWindow;
+use craft::ui::shell::{DocumentWindow, Frame, TitleBar};
+use craft::ui::style::SurfaceKind;
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
@@ -34,10 +35,10 @@ use views::{find, key, window_param};
 /// Where a torn-off document's window opens: this far up and left of the pointer, so the pointer
 /// is over its title bar.
 pub(crate) const GRAB: egui::Vec2 = egui::vec2(40.0, 12.0);
-/// How far apart Cascade sets the windows, down and to the right, in points.
+/// How far apart Cascade sets the windows, down and toward the end side, in points.
 pub(crate) const CASCADE_STEP: f32 = 30.0;
-/// How far the first cascaded window sits from the document area's top-left corner, clear of the
-/// tab strip.
+/// How far the first cascaded window sits from the document area's top corner on the start side,
+/// clear of the tab strip.
 const CASCADE_MARGIN: f32 = 24.0;
 /// The smallest size of a document window, in points.
 const MIN_SIZE: egui::Vec2 = egui::vec2(240.0, 180.0);
@@ -130,10 +131,6 @@ pub struct Windows {
     known: Vec<u64>,
     /// The documents' views beyond the one each shows ([`views`]).
     pub(crate) views: Views,
-    /// The panes drawn outside Tile in this frame so far (the floating windows', the main window's while the current
-    /// window floats), back to front, with the art area each takes drops in; and those of the last frame.
-    pub(crate) noted: Vec<(Win, egui::Rect)>,
-    pub(crate) last_noted: Vec<(Win, egui::Rect)>,
     /// The main window's density and the floating windows' ([`floating_ppi`]) when the views were
     /// last settled each frame ([`VectorcraftApp::settle_screen_ppi_if_changed`]).
     pub(crate) settled: Option<(crate::ScreenPpi, Vec<FloatingPpi>)>,
@@ -211,14 +208,20 @@ fn window_size(area: egui::Rect) -> egui::Vec2 {
 }
 
 /// The places Cascade gives `n` windows in `area`: each the same size, stepped [`CASCADE_STEP`]
-/// down and to the right, starting again at the corner when the next would leave the area.
-fn cascade_windows(area: egui::Rect, n: usize) -> Vec<egui::Rect> {
+/// down and toward the end side (to the right, or to the left when `rtl`), starting again at the
+/// start corner when the next would leave the area.
+fn cascade_windows(area: egui::Rect, n: usize, rtl: bool) -> Vec<egui::Rect> {
     // PLAN: needs `craft-behavior` in crates/ui-egui/Cargo.toml (not in this set's files)
     let size = window_size(area);
     // The margin shrinks where the area has no room for it.
     let margin = CASCADE_MARGIN.min((area.size() - size).min_elem()).max(0.0);
     let inside = egui::Rect::from_min_max(area.min + egui::Vec2::splat(margin), area.max);
-    craft::behavior::placement::cascade_rects(inside, size, n, CASCADE_STEP)
+    let places = craft::behavior::placement::cascade_rects(inside, size, n, CASCADE_STEP);
+    if !rtl {
+        return places;
+    }
+    // Mirrored across the area's middle: the first window at the top right, the next ones stepped to the left.
+    places.into_iter().map(|r| r.translate(egui::vec2(area.left() + area.right() - r.left() - r.right(), 0.0))).collect()
 }
 
 /// The document area windows open in: the main window's last one, else a 1200 × 800 area.
@@ -253,7 +256,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp) {
 /// [`float`] for windows whose views exist.
 fn place(app: &mut VectorcraftApp, wins: &[Win]) {
     let first = app.ui.floating.len();
-    let places = cascade_windows(area(app), first + wins.len());
+    let places = cascade_windows(area(app), first + wins.len(), app.ui_direction().is_rtl());
     for (k, w) in wins.iter().enumerate() {
         let Some(key) = key(app, *w) else { continue };
         if floats(app, *w) {
@@ -333,15 +336,15 @@ pub(crate) fn float_all(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// `window.arrange.cascade`: every window floating, stacked from the document area's upper left to
-/// its lower right in tab order, each fitted to its window, the current window in front. Returns
-/// `{floating}`.
+/// its lower right (upper right to lower left in a right-to-left interface) in tab order, each
+/// fitted to its window, the current window in front. Returns `{floating}`.
 pub(crate) fn cascade(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.ui.tiled = false;
     let docked = docked_windows(app);
     float(app, &docked);
     let order: Vec<(u64, u32)> = windows(app).into_iter().filter_map(|w| key(app, w)).collect();
     app.ui.floating.sort_by_key(|w| order.iter().position(|k| *k == (w.uid, w.view)));
-    let places = cascade_windows(area(app), app.ui.floating.len());
+    let places = cascade_windows(area(app), app.ui.floating.len(), app.ui_direction().is_rtl());
     for (w, place) in app.ui.floating.iter_mut().zip(places) {
         w.place = place;
         w.generation += 1;
@@ -372,12 +375,10 @@ pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's
-/// pane, which waited for the current window's body. Call once per frame from the main window. Art released over a
-/// pane in the frame the pointer reached it drops there then.
+/// pane, which waited for the current window's body. Call once per frame from the main window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     show_windows(app, ui);
     crate::canvas::panes::catch_waiting(app, ui);
-    crate::canvas::panes::drop_released(app);
 }
 
 /// [`show`]'s windows.
@@ -446,6 +447,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let is_current = views::current(app) == Some(win);
         let live = is_current && !crate::menus::home_showing(app);
         let mut pressed = false;
+        let mut tab_close = false;
         let mut found = (None, None, false);
         let window = DocumentWindow::new(title).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
         let window = if raise == Some((w.uid, w.view)) { window.raise() } else { window };
@@ -456,7 +458,16 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             // A press anywhere on the window, its title bar and tab included, makes its document current.
             pressed = pressed_on_layer(ui);
-            crate::chrome::window_tab(app, ui, win);
+            // Where the app draws the OS window's frame, the tab sits in a title bar: its free area moves the
+            // window and its captions act on it. The fallback layer has a title row of its own.
+            let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
+                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win, true);
+                let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
+                tab_close |= bar.close_requested;
+            } else {
+                tab_close = crate::chrome::window_tab(app, ui, win, false);
+            }
             let areas = [(win, ui.available_rect_before_wrap())];
             let unfitted = crate::canvas::panes::refit_resized(app, &areas);
             // The display that shows the window, the size of its body and whether its view fits it in this frame.
@@ -479,7 +490,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 x.place = placed.translate(-origin);
             }
         }
-        if out.close_requested.is_some() {
+        if out.close_requested.is_some() || tab_close {
             close = Some(win);
         } else if (out.focus_gained || pressed) && !is_current && !app.any_dialog_open() {
             activate = Some(win);

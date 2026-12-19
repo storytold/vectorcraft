@@ -1,9 +1,9 @@
 //! Off-centre (focal) radial gradients: the pixels follow the model's gradient parameter, with
 //! and without an aspect ratio, and differ from the centred gradient.
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Document};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, render_view};
 

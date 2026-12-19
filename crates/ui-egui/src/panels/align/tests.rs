@@ -13,6 +13,23 @@ fn single_object_aligns_to_artboard() {
     assert_eq!(align_params(json!({}), AlignTo::Key, 1)["to"], "key");
 }
 
+#[test]
+fn optical_center_menu_toggles_the_general_preference() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let command = "ui.align.opticalCenters";
+    let checked = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, &mut states);
+        states.get(&CommandRef::new(command)).and_then(|state| state.is_checked())
+    };
+    assert_eq!(checked(&app), Some(false));
+    app.run(command, json!({})).unwrap();
+    assert!(app.session.prefs.align_optical_centers);
+    assert_eq!(checked(&app), Some(true));
+    app.run("prefs.set", json!({"key": "alignOpticalCenters", "value": false})).unwrap();
+    assert_eq!(checked(&app), Some(false));
+}
+
 /// #2143: with one object and a guide selected, Align to Key Object is on and makes the guide
 /// the key; Align then lines the object up on it rather than on the artboard.
 #[test]
@@ -252,7 +269,7 @@ fn a_shortcut_runs_its_align_panel_button() {
     app.ui.align_to = AlignTo::Selection;
     app.ui.align_to = AlignTo::Selection;
     app.run("align.distributeHorizontalSpace", json!({})).unwrap();
-    assert_eq!(sent(&app), ("object.distributeSpacing".to_string(), json!("selection"), Some(Value::Null)));
+    assert_eq!(sent(&app), ("object.distributeSpacing".to_string(), json!("selection"), None));
     assert_eq!(edges(&app, false), [10.0, 55.0, 120.0], "25 pt gaps: {}", app.ui.status);
 }
 

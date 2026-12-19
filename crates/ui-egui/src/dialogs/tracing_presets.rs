@@ -164,8 +164,10 @@ impl StackDialog for Manager {
                     // PLAN: the rows components take no `enabled` prop; the scope's `Ui` is disabled for them.
                     ui.scope(|ui| {
                         ui.disable();
-                        rows::main_rows(ui, &mut params, data, RowsHost::Dialog);
-                        rows::advanced_rows(ui, &mut params, data, RowsHost::Dialog, None);
+                        rows::settings_group(ui, |ui| {
+                            rows::main_rows(ui, &mut params, data, RowsHost::Dialog);
+                            rows::advanced_rows(ui, &mut params, data, RowsHost::Dialog, None);
+                        });
                     });
                     if builtin {
                         Text::new(tl!("Built-in presets don't change: New makes a copy you can edit."))
@@ -315,9 +317,11 @@ fn import_file(app: &mut VectorcraftApp, file: &Value) -> Result<(Value, Vec<Val
 }
 
 /// What the Replace question carries back: the file it was asked about, so Replace acts on the
-/// contents the first import checked, and the preset to select afterwards.
+/// contents the first import checked, the names it lists, so Replace imports only those, and the
+/// preset to select afterwards.
 struct ReplaceFile {
     file: Value,
+    names: Vec<Value>,
     first: Option<String>,
     source: ImportSource,
 }
@@ -339,7 +343,7 @@ fn ask_replace(app: &VectorcraftApp, skipped: &[Value], file: Value, source: Imp
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|host| {
             let over_manager = host.get::<Manager>().is_some_and(|manager| source.matches(manager));
-            let prompt = ReplacePresets(prompt.tag(ReplaceFile { file, first, source }));
+            let prompt = ReplacePresets(prompt.tag(ReplaceFile { file, names: skipped.to_vec(), first, source }));
             if over_manager {
                 host.open_child(prompt, dialog_id(KIND));
             } else {
@@ -349,8 +353,9 @@ fn ask_replace(app: &VectorcraftApp, skipped: &[Value], file: Value, source: Imp
     }
 }
 
-/// Replace: the file imports again, replacing the saved presets of its names, and the manager
-/// selects the first of them.
+/// Replace: the presets the question listed import again from the file, replacing the saved
+/// presets of their names, and the manager selects the first of them. The file's other presets
+/// stay as the first import left them, so one changed or deleted since then is not touched.
 fn answer_replace(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     // The host lock is released before any command runs.
@@ -358,8 +363,9 @@ fn answer_replace(app: &mut VectorcraftApp) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
-    let Some(ReplaceFile { mut file, first, source }) = answer.take_tag::<ReplaceFile>() else { return };
+    let Some(ReplaceFile { mut file, names, first, source }) = answer.take_tag::<ReplaceFile>() else { return };
     file["replace"] = json!(true);
+    file["names"] = Value::Array(names);
     match app.run("imageTrace.presets.import", file) {
         Ok(_) => {
             if let Some(first) = first {
@@ -472,9 +478,11 @@ fn build(data: Arc<RowsData>) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamD
                 _ => json!({}),
             };
             let shown = ui.scope(|ui| {
-                let main = rows::main_rows(ui, &mut params, &data, RowsHost::Dialog);
-                let advanced = rows::advanced_rows(ui, &mut params, &data, RowsHost::Dialog, None);
-                main.changed || advanced.changed
+                rows::settings_group(ui, |ui| {
+                    let main = rows::main_rows(ui, &mut params, &data, RowsHost::Dialog);
+                    let advanced = rows::advanced_rows(ui, &mut params, &data, RowsHost::Dialog, None);
+                    main.changed || advanced.changed
+                })
             });
             if shown.inner {
                 fields.set("params", FieldValue::Json(params));

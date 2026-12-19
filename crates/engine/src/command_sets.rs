@@ -4,8 +4,12 @@ use super::{NodeId, Value, cmd, find_command};
 /// Paste in Place, in Front and in Back paste onto it, Align to Artboard aligns to it, Distribute
 /// Objects and Distribute Spacing with Align to Artboard distribute objects across it, All on
 /// Active Artboard selects on it, and Edit Symbol from the Symbols panel centers the symbol's art
-/// on it. A `command.batch` given `artboard` passes it on to each of their steps that names none.
-pub const ON_ACTIVE_ARTBOARD: [&str; 8] = [
+/// on it, and Add Artboard Guides puts its guide around it. A `command.batch` given `artboard`
+/// passes it on to each of their steps that names none.
+pub const ON_ACTIVE_ARTBOARD: [&str; 11] = [
+    "addon.arrange.artboardGuides",
+    "edit.copy",
+    "edit.cut",
     "edit.pasteInPlace",
     "edit.pasteInFront",
     "edit.pasteInBack",
@@ -29,14 +33,40 @@ pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitTo
 /// ([`crate::Session::take_shape_drawn`]).
 pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
 
+/// Drawing commands for Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
+/// Paintbrush, Blob Brush, Smart Connector and their drawing dialogs. They also cover the Circle
+/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, and the Ellipse
+/// tool's three Shift-clicks. Like [`DRAWS_SHAPE`], these commands take `select: false` to restore the
+/// prior selection in the same undo step. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
+/// graph tools still select what they draw when Select Newly Drawn Objects is off.
+pub const DRAWS_NEW_ART: [&str; 12] = [
+    "shape.arc",
+    "shape.threePointArc",
+    "shape.spiral",
+    "shape.rectangularGrid",
+    "shape.polarGrid",
+    "shape.flare",
+    "path.freehand",
+    "brush.freehand",
+    "path.blob",
+    "connector.create",
+    "shape.circleThroughPoints",
+    "shape.curvatureCircle",
+];
+
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run
 /// (dates from the clock: `cmd::clock_date`; the artboards the app passes to the
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
-/// tool chosen; the view's center the app passes to Edit Symbol); an action leaves them out
+/// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
+/// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 35] = [
+const REPLAY_ONLY: [(&str, &str); 44] = [
+    ("action.batch", "resolvedBatchSteps"),
+    ("edit.copy", "artboard"),
+    ("edit.cut", "artboard"),
     ("file.new", "created"),
+    ("addon.arrange.artboardGuides", "artboard"),
     ("edit.newDocumentFromState", "created"),
     ("document.save", "modified"),
     ("file.saveAs", "modified"),
@@ -49,6 +79,7 @@ const REPLAY_ONLY: [(&str, &str); 35] = [
     ("object.align", "artboard"),
     ("object.distribute", "artboard"),
     ("object.distributeSpacing", "artboard"),
+    ("object.distort", "resolvedFrom"),
     ("artboard.fitToArt", "index"),
     ("artboard.fitToArt", "indices"),
     ("artboard.fitToSelection", "index"),
@@ -63,6 +94,9 @@ const REPLAY_ONLY: [(&str, &str); 35] = [
     ("artboard.distribute", "activeArtboard"),
     ("artboard.distributeSpacing", "selectedArtboards"),
     ("artboard.distributeSpacing", "activeArtboard"),
+    ("addon.type.fontSheet", "activeArtboard"),
+    ("addon.document.floodFillArtboards", "activeArtboard"),
+    ("addon.color.screenMarks", "activeArtboard"),
     ("edit.copy", "selectedArtboards"),
     ("edit.copy", "art"),
     ("edit.cut", "selectedArtboards"),
@@ -71,13 +105,29 @@ const REPLAY_ONLY: [(&str, &str); 35] = [
     ("symbol.edit", "artboard"),
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
+    ("artboard.move", "matchedArt"),
 ];
 
+pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
+    id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
+}
+
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
+/// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
+            if id == "document.editSvgSource" && m.contains_key("recorded") {
+                m.retain(|key, _| key == "recorded");
+                return;
+            }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "select.all"
+                && let Some(editing) = m.get_mut("editing")
+                && !editing.is_null()
+            {
+                *editing = Value::Bool(true);
+            }
         }
     };
     strip(id, p);
@@ -99,6 +149,8 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 /// Instances and Lock Guides change the selection, and the proof views, the preferences and added
 /// fonts can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
+    "document.exportFont",
+    "document.exportFontCollection",
     "script.run",
     "command.batch",
     "document.find",
@@ -118,8 +170,8 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
 /// Does command `id`, run on its own, first apply the edit the active tool is computing on
 /// another thread and the input held for it ([`Session::finish_tool_edit`])? Every command that
 /// can edit, select, save or give a document a new revision does; queries that only read do not
-/// (`commands_that_do_not_wait_for_a_tool_edit_change_no_document` in the command sweep checks
-/// them). A frontend that adds params from
+/// (`every_command_with_junk_params` and `commands_that_do_not_wait_for_a_tool_edit_change_no_document`
+/// in the command sweep check them). A frontend that adds params from
 /// its own state (the active artboard) applies them first itself.
 pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))

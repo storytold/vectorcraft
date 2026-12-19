@@ -1,15 +1,26 @@
 //! File → Print › Advanced, what needs the renderer and the flattener (the PDF writer does the
-//! rest): Print as Bitmap renders each printed region as one image, and a flattener preset
+//! rest): Print as Bitmap renders each printed region as one image (at `advanced.bitmapResolution`,
+//! or the document's raster effects resolution), and a flattener preset
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::outset;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
+use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
+use vectorcraft_doc::symbol_overrides::repaints;
+use vectorcraft_doc::{
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes, TextObject, live,
+};
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
-use vectorcraft_render::{AntiAlias, RenderOptions};
+use vectorcraft_render::{AntiAlias, RenderOptions, effects};
+use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document};
@@ -31,21 +42,611 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `doc` as Print as Bitmap and the flattener preset of `set` print it (from `saved` presets), or
 /// `None` when neither applies. Print as Bitmap is for composite output.
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
+#[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
+    prepare_noting(cmd, doc, set, saved, rich_black, &mut vec![])
+}
+
+/// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
+/// added to `notes`.
+pub(crate) fn prepare_noting(
+    cmd: &str,
+    doc: &Document,
+    set: &PrintSettings,
+    saved: &[FlattenerPreset],
+    rich_black: bool,
+    notes: &mut Vec<String>,
+) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
     let bitmap = set.advanced.print_as_bitmap && composite;
     let flattener = flattener(cmd, set, saved)?;
     if !bitmap && flattener.is_none() {
         return Ok(None);
     }
-    let printed = vectorcraft_pdf::printed_document(doc, set);
+    let mut printed = vectorcraft_pdf::printed_document(doc, set);
     if bitmap {
-        return bitmap_document(cmd, &printed, set, rich_black).map(Some);
+        let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
+        notes.extend(capped_note(set, lowest));
+        return Ok(Some(out));
     }
     let Some(mut o) = flattener else { return Ok(None) };
+    if composite && set.advanced.overprints == PrintOverprints::Simulate {
+        outline_simulated_characters(cmd, printed.to_mut(), MAX_CHARACTER_OUTLINE_WORK)?;
+    }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
     Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// Shared limit on artwork copied or generated while outlining simulated character overprints.
+const MAX_CHARACTER_OUTLINE_WORK: usize = 100_000;
+
+/// The flattener needs the simulated glyphs' blend on their drawn paths. Ordinary vector PDF
+/// printing can simulate them as live text. Mask text has no inks to overprint.
+pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remaining: usize) -> Result<()> {
+    cancel::check()?;
+    // Overrides can supply paint or give a stroke weight, so only the flags are known here.
+    if !doc.any_node(has_character_overprint_flags) {
+        return Ok(());
+    }
+    let symbols = doc.symbol_boxes().quick();
+    let inline_bounds = doc.inline_bounds();
+    let remaining = Cell::new(remaining);
+    let pass = CharacterOutlines {
+        cmd,
+        doc,
+        white: DiscardWhite::of(doc),
+        symbols: &symbols,
+        inline_bounds: &inline_bounds,
+        remaining: &remaining,
+        row_effects: effects::InstanceEffectTransfer::new(&symbols),
+        reaches: RefCell::default(),
+    };
+    let placed = pass.run()?;
+    cancel::check()?;
+    *doc = placed;
+    Ok(())
+}
+
+fn has_character_overprint_flags(node: &Node) -> bool {
+    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| has_overprint_flags(&run.style)))
+}
+
+fn has_overprint_flags(style: &CharStyle) -> bool {
+    style.overprint_fill || style.overprint_stroke
+}
+
+/// Hidden and fully transparent subtrees paint nothing, so they need no simulated copy.
+fn paints(node: &Node) -> bool {
+    node.visible && node.opacity > 0.0
+}
+
+/// Can interpolating `keys` give a step a flagged character row with paint? A step takes its
+/// flags from one key and its paint from both, so the flag and the paint may come from different
+/// keys. Symbol references can repaint characters, so keys holding them count as inking.
+fn blend_may_ink(keys: &[Arc<Node>]) -> bool {
+    let (mut fill_flag, mut fill_paint, mut stroke_flag, mut stroke_paint, mut stroke_width, mut references) =
+        (false, false, false, false, false, false);
+    for key in keys {
+        key.walk(&mut |node| match &node.kind {
+            NodeKind::Text(text) => {
+                for run in &text.runs {
+                    references |= run.inline.is_some();
+                    let style = &run.style;
+                    fill_flag |= style.overprint_fill;
+                    fill_paint |= !style.fill.is_none();
+                    stroke_flag |= style.overprint_stroke;
+                    stroke_paint |= !style.stroke.is_none();
+                    stroke_width |= style.stroke_width > 0.0;
+                }
+            }
+            NodeKind::SymbolInstance { .. } => references = true,
+            _ => {}
+        });
+    }
+    references || (fill_flag && fill_paint) || (stroke_flag && stroke_paint && stroke_width)
+}
+
+fn has_simulated_ink(style: &CharStyle, white: &DiscardWhite) -> bool {
+    let inks = |flag: bool, paint: &Paint| flag && !paint.is_none() && !white.discards(paint);
+    inks(style.overprint_fill, &style.fill) || (style.stroke_width > 0.0 && inks(style.overprint_stroke, &style.stroke))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CharacterScan {
+    Flags,
+    Ink,
+    /// At the drawing limit, require the run to contribute an outlined glyph or decoration.
+    DrawnInk,
+    PossibleFlags,
+    PossibleInk,
+}
+
+impl CharacterScan {
+    /// A screen ignores the layout and any costly paint overrides.
+    fn possible(self) -> Self {
+        match self {
+            Self::Flags | Self::PossibleFlags => Self::PossibleFlags,
+            Self::Ink | Self::DrawnInk | Self::PossibleInk => Self::PossibleInk,
+        }
+    }
+
+    fn matches_style(self, style: &CharStyle, white: &DiscardWhite) -> bool {
+        match self {
+            Self::Flags | Self::PossibleFlags => has_overprint_flags(style),
+            Self::Ink | Self::DrawnInk | Self::PossibleInk => has_simulated_ink(style, white),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutlineDepth<'a> {
+    remaining: usize,
+    // Added levels on this branch so far, and the enclosing slice groups in this placement.
+    slice_levels: usize,
+    clip_groups: Option<&'a HashSet<*const Node>>,
+}
+
+impl OutlineDepth<'_> {
+    fn descend(self, levels: usize, slice_levels: usize) -> Self {
+        // Once the drawing depth runs out, only the source levels displaced by slicing remain.
+        let beyond = levels.saturating_sub(self.remaining);
+        OutlineDepth {
+            remaining: self.remaining.saturating_sub(levels),
+            slice_levels: (self.slice_levels + slice_levels).saturating_sub(beyond),
+            clip_groups: None,
+        }
+    }
+}
+
+type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
+type RowOutliner<'a> = &'a dyn Fn(&Node, usize, usize, bool) -> Option<Node>;
+
+struct CharacterOutlines<'a> {
+    cmd: &'a str,
+    doc: &'a Document,
+    white: DiscardWhite,
+    symbols: &'a SymbolBoxes<'a>,
+    inline_bounds: &'a InlineBounds<'a>,
+    remaining: &'a Cell<usize>,
+    row_effects: effects::InstanceEffectTransfer<'a>,
+    reaches: RefCell<ReachCache<'a>>,
+}
+
+impl<'a> CharacterOutlines<'a> {
+    fn run(&self) -> Result<Document> {
+        let mut placed = self.doc.clone();
+        // A definition can be drawn at several inline depths. Outline its actual placements and
+        // keep the shared original, including its geometry for inline layout.
+        let symbols = std::mem::take(&mut placed.symbols);
+        let mut roots: Vec<_> = placed.art_roots().cloned().collect();
+        for root in &mut roots {
+            self.replace(root, &mut placed, MAX_DRAWN_DEPTH)?;
+        }
+        for (root, outlined) in placed.art_roots_mut().zip(roots) {
+            *root = outlined;
+        }
+        placed.symbols = symbols;
+        Ok(placed)
+    }
+
+    /// The scans follow the same symbol and inline depth limits.
+    fn reaches_characters(&self, node: &Node, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        cancel::check()?;
+        if depth == 0 {
+            return Ok(false);
+        }
+        match &node.kind {
+            NodeKind::Text(text) => {
+                return self.text_reaches_characters(text, depth, inline_depth, scan);
+            }
+            NodeKind::SymbolInstance { symbol, .. } if matches!(scan, CharacterScan::Ink | CharacterScan::DrawnInk) => {
+                return self.instance_reaches_ink(node, symbol, depth - 1, inline_depth, scan);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let scan = if scan == CharacterScan::PossibleInk && repaints(node) { CharacterScan::PossibleFlags } else { scan };
+                return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan);
+            }
+            NodeKind::Blend { children, .. } => {
+                // Interpolation can produce visible ink even when a key is hidden or has no drawn ink.
+                // At the drawing limit, a step can take a key's flag and a paint mixed from both keys.
+                if scan == CharacterScan::DrawnInk && !blend_may_ink(children) {
+                    return Ok(false);
+                }
+                for child in children {
+                    if self.reaches_characters(child, depth - 1, inline_depth, CharacterScan::PossibleFlags)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {
+                // Symbol and inline roots draw as placed. Ordinary children obey visibility.
+                let skip_clip = node.clips() && clipping_text(node).is_none();
+                for child in node.children().into_iter().flatten().skip(usize::from(skip_clip)).filter(|child| paints(child)) {
+                    if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn text_reaches_characters(&self, text: &TextObject, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        let own_ink = text.runs.iter().any(|run| scan.matches_style(&run.style, &self.white));
+        if own_ink && !matches!(scan, CharacterScan::Ink | CharacterScan::DrawnInk) {
+            return Ok(true);
+        }
+        // Candidate scans recurse through references without layout or repainted copies.
+        let possible = scan.possible();
+        let mut inline_candidate = false;
+        if inline_depth < MAX_INLINE_DEPTH && depth > 1 {
+            for graphic in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, possible)? {
+                    inline_candidate = true;
+                    break;
+                }
+            }
+        }
+        if scan == possible || !(own_ink || inline_candidate) {
+            return Ok(inline_candidate);
+        }
+        let text = self.inline_bounds.resolve(text);
+        let db = FontDb::global();
+        let drawn = layout(db, &text);
+        if own_ink {
+            let inks = |run: usize| text.runs.get(run).is_some_and(|run| has_simulated_ink(&run.style, &self.white));
+            if drawn.glyphs.iter().chain(&drawn.ruby).any(|g| !g.outline.elements().is_empty() && inks(g.run))
+                || decorations(&drawn, db, &text).into_iter().any(|(run, _)| inks(run))
+            {
+                return Ok(true);
+            }
+        }
+        if inline_candidate {
+            for inline in drawn.inlines {
+                let Some(graphic) = text.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+                if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, scan)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn instance_reaches_ink(&self, node: &Node, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        // Placements with unchanged paints share the definition's ink result.
+        if !repaints(node) {
+            return self.symbol_reaches_characters(name, depth, inline_depth, scan);
+        }
+        // Repainting preserves character flags and symbol references, so reuse the definition's flag result.
+        if !self.symbol_reaches_characters(name, depth, inline_depth, CharacterScan::Flags)? {
+            return Ok(false);
+        }
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
+        self.charge_copy(&symbol.art)?;
+        let painted = vectorcraft_render::instance_art(&symbol.art, node);
+        self.reaches_characters(&painted, depth, inline_depth, scan)
+    }
+
+    fn symbol_reaches_characters(&self, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        cancel::check()?;
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
+        let key = (symbol.name.as_str(), depth, inline_depth, scan);
+        if let Some(&reaches) = self.reaches.borrow().get(&key) {
+            return Ok(reaches);
+        }
+        let reaches = self.reaches_characters(&symbol.art, depth, inline_depth, scan)?;
+        self.reaches.borrow_mut().insert(key, reaches);
+        Ok(reaches)
+    }
+
+    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
+        cancel::check()?;
+        if depth == 0 || !paints(node) {
+            return Ok(());
+        }
+        if matches!(node.kind, NodeKind::Blend { .. }) {
+            if let Some(mut art) = self.expand_character_blend(node, depth, 0)? {
+                super::live::fix_ids(placed, &mut art);
+                self.replace_children(&mut art, placed, depth - 1)?;
+                *node = Arc::new(art);
+            }
+            return Ok(());
+        }
+        if let Some(clip) = clipping_text(node)
+            && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
+            && let Some(mut separated) =
+                effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), |child| self.replace(child, placed, depth - 1))?
+        {
+            effects::fresh_ids(placed, &mut separated, &mut Default::default());
+            *node = Arc::new(separated);
+        } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+            && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
+        {
+            self.outline(node, OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None }, 0, &effects::InstanceRowEffects::default())?;
+            darken_overprints(node, &self.white, &placed.images);
+            clear_overprints(node);
+            *node = Arc::new(placed.reid(node));
+        } else if node.children().is_some() {
+            self.replace_children(Arc::make_mut(node), placed, depth - 1)?;
+        }
+        Ok(())
+    }
+
+    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize) -> Result<()> {
+        let skip = usize::from(node.clips());
+        for child in node.children_mut().into_iter().flatten().skip(skip) {
+            self.replace(child, placed, depth)?;
+        }
+        Ok(())
+    }
+
+    fn expand_character_blend(&self, node: &Node, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
+        let NodeKind::Blend { children, .. } = &node.kind else { return Ok(None) };
+        // Steps whose flagged rows can never take paint draw no simulated ink.
+        if !blend_may_ink(children) || !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
+            return Ok(None);
+        }
+        let failure = Cell::new(None);
+        let reserve = |nodes| match self.charge(nodes) {
+            Ok(()) => true,
+            Err(error) => {
+                failure.set(Some(error));
+                false
+            }
+        };
+        let steps = live::expand_live_hooks(node, live::Hooks { reserve: Some(&reserve), ..Default::default() });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
+        // Match the live expansion, including its knockout rule for opaque steps. The group
+        // keeps the Blend's object effects, as the flattener's own expansion does.
+        let mut group = live::expanded_group_with_children(node, steps);
+        group.appearance.effects = node.appearance.effects.clone();
+        Ok(Some(group))
+    }
+
+    /// Reserve the nodes a placement will copy before transforming or painting the definition.
+    fn charge_copy(&self, art: &Node) -> Result<()> {
+        self.charge(1)?;
+        if let Some(mask) = &art.extras().mask {
+            self.charge_copy(&mask.art)?;
+        }
+        for child in art.children().into_iter().flatten() {
+            self.charge_copy(child)?;
+        }
+        Ok(())
+    }
+
+    fn charge(&self, nodes: usize) -> Result<()> {
+        cancel::check()?;
+        let remaining = self.remaining.get().checked_sub(nodes).ok_or_else(|| self.artwork_limit())?;
+        self.remaining.set(remaining);
+        Ok(())
+    }
+
+    fn row_effect_error(&self) -> EngineError {
+        if cancel::is_cancelled() { EngineError::Cancelled } else { self.artwork_limit() }
+    }
+
+    fn artwork_limit(&self) -> EngineError {
+        bad(self.cmd, "Simulated character overprints exceed the print artwork limit")
+    }
+
+    fn check_outline_depth(&self, node: &Node, depth: OutlineDepth, inline_depth: u32) -> Result<()> {
+        // Outside the drawing budget, only ink the added groups pushed past the boundary
+        // can require simulation. Use the same visibility, layout and effective-ink checks.
+        if self.reaches_characters(node, depth.slice_levels, inline_depth, CharacterScan::DrawnInk)? {
+            return Err(self.artwork_limit());
+        }
+        Ok(())
+    }
+
+    fn outline(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        cancel::check()?;
+        let Some(remaining) = depth.remaining.checked_sub(1) else {
+            return self.check_outline_depth(node, depth, inline_depth);
+        };
+        let mut depth = OutlineDepth { remaining, ..depth };
+        if depth.clip_groups.is_some_and(|groups| groups.contains(&Arc::as_ptr(node))) {
+            // The enclosing group and the cell group each take one of the source object's levels.
+            depth.slice_levels += 2;
+        }
+        let art = match &node.kind {
+            NodeKind::Text(_) => effects::outline_text_with_inlines(
+                self.symbols,
+                self.inline_bounds,
+                node,
+                rows,
+                |nodes| self.charge(nodes),
+                |art, xf| self.place_inline(art, xf, depth, inline_depth, rows),
+            )?,
+            NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
+            NodeKind::Blend { .. } => {
+                if let Some(art) = self.expand_character_blend(node, remaining + 1, inline_depth)? {
+                    *node = Arc::new(art);
+                    self.outline_children(node, depth, inline_depth, rows)?;
+                }
+                return Ok(());
+            }
+            _ => {
+                return self.outline_children(node, depth, inline_depth, rows);
+            }
+        };
+        if let Some(mut art) = art {
+            if let Some(projection) = node.projection() {
+                // Linked masks are evaluated and outlined for projection, so charge that art too.
+                let failure = Cell::new(None);
+                let reserve = |nodes| match self.charge(nodes) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        failure.set(Some(error));
+                        false
+                    }
+                };
+                if !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
+                    return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
+                }
+            }
+            let mut art = super::flatten::carry(node, art);
+            art.knockout = Knockout::Off;
+            art.visible = node.visible;
+            *node = Arc::new(art);
+        }
+        Ok(())
+    }
+
+    fn place_inline(
+        &self,
+        art: &Node,
+        xf: Affine,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        rows: &effects::InstanceRowEffects,
+    ) -> Result<Option<Arc<Node>>> {
+        cancel::check()?;
+        if inline_depth >= MAX_INLINE_DEPTH {
+            return Ok(None);
+        }
+        if depth.remaining == 0 {
+            // Ink the slice groups pushed past the boundary still needs the explicit limit error.
+            self.check_outline_depth(art, depth, inline_depth + 1)?;
+            if depth.slice_levels == 0 {
+                // The source drawing depth already omits this inline, so it needs no copy.
+                return Ok(None);
+            }
+        }
+        self.charge_copy(art)?;
+        let depth = OutlineDepth { clip_groups: None, ..depth };
+        let mut placed = art.clone();
+        placed.visible = true;
+        placed.transform(xf, true);
+        self.with_row_transfer(depth, inline_depth + 1, |reserve, outline| {
+            self.row_effects.transfer_inline(rows, &mut placed, reserve, outline).then_some(())
+        })?;
+        let mut placed = Arc::new(placed);
+        self.outline(&mut placed, depth, inline_depth + 1, rows)?;
+        Ok(Some(placed))
+    }
+
+    /// Envelope evaluation needs the placement callback before it maps the text and inline art.
+    /// The outliner returns an optional node, so keep a failure until the transfer unwinds.
+    fn with_row_transfer<T>(
+        &self,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        transfer: impl FnOnce(&dyn Fn(usize) -> bool, RowOutliner<'_>) -> Option<T>,
+    ) -> Result<T> {
+        let failure = RefCell::new(None);
+        let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
+        let outline = |node: &Node, levels, slice_levels, clipping| {
+            // Symbol instances are placed before the warp, as ordinary evaluation places them.
+            let instance = matches!(node.kind, NodeKind::SymbolInstance { .. });
+            if !(instance || matches!(node.kind, NodeKind::Text(_))) || (instance && clipping) || failure.borrow().is_some() {
+                return None;
+            }
+            let depth = depth.descend(levels, slice_levels);
+            // Transfer the enclosing effects after warping. Outlining records which filled
+            // pieces came from character strokes so they still take the instance's stroke effects.
+            let result = if clipping {
+                // Clip geometry is independent of the text artwork's drawing limit.
+                self.charge(1).map(|()| effects::outline_clip_glyphs(node, Some(self.inline_bounds)))
+            } else if depth.remaining == 0 {
+                self.check_outline_depth(node, depth, inline_depth).map(|()| None)
+            } else {
+                let mut art = Arc::new(node.clone());
+                self.outline(&mut art, depth, inline_depth, &effects::InstanceRowEffects::default()).map(|()| Some(Arc::unwrap_or_clone(art)))
+            };
+            match result {
+                Ok(art) => art,
+                Err(error) => {
+                    failure.replace(Some(error));
+                    None
+                }
+            }
+        };
+        let result = transfer(&reserve, &outline);
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => result.ok_or_else(|| self.row_effect_error()),
+        }
+    }
+
+    fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        let clip = clipping_text(node);
+        if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
+            self.check_outline_depth(clip, depth, inline_depth)?;
+        }
+        let mut outline = |child: &mut Arc<Node>| {
+            if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
+        };
+        if clip.is_some()
+            && depth.remaining > 0
+            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), &mut outline)?
+        {
+            *node = Arc::new(separated);
+            return Ok(());
+        }
+        let skip = usize::from(node.clips());
+        if node.children().is_some()
+            && let Some(children) = Arc::make_mut(node).children_mut()
+        {
+            for child in children.iter_mut().skip(skip) {
+                outline(child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn place_instance(&self, node: &Node, name: &str, xf: Affine, depth: OutlineDepth, inline_depth: u32) -> Result<Option<Node>> {
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
+        self.charge_copy(&symbol.art)?;
+        let mut painted = vectorcraft_render::instance_art(&symbol.art, node);
+        painted.visible = true;
+        cancel::check()?;
+        let (mut placed, paths) = if let Some(slice) = self.symbols.slice_map(name, xf) {
+            let estimate = slice.most_placed_with(&painted, self.symbols);
+            if estimate > MAX_SYMBOL_NODES {
+                return Err(self.artwork_limit());
+            }
+            self.charge(usize::try_from(estimate).unwrap_or(usize::MAX))?;
+            slice.place_with_clip_groups(&painted, self.symbols)
+        } else {
+            painted.transform(xf, false);
+            (painted, Vec::new())
+        };
+        placed.visible = true;
+        let turn = vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf);
+        if turn != 0.0 {
+            placed.turn_boxes(turn);
+        }
+        let clip_groups = |root: &Node| -> HashSet<_> {
+            paths
+                .iter()
+                .filter_map(|path| path.iter().try_fold(root, |node, &i| Some(node.children()?.get(i)?.as_ref())))
+                .map(std::ptr::from_ref)
+                .collect()
+        };
+        let groups = clip_groups(&placed);
+        let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+            self.row_effects.transfer_instance(node, &mut placed, reserve, outline, &groups)
+        })?;
+        let mut placed = Arc::new(placed);
+        // Resolve identities after the placement's mutations. A clipping text split can shift
+        // child indices while keeping the original Arc of each child it visits.
+        let clip_groups = clip_groups(&placed);
+        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
+        self.outline(&mut placed, depth, inline_depth, &rows)?;
+        let mut group = Node::group(node.id, vec![placed]);
+        group.bbox_angle = node.bbox_angle;
+        Ok(Some(group))
+    }
+}
+
+/// A clipping text's glyph region and painted artwork must be processed separately.
+fn clipping_text(node: &Node) -> Option<&Node> {
+    let first = node.children()?.first()?;
+    (node.clips() && first.visible && matches!(first.kind, NodeKind::Text(_))).then_some(first)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler
@@ -62,50 +663,124 @@ fn drop_guides(nodes: &mut Vec<Arc<Node>>) {
     }
 }
 
+/// The resolution Print as Bitmap renders `doc` at with `set` (ppi): `advanced.bitmapResolution`,
+/// or the document's raster effects resolution when that is 0 (72 ppi when the stored value isn't a
+/// number).
+fn bitmap_ppi(doc: &Document, set: &PrintSettings) -> f64 {
+    let asked = set.advanced.bitmap_resolution;
+    if asked > 0.0 { asked } else { doc.raster_ppi() }
+}
+
+/// The pixels per document point Print as Bitmap renders `area` at so that it prints at `ppi` on
+/// paper when the page scales it by `placed` on each axis (1 = 100%): at most MAX_PIXELS, and
+/// no side longer than the renderer draws (rounded up to whole pixels when it renders).
+fn bitmap_scale(area: Rect, ppi: f64, placed: (f64, f64)) -> (f64, f64) {
+    let (w, h) = (area.width() * ppi / 72.0 * placed.0, area.height() * ppi / 72.0 * placed.1);
+    let longest = f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 2.0;
+    let limit = 1.0_f64.min((MAX_PIXELS / (w * h).max(1.0)).sqrt()).min(longest / w.max(1.0)).min(longest / h.max(1.0));
+    let (w, h) = (w * limit, h * limit);
+    let rounding = if whole_pixels(w) * whole_pixels(h) > MAX_PIXELS { ((MAX_PIXELS - w - h - 1.0) / (w * h)).sqrt() } else { 1.0 };
+    (w * rounding / area.width(), h * rounding / area.height())
+}
+
+/// The whole pixels Print as Bitmap renders `len` pixels of art as: rounded up, at least 1, with
+/// the rounding error of `len` scaled down and up again left out.
+fn whole_pixels(len: f64) -> f64 {
+    (len - 1e-6).ceil().max(1.0)
+}
+
+/// The horizontal and vertical scales (1 = 100%) the page prints the region `r` of `printed`
+/// at with `set`, both 1 when it prints on no page.
+fn placed_scale(printed: &Document, set: &PrintSettings, r: Rect) -> (f64, f64) {
+    vectorcraft_pdf::print_region_scale(printed, set, r).filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0).unwrap_or((1.0, 1.0))
+}
+
+/// The note on Print as Bitmap printing below the `advanced.bitmapResolution` of `set`, when the
+/// `lowest` resolution (ppi) an image prints at is lower. None when the job leaves the resolution
+/// to the document.
+fn capped_note(set: &PrintSettings, lowest: Option<f64>) -> Option<String> {
+    let asked = set.advanced.bitmap_resolution;
+    let lowest = lowest.filter(|l| asked > 0.0 && l.is_finite() && *l < asked - 1e-6)?;
+    Some(format!(
+        "Print as Bitmap prints at {} ppi, not the {asked} ppi bitmapResolution asks for: a page prints as at most 64 million pixels and 32,768 pixels a side",
+        lowest.floor()
+    ))
+}
+
+/// What [`prepare`] notes on Print as Bitmap for `doc` printed with `set`, without rendering it,
+/// for the preview: a page with art that prints whose image the pixel limits keep below
+/// `advanced.bitmapResolution`. The art is judged by its bounds, so a page holding only art that
+/// draws nothing (fully transparent) is counted, while the print itself leaves its image out.
+pub(crate) fn bitmap_notes(cmd: &str, doc: &Document, set: &PrintSettings) -> Result<Vec<String>> {
+    let asked = set.advanced.bitmap_resolution;
+    if !(set.advanced.print_as_bitmap && set.output.mode == OutputMode::Composite && asked > 0.0) {
+        return Ok(vec![]);
+    }
+    let printed = vectorcraft_pdf::printed_document(doc, set);
+    let regions = vectorcraft_pdf::print_regions(&printed, set).map_err(|e| pdf_error(cmd, e))?;
+    let bleed = vectorcraft_pdf::page_bleed(&set.bleed, &printed);
+    let lowest = regions
+        .iter()
+        .map(|(_, r)| (outset(*r, bleed), placed_scale(&printed, set, *r)))
+        .filter(|(area, _)| vectorcraft_pdf::prints_art_in(&printed, *area))
+        .map(|(area, placed)| {
+            let (x, y) = bitmap_scale(area, asked, placed);
+            (x / placed.0).min(y / placed.1) * 72.0
+        })
+        .reduce(f64::min);
+    Ok(capped_note(set, lowest).into_iter().collect())
+}
+
 /// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
-/// with its bleed, or all the art), at the document's raster effects resolution; regions where
-/// nothing is drawn get none.
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<Document> {
+/// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
+/// where nothing is drawn get none. Also the lowest resolution an image prints at (ppi), `None`
+/// without images.
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Option<f64>)> {
     let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
+    let ppi = bitmap_ppi(doc, set);
     let mut art = doc.clone();
     drop_guides(&mut art.layers);
     let anti_alias = if doc.raster_effects.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    let opts = RenderOptions { skip_templates: true, anti_alias, rich_black, ..Default::default() };
+    let opts = RenderOptions {
+        skip_templates: true,
+        anti_alias,
+        rich_black,
+        overprint_preview: set.advanced.overprints == PrintOverprints::Simulate,
+        rasterize_bands: true,
+        ..Default::default()
+    };
     let mut out = doc.clone();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];
+    let mut lowest: Option<f64> = None;
     for (_, r) in regions {
         let area = outset(r, bleed);
-        // At most MAX_PIXELS, and no side longer than the renderer draws (rounded up to whole
-        // pixels below).
-        let side = area.width().max(area.height()).max(1.0);
-        let longest = f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 2.0;
-        let scale = (doc.raster_effects_ppi / 72.0).min((MAX_PIXELS / (area.width() * area.height()).max(1.0)).sqrt()).min(longest / side);
-        if !(scale.is_finite() && scale > 0.0) {
+        let placed = placed_scale(doc, set, r);
+        let scale = bitmap_scale(area, ppi, placed);
+        if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
             continue;
         }
         // Whole pixels.
-        let region = Rect::new(
-            area.x0,
-            area.y0,
-            area.x0 + (area.width() * scale).ceil().max(1.0) / scale,
-            area.y0 + (area.height() * scale).ceil().max(1.0) / scale,
-        );
-        let img = renderer.render_region_with(&art, region, scale, &opts);
+        let width = whole_pixels(area.width() * scale.0) as u32;
+        let height = whole_pixels(area.height() * scale.1) as u32;
+        let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-area.x0, -area.y0));
+        let img = renderer.render(&art, width, height, view, &opts);
         if img.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             continue;
         }
         let key = unique_key(&out, "print-bitmap");
         out.images.insert(key.clone(), ImageBlob::new("image/png", img.to_png().map_err(EngineError::Other)?));
-        let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
+        let xf = Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(1.0 / scale.0, 1.0 / scale.1);
         let image = ImageObject { key, width: img.width, height: img.height, xf, link: None, placement: Default::default(), pixels: None };
         images.push(Arc::new(Node::new(out.alloc_id(), NodeKind::Image(Box::new(image)))));
+        let printed_ppi = (scale.0 / placed.0).min(scale.1 / placed.1) * 72.0;
+        lowest = Some(lowest.map_or(printed_ppi, |l| l.min(printed_ppi)));
     }
     let mut layer = Node::layer(out.alloc_id(), "Bitmap", LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = images;
     }
     out.layers = vec![Arc::new(layer)];
-    Ok(out)
+    Ok((out, lowest))
 }

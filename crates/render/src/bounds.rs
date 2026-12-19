@@ -17,9 +17,13 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of
 /// `n` and of a symbol instance's art (the brush art of the objects in a blend, envelope or repeat
-/// still counts). A group or layer without effects of its own is measured by its members, leaving
-/// out the transparent source art of a Shaper group as [`Node::visual_bounds_with`] does. Symbol
-/// instances are measured by their art in `symbols`.
+/// still counts). A group or layer without effects of its own that does not clip is measured by
+/// its members, leaving out the transparent source art of a Shaper group as
+/// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
+/// also by the effect's painted result pieces, which can draw past them. A clipping layer with a Pathfinder
+/// effect is measured by the region its clip shows and by the result's objects that paint past
+/// it. Symbol instances are measured by their art in `symbols`; branching external art uses
+/// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
@@ -29,8 +33,14 @@ impl crate::Renderer {
     /// (`Renderer::bounds_of`): a pass that measures the same objects again, over each
     /// artboard of an export, builds each solid once. What it keeps is measured with the symbol
     /// boxes it was first measured with, and found by the objects' addresses: give each document,
-    /// and each kind of `symbols`, its own renderer.
+    /// and each kind of `symbols`, its own renderer. What it keeps is measured again when placed
+    /// files are read or let go, the fonts change, plug-ins are installed or removed, or stroke trimming changes.
     pub fn effect_bounds(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>) -> Option<Rect> {
+        self.check_reads_and_fonts();
+        self.check_trim_lobes();
+        if crate::effects::plugin_revision() != self.plugin_revision {
+            self.check_plugins(symbols.document());
+        }
         effect_bounds_with(symbols, n, Some(n), Some(self))
     }
 }
@@ -46,22 +56,271 @@ pub(crate) fn effect_bounds_with(
     mut renderer: Option<&mut crate::Renderer>,
 ) -> Option<Rect> {
     match &n.kind {
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => children
-            .iter()
-            .skip(usize::from(n.extras().shaper.is_some()))
-            .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))),
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => {
+            let members = children
+                .iter()
+                .skip(usize::from(n.extras().shaper.is_some()))
+                .fold(None, |acc, c| craft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
+            // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+            // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+            // and a placed document's file art can reach past its box.
+            if crate::effects::has_pathfinder(n) {
+                let items = match (renderer.as_deref_mut(), held) {
+                    (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                    _ => match container_result_members(symbols.document(), n) {
+                        Some(items) => Arc::new(items),
+                        None => return members,
+                    },
+                };
+                container_result_pieces(n, &items)
+                    .filter(|c| result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, fx::effect_cull_bounds(symbols, &painted_result_art(symbols.document(), c))))
+            } else {
+                members
+            }
+        }
+        NodeKind::Layer { clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
+            let items = match (renderer.as_deref_mut(), held) {
+                (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                _ => match container_result_members(symbols.document(), n) {
+                    Some(items) => Arc::new(items),
+                    None => return fx::plain_cull_bounds(symbols, n),
+                },
+            };
+            clipping_result_bounds_with(symbols, n, &items, |c| {
+                let painted = painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                effect_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
+            })
+        }
         _ => match (renderer, held) {
-            (Some(r), Some(a)) if brush_fx::pad(symbols, a) == 0.0 => r.bounds_of(symbols, a),
-            _ => fx::cull_bounds(symbols, n),
+            // Viewport bounds include unpainted Pathfinder pieces and can leave room for brush
+            // art. External art can contain Pathfinder results even when the instance or placed
+            // document does not. Reuse viewport bounds only without those dependencies, or for
+            // an object's own 3D art.
+            (Some(r), Some(a))
+                if brush_fx::pad(symbols, a) == 0.0
+                    && ((!crate::node_checks::holds_pathfinder(n)
+                        && !crate::node_checks::holds_instance(n)
+                        && !crate::node_checks::holds_placed_document(n))
+                        || crate::node_checks::measures_three_d(n)) =>
+            {
+                r.bounds_of(symbols, a)
+            }
+            _ => fx::effect_cull_bounds(symbols, n),
         },
     }
+}
+
+/// Bounds of the region a clipping layer shows and the art its Pathfinder result draws past it.
+/// Kept members use `member_bounds`, which omits blank result descendants. Geometry that
+/// clips or supplies container paint or a Rasterize image remains intact.
+pub(crate) fn clipping_result_bounds_with(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    items: &[Arc<Node>],
+    mut member_bounds: impl FnMut(&Arc<Node>) -> Option<Rect>,
+) -> Option<Rect> {
+    let shown = fx::plain_cull_bounds(symbols, n);
+    let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
+    container_result_pieces(n, items).filter(|c| result_piece_paints(c)).fold(shown, |acc, c| {
+        let bounds = if retained.contains(&Arc::as_ptr(c)) {
+            member_bounds(c)
+        } else {
+            fx::effect_cull_bounds(symbols, &painted_result_art(symbols.document(), c))
+        };
+        craft_geom::union_opt(acc, bounds)
+    })
+}
+
+/// The members [`crate::Renderer::live_expanded`] draws for the group or layer `n` with a Pathfinder
+/// effect, or `None` without one. [`crate::effects::pathfinder_children`] keeps the members it leaves
+/// unchanged, ruler guides included, as the same objects.
+pub(crate) fn container_result_members(doc: &Document, n: &Node) -> Option<Vec<Arc<Node>>> {
+    if crate::effects::has_pathfinder(n) {
+        let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
+        crate::effects::pathfinder_children(Some(doc), n, Some(&hook))
+    } else {
+        None
+    }
+}
+
+/// The visible objects among `items`, the evaluated members of the group or layer `n`
+/// ([`container_result_members`]), that are not members of `n` itself: the pieces its Pathfinder
+/// effect makes. For a clipping layer, which draws its result without its clip, also the members
+/// the result keeps other than guides and template layers.
+pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> impl Iterator<Item = &'a Arc<Node>> + use<'a> {
+    let clips = n.clips();
+    let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
+    items.iter().filter(move |c| c.visible && if clips { !c.is_guide() && !c.is_template() } else { !retained.contains(&Arc::as_ptr(c)) })
+}
+
+/// Can `n`, a generated or retained member, draw anything Rasterize and exports measure? Paths
+/// and compound paths need painted items or effects that can produce paint. A visible painted
+/// item's effects can paint even with no stroke width, as Rasterize's white background does.
+/// Containers need an appearance that can paint or painted descendants. Zero object opacity
+/// omits output paint; clipping geometry and viewport bounds are measured separately.
+pub(crate) fn result_piece_paints(n: &Node) -> bool {
+    if n.opacity <= 0.0 {
+        return false;
+    }
+    let paints = |e: &vectorcraft_doc::Effect| e.visible && !crate::effects::is_geometry_only(&e.id);
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            n.appearance.items.iter().any(|i| crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(paints)))
+                || n.appearance.effects.iter().any(paints)
+        }
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+            *clip
+                || n.appearance
+                    .items
+                    .iter()
+                    .any(|i| crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(paints)))
+                || n.appearance.effects.iter().any(paints)
+                || children
+                    .iter()
+                    .skip(usize::from(n.extras().shaper.is_some()))
+                    .any(|c| c.visible && !c.is_guide() && !c.is_template() && result_piece_paints(c))
+        }
+        _ => true,
+    }
+}
+
+/// Effects that can generate paint from an otherwise blank container still need its source
+/// geometry: Crop Marks locates its marks there, while Rasterize and SVG filters size an image.
+pub(crate) fn needs_result_source(n: &Node) -> bool {
+    crate::effects::has_crop_marks(n)
+        || crate::effects::raster_effects(&n.appearance.effects)
+            .iter()
+            .any(|fx| matches!(fx, crate::effects::RasterFx::Rasterize(_) | crate::effects::RasterFx::Pixel(crate::effects::pixel::PixelFx::Svg(_))))
+}
+
+/// A result member with blank descendants omitted. Evaluate geometry before filtering so its
+/// reference bounds stay intact. Clips, container paint and paint-generating effects still use source geometry.
+pub(crate) fn painted_result_art(doc: &Document, n: &Node) -> Node {
+    (*painted_result_arc(doc, &Arc::new(n.clone()))).clone()
+}
+
+/// Keep a filtered tree by its source for a pass over artboards. Unchanged members retain their
+/// document identity, including the solids whose geometry and effect art the renderer caches.
+pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Option<&mut crate::Renderer>) -> Arc<Node> {
+    let Some(r) = renderer else { return painted_result_arc(doc, n) };
+    let key = Arc::as_ptr(n) as usize;
+    if let Some((source, art)) = r.pass_result_art.get(&key)
+        && Arc::ptr_eq(source, n)
+    {
+        return art.clone();
+    }
+    let art = painted_result_arc(doc, n);
+    if !Arc::ptr_eq(n, &art) {
+        r.pass_result_art.insert(key, (n.clone(), art.clone()));
+    }
+    art
+}
+
+fn painted_result_arc(doc: &Document, n: &Arc<Node>) -> Arc<Node> {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        || n.clips()
+        || n.appearance.items.iter().any(crate::effects::paints)
+        || needs_result_source(n)
+    {
+        return n.clone();
+    }
+    let evaluated = crate::effects::evaluate_container(Some(doc), n);
+    let source = evaluated.as_ref().unwrap_or(n);
+    let skip = usize::from(source.extras().shaper.is_some());
+    let Some(children) = source.children() else { return n.clone() };
+    // Shaper metadata makes bounds consumers skip child zero. Keep that source slot intact.
+    let painted: Vec<_> = children
+        .iter()
+        .take(skip)
+        .cloned()
+        .chain(
+            children
+                .iter()
+                .skip(skip)
+                .filter(|c| c.visible && !c.is_guide() && !c.is_template() && result_piece_paints(c))
+                .map(|c| painted_result_arc(doc, c)),
+        )
+        .collect();
+    if evaluated.is_none() && children.len() == painted.len() && children.iter().zip(&painted).all(|(a, b)| Arc::ptr_eq(a, b)) {
+        return n.clone();
+    }
+    let mut art = evaluated.unwrap_or_else(|| (**n).clone());
+    if let Some(children) = art.children_mut() {
+        *children = painted;
+    }
+    Arc::new(art)
+}
+
+/// Omit unpainted results after container evaluation, including nested operations whose effects
+/// evaluation has removed. Source container IDs also identify their evaluated placements.
+/// Filtering after geometry preserves Transform's reference bounds. Clipping geometry and the
+/// source geometry of remaining paint-generating effects stay whole.
+pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut Node) {
+    let mut operations = std::collections::HashSet::new();
+    source.walk(&mut |n| {
+        if crate::effects::has_pathfinder(n) {
+            operations.insert(n.id);
+        }
+    });
+    if operations.is_empty() {
+        return;
+    }
+    fn retain(doc: &Document, art: &mut Node, operations: &std::collections::HashSet<vectorcraft_doc::NodeId>, in_result: bool) {
+        if !matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return;
+        }
+        // Remaining effects can still generate paint using blank source geometry.
+        if needs_result_source(art) {
+            return;
+        }
+        // A parent's Pathfinder can retain whole child containers with live geometry effects.
+        // Bake those effects while their reference geometry is intact, before pruning descendants.
+        if (in_result || operations.contains(&art.id))
+            && crate::effects::has_geometry(&art.appearance.effects)
+            && let Some(evaluated) = crate::effects::evaluate_container(Some(doc), art)
+        {
+            *art = evaluated;
+            if needs_result_source(art) {
+                return;
+            }
+        }
+        // Retained operations still need their source geometry when their own appearance runs.
+        let result = (in_result || operations.contains(&art.id))
+            && !crate::effects::has_pathfinder(art)
+            && !art.clips()
+            && !art.appearance.items.iter().any(crate::effects::paints);
+        let preserved = usize::from(art.clips() || art.extras().shaper.is_some());
+        let Some(children) = art.children_mut() else { return };
+        // Preserve positional source slots: clipping geometry and Shaper source geometry.
+        for child in children.iter_mut().skip(preserved) {
+            if matches!(child.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                retain(doc, Arc::make_mut(child), operations, result);
+            }
+        }
+        if result {
+            let mut index = 0;
+            children.retain(|child| {
+                let keep = index < preserved || (child.visible && !child.is_guide() && !child.is_template() && result_piece_paints(child));
+                index += 1;
+                keep
+            });
+        }
+    }
+    retain(doc, art, &operations, false);
 }
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
 /// measures art without effects: what Object › Rasterize makes its image over.
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
-    fx::painted_reach(&doc.symbol_boxes(), n)
+    drawn_bounds_with(&doc.symbol_boxes(), n)
+}
+
+/// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
+/// [`Document::symbol_boxes`]).
+pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fx::painted_reach(symbols, n)
 }
 
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
@@ -69,7 +328,7 @@ pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 /// hidden, which the image is made of, and the maps they place the image by, the lowest first
 /// (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.
-pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<vectorcraft_geom::Affine>)> {
+pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom::Affine>)> {
     fx::rasterize_stage(doc, n)
 }
 

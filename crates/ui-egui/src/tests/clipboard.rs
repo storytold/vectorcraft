@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::addons::dialogs::tests as host;
 use crate::{Services, VectorcraftApp, dialogs, menus};
@@ -124,6 +124,89 @@ fn apply_to_all_answers_the_rest_and_cancel_pastes_nothing() {
     let v = run(&mut app, "edit.pasteInPlace", json!({"swatchConflict": "merge"}));
     assert_eq!(v["merged"], 2);
     assert!(dialogs::swatch_conflict::id(&app).is_none());
+}
+
+/// The Swatch Conflict fields in docs/control-protocol.md.
+const CONTROL_SWATCH_CONFLICT: [&str; 2] = [
+    "every conflict in the order they are asked about), `choice` (`merge` or `add`) and, with more than one conflict, `applyToAll`",
+    "(with `applyToAll`, answers the rest the same)",
+];
+
+/// Swatch Conflict answered with the requests docs/control-protocol.md gives, sent through the control channel: it
+/// lists `conflicts`, `choice` and `applyToAll`, refuses `index` and `choices`, and Apply to All answers both
+/// conflicts.
+#[test]
+fn the_documented_swatch_conflict_fields_are_the_ones_it_lists() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_SWATCH_CONFLICT);
+    let mut app = conflicting();
+    run(&mut app, "edit.paste", json!({}));
+    let ctx = host::ctx(&app);
+    let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+    assert_eq!(listed["key"], dialogs::swatch_conflict::KIND, "{listed}");
+    let mut fields: Vec<&str> = listed["fields"].as_object().expect("the question lists its fields").keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["applyToAll", "choice", "conflicts"], "{listed}");
+    let names: Vec<&str> = listed["fields"]["conflicts"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert_eq!(names, ["Brand", "Ink"], "{listed}");
+    for field in ["index", "choices"] {
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 1}));
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+    }
+    for (method, params) in [
+        ("ui.dialog.set", json!({"field": "choice", "value": "add"})),
+        ("ui.dialog.set", json!({"field": "applyToAll", "value": true})),
+        ("ui.dialog.confirm", json!({})),
+    ] {
+        let r = crate::testing::control_reply(&mut app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    }
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#000000", "Ink 2")), "Add answers both conflicts");
+}
+
+/// `ui.dialog.confirm` on a conflict before the last, and a `ui.dialog.set` that confirms it, reply ok: the answer is
+/// recorded and the next conflict is asked about.
+#[test]
+fn confirm_through_the_control_channel_asks_about_the_next_conflict() {
+    let mut app = conflicting();
+    run(&mut app, "edit.paste", json!({}));
+    let id = question(&app);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": "add"}));
+    assert_eq!(r["ok"], true, "the first conflict's OK is refused: {r}");
+    assert_eq!(dialogs::swatch_conflict::id(&app), Some(id), "the next conflict is asked about");
+    host::frame(&mut app);
+    assert!(objects(&app).is_empty(), "nothing is pasted before the last answer");
+    host::set(&app, id, "choice", json!("merge"));
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": null}));
+    assert_eq!(r["ok"], true, "a null choice is left out: {r}");
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#00ff00", "Ink")));
+
+    run(&mut app, "edit.undo", json!({}));
+    run(&mut app, "edit.paste", json!({}));
+    let id = question(&app);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "add", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "the set's OK on the first conflict is refused: {r}");
+    assert_eq!(r["result"]["dialog"]["key"], dialogs::swatch_conflict::KIND, "{r}");
+    assert_eq!(dialogs::swatch_conflict::id(&app), Some(id), "the next conflict is asked about");
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"index": 1}));
+    assert_eq!(r["ok"], false, "a confirm with a key it does not take is refused: {r}");
+    assert_eq!(dialogs::swatch_conflict::id(&app), Some(id));
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": "merge"}));
+    assert_eq!(r["ok"], true, "the last conflict's OK is refused: {r}");
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#00ff00", "Ink")));
+
+    run(&mut app, "edit.undo", json!({}));
+    run(&mut app, "edit.paste", json!({}));
+    let id = question(&app);
+    assert!(!host::confirm(&app, id));
+    host::cancel(&app, id);
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none() && objects(&app).is_empty(), "Cancel on the last conflict pastes nothing");
 }
 
 #[test]
@@ -273,6 +356,27 @@ fn a_paste_check_runs_in_line_when_the_probe_has_stopped() {
     assert!(until(&mut app, true), "the in-line check sees the bitmap");
     super::sysclip::copy_elsewhere(&board, vec![]);
     assert!(!until(&mut app, false), "and stops seeing it once it is gone");
+}
+
+/// While the probe thread runs, no frame asks the app's own clipboard handle whether Paste has
+/// something to take: that check can block for seconds on a slow clipboard owner.
+#[test]
+fn frames_leave_the_paste_check_to_a_running_probe() {
+    let (fake, board) = super::sysclip::fake();
+    let (probe_fake, probe_board) = super::sysclip::fake();
+    super::sysclip::copy_elsewhere(&probe_board, vec![(vectorcraft_engine::cmd::clipboard::PNG, super::sysclip::blue_png())]);
+    let services = Services {
+        clipboard: Some(Box::new(fake)),
+        clipboard_probe: Some(Box::new(move || -> Box<dyn ClipboardBackend> { Box::new(probe_fake) })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    for _ in 0..20 {
+        super::sysclip::frame(&mut app, vec![]);
+    }
+    assert!(app.clipboard_probe.is_some(), "the probe is running");
+    assert_eq!(super::sysclip::has_calls(&board), 0, "no frame checked the clipboard in line");
 }
 
 #[test]
@@ -752,6 +856,167 @@ fn type_range_copy_stays_styled_when_pasted_as_art() {
     assert_eq!(t.runs[0].style.style_name.as_deref(), Some("Emphasis"));
 }
 
+fn type_at(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+    let node = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("not type") };
+    (**t).clone()
+}
+
+/// Edit type `id` with bytes `start..end` of its text selected.
+fn edit_type(app: &mut VectorcraftApp, id: u64, start: usize, end: usize) {
+    let view = app.view_info();
+    app.session.select_tool("selection", view).unwrap();
+    app.session.select_tool("type", view).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
+}
+
+fn type_command(app: &mut VectorcraftApp, id: &str) {
+    assert!(crate::panels::character::intercept_text_command(app, id).is_some(), "{id} acts on the type being edited");
+    crate::background::wait_all(app);
+}
+
+fn new_type(app: &mut VectorcraftApp, text: &str) -> u64 {
+    run(app, "text.create", json!({"x": 20, "y": 200, "text": text, "size": 12}))["id"].as_u64().unwrap()
+}
+
+/// Two paragraphs, the first with indents, spacing and a tab stop and the second with space
+/// before it and ruby over "漢字".
+fn formatted_paragraphs(app: &mut VectorcraftApp) -> u64 {
+    let id = new_type(app, "a\tb\n漢字");
+    let end = "a\tb\n漢字".len();
+    run(app, "text.setFormat", json!({"id": id, "start": 0, "end": 1, "leftIndent": 18, "rightIndent": 30, "firstLineIndent": 8, "spaceAfter": 12}));
+    run(app, "text.tabs.set", json!({"id": id, "start": 0, "end": 1, "stops": [{"position": 72}]}));
+    run(app, "text.setFormat", json!({"id": id, "start": 4, "end": end, "spaceBefore": 5}));
+    run(app, "type.ruby", json!({"id": id, "start": 4, "end": end, "text": "かんじ", "position": "below"}));
+    id
+}
+
+#[test]
+fn type_copy_and_cut_keep_paragraph_formatting_and_ruby() {
+    for command in ["edit.copy", "edit.cut"] {
+        let (mut app, _board) = super::sysclip::app();
+        let source = formatted_paragraphs(&mut app);
+        let copied = type_at(&app, source);
+        assert_ne!(copied.para_at(0), copied.para_at(1));
+        edit_type(&mut app, source, 0, copied.plain_text().len());
+        type_command(&mut app, command);
+
+        // Into type being edited: after its last line, then typing on in the same typing session.
+        let into = new_type(&mut app, "Start\n");
+        let before = type_at(&app, into);
+        edit_type(&mut app, into, 6, 6);
+        type_command(&mut app, "edit.paste");
+        let v = app.view_info();
+        app.session.tool_text("!", v).unwrap();
+        let t = type_at(&app, into);
+        assert_eq!(t.plain_text(), "Start\na\tb\n漢字!");
+        assert_eq!(t.paragraph_styles(), [before.para_at(0), copied.para_at(0), copied.para_at(1)].map(Clone::clone), "{command}");
+        let pasted: Vec<_> = t.ruby.iter().map(|r| (r.start - 6, r.end - 6, r.text.clone(), r.position)).collect();
+        let own: Vec<_> = copied.ruby.iter().map(|r| (r.start, r.end, r.text.clone(), r.position)).collect();
+        assert_eq!(pasted, own, "{command}");
+        app.session.select_tool("selection", v).unwrap();
+        run(&mut app, "edit.undo", json!({}));
+        assert_eq!(type_at(&app, into), before, "{command}: one step of Undo");
+
+        // As art.
+        run(&mut app, "edit.paste", json!({}));
+        let art = app.session.active().unwrap().selection.objects[0].0;
+        let t = type_at(&app, art);
+        assert_eq!(t.plain_text(), copied.plain_text());
+        assert_eq!(t.paragraph_styles(), copied.paragraph_styles(), "{command}");
+        assert_eq!(t.ruby, copied.ruby, "{command}");
+    }
+}
+
+#[test]
+fn a_type_paste_takes_no_formatting_from_a_copy_before_the_last_one() {
+    let (mut app, _board) = super::sysclip::app();
+    let styled = formatted_paragraphs(&mut app);
+    let text = type_at(&app, styled).plain_text();
+    run(&mut app, "text.setRangeStyle", json!({"id": styled, "size": 36}));
+    edit_type(&mut app, styled, 0, text.len());
+    type_command(&mut app, "edit.copy");
+
+    // Then an object with the same text is copied.
+    let object = new_type(&mut app, &text);
+    let v = app.view_info();
+    app.session.select_tool("selection", v).unwrap();
+    copy(&mut app, NodeId(object));
+    crate::background::wait_all(&mut app);
+
+    let into = new_type(&mut app, "");
+    edit_type(&mut app, into, 0, 0);
+    let before = type_at(&app, into);
+    type_command(&mut app, "edit.paste");
+    let t = type_at(&app, into);
+    assert_eq!(t.plain_text(), text);
+    assert!(t.runs.iter().all(|r| r.style.size == 12.0), "{:?}", t.runs);
+    assert_eq!(t.para, before.para);
+    assert!(t.ruby.is_empty());
+}
+
+#[test]
+fn typing_the_copied_text_takes_the_surrounding_style() {
+    let (mut app, _board) = super::sysclip::app();
+    let big = run(&mut app, "text.create", json!({"x": 20, "y": 40, "text": "A", "size": 36}))["id"].as_u64().unwrap();
+    edit_type(&mut app, big, 0, 1);
+    type_command(&mut app, "edit.copy");
+    let into = new_type(&mut app, "Vitamin ");
+    let v = app.view_info();
+    let caret = |app: &mut VectorcraftApp, at: usize| app.session.set_tool_option("textSelection", &json!({"id": into, "start": at, "end": at}));
+    let runs = |app: &VectorcraftApp| type_at(app, into).runs.into_iter().map(|r| (r.text, r.style.size)).collect::<Vec<_>>();
+    // With the Type tool still chosen after the copy.
+    caret(&mut app, 8);
+    app.session.tool_text("A", v).unwrap();
+    assert_eq!(runs(&app), [("Vitamin A".to_string(), 12.0)]);
+    // And after a paste.
+    type_command(&mut app, "edit.paste");
+    app.session.tool_key(vectorcraft_tools::ToolKey::Home, Default::default(), v).unwrap();
+    app.session.tool_text("A", v).unwrap();
+    assert_eq!(runs(&app), [("AVitamin A".to_string(), 12.0), ("A".to_string(), 36.0)]);
+}
+
+#[test]
+fn a_type_paste_keeps_the_size_a_scaled_object_shows() {
+    let (mut app, _board) = super::sysclip::app();
+    let source = formatted_paragraphs(&mut app);
+    let len = type_at(&app, source).plain_text().len();
+    run(&mut app, "text.setRangeStyle", json!({"id": source, "size": 24, "leading": 30, "baselineShift": 2}));
+    run(&mut app, "text.setFormat", json!({"id": source, "start": 0, "end": 1, "hyphenationZone": 18}));
+    let stored = type_at(&app, source);
+    run(&mut app, "object.transform", json!({"ids": [source], "matrix": [4, 0, 0, 2, 0, 0]}));
+    edit_type(&mut app, source, 0, len);
+    type_command(&mut app, "edit.copy");
+
+    let shown = |t: &vectorcraft_doc::TextObject| {
+        let s = t.effective_char_style(&t.first_style()).unwrap();
+        (s.size, s.leading, s.baseline_shift, s.h_scale)
+    };
+    let expected = shown(&type_at(&app, source));
+    assert_eq!((expected.0, expected.1, expected.2), (48.0, Some(60.0), 4.0));
+    // Into unscaled type.
+    let plain = new_type(&mut app, "");
+    edit_type(&mut app, plain, 0, 0);
+    type_command(&mut app, "edit.paste");
+    let t = type_at(&app, plain);
+    assert_eq!(shown(&t), expected);
+    let p = t.para_at(0);
+    let tabs: Vec<f64> = p.tabs.iter().map(|t| t.position).collect();
+    assert_eq!((p.left_indent, p.right_indent, p.first_line_indent, p.space_after, tabs), (72.0, 120.0, 32.0, 24.0, vec![288.0]));
+    assert_eq!(p.hyphenation.zone, 72.0);
+    // Back into the scaled type: what it stores.
+    edit_type(&mut app, source, 0, len);
+    type_command(&mut app, "edit.paste");
+    let t = type_at(&app, source);
+    assert_eq!((t.runs, t.para, t.paras), (stored.runs, stored.para, stored.paras));
+    // As art.
+    let v = app.view_info();
+    app.session.select_tool("selection", v).unwrap();
+    run(&mut app, "edit.paste", json!({}));
+    let art = app.session.active().unwrap().selection.objects[0].0;
+    assert_eq!(shown(&type_at(&app, art)), expected);
+}
+
 /// #5929: a styled Type-range Copy pasted into a new point type object made by a Type tool click
 /// (placeholder text selected) keeps its font, size and colour, and replaces the placeholder: the
 /// paste takes the copied runs, not the new object's default style.
@@ -789,4 +1054,106 @@ fn a_type_range_paste_into_new_point_type_keeps_its_formatting() {
     assert_eq!(t.runs[0].style.font_family, "Source Serif 4");
     assert_eq!(t.runs[0].style.size, 28.0);
     assert_eq!(t.runs[0].style.fill, Paint::solid(Color::rgb8(0, 255, 0)));
+}
+
+#[test]
+fn copy_and_cut_settle_deferred_same_text_formatting() {
+    for select_command in [false, true] {
+        for command in ["edit.copy", "edit.cut"] {
+            let (mut app, _board) = super::sysclip::app();
+            let source = formatted_paragraphs(&mut app);
+            let expected = type_at(&app, source);
+            edit_type(&mut app, source, 0, expected.plain_text().len());
+            type_command(&mut app, "edit.copy");
+            let into = new_type(&mut app, &expected.plain_text());
+            let before = type_at(&app, into);
+            app.session.prefs.real_time_drawing = false;
+            edit_type(&mut app, into, 0, expected.plain_text().len());
+            type_command(&mut app, "edit.paste");
+            assert_eq!(type_at(&app, into), before, "the preview remains deferred");
+            if select_command {
+                run(&mut app, "select.all", json!({}));
+            } else {
+                app.session.set_tool_option("select", &json!({"start": 0, "end": expected.plain_text().len()}));
+                assert_eq!(type_at(&app, into), before, "selection alone does not commit the preview");
+            }
+            // A copy that does nothing must not pass by leaving the source's payload on the clipboard.
+            app.session.clipboard.type_range = None;
+            type_command(&mut app, command);
+            let fragment = app.session.clipboard.type_range.as_ref().unwrap();
+            assert_eq!(fragment.paras, expected.paragraph_styles(), "{command}, selection command {select_command}");
+            assert_eq!(fragment.ruby, expected.ruby, "{command}, selection command {select_command}");
+        }
+    }
+}
+
+#[test]
+fn refused_typing_commit_does_not_copy_or_cut_stale_text() {
+    let (mut app, _board) = super::sysclip::app();
+    let source = new_type(&mut app, "Original");
+    edit_type(&mut app, source, 0, 8);
+    type_command(&mut app, "edit.copy");
+    let clipboard = app.session.clipboard.type_range.clone();
+    app.session.prefs.real_time_drawing = false;
+    let view = app.view_info();
+    app.session.tool_text("Pending", view).unwrap();
+    app.session.set_tool_option("selectAll", &json!(true));
+    let pending = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone();
+    // A deferred command that cannot be applied must leave both text and clipboard intact.
+    app.session.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
+    let failed_preview = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone();
+    for cut in [false, true] {
+        assert!(!crate::panels::character::text_copy(&mut app, cut));
+        assert_eq!(app.session.clipboard.type_range, clipboard);
+        assert_eq!(type_at(&app, source).plain_text(), "Original");
+        assert!(app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().preview, failed_preview);
+        assert_eq!(app.session.tool_options().get("typing").and_then(Value::as_bool), Some(true));
+    }
+    app.session.active_mut().unwrap().interaction.as_mut().unwrap().preview = pending;
+    assert!(crate::panels::character::text_copy(&mut app, false));
+    assert_eq!(app.session.clipboard.text().as_deref(), Some("Pending"));
+    assert_eq!(type_at(&app, source).plain_text(), "Pending");
+}
+
+/// A plain paste and an unrelated clipboard paste cannot reuse an injected tool fragment.
+#[test]
+fn type_paste_clears_unselected_tool_fragments() {
+    let _guard = TEST_CLIP_LOCK.lock().unwrap();
+    for plain in [false, true] {
+        let (mut app, _) = super::sysclip::app();
+        let into = new_type(&mut app, "x");
+        edit_type(&mut app, into, 1, 1);
+        let fragment = vectorcraft_doc::TypeFragment {
+            runs: vec![vectorcraft_doc::TextRun::new("A", vectorcraft_doc::CharStyle { size: 36.0, ..Default::default() })],
+            ..Default::default()
+        };
+        app.session.set_tool_option("copy", &json!(fragment));
+        crate::panels::character::text_paste(&mut app, Some("A".into()), plain);
+        let pasted = type_at(&app, into);
+        assert_eq!(pasted.plain_text(), "xA");
+        assert!(!pasted.runs.is_empty());
+        assert!(pasted.runs.iter().all(|r| r.style.size == 12.0));
+        // A later input with the same text also keeps the insertion style.
+        let view = app.view_info();
+        app.session.tool_text("A", view).unwrap();
+        let typed = type_at(&app, into);
+        assert!(!typed.runs.is_empty());
+        assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
+        app.session.set_tool_option("copy", &json!(fragment));
+        crate::panels::character::text_paste(&mut app, Some(String::new()), plain);
+        app.session.tool_text("A", view).unwrap();
+        let typed = type_at(&app, into);
+        assert!(!typed.runs.is_empty());
+        assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
+        // A rejected control character cannot leave a stale fragment for later input.
+        app.session.set_tool_option("copy", &json!(fragment));
+        let before = type_at(&app, into);
+        crate::panels::character::text_paste(&mut app, Some("\0".into()), plain);
+        assert_eq!(type_at(&app, into), before);
+        app.session.tool_text("A", view).unwrap();
+        let typed = type_at(&app, into);
+        assert!(!typed.runs.is_empty());
+        assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
+    }
 }

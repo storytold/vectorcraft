@@ -24,7 +24,9 @@ pub fn paint_face(gradient: &GradientPaint) -> FacePaint {
     FacePaint::new(hasher.finish(), move |cx, rect| gradient_mesh(cx, rect, &gradient))
 }
 
-fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientPaint) {
+/// Paints `gradient` into `rect` as [`paint_face`]'s face does, without building a keyed face
+/// (for a painter that draws it once and never caches it).
+pub fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientPaint) {
     let rect = rect.round_to_pixels(cx.painter.pixels_per_point());
     if !(rect.width() > 0.0 && rect.height() > 0.0) {
         return;
@@ -135,16 +137,29 @@ pub fn chip_grid(g: &Gradient, width: f32, height: f32) -> (usize, usize) {
 /// chip showing `gp` as it would look on an object of that size, with the gradient's opacity as
 /// their alpha.
 pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: usize, rows: usize) -> Vec<Color32> {
-    let b = vectorcraft_geom::kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
+    let b = craft_geom::kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
     let rgba = |(c, a): (vectorcraft_color::Color, f32)| {
         let [r, g, b, a] = c.to_rgba8(if a.is_finite() { a } else { 1.0 });
         Color32::from_rgba_unmultiplied(r, g, b, a)
     };
     let at = |k: usize| {
         let (i, j) = (k % (cols + 1), k / (cols + 1));
-        vectorcraft_geom::kurbo::Point::new(b.width() * i as f64 / cols as f64, b.height() * j as f64 / rows as f64)
+        craft_geom::kurbo::Point::new(b.width() * i as f64 / cols as f64, b.height() * j as f64 / rows as f64)
     };
     let n = (cols + 1) * (rows + 1);
+    if let Some(contour) = gp.contour() {
+        let reach = b.width().min(b.height()) * 0.3;
+        let sample = gp.gradient.sampler();
+        return (0..n)
+            .map(|k| {
+                let p = at(k);
+                let from_edge = p.x.min(b.width() - p.x).min(p.y).min(b.height() - p.y);
+                let depth = (from_edge / reach).clamp(0.0, 1.0) as f32;
+                let t = if contour.direction == vectorcraft_color::ContourDirection::Inward { depth } else { 1.0 - depth };
+                rgba(sample(t))
+            })
+            .collect();
+    }
     if gp.gradient.kind == GradientKind::Freeform {
         let Some(painted) = vectorcraft_color::freeform::painted_box(b) else { return vec![Color32::TRANSPARENT; n] };
         let field = gp.freeform_on(painted).model_field(vectorcraft_color::freeform::spread_scale(painted));
@@ -163,10 +178,11 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
     if gp.gradient.kind == GradientKind::Conic && gp.geom.is_some_and(|g| g.is_mirrored()) {
         geom.aspect = -1.0;
     }
+    let sample = gp.gradient.sampler();
     (0..n)
         .map(|k| {
             let t = gp.gradient.spread_param(geom.param_at(gp.gradient.kind, at(k))).clamp(0.0, 1.0) as f32;
-            rgba(gp.gradient.sample(t))
+            rgba(sample(t))
         })
         .collect()
 }
@@ -207,9 +223,8 @@ mod tests {
         // From the right: a quarter turn on is below the center, halfway around left of it.
         assert!(at(&chip, 2, 4).abs_diff(191) <= 2 && at(&chip, 2, 0).abs_diff(64) <= 2, "{chip:?}");
         assert!(at(&chip, 0, 2).abs_diff(128) <= 2, "{chip:?}");
-        let c = vectorcraft_geom::kurbo::Point::new(50.0, 50.0);
-        gp.geom =
-            Some(vectorcraft_color::GradientGeom { start: c, end: c + vectorcraft_geom::kurbo::Vec2::new(10.0, 0.0), aspect: -1.0, focal: None });
+        let c = craft_geom::kurbo::Point::new(50.0, 50.0);
+        gp.geom = Some(vectorcraft_color::GradientGeom { start: c, end: c + craft_geom::kurbo::Vec2::new(10.0, 0.0), aspect: -1.0, focal: None });
         let mirrored = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
         assert!(at(&mirrored, 2, 4).abs_diff(64) <= 2 && at(&mirrored, 2, 0).abs_diff(191) <= 2, "{mirrored:?}");
     }
@@ -298,13 +313,18 @@ mod tests {
 
     #[test]
     fn freeform_chip_shows_the_points_opacity() {
+        use craft_geom::kurbo::Point;
         use vectorcraft_color::{Freeform, FreeformPoint};
-        use vectorcraft_geom::kurbo::Point;
-        let mut gp = paint(GradientKind::Freeform, 0.0);
-        let clear = FreeformPoint { opacity: 0.0, ..FreeformPoint::new(Point::new(10.0, 10.0), Color::BLACK) };
-        gp.freeform = Some(Freeform { points: vec![clear], ..Default::default() });
-        let chip = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
-        assert!(chip.iter().all(|c| c.a() == 0), "{chip:?}");
+        let chip = |opacity: f32| {
+            let mut gp = paint(GradientKind::Freeform, 0.0);
+            let point = FreeformPoint { opacity, ..FreeformPoint::new(Point::new(10.0, 10.0), Color::BLACK) };
+            gp.freeform = Some(Freeform { points: vec![point], ..Default::default() });
+            gradient_chip_colors(&gp, 20.0, 20.0, 4, 4)
+        };
+        let (clear, opaque) = (chip(0.0), chip(1.0));
+        assert_eq!((clear.len(), opaque.len()), (25, 25), "a color at each corner of the 4 by 4 cells");
+        assert!(clear.iter().all(|c| c.a() == 0), "{clear:?}");
+        assert!(opaque.iter().all(|c| *c == Color32::BLACK), "{opaque:?}");
     }
 
     /// A Holographic glow's chip is clear at the corners and nearly opaque at the center; a foil's
@@ -320,13 +340,14 @@ mod tests {
         assert!([0, 4, 20, 24].iter().all(|&i| glow[i].a() == 0), "{glow:?}");
         assert!(glow[2 * 5 + 2].a() >= 240, "{glow:?}");
         let foil = chip("Prism Veil");
+        assert_eq!(foil.len(), glow.len(), "the same 5 by 5 corners");
         assert!(foil.iter().all(|c| c.a() == 255), "{foil:?}");
     }
 
     #[test]
     fn freeform_chip_mixes_points_in_the_model_they_share() {
+        use craft_geom::kurbo::Point;
         use vectorcraft_color::{Freeform, FreeformPoint};
-        use vectorcraft_geom::kurbo::Point;
         let chip = |a: Color, b: Color| {
             let p = |x, c| FreeformPoint::new(Point::new(x, 10.0), c);
             let mut gp = paint(GradientKind::Freeform, 0.0);
