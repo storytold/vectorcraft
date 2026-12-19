@@ -59,9 +59,10 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
-/// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
+/// passes to Edit Symbol; the source box inferred by Free Distort; and the flag that keeps a screen
+/// export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 44] = [
+const REPLAY_ONLY: [(&str, &str); 45] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -106,13 +107,14 @@ const REPLAY_ONLY: [(&str, &str); 44] = [
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
+    ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
 ];
 
 pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
+/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values or batch step flags for files already written.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
@@ -136,6 +138,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
         && let Some(Value::Array(steps)) = p.get_mut("commands")
     {
         for step in steps {
+            if let Some(step) = step.as_object_mut() {
+                step.remove(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED);
+            }
             let id = step.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
             if let Some(p) = step.get_mut("params") {
                 strip(&id, p);

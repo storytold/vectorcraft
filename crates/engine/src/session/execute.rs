@@ -1,6 +1,6 @@
 use super::{
-    CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
-    cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
+    CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
+    TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
@@ -38,6 +38,41 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
 fn unchanged_font_settings(id: &str, r: &Value) -> bool {
     (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
         || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
+}
+
+/// Buffer a direct command along with any completed screen export it made.
+fn buffer_preview_command(
+    it: &mut Interaction,
+    id: &str,
+    params: Value,
+    result: &Value,
+    ran_defaults_only: bool,
+    basic: bool,
+    (selection_changed, defaults_changed): (bool, bool),
+) {
+    // A confirmation request (an export or package that would replace files) leaves the settings untouched.
+    // Replaying it could write files or remember settings if the original collision no longer exists.
+    if result.get("replaces").is_some() {
+        return;
+    }
+    if id == "document.exportForScreens" {
+        // Folder exports report file names or a ZIP byte count. In-memory exports return file objects or ZIP data.
+        if result.get("dataBase64").is_none() && (result["bytes"].is_number() || result["files"].get(0).is_some_and(Value::is_string)) {
+            it.screen_exports_written.insert(it.preview_commands.len());
+        }
+    }
+    // An unapplied tool preview is replaced by the direct edit.
+    if it.preview_queued {
+        it.preview = None;
+        it.preview_warn_on_snap = false;
+        it.preview_queued = false;
+    }
+    // Cancellation must preserve the baseline defaults even when the restored selection
+    // would otherwise replace them through appearance inheritance.
+    it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &params);
+    it.preview_selection_changed |= selection_changed;
+    it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
+    it.preview_commands.push((id.to_string(), params));
 }
 
 impl Session {
@@ -381,7 +416,7 @@ impl Session {
         };
         // The entries the command journals belong to the undo groups of the documents it edits, and to
         // the group of the document it starts in when it ends there too.
-        let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
@@ -469,25 +504,14 @@ impl Session {
             // survives preview cancellation and must not turn layout cache changes into an undo step.
             // Commands that leave typing active are already accepted independently of its
             // replaceable text preview. Journal them now without consuming that preview.
-            let (selection_changed, defaults_changed) = drawing_state.map_or((false, false), |(selection, paint)| {
+            let changes = drawing_state.map_or((false, false), |(selection, paint)| {
                 (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
             });
-            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
-                // Commands run directly in a panel's preview change its shown document. Keep them
-                // with the preview for replay; replacing or canceling the preview discards them too.
-                // An unapplied tool preview is replaced by the direct edit, not journaled as art.
-                if it.preview_queued {
-                    it.preview = None;
-                    it.preview_warn_on_snap = false;
-                    it.preview_queued = false;
-                }
-                // Cancellation must preserve the baseline defaults even when the restored selection
-                // would otherwise replace them through appearance inheritance.
-                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);
-                it.preview_selection_changed |= selection_changed;
-                it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
-                it.preview_commands.push((id.to_string(), p));
+            let buffered = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|it| super::edit::journals_in_preview(it, id, typing));
+            if let Some(it) = buffered {
+                buffer_preview_command(it, id, p, &r, ran_defaults_only, basic, changes);
             } else {
+                self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p));
             }
@@ -592,8 +616,8 @@ impl Session {
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
-    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
+    /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)

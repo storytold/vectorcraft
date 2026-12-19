@@ -1176,6 +1176,44 @@ fn a_failed_save_does_not_stamp_the_documents_dates() {
     assert!(!s.doc().unwrap().is_dirty());
 }
 
+/// A failed dialog preview opened during a background write shares the saved snapshot after the write finishes.
+#[test]
+fn a_background_save_keeps_a_document_with_an_unchanged_preview_clean() {
+    let dir = vectorcraft_testkit::TempDir::new("background-save-unchanged-preview");
+    let path = dir.join("drawing.vectorcraft");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let params = json!({"path": path.to_string_lossy(), "modified": 2_000_000_100, "pdfCompatible": false});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let (started, writing) = std::sync::mpsc::channel();
+    let (resume, wait_for_resume) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        job.write_streamed(&mut |p, fill| {
+            started.send(()).unwrap();
+            wait_for_resume.recv().unwrap();
+            super::write_file_with(p, fill)
+        })
+        .unwrap();
+        job
+    });
+
+    writing.recv().unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+    resume.send(()).unwrap();
+    worker.join().unwrap().complete(&mut s, uid);
+
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    let st = s.doc().unwrap();
+    assert!(!st.is_dirty());
+    assert_eq!(written.metadata.modified, Some(2_000_000_100));
+    assert_eq!(st.doc.metadata, written.metadata);
+    assert!(std::sync::Arc::ptr_eq(&st.doc, &st.interaction.as_ref().unwrap().doc));
+}
+
 /// #4284: a photo whose EXIF orientation says the camera was turned places upright: its pixels
 /// turned as the orientation says, its width and height swapped. One without keeps its own bytes.
 #[test]

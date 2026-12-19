@@ -577,6 +577,11 @@ pub struct Session {
     /// dropped press selects again, with changes made by outside commands during the press
     /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
+    /// The last press took a dialog's live preview off the document
+    /// ([`Session::leave_dialog_preview`]). The marker lasts through release and a pending edit,
+    /// so an interaction the gesture begins, typing at the caret it placed included, is marked
+    /// [`crate::Interaction::over_dialog_preview`]. Choosing another tool clears it.
+    pub(crate) press_left_dialog_preview: bool,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
     /// The rulers' origin being dragged out of their corner ([`Session::ruler_origin_drag`]).
