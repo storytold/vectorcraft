@@ -201,7 +201,6 @@ impl VectorcraftApp {
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
-                #[cfg(any(windows, test))]
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,

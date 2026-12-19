@@ -1,6 +1,7 @@
 //! Merge neighboring tiles with similar intensity into larger Repeater placements.
 
 use crate::repeater::MAX_REPEATER_CELLS;
+use crate::repeater_path::{covering_steps, whole_steps};
 use kurbo::{Point, Rect};
 use serde::{Deserialize, Serialize};
 
@@ -76,8 +77,8 @@ pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sam
     {
         return None;
     }
-    let columns = ((size.width / spec.max_size).ceil() as usize).max(1);
-    let rows = ((size.height / spec.max_size).ceil() as usize).max(1);
+    let columns = (covering_steps(size.width / spec.max_size) as usize).max(1);
+    let rows = (covering_steps(size.height / spec.max_size) as usize).max(1);
     // Rounded box edges can leave boxes empty, so each axis keeps only its boxes with positive
     // size, and only the leaf count below limits their product.
     if columns > MAX_REPEATER_CELLS || rows > MAX_REPEATER_CELLS {
@@ -127,13 +128,18 @@ fn axis_leaves(boxes: &[(f64, f64)], min_size: f64) -> usize {
     leaves
 }
 
+/// Whether a side of `size` splits into two halves of at least `min_size`.
+fn splits(size: f64, min_size: f64) -> bool {
+    whole_steps(size * 0.5 / min_size) >= 1.0
+}
+
 fn interval_leaves(low: f64, high: f64, min_size: f64, leaves: &mut usize) {
     if *leaves > MAX_REPEATER_CELLS {
         return;
     }
     let size = high - low;
     let center = low + size * 0.5;
-    if size * 0.5 >= min_size && low < center && center < high {
+    if splits(size, min_size) && low < center && center < high {
         interval_leaves(low, center, min_size, leaves);
         interval_leaves(center, high, min_size, leaves);
     } else {
@@ -164,8 +170,8 @@ fn merge_tiles(
 ) -> Option<Tones> {
     let size = bounds.size();
     let center = Point::new(bounds.x0 + size.width * 0.5, bounds.y0 + size.height * 0.5);
-    let split_x = size.width * 0.5 >= min_size && bounds.x0 < center.x && center.x < bounds.x1;
-    let split_y = size.height * 0.5 >= min_size && bounds.y0 < center.y && center.y < bounds.y1;
+    let split_x = splits(size.width, min_size) && bounds.x0 < center.x && center.x < bounds.x1;
+    let split_y = splits(size.height, min_size) && bounds.y0 < center.y && center.y < bounds.y1;
     let first_tile = tiles.len();
     let tones = if split_x || split_y {
         let horizontal = if split_x { &[bounds.x0, center.x, bounds.x1][..] } else { &[bounds.x0, bounds.x1][..] };
@@ -247,6 +253,17 @@ mod tests {
     }
 
     #[test]
+    fn rounding_error_in_the_bounds_keeps_the_number_of_tiles() {
+        // Alternating tones keep all 4 pt tiles apart: 24 across and 16 down.
+        for error in [-1e-12, 0.0, 1e-12] {
+            let bounds = Rect::new(0.0, 0.0, 96.0 + error, 64.0 + error);
+            let spec = RecursionSpec { tolerance: 0.0, ..SPEC };
+            let tiles = recursion_tiles(bounds, spec, |point| f64::from(((point.x / 4.0).floor() + (point.y / 4.0).floor()) as i32 % 2));
+            assert_eq!(tiles.len(), 24 * 16, "off by {error}");
+        }
+    }
+
+    #[test]
     fn oversized_requests_do_not_call_the_sampler() {
         let bounds = Rect::new(0.0, 0.0, 100_000.0, 100_000.0);
         let mut calls = 0;
@@ -297,8 +314,9 @@ mod tests {
     }
 
     #[test]
-    fn the_work_limit_uses_the_rounded_box_edges() {
-        // Nominal 0.1 pt boxes stay whole, but rounded box edges let about half of them split.
+    fn the_work_limit_counts_boxes_that_split_at_the_smallest_size() {
+        // Half a 0.1 pt box misses the smallest size only by rounding, so every box splits and the
+        // 100,000 boxes make 400,000 tiles.
         let bounds = Rect::new(0.0, 0.0, 100.0, 10.0);
         let spec = RecursionSpec { min_size: 0.05000000000000001, max_size: 0.1, tolerance: 0.0 };
         let mut calls = 0;
