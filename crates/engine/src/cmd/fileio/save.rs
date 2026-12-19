@@ -1177,7 +1177,11 @@ impl SaveJob {
     /// them: what the format loses, then the plan's notes on its params (a reply sent before the
     /// file is written, as Background Save's, gives these).
     pub fn known_warnings(&self) -> Vec<String> {
-        self.format_losses().chain(self.plan.notes.iter().cloned()).collect()
+        let rendition = match self.plan.format.id {
+            "vectorcraft" | "template" => super::native::rendition_warning(&self.doc, &self.params),
+            _ => None,
+        };
+        self.format_losses().chain(rendition.map(str::to_owned)).chain(self.plan.notes.iter().cloned()).collect()
     }
 
     /// Encode one file of `doc` in the job's format.
@@ -1340,7 +1344,7 @@ impl SaveJob {
             fallback = kept_lobes;
             written = out.n;
             let r = match r {
-                Ok(()) => out.inner.flush(),
+                Ok(_) => out.inner.flush(),
                 Err(e) => {
                     failed = Some(e);
                     Err(std::io::Error::other("the file couldn't be encoded"))
@@ -1531,12 +1535,14 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
     let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
-    let notes: Vec<String> = warnings.into_iter().chain(policy_notes).collect();
     // Back to the saved file: its recovery copy has nothing left to recover.
     let uid = s.doc()?.uid;
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
+    if format.id == "pdf" {
+        super::load::refresh_pdf_losses(st, &path, &warnings);
+    }
     st.svg_open_sizing = svg_open_sizing;
     st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
     st.svg_open_physical = st.svg_open_restored && svg_physical_size;
@@ -1553,6 +1559,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
             st.save_options.remove("preview");
         }
     }
+    let notes: Vec<String> = warnings.into_iter().chain(policy_notes).collect();
     let mut reply = json!({ "path": path });
     if !notes.is_empty() {
         reply["warnings"] = json!(notes);

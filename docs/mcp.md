@@ -2723,6 +2723,12 @@ artboard in order. Separate PDFs and page subsets export the artwork with one wa
 omitted form fields. A native project keeps the form in the master file. Separate artboard
 files, exporter plug-ins and the editing copies in SVG, EPS and AI files omit it.
 
+Changing the artboard layout does not prevent saving a native project. If the optional
+embedded PDF can no longer position the form fields, Save warns and includes artwork only
+in that PDF. The project still holds the form. Restore the original artboards, sizes and
+order before exporting an interactive PDF. File › Revert checks the reloaded PDF for omitted
+fields, so replacing an unsupported form at its original path still needs confirmation.
+
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.
 Each page gets an artboard of its `cropTo` box (`bounding`: its art's bounds; a blank page gets its crop box), in a row from the left 36 pt apart, and

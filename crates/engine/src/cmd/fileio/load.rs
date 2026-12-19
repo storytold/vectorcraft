@@ -1917,6 +1917,16 @@ fn is_loss(note: &str) -> bool {
     note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_pdf::is_form_loss(note) || vectorcraft_eps::is_loss(note)
 }
 
+/// Revert keeps the tab, but the PDF on disk may now contain different fields.
+/// A clean reload clears only the guard for this source, never one from a different import.
+pub(super) fn refresh_pdf_losses(st: &mut crate::DocState, path: &str, warnings: &[String]) {
+    let losses: Vec<_> = warnings.iter().filter(|w| is_loss(w)).cloned().collect();
+    if !losses.is_empty() || st.imported_from.as_deref().is_some_and(|source| same_file(source, path)) {
+        st.imported_from = (!losses.is_empty()).then(|| path.to_owned());
+        st.import_losses = losses;
+    }
+}
+
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading
 /// it left something out (hidden text, art or layers), unless `p` has `acknowledgeLoss: true`.
 /// Another name keeps the original file, with all it has.

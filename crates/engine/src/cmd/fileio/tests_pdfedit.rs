@@ -42,6 +42,73 @@ fn form_pdf() -> Vec<u8> {
     pdf_with_catalog(&[page], &[field, &appearance, font], catalog, None)
 }
 
+#[test]
+fn resizing_a_form_keeps_native_save_available() {
+    let dir = vectorcraft_testkit::TempDir::new("native-form");
+    let project = tmp(&dir, "flowers.vectorcraft");
+    let mut s = Session::new();
+    open(&mut s, "flowers.pdf", &form_pdf());
+    let initial = s.execute("file.saveAs", &json!({"path": project})).unwrap();
+    assert_eq!(initial["warnings"], json!([]));
+    let embedded = vectorcraft_format::pdf_content(&std::fs::read(&project).unwrap()).unwrap();
+    assert!(vectorcraft_pdf::open_pdf(&embedded, None).unwrap().has_form());
+
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 250})).unwrap();
+    let saved = s.execute("document.save", &json!({})).unwrap();
+    assert!(saved["warnings"].to_string().contains("embedded PDF"), "{saved}");
+    let bytes = std::fs::read(&project).unwrap();
+    let embedded = vectorcraft_format::pdf_content(&bytes).unwrap();
+    assert!(!vectorcraft_pdf::open_pdf(&embedded, None).unwrap().has_form());
+    let copy = s.execute("file.saveCopy", &json!({})).unwrap();
+    assert_eq!(copy["warnings"], saved["warnings"]);
+    let compact = s.execute("file.saveCopy", &json!({"pdfCompatible": false})).unwrap();
+    assert_eq!(compact["warnings"], json!([]));
+    assert!(vectorcraft_format::pdf_content(&b64(&compact)).is_none());
+
+    let mut reopened = Session::new();
+    reopened.execute("document.open", &json!({"path": project})).unwrap();
+    let target = tmp(&dir, "wrong-size.pdf");
+    // A background Save As PDF must refuse the layout too, without offering the native fallback.
+    let plan = save_plan(&reopened, SaveMode::SaveAs, &json!({"path": target})).unwrap();
+    let job = save_job(&mut reopened, plan).unwrap();
+    assert!(!job.known_warnings().iter().any(|note| note.contains("embedded PDF")));
+    assert!(job.encode().is_err());
+    let error = reopened.execute("document.exportPdf", &json!({"path": target})).unwrap_err();
+    assert!(error.to_string().contains("original size"), "{error}");
+    assert!(!std::path::Path::new(&target).exists());
+    reopened.execute("artboard.setProps", &json!({"index": 0, "width": 200})).unwrap();
+    let pdf = b64(&reopened.execute("document.exportPdf", &json!({})).unwrap());
+    assert!(vectorcraft_pdf::open_pdf(&pdf, None).unwrap().has_form());
+    assert_eq!(String::from_utf8_lossy(&pdf).matches("(Tulip)").count(), 2, "value and appearance");
+}
+
+#[test]
+fn revert_refreshes_the_overwrite_guard_when_the_source_form_changes() {
+    let dir = vectorcraft_testkit::TempDir::new("revert-form");
+    let path = tmp(&dir, "flowers.pdf");
+    let supported = form_pdf();
+    let unsupported = patched(&supported, b"/DR 7 0 R", b"/XFA [ ] ");
+    std::fs::write(&path, &supported).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let edit = json!({"x": 20, "y": 20, "width": 10, "height": 10});
+    s.execute("shape.rectangle", &edit).unwrap();
+    std::fs::write(&path, &unsupported).unwrap();
+    let reverted = s.execute("file.revert", &json!({})).unwrap();
+    assert!(reverted["warnings"].to_string().contains("XFA"), "{reverted}");
+    for (cmd, params) in [("document.save", json!({})), ("document.exportPdf", json!({"path": path}))] {
+        let error = s.execute(cmd, &params).unwrap_err();
+        assert!(error.to_string().contains("acknowledgeLoss"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), unsupported);
+    }
+
+    s.execute("shape.rectangle", &edit).unwrap();
+    std::fs::write(&path, &supported).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    s.execute("document.exportPdf", &json!({"path": path})).unwrap();
+    assert!(vectorcraft_pdf::open_pdf(&std::fs::read(&path).unwrap(), None).unwrap().has_form());
+}
+
 /// The editing copies in other artwork formats must not include the PDF's fields.
 #[test]
 fn artwork_attachments_leave_out_pdf_form_data() {
