@@ -436,9 +436,10 @@ fn rooted(path: &std::path::Path) -> bool {
 /// is the segment before the first separator, decoded on its own; the rest is decoded and split at either
 /// separator. A network path resolves as a link in a document on its share, and a verbatim path in
 /// its plain form. `None` when a path refused as a device is not verbatim, when the server or share
-/// is empty, holds a separator, a `?` or a `:`, or the server is `localhost`, and for a verbatim
-/// path whose plain form would name another file: a name that ends in a dot or a space, or an empty
-/// name before the last, or a drive prefix with no following separator.
+/// is empty or only dots and spaces, or holds a character Windows allows in neither name (a
+/// separator or one of `: * ? " < > |`), when the server is `localhost`, and for a verbatim path whose
+/// plain form would name another file: a name that ends in a dot or a space, or an empty name before
+/// the last, or a drive prefix with no following separator.
 fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path::PathBuf> {
     let tail = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
     let raw = tail.split(['?', '#']).next()?;
@@ -467,7 +468,7 @@ fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path
         &first
     };
     let share = segments.next()?;
-    let plain = |part: &str| !part.is_empty() && !part.contains(['/', '\\', '?', ':']);
+    let plain = |part: &str| !part.trim_matches(['.', ' ']).is_empty() && !part.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']);
     if !plain(server) || !plain(share) || server.eq_ignore_ascii_case("localhost") {
         return None;
     }

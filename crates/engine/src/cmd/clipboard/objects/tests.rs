@@ -646,6 +646,24 @@ fn a_file_link_with_an_invalid_share_path_is_refused() {
     assert_eq!(file_path("file://%6Cocalhost//server/share/photo.png"), None);
 }
 
+/// Windows allows none of `" * < > |` in a server or share name, written out or escaped, in any
+/// spelling of a network link. A name of only dots and spaces names no server or share either.
+#[test]
+fn a_file_link_with_a_server_or_share_name_windows_forbids_is_refused() {
+    use super::read::file_path;
+    for name in ["a|b", "a%7Cb", "a<b", "a%3cb", "a>b", "a*b", "a\"b", "a%22b", "a%3Fb", "..", "%2E%2e", "%20"] {
+        for authority in ["file://", "FILE:////", "file:////%3F/UNC/"] {
+            let server = format!("{authority}{name}/share/photo.png");
+            assert_eq!(file_path(&server), None, "{server}");
+            let share = format!("{authority}server/{name}/photo.png");
+            assert_eq!(file_path(&share), None, "{share}");
+        }
+    }
+    assert_eq!(file_path("file:////C|/share/photo.png"), None);
+    assert_eq!(file_path("file://C|/photo.png").as_deref(), Some(r"C:\photo.png"));
+    assert_eq!(file_path("file://files.example/art$/photo.png").as_deref(), Some(r"\\files.example\art$\photo.png"));
+}
+
 /// A name ending in a dot or space, or an empty name, would change in the plain form.
 #[test]
 fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
