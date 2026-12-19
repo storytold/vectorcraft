@@ -465,19 +465,36 @@ impl<'a> Separator<'a> {
     }
 }
 
-/// Retain inputs to brush colorization before the plate converts them.
+/// Retain original paints for live blends and brush colorization before separating them.
 fn keep_brush_paints(node: &mut Node, blend_key: bool) {
     // A plain key can supply its paint to a generated stroke that uses the other key's brush.
+    let is_color_paint = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::Gradient(_));
     let frame = match &mut node.kind {
-        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        NodeKind::Text(text) => {
+            if blend_key {
+                for run in &mut text.runs {
+                    let style = &mut run.style;
+                    if style.overprint_fill && is_color_paint(&style.fill) {
+                        style.fill_plate_source = Some(Box::new(style.fill.clone()));
+                    }
+                    if style.overprint_stroke && is_color_paint(&style.stroke) {
+                        style.stroke_plate_source = Some(Box::new(style.stroke.clone()));
+                    }
+                }
+            }
+            text.type_path_paint.as_deref_mut()
+        }
         _ => None,
     };
     for item in node.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
-        if let AppearanceItem::Stroke(st) = item
-            && (blend_key || st.brush.is_some())
-            && matches!(st.paint, Paint::Solid { .. } | Paint::Gradient(_))
-        {
-            st.plate_source = Some(Box::new(st.paint.clone()));
+        match item {
+            AppearanceItem::Fill(fill) if blend_key && fill.overprint && is_color_paint(&fill.paint) => {
+                fill.plate_source = Some(Box::new(fill.paint.clone()));
+            }
+            AppearanceItem::Stroke(st) if (blend_key || st.brush.is_some()) && is_color_paint(&st.paint) => {
+                st.plate_source = Some(Box::new(st.paint.clone()));
+            }
+            _ => {}
         }
     }
     if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
@@ -1738,6 +1755,73 @@ mod mask_tests {
         assert_eq!(first.plate_source.as_deref(), Some(&lerp_paint(&cyan, &magenta, 0.25)));
         assert!(steps[3].appearance.stroke().unwrap().brush.is_none());
         assert_eq!(steps.last().unwrap().appearance.stroke().unwrap().plate_source.as_deref(), Some(&magenta));
+    }
+
+    #[test]
+    fn inkless_overprints_switch_at_halfway_in_live_blends() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, CharStyle, FillLayer, NodeId, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+        let mut insert_blend = |children| {
+            let id = d.alloc_id();
+            let blend = Node::new(id, NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+            d.insert(d.default_layer(), 0, blend).unwrap();
+            id
+        };
+        let path = |id, x, overprint, extra_fill| {
+            let mut appearance = Appearance::basic(magenta.clone(), Paint::None, 0.0);
+            appearance.fill_mut().unwrap().overprint = overprint;
+            if extra_fill {
+                appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+            }
+            Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance))
+        };
+        let same = insert_blend(vec![path(NodeId(10), 0.0, false, false), path(NodeId(11), 50.0, true, false)]);
+        let different = insert_blend(vec![path(NodeId(12), 0.0, false, false), path(NodeId(13), 50.0, true, true)]);
+        let text = |id, x, overprint| {
+            let style = CharStyle {
+                fill: magenta.clone(),
+                stroke: magenta.clone(),
+                stroke_width: 2.0,
+                overprint_fill: overprint,
+                overprint_stroke: overprint,
+                ..Default::default()
+            };
+            let text = TextObject::point(Point::new(x, 20.0), "Type", style);
+            Arc::new(Node::new(id, NodeKind::Text(Box::new(text))))
+        };
+        let characters = insert_blend(vec![text(NodeId(14), 0.0, false), text(NodeId(15), 50.0, true)]);
+        let plate = crate::print::plate_document(&d, &process_plate("Cyan"), "Cyan");
+        let steps = |id| {
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            blend_expand(children, spec)
+        };
+        for id in [same, different] {
+            let steps = steps(id);
+            let early = steps[1].appearance.fill().unwrap();
+            let late = steps[3].appearance.fill().unwrap();
+            assert!(!early.paint.is_none() && !early.overprint);
+            assert!(late.paint.is_none() && late.overprint);
+        }
+        let steps = steps(characters);
+        let NodeKind::Text(early) = &steps[1].kind else { panic!("early text step") };
+        let NodeKind::Text(late) = &steps[3].kind else { panic!("late text step") };
+        let (early, late) = (&early.runs[0].style, &late.runs[0].style);
+        assert!(!early.fill.is_none() && !early.overprint_fill);
+        assert!(!early.stroke.is_none() && !early.overprint_stroke);
+        assert!(late.fill.is_none() && late.overprint_fill);
+        assert!(late.stroke.is_none() && late.overprint_stroke);
+
+        let mut unpainted = path(NodeId(17), 50.0, true, false);
+        Arc::make_mut(&mut unpainted).appearance.fill_mut().unwrap().paint = Paint::None;
+        let composite = blend_expand(&[path(NodeId(16), 0.0, false, false), unpainted], &spec);
+        let late = composite[3].appearance.fill().unwrap();
+        assert_eq!(late.paint, magenta);
+        assert!(!late.overprint);
     }
 
     #[test]
