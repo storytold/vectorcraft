@@ -710,8 +710,10 @@ fn compare_page_type(
     // Preserve original path/region geometry. Extend only the glyph box measured on the flowed
     // frame, so the geometry-only retry observes the same boxes without flowing a second time.
     for (&slot, &glyphs) in &shares.glyph_boxes {
-        let Content::Made(_, Some(region), _) = &content[slot] else { continue };
-        let [path, _] = region_boxes(boxes, slot, *region);
+        let Content::Made(node, region, _) = &mut content[slot] else { continue };
+        let path = region.map(|r| region_boxes(boxes, slot, r)[0]).or_else(|| node.visual_bounds()).unwrap_or(glyphs);
+        // region_boxes accepts the pair only when its union equals the recorded region.
+        *region = Some(path.union(glyphs));
         boxes.resize(boxes.len().max(slot + 1), None);
         boxes[slot] = Some([path, glyphs]);
     }
