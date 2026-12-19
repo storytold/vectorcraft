@@ -2891,6 +2891,96 @@ fn a_rasterize_image_drawn_in_bands_composes_into_the_effect_raster() {
     assert_eq!(BAND_DESTINATION.get(), raster.data().as_ptr() as usize, "the bands write directly into the retained effect raster");
 }
 
+/// Coverage keeps the live cutoff and uses the surviving geometry's alpha on either image grid.
+#[test]
+fn bitmap_coverage_keeps_live_pixels_on_whole_banded_and_fallback_grids() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+
+    let mut d = Document::new(12.0, 12.0);
+    let mut path = |rect, opacity| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        Arc::new(n)
+    };
+    let keep = path(Rect::new(1.0, 1.25, 5.0, 11.0), 0.6);
+    let clear = path(Rect::new(7.0, 1.25, 11.0, 11.0), 0.4);
+    let mut group = Node::group(d.alloc_id(), vec![keep, clear]);
+    group.appearance.effects.push(Effect {
+        id: "rasterize".into(),
+        params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let mut r = Renderer::new();
+    let region = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let opts = RenderOptions { coverage_opacity: true, rasterize_bands: true, ..Default::default() };
+    let live_opts = RenderOptions { coverage_opacity: false, ..opts.clone() };
+    r.render_region_with(&d, region, 1.0, &live_opts);
+    let rasterized = RASTERIZED.get();
+    let whole = r.render_region_with(&d, region, 1.0, &opts);
+    assert_eq!(RASTERIZED.get() - rasterized, 1, "the whole image draws once for coverage");
+
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let rasterized = RASTERIZED.get();
+    Renderer::new().render_region_with(&d, region, 1.0, &live_opts);
+    let live_draws = RASTERIZED.get() - rasterized;
+    let (rasterized, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let banded = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert!(live_draws > 1, "the image needs more than one band");
+    assert_eq!(RASTERIZED.get() - rasterized, live_draws, "each band draws once for coverage");
+    assert_eq!(RASTERIZED_FROM_FRAME.get(), from_frame, "the bands stay on the image grid");
+    assert_eq!(whole.pixels, banded.pixels);
+    assert_eq!(whole.pixel(3, 5), [0, 0, 0, 255]);
+    assert_eq!(whole.pixel(9, 5), [0; 4]);
+
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let fallback = Renderer::new().render_region_with(&d, region, 1.0, &RenderOptions { rasterize_bands: false, ..opts.clone() });
+    let fallback_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(fallback_draws, 2, "the fallback draws both sources at output resolution");
+    assert_eq!(fallback.pixel(3, 5), [0, 0, 0, 255]);
+    let edge = fallback.pixel(3, 1);
+    assert!(edge[3] > 0 && edge[3] < 255, "the fallback carries partial edge coverage, got {edge:?}");
+}
+
+/// A Bitmap whose cells are smaller than an output pixel and that falls back to the output grid
+/// keeps coverage only where the live Bitmap keeps pixels: an opaque white fill that the live
+/// Bitmap clears stays clear, though it is fully covered at full opacity.
+#[test]
+fn bitmap_coverage_on_the_fallback_grid_keeps_only_live_pixels() {
+    use super::raster::RASTERIZE_BUDGET;
+
+    let mut d = Document::new(12.0, 12.0);
+    let mut path = |rect, color, opacity| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        Arc::new(n)
+    };
+    let keep = path(Rect::new(1.0, 1.25, 5.0, 11.0), Color::BLACK, 0.6);
+    let clear = path(Rect::new(7.0, 1.25, 11.0, 11.0), Color::WHITE, 1.0);
+    let mut group = Node::group(d.alloc_id(), vec![keep, clear]);
+    group.appearance.effects.push(Effect {
+        id: "rasterize".into(),
+        params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let region = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let opts = RenderOptions { coverage_opacity: true, rasterize_bands: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let live = Renderer::new().render_region_with(&d, region, 1.0, &RenderOptions { coverage_opacity: false, ..opts.clone() });
+    let coverage = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(live.pixel(9, 5)[3], 0, "the live Bitmap clears the white fill");
+    assert_eq!(coverage.pixel(9, 5), [0; 4], "coverage keeps only the pixels the live Bitmap keeps");
+    assert!(live.pixel(3, 5)[3] > 0 && coverage.pixel(3, 5)[3] > 0, "the black fill stays");
+}
+
 /// A large Rasterize inside a band uses the band's resolution, so only the outer Rasterize draws on its own grid.
 #[test]
 fn a_rasterize_image_drawn_in_bands_uses_the_band_resolution_for_a_large_child_image() {

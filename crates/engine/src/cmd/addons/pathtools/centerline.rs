@@ -17,7 +17,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Centerline…",
         ["Object", "Plug-ins", "Path Precision Tools"],
         None,
-        "{tolerance?: pt 0.01..10 (0.5), minimumBranchLength?: pt 0..1000000 (1), keepOriginal?: false, variableWidth?: false, ids?: [id…]} approximate the medial skeleton of each closed filled path or compound path using a binary mask sampled at half tolerance, then fit curves. Spurs that narrow into an outline corner are removed; a short arm that holds its width, is at least half as wide as its junction, and runs at least its tip radius along the skeleton can be kept. Examples include a crossbar end and the stem under a letter's bowl. The two junctions of an H stay separate when each joins exactly two stem runs and the bar, the stems run straight and roughly parallel, and the bar runs across both. Terminal branches shorter than minimumBranchLength are pruned shortest first, rejoining runs as side branches are removed. Only branches that end at a line end of the skeleton are removed; a run that ends where removed branches met, or that takes in a branch between two junctions, is kept. If pruning removes every branch of a component, the whole edit is refused. Branches become unfilled paths stroked with the source fill and their mean diameter; variableWidth keeps sampled diameters as a stroke profile. Strokes have round caps and joins. Skeleton rings remain closed; variableWidth is refused for rings. Clipping boundaries and components too small for a center path are refused. Strokes and effects of the source are ignored. Refuses unsupported or empty shapes and work exceeding 200000 source anchors, 4000000 mask cells, 512 skeleton nodes, 1024 skeleton branches or 200000 fitted anchors per object, or 200000000 cell-anchor tests per command, leaving all artwork unchanged; raise tolerance for a coarser approximation. Originals are replaced unless keepOriginal. One undo step → {ids, count}",
+        "{tolerance?: pt 0.01..10 (0.5), minimumBranchLength?: pt 0..1000000 (1), keepOriginal?: false, variableWidth?: false, ids?: [id…]} approximate the medial skeleton of each closed filled path or compound path using a binary mask sampled at half tolerance, then fit curves. Spurs that narrow into an outline corner are removed; a short arm that holds its width, is at least half as wide as its junction, and runs at least its tip radius along the skeleton can be kept. Examples include a crossbar end and the stem under a letter's bowl. The two junctions of an H stay separate when each joins exactly two stem runs and the bar, the stems run straight and roughly parallel, and the bar runs across both. Terminal branches shorter than minimumBranchLength are pruned shortest first, rejoining runs as side branches are removed. Only branches that end at a line end of the skeleton are removed; a run that ends where removed branches met, or that takes in a branch between two junctions, is kept. If pruning removes every branch of a component, the whole edit is refused. Branches become unfilled paths stroked with the source fill and their mean diameter; variableWidth keeps sampled diameters as a stroke profile. Open branches can retain square ends supported by straight or tapered source boundaries, and sharp corners supported by the source. A branch with different free-end caps splits into two paths at a straight, constant-width seam. Mixed caps require a visible, opaque solid fill and a supported seam. Recovered ends are placed so that the stroke ends at the source's faces at the width it uses. A branch with a supported square end and an unclassified opposite free end is refused. Skeleton rings remain closed; variableWidth is refused for rings. Clipping boundaries and components too small for a center path are refused. Strokes and effects of the source are ignored. Refuses unsupported or empty shapes and work exceeding 200000 source anchors, 4000000 mask cells, 512 skeleton nodes, 1024 skeleton branches or 200000 fitted anchors per object, or 200000000 cell-anchor tests per command, leaving all artwork unchanged; raise tolerance for a coarser approximation. Originals are replaced unless keepOriginal. One undo step → {ids, count}",
         has_selection,
         centerline
     )]
@@ -124,52 +124,102 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
         if sampled.iter().any(|seen| !seen) {
             return Err(bad(COMMAND, "a contour has no interior samples at this tolerance; lower tolerance"));
         }
-        let mut lines =
-            vectorcraft_trace::mask_centerlines_watched(&mask, w, h, tolerance / step, minimum / step, vectorcraft_doc::cancel::is_cancelled)
-                .map_err(|e| match e {
-                    vectorcraft_trace::TraceError::Cancelled => crate::EngineError::Cancelled,
-                    e => bad(COMMAND, e.to_string()),
-                })?;
+        let lines = vectorcraft_trace::mask_centerlines_watched(&mask, w, h, tolerance / step, minimum / step, vectorcraft_doc::cancel::is_cancelled)
+            .map_err(trace_error)?;
         vectorcraft_doc::cancel::check()?;
-        if lines.is_empty() {
-            return Err(bad(COMMAND, "shape has no centerline at this tolerance"));
-        }
-        if variable && lines.iter().any(|line| line.path.subpaths.iter().any(|sub| sub.closed)) {
-            return Err(bad(COMMAND, "variable width is not supported for closed centerline rings; turn variableWidth off"));
-        }
-        for line in &mut lines {
-            line.path.transform(Affine::translate((origin.x, origin.y)) * Affine::scale(step));
-            line.width *= step;
-        }
-        prepared.push((id, paint, lines));
+        prepared.push((id, prepare_strokes(lines, node, paint, origin, step, variable)?));
     }
     vectorcraft_doc::cancel::check()?;
     let ids = s.edit("Centerline", |doc, selection| {
         let mut ids = vec![];
-        for (source, paint, lines) in &prepared {
-            let (parent, index, _) = doc.position(*source).ok_or(crate::EngineError::NoNode(*source))?;
-            for (offset, line) in lines.iter().enumerate() {
+        for (source, lines) in prepared {
+            let (parent, index, _) = doc.position(source).ok_or(crate::EngineError::NoNode(source))?;
+            for (offset, (path, appearance)) in lines.into_iter().enumerate() {
                 let id = doc.alloc_id();
-                let mut node =
-                    Node::new(id, NodeKind::Path { path: line.path.clone(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
-                let mut appearance = Appearance::basic(Paint::None, paint.clone(), line.width);
-                if let Some(stroke) = appearance.stroke_mut() {
-                    stroke.cap = LineCap::Round;
-                    stroke.join = LineJoin::Round;
-                }
-                if variable && let Some(stroke) = appearance.stroke_mut() {
-                    stroke.profile = Some(WidthProfile { points: line.widths.iter().map(|&(t, f)| (t, f, f)).collect() });
-                }
+                let mut node = Node::new(id, NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
                 node.appearance = appearance.into();
                 doc.insert(parent, index + 1 + offset, node)?;
                 ids.push(id);
             }
             if !keep {
-                doc.remove(*source)?;
+                doc.remove(source)?;
             }
         }
         selection.set(ids.iter().copied());
         Ok(ids)
     })?;
     Ok(json!({"count":ids.len(),"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>()}))
+}
+
+fn prepare_strokes(
+    lines: Vec<vectorcraft_trace::CenterlineBranch>,
+    node: &Node,
+    paint: Paint,
+    origin: Point,
+    step: f64,
+    variable: bool,
+) -> Result<Vec<(PathData, Appearance)>> {
+    if lines.is_empty() {
+        return Err(bad(COMMAND, "shape has no centerline at this tolerance"));
+    }
+    let mut paths = Vec::with_capacity(lines.len());
+    for line in lines {
+        vectorcraft_doc::cancel::check()?;
+        if variable && line.path.subpaths.iter().any(|sub| sub.closed) {
+            return Err(bad(COMMAND, "variable width is not supported for closed centerline rings; turn variableWidth off"));
+        }
+        if line.square_ends[0] != line.square_ends[1] {
+            if !matches!(paint, Paint::Solid { .. })
+                || node.opacity != 1.0
+                || node.appearance.fill().is_some_and(|fill| !fill.visible || fill.opacity != 1.0)
+            {
+                return Err(bad(COMMAND, "mixed centerline caps require a visible, opaque solid fill"));
+            }
+            let pieces = line
+                .split_mixed(vectorcraft_doc::cancel::is_cancelled)
+                .map_err(trace_error)?
+                .ok_or_else(|| bad(COMMAND, "mixed centerline caps require a straight, constant-width interior seam"))?;
+            paths.extend(pieces);
+        } else {
+            paths.push(line);
+        }
+    }
+    let mut strokes = Vec::with_capacity(paths.len());
+    for mut line in paths {
+        vectorcraft_doc::cancel::check()?;
+        if !variable {
+            line.seat_ends_for_uniform_width();
+        }
+        line.path.transform(Affine::translate((origin.x, origin.y)) * Affine::scale(step));
+        let mut appearance = Appearance::basic(Paint::None, paint.clone(), line.width * step);
+        if let Some(stroke) = appearance.stroke_mut() {
+            stroke.cap = if line.square_ends[0] { LineCap::Square } else { LineCap::Round };
+            if line.sharp_corner {
+                stroke.join = LineJoin::Miter;
+                // Reconstruction accepts turns whose miter ratio is below two.
+                stroke.miter_limit = 2.0;
+            } else {
+                stroke.join = LineJoin::Round;
+            }
+            if variable {
+                let mut points = Vec::with_capacity(line.widths.len());
+                for (i, (t, f)) in line.widths.into_iter().enumerate() {
+                    if i.is_multiple_of(64) {
+                        vectorcraft_doc::cancel::check()?;
+                    }
+                    points.push((t, f, f));
+                }
+                stroke.profile = Some(WidthProfile { points });
+            }
+        }
+        strokes.push((line.path, appearance));
+    }
+    Ok(strokes)
+}
+
+fn trace_error(error: vectorcraft_trace::TraceError) -> crate::EngineError {
+    match error {
+        vectorcraft_trace::TraceError::Cancelled => crate::EngineError::Cancelled,
+        error => bad(COMMAND, error.to_string()),
+    }
 }

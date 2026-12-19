@@ -288,7 +288,9 @@ fn apply_transform_moving_guides(
             (objects && !copy && ids.iter().any(|id| ancestors.contains(id))).then_some((xf, sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
-        let (targets, refreshed) = s.edit_reporting_snap(label, mesh_effect, |d, sel| {
+        let outer_suppression = s.suppress_step_subject;
+        s.suppress_step_subject |= !objects;
+        let edited = s.edit_reporting_snap(label, mesh_effect, |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -349,7 +351,9 @@ fn apply_transform_moving_guides(
                 targets.extend(d.transform_ruler_guides(sel, xf, angled));
             }
             Ok(targets)
-        })?;
+        });
+        s.suppress_step_subject = outer_suppression;
+        let (targets, refreshed) = edited?;
         snapped |= refreshed;
         let st = s.doc_mut()?;
         st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
