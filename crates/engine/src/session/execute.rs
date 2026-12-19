@@ -239,15 +239,15 @@ impl Session {
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
-        // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
-        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
+        // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
+        let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
+        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {
             return Err(EngineError::Busy);
         }
         // A command-calling plug-in run blocks external document, selection and preference changes.
         // Its completion command can still apply the output.
         let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
-        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects))
-            || id.starts_with("clipboard.import");
+        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects)) || replaces_clipboard;
         if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
             return Err(EngineError::PluginBusy);
         }

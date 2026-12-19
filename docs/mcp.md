@@ -10599,6 +10599,30 @@ The layout options, template areas and samples save with the document.
 
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
 
+The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
+Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
+`object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
+Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
+a source with the symbol it already shows, or moving it to the position it already has, records none.
+
+`sourceSelection` accepts `together`, `cycle`, `random`, or `backdrop`. The default places all sources at each
+position. Random uses `sourceSeed`. Backdrop maps dark samples to the first source and light samples to the last.
+Template continues to place the source that matches each area's name.
+
+`object.repeater.geometry.copy` copies the current geometry to the session clipboard and returns a geometry packet.
+`object.repeater.geometry.paste` accepts that packet as `data` or uses the session clipboard. Use
+`object.repeater.geometry.save`, `.list`, and `.apply` with `scope` set to `style` for the drawing
+or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
+Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
+clipboard or the named style or preset. Apply accepts `data` in place of a name.
+While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
+refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
+the presets go back to what they were before the batch.
+
+`distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
+the layout fills the reshaped boundary. The Adjustment dialog previews edits before applying them in one step.
+Use `object.repeater.options` for scripted settings on a Repeater.
+
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
 mode moves the tile by the same offset: `object.move`, `object.nudge`, `object.transform` with a translation, and drags
 with the Selection tool. A move of only some of the art, a move of direct-selected anchors, a copy, a rotation and a
