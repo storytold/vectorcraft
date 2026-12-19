@@ -194,8 +194,9 @@ impl WidthProfile {
     pub fn has_smooth_seam(points: &[(f64, f64, f64)]) -> bool {
         smooth_seam_of(points).is_some()
     }
-    /// Whether the seam pair holds no width a user placed: [`Self::seam_is_weight`] or
-    /// [`Self::smooth_seam`]. The Width tool does not show such a pair.
+    /// Whether the profile of a closed path has a seam pair with no width a user placed:
+    /// [`Self::seam_is_weight`] or [`Self::smooth_seam`]. The Width tool shows no point at such a
+    /// seam. It always shows the ends of an open path.
     pub fn free_seam(&self) -> bool {
         self.seam_is_weight() || self.smooth_seam()
     }

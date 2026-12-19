@@ -354,6 +354,26 @@ fn discontinuous_point_adjusts_a_shared_neighbor_once() {
     }
 }
 
+#[test]
+fn collapsing_a_discontinuous_point_adjusts_a_shared_neighbor_once() {
+    for (single, factor) in [("incoming", 3.0), ("outgoing", 4.0)] {
+        let (mut s, id, _) = circle();
+        let mut points = vec![(0.0, 1.0, 1.0), (0.2, 1.0, 1.0), (0.2, 2.0, 2.0), (0.7, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": points})).unwrap();
+        let both = json!({
+            "id": id.0, "index": 1, "t": 0.2, "left": 30, "right": 30,
+            "outIndex": 2, "outLeft": 40, "outRight": 40, "adjustAdjoining": true, "single": single
+        });
+        s.execute("stroke.widthPoint.set", &both).unwrap();
+        let after = profile(&s, id).unwrap();
+        assert_eq!(after.len(), 4);
+        // Both halves take the kept width, and the shared neighbor scales with the changed incoming half once.
+        assert_eq!(after[1..3], [(0.2, factor, factor), (0.7, factor, factor)], "{single}: {after:?}");
+        assert!(WidthProfile::has_smooth_seam(&after));
+    }
+}
+
 /// A closed path that starts at a corner, and a profile whose ends were set before, keep their
 /// widths at the start when a width point is added.
 #[test]

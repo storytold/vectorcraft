@@ -1969,6 +1969,32 @@ mod tests {
     }
 
     #[test]
+    fn a_group_width_drag_keeps_a_smooth_seam() {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let (d, id) = doc_square(points);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool { selected: Some((id, vec![0.25, 0.75])), ..Default::default() };
+        let w = WidthTool::all_points(&c, id).into_iter().find(|w| w.t == 0.25).unwrap();
+        let from = w.p + w.n * w.left;
+        let to = w.p + w.n * (w.left + 5.0);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, from.x, from.y));
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let points = tool.drag.as_ref().unwrap().group_points().unwrap();
+        assert!(WidthProfile::has_smooth_seam(&points), "{points:?}");
+        assert_eq!(points.len(), 4);
+        assert_eq!((points[1].0, points[2].0), (0.25, 0.75));
+        assert!(points[1].1 > 3.0 && points[1].2 > 3.0);
+        assert!(points[2].1 > 1.0 && points[2].2 > 1.0);
+        let (command, params) = preview(&actions);
+        assert_eq!(command, "stroke.widthProfile.set");
+        let sent = serde_json::from_value::<Vec<(f64, f64, f64)>>(params["points"].clone()).unwrap();
+        assert!(WidthProfile::has_smooth_seam(&sent), "{sent:?}");
+        assert_eq!(sent, points);
+    }
+
+    #[test]
     fn a_group_move_keeps_both_seam_entries_with_immediate_or_deferred_previews() {
         for immediate in [true, false] {
             for matched in [true, false] {
