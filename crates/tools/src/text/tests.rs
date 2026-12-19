@@ -1798,6 +1798,54 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (v, vectorcraft_text::test_fonts::layouts_on_this_thread() - before)
 }
 
+/// A way an edit ends, and its name.
+type End = (&'static str, fn(&mut TypeTool, &ToolContext));
+
+/// The Type tool keeps the edited text's layout while it edits, and lets it go however the edit
+/// ends.
+#[test]
+fn the_edited_layout_goes_with_the_edit() {
+    let (d, id) = doc_with_text("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let ends: [End; 4] = [
+        ("Escape", |tool, c| drop(tool.key(c, ToolKey::Escape, Mods::default()))),
+        ("another tool", |tool, c| drop(tool.deactivate(c))),
+        ("the stopEditing option", |tool, _| tool.set_option("stopEditing", &json!(true))),
+        ("the type deleted", |tool, c| {
+            let empty = Document::new(500.0, 500.0);
+            drop(tool.overlays(&ToolContext { doc: &empty, ..cx(&empty, c.selection, c.paint) }));
+        }),
+    ];
+    for (name, end) in ends {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        tool.overlays(&c);
+        assert!(tool.cache.lock().unwrap().is_some(), "{name}: kept while editing");
+        end(&mut tool, &c);
+        assert!(tool.cache.lock().unwrap().is_none(), "{name}");
+    }
+}
+
+/// A click that moves the edit to other type lays that type out once: the overlays read the layout
+/// the click was placed with.
+#[test]
+fn a_click_into_other_type_lays_it_out_once() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let (d, ids) = area_frames(&["One", "Two"]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(ids[0], 0);
+    tool.overlays(&c);
+    let (_, laid_out) = counted(|| {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 55.0, 115.0));
+        tool.overlays(&c)
+    });
+    assert_eq!(tool.editing, Some(ids[1]));
+    assert_eq!(laid_out, 1);
+}
+
 /// A document with area type frames of `texts` (each 120 × 40 pt, one under the other) and their ids.
 fn area_frames(texts: &[&str]) -> (Document, Vec<NodeId>) {
     let mut d = Document::new(500.0, 2000.0);
