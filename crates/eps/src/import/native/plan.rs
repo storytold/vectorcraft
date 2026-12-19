@@ -737,7 +737,9 @@ fn compare_page_type(
                 words: word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect(),
                 spelled: spelling(&text),
             }))
-        } else { None };
+        } else {
+            None
+        };
         let two = parts[0] != parts[1] && count.is_some();
         if threaded || two {
             takes.entry(slot).or_default();
@@ -770,7 +772,8 @@ fn compare_page_type(
     }
     // Unlimited ordinary joins take no counted occurrences. The connected allocation can then
     // reserve direct words across every counted holder, including glyph-only regions.
-    let mut allocation_unchecked = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
+    let mut allocation_unchecked =
+        reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
     let (threaded_unchecked, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut unknown_held, &mut takes, &order, &mut budget);
     allocation_unchecked |= threaded_unchecked;
     allocation_unchecked |= reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
@@ -1033,7 +1036,13 @@ fn reserve_threaded_matches_with_usage<'a>(
 /// Reserve single remaining words in competing holders. Copies with equal candidate sets and
 /// compatible repaint bounds consume one occurrence. Multiword or unresolved allocations are
 /// unchecked instead of spending another object's known occurrence.
-fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<usize>], spelled: &[String], budget: &mut usize, initial: Option<&std::collections::HashMap<usize, Takes>>) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
+fn reserve_competing_words<'a>(
+    words: &[Vec<&'a (String, At)>],
+    eligible: &[Vec<usize>],
+    spelled: &[String],
+    budget: &mut usize,
+    initial: Option<&std::collections::HashMap<usize, Takes>>,
+) -> (Vec<ThreadReservation>, Vec<AssignedOccurrence<'a>>) {
     // Initialize every competing demand to unchecked. An exhausted allocation cannot claim a
     // match or omission for a demand it has not resolved.
     let mut result: Vec<_> = words.iter().map(|w| if w.is_empty() { ThreadReservation::Unmanaged } else { ThreadReservation::Unchecked }).collect();
@@ -1152,7 +1161,13 @@ fn reserve_competing_words<'a>(words: &[Vec<&'a (String, At)>], eligible: &[Vec<
 /// later, keep only as many occurrence boundaries as candidate demand edges can actually use.
 type Capacities = (std::collections::HashMap<usize, usize>, std::collections::HashMap<usize, Vec<usize>>);
 
-fn competing_capacities(demands: &mut [WordDemand<'_>], word: &str, spelled: &[String], budget: &mut usize, initial: Option<&std::collections::HashMap<usize, Takes>>) -> Option<Capacities> {
+fn competing_capacities(
+    demands: &mut [WordDemand<'_>],
+    word: &str,
+    spelled: &[String],
+    budget: &mut usize,
+    initial: Option<&std::collections::HashMap<usize, Takes>>,
+) -> Option<Capacities> {
     let mut capacities = std::collections::HashMap::new();
     let mut ends = std::collections::HashMap::new();
     let mut needed = std::collections::HashMap::<usize, usize>::new();
@@ -1599,7 +1614,13 @@ fn reserve_join<'a>(
         for (page, word) in parts {
             if page.counted {
                 let holder = &page.holder;
-                if !takes.get_mut(&holder.slot)?.take_one_recording(word, at, &holder.spelled, budget, Some(attempt.entry(holder.slot).or_default()))? {
+                if !takes.get_mut(&holder.slot)?.take_one_recording(
+                    word,
+                    at,
+                    &holder.spelled,
+                    budget,
+                    Some(attempt.entry(holder.slot).or_default()),
+                )? {
                     return Some(false);
                 }
             }
@@ -2408,12 +2429,16 @@ mod tests {
             infos.push(SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None });
             boxes.push(Some(parts));
         }
-        let shown: Vec<_> = page.iter().enumerate().map(|(i, &(s, x))| {
-            let mut piece = text(i as u64 + 100, s);
-            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
-            t.xf = Affine::translate((x, 50.0));
-            vec![Arc::new(piece)]
-        }).collect();
+        let shown: Vec<_> = page
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, x))| {
+                let mut piece = text(i as u64 + 100, s);
+                let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+                t.xf = Affine::translate((x, 50.0));
+                vec![Arc::new(piece)]
+            })
+            .collect();
         compare_page_type(&mut content, &boxes, &shown, Some(&infos)).unwrap()
     }
 
@@ -2487,7 +2512,13 @@ mod tests {
         let unknown = Rect::new(100.0, 0.0, 180.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
         let large = "X".repeat(MAX_PAIRS / 3 + 1);
-        let frames = [(0, 0, "END IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "A", [second; 2]), (2, 0, large.as_str(), [unknown; 2]), (2, 1, "", [far; 2])];
+        let frames = [
+            (0, 0, "END IN", [first; 2]),
+            (0, 1, "", [far; 2]),
+            (1, 0, "A", [second; 2]),
+            (2, 0, large.as_str(), [unknown; 2]),
+            (2, 1, "", [far; 2]),
+        ];
         let result = review_page_comparison(&frames, &[("END INA", 110.0), ("END INA", 185.0)]);
         assert_eq!((result.left_out, result.unchecked), (0, true));
     }
