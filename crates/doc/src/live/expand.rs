@@ -1027,15 +1027,32 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
                     o = o.max(t.type_path_outset());
                 }
             }
-            if let (Some(s), NodeKind::SymbolInstance { symbol, .. }) = (symbols, &c.kind)
+            if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
             {
                 let k = c.art_stroke_scale();
-                let reach = if s.art_strokes() { art.reach * k.max(1.0) } else { 0.0 };
+                let reach = if s.art_strokes() { art.placed_reach(s.placed_stretch(symbol, *xf), k) } else { 0.0 };
                 o = o.max(reach + s.scaled_brush_pad(symbol, k));
             }
         });
     }
+    o
+}
+
+/// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
+/// any direction ([`crate::TextObject::char_paint_radius`]), those in the art of the symbols its
+/// instances show included, stretched as the instances place them.
+pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
+    let mut o = 0.0f64;
+    art.walk_art(&mut |c| match &c.kind {
+        NodeKind::Text(t) => o = o.max(t.char_paint_radius(c.projection().as_ref())),
+        NodeKind::SymbolInstance { symbol, xf } => {
+            if let Some(art) = symbols.art(symbol) {
+                o = o.max(art.char_reach * symbols.placed_stretch(symbol, *xf));
+            }
+        }
+        _ => {}
+    });
     o
 }
 
