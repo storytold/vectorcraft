@@ -155,6 +155,7 @@ fn material_asset_export_keeps_textures_and_mapping() {
     let mut surface = s.doc().unwrap().doc.material(&name).unwrap().surface.clone();
     surface.repeat = [2.0, 3.0];
     surface.offset = [0.25, 0.5];
+    surface.rotation = 90.0;
     command(&mut s, "material.set", json!({"name":name,"surface":surface}));
     let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap();
     command(&mut s, "effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"rotationX":0,"rotationY":0,"rotationZ":0,"shade":false}}));
@@ -175,8 +176,8 @@ fn material_asset_export_keeps_textures_and_mapping() {
     let mesh = &scene.meshes[0];
     assert!(!mesh.tangents.is_empty());
     let uvs = &mesh.uv_sets[0];
-    assert!(uvs.iter().any(|uv| (uv[0] - 2.25).abs() < 1e-5));
-    assert!(uvs.iter().any(|uv| (uv[1] - 3.5).abs() < 1e-5));
+    assert!(uvs.iter().any(|uv| (uv[0] + 2.75).abs() < 1e-5));
+    assert!(uvs.iter().any(|uv| (uv[1] - 2.5).abs() < 1e-5));
     command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":"obj"}));
     assert!(s.execute("assets.export3D", &json!({"assets":assets})).is_err());
 }

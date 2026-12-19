@@ -96,6 +96,13 @@ impl Default for SurfaceMaterial {
 }
 
 impl SurfaceMaterial {
+    /// Map common glTF texture coordinates with scale, then counterclockwise rotation, then offset.
+    pub fn map_uv(&self, [u, v]: [f32; 2]) -> [f32; 2] {
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let (u, v) = (u * self.repeat[0], v * self.repeat[1]);
+        [cos * u - sin * v + self.offset[0], sin * u + cos * v + self.offset[1]]
+    }
+
     /// The limits apply to loaded documents as well as newly edited or imported materials.
     pub fn valid(&self) -> bool {
         let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);

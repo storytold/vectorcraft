@@ -230,20 +230,13 @@ impl Textures {
     }
 }
 
-/// A transform shared by every map of the material, applied before sampling.
-fn uv(surface: &SurfaceMaterial, [u, v]: [f32; 2]) -> [f32; 2] {
-    let (sin, cos) = surface.rotation.to_radians().sin_cos();
-    let (u, v) = (u * surface.repeat[0], v * surface.repeat[1]);
-    [cos * u + sin * v + surface.offset[0], cos * v - sin * u + surface.offset[1]]
-}
-
 /// Map the mesh's already-authored UVs and derive tangent frames with the shared MikkTSpace
 /// implementation when relief maps need them. VectorCraft creates a separate corner for each
 /// triangle, so no tangent discontinuity needs a vertex split.
 pub(super) fn mapped_vertices(mesh: &SolidMesh, vertices: &mut [Vertex], tangents: bool) {
     let Some(surface) = mesh.surface.as_ref() else { return };
     for vertex in vertices.iter_mut() {
-        vertex.uv = uv(surface, vertex.uv);
+        vertex.uv = surface.map_uv(vertex.uv);
     }
     if !tangents {
         return;

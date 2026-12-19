@@ -9,12 +9,6 @@ use crate::cmd::materials::gltf::{encode_scene, surface_material};
 
 const MAX_IMAGE_BYTES: usize = 128 << 20;
 
-fn transformed_uv(surface: &SurfaceMaterial, [u, v]: [f64; 2]) -> [f32; 2] {
-    let (sin, cos) = surface.rotation.to_radians().sin_cos();
-    let (u, v) = (u as f32 * surface.repeat[0], v as f32 * surface.repeat[1]);
-    [cos * u + sin * v + surface.offset[0], cos * v - sin * u + surface.offset[1]]
-}
-
 fn linear(c: [f32; 4]) -> [f32; 4] {
     [craft_texture::srgb_to_linear(c[0]), craft_texture::srgb_to_linear(c[1]), craft_texture::srgb_to_linear(c[2]), c[3]]
 }
@@ -97,7 +91,7 @@ fn mesh(part: &SolidMesh, texture: Option<&Texture>, material: usize, tangents: 
     part.mesh.check()?;
     let positions: Vec<[f64; 3]> = part.mesh.positions.iter().map(|v| v.map(|v| v * METERS_PER_POINT)).collect();
     let uvs = if let Some(surface) = part.surface.as_ref() {
-        part.mesh.uvs.iter().map(|&v| transformed_uv(surface, v)).collect()
+        part.mesh.uvs.iter().map(|v| surface.map_uv(v.map(|x| x as f32))).collect()
     } else {
         texture.map_or(&part.mesh.uvs, |texture| &texture.uv).iter().map(|v| v.map(|v| v as f32)).collect::<Vec<_>>()
     };
