@@ -2,6 +2,7 @@
 //! through it, by the tool and by the width point commands given a member.
 
 use serde_json::json;
+use vectorcraft_doc::WidthProfile;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -154,11 +155,11 @@ fn pressing_alt_during_a_width_point_drag_commits_one_copy_undo_step() {
     }
 }
 
-/// The first width point dragged out on a closed path shows alone: the points at the path's start
-/// and end, which the profile starts with at the stroke's weight, show no handle. Undo removes
-/// the point. An open path still shows its two ends.
+/// The first width point dragged out on a smooth closed path shows with the one half a turn away
+/// that keeps the stroke's weight: the points at the path's start and end show no handle. Undo
+/// removes them all. An open path still shows its two ends.
 #[test]
-fn the_first_width_point_on_a_closed_path_shows_alone() {
+fn the_first_width_point_on_a_closed_path_shows_with_its_opposite() {
     let (mut s, id, (ux, uy)) = circle();
     let v = ViewInfo::default();
     s.select_tool("width", v).unwrap();
@@ -166,8 +167,9 @@ fn the_first_width_point_on_a_closed_path_shows_alone() {
     let (ox, oy) = (-uy, ux);
     drag(&mut s, v, (200.0 + 101.0 * ox, 200.0 + 101.0 * oy), (20.0 * ox, 20.0 * oy));
     let p = profile(&s, id).expect("the drag made a profile");
-    assert_eq!(p.len(), 3, "{p:?}");
-    assert_eq!(diamonds(&mut s, v), 1, "only the placed point shows");
+    assert_eq!(p.len(), 4, "{p:?}");
+    assert!(WidthProfile::has_smooth_seam(&p), "{p:?}");
+    assert_eq!(diamonds(&mut s, v), 2, "the placed point and its opposite show");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(profile(&s, id), None);
     assert_eq!(diamonds(&mut s, v), 0);
@@ -190,7 +192,7 @@ fn the_first_width_point_on_a_closed_path_shows_alone() {
 #[test]
 fn the_seam_points_of_a_closed_path_change_together() {
     let (mut s, id, _) = circle();
-    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 20, "right": 20})).unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": [[0, 1, 1], [0.25, 2, 2], [1, 1, 1]]})).unwrap();
     // Weight 20: half is 10, so 15 pt a side is a factor of 1.5.
     s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.0, "left": 15, "right": 15, "index": 0})).unwrap();
     assert_eq!(profile(&s, id).unwrap(), vec![(0.0, 1.5, 1.5), (0.25, 2.0, 2.0), (1.0, 1.5, 1.5)]);
@@ -237,9 +239,7 @@ fn adjusting_a_seam_without_neighbors_sets_each_endpoint_once() {
     for (index, t) in [(0, 0.0), (1, 1.0)] {
         for indexed in [false, true] {
             let (mut s, id, _) = circle();
-            if indexed {
-                s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": [[0, 1, 1], [1, 1, 1]]})).unwrap();
-            }
+            s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": [[0, 1, 1], [1, 1, 1]]})).unwrap();
             let before = profile(&s, id);
             let mut params = json!({"id": id.0, "t": t, "left": 20, "right": 15, "adjustAdjoining": true});
             if indexed {
@@ -251,6 +251,116 @@ fn adjusting_a_seam_without_neighbors_sets_each_endpoint_once() {
             assert_eq!(profile(&s, id), before);
         }
     }
+}
+
+/// The first width point on a closed path that starts smoothly keeps the stroke's weight half a
+/// turn away, wherever it is, and the width runs on across the start: neither the start nor the
+/// end is a point of its own. One undo removes it all.
+#[test]
+fn the_first_width_point_runs_round_a_smooth_closed_path() {
+    for (t, at, opposite) in [(0.25, 0.25, 0.75), (0.9, 0.9, 0.4), (0.0, 1e-4, 0.5), (1.0, 1e-4, 0.5), (0.5, 0.5, 1e-4)] {
+        let (mut s, id, _) = circle();
+        let undo = s.doc().unwrap().history.undo.len();
+        let set = s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": t, "left": 40, "right": 30})).unwrap();
+        let p = profile(&s, id).unwrap();
+        assert_eq!(p.len(), 4, "{p:?}");
+        let has = |t: f64, l: f64, r: f64| p[1..3].iter().any(|q| (q.0 - t).abs() < 1e-9 && (q.1, q.2) == (l, r));
+        assert!(has(at, 4.0, 3.0) && has(opposite, 1.0, 1.0), "{t}: {p:?}");
+        assert!(WidthProfile::has_smooth_seam(&p), "{t}: {p:?}");
+        let i = set["index"].as_u64().unwrap() as usize;
+        assert!((p[i].0 - at).abs() < 1e-9, "{t}: index {i} of {p:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(profile(&s, id), None);
+    }
+}
+
+/// Every later edit of such a profile keeps the width running on across the start: a second point,
+/// a point moved onto the start, a copy, a deletion. With only points at the stroke's weight left,
+/// the stroke is uniform.
+#[test]
+fn later_width_edits_keep_the_start_smooth() {
+    let (mut s, id, _) = circle();
+    let smooth = |s: &Session, len: usize| {
+        let p = profile(s, id).unwrap();
+        assert!(p.len() == len && WidthProfile::has_smooth_seam(&p), "{p:?}");
+    };
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 40, "right": 40})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.9, "left": 20, "right": 5})).unwrap();
+    smooth(&s, 5);
+    s.execute("stroke.widthPoint.copy", &json!({"id": id.0, "index": 1, "t": 1.0})).unwrap();
+    smooth(&s, 6);
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "index": 1, "t": 0.3, "left": 40, "right": 40})).unwrap();
+    smooth(&s, 6);
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "index": 1, "t": 0.0, "left": 40, "right": 40})).unwrap();
+    smooth(&s, 6);
+    // From the narrow point at 0.9, the last before the end.
+    s.execute("stroke.widthPoint.remove", &json!({"id": id.0, "index": 4})).unwrap();
+    smooth(&s, 5);
+    // Only the point at the stroke's weight left, or none at all.
+    for indices in [vec![1, 2], vec![1, 2, 3]] {
+        s.execute("stroke.widthPoint.remove", &json!({"id": id.0, "indices": indices})).unwrap();
+        assert_eq!(profile(&s, id), None, "{indices:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        smooth(&s, 5);
+    }
+}
+
+/// `adjustAdjoining` looks for the nearest points round the loop past a smooth start, a point that
+/// is nearest on both sides once.
+#[test]
+fn adjoining_points_are_found_round_a_smooth_start() {
+    let (mut s, id, _) = circle();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.2, "left": 20, "right": 20, "adjustAdjoining": true})).unwrap();
+    let widths = |s: &Session| profile(s, id).unwrap()[1..].iter().map(|q| q.1).collect::<Vec<_>>();
+    assert_eq!(widths(&s)[..2], [2.0, 2.0], "the opposite point is next on both sides");
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.4, "left": 10, "right": 10})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "index": 3, "t": 0.7, "left": 40, "right": 40, "adjustAdjoining": true})).unwrap();
+    assert_eq!(widths(&s)[..3], [4.0, 2.0, 4.0], "0.2 is next after 0.7, past the start");
+    // The halves of a discontinuous point: 0.2 steps from 4 to 2, its incoming half next to 0.7.
+    s.execute("stroke.widthPoint.copy", &json!({"id": id.0, "index": 2, "t": 0.2})).unwrap();
+    assert_eq!(widths(&s)[..4], [4.0, 2.0, 2.0, 4.0]);
+    let both =
+        json!({"id": id.0, "index": 1, "t": 0.2, "left": 20, "right": 20, "outIndex": 2, "outLeft": 20, "outRight": 20, "adjustAdjoining": true});
+    s.execute("stroke.widthPoint.set", &both).unwrap();
+    assert_eq!(widths(&s)[..4], [2.0, 2.0, 2.0, 2.0], "0.7 halves with the incoming half, past the start");
+    // A discontinuous point nearer the start than a new point can be keeps its place.
+    let seam = WidthProfile { points: vec![(0.0, 1.0, 1.0), (5e-5, 2.0, 2.0), (5e-5, 1.0, 1.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+    let mut points = seam.points;
+    WidthProfile::snap_seam(&mut points);
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": points})).unwrap();
+    let both = json!({"id": id.0, "index": 1, "t": 5e-5, "left": 30, "right": 30, "outIndex": 2, "outLeft": 20, "outRight": 20});
+    s.execute("stroke.widthPoint.set", &both).unwrap();
+    assert_eq!(profile(&s, id).unwrap()[1..3], [(5e-5, 3.0, 3.0), (5e-5, 2.0, 2.0)]);
+}
+
+/// A closed path that starts at a corner, and a profile whose ends were set before, keep their
+/// widths at the start when a width point is added.
+#[test]
+fn corner_starts_and_set_ends_keep_their_width_at_the_start() {
+    let (mut s, id, _) = circle();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [square.0], "weight": 20})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": square.0, "t": 0.25, "left": 20, "right": 20})).unwrap();
+    assert_eq!(profile(&s, square).unwrap(), vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (1.0, 1.0, 1.0)]);
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": [[0, 1, 1], [0.5, 2, 2], [1, 1, 1]]})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.75, "left": 30, "right": 30})).unwrap();
+    assert_eq!(profile(&s, id).unwrap(), vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]);
+}
+
+/// A width point dragged out at the very start of a circle with the Width tool is drawn and
+/// selected as a point of its own: it shows a handle there, and Delete removes it.
+#[test]
+fn a_width_point_at_the_start_keeps_its_handle() {
+    let (mut s, id, (ux, uy)) = circle();
+    let v = ViewInfo::default();
+    s.select_tool("width", v).unwrap();
+    drag(&mut s, v, (200.0 + 101.0 * ux, 200.0 + 101.0 * uy), (20.0 * ux, 20.0 * uy));
+    let p = profile(&s, id).expect("the drag made a profile");
+    assert!(p.len() == 4 && WidthProfile::has_smooth_seam(&p), "{p:?}");
+    assert_eq!(diamonds(&mut s, v), 2);
+    s.tool_key(vectorcraft_tools::ToolKey::Delete, Default::default(), v).unwrap();
+    assert_eq!(profile(&s, id), None);
 }
 
 /// A single interior point adjusts its matched seam neighbor once.

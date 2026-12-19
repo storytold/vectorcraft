@@ -46,7 +46,7 @@ use craft_geom::kurbo::{Line, ParamCurve, ParamCurveArclen, ParamCurveNearest, P
 use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, normalize_profile_start};
+use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start};
 
 use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
@@ -114,6 +114,17 @@ struct Group {
     fixed: Vec<f64>,
     /// The stroke's half weight.
     half: f64,
+    /// A closed stroke whose profile has a smooth seam ([`WidthProfile::smooth_seam`]): the points
+    /// stay clear of the seam pair, which follows the curve through them.
+    smooth: bool,
+}
+
+impl Group {
+    /// Where a point slid to `t` stops at the ends of the profile.
+    fn stop(&self, t: f64) -> f64 {
+        let inset = if self.smooth { WidthProfile::SEAM_INSET } else { 0.0 };
+        t.clamp(inset, 1.0 - inset)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,12 +172,15 @@ impl Drag {
             .iter()
             .enumerate()
             .map(|(i, &(t, l, r))| match (g.moving.contains(&i), self.mode) {
-                (true, Mode::Move) => ((t + dt).clamp(0.0, 1.0), l, r),
+                (true, Mode::Move) => (g.stop(t + dt), l, r),
                 (true, _) => (t, (l + dl).max(0.0), (r + dr).max(0.0)),
                 (false, _) => (t, l, r),
             })
             .collect();
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if g.smooth {
+            WidthProfile::snap_seam(&mut pts);
+        }
         Some(pts)
     }
 
@@ -746,6 +760,22 @@ pub fn closed_stroke(doc: &Document, owner: NodeId) -> bool {
     all && any
 }
 
+/// Whether every subpath `owner`'s stroke draws is closed ([`closed_stroke`]) and starts at a
+/// smooth anchor: one whose two handles point in opposite directions along one line. A width
+/// curve then has no corner of the path to follow at the start.
+pub fn smooth_closed_start(doc: &Document, owner: NodeId) -> bool {
+    let smooth = |a: &craft_geom::Anchor| {
+        let (i, o) = (a.h_in - a.p, a.h_out - a.p);
+        let (li, lo) = (i.hypot(), o.hypot());
+        li > 1e-9 && lo > 1e-9 && (i.x * o.y - i.y * o.x).abs() <= 1e-6 * li * lo && i.x * o.x + i.y * o.y < 0.0
+    };
+    closed_stroke(doc, owner)
+        && paths_of(doc, owner).into_iter().all(|id| match doc.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Path { path, .. }) => path.subpaths.iter().all(|sp| sp.anchors.first().is_some_and(smooth)),
+            _ => true,
+        })
+}
+
 /// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
 /// applies to its closed subpaths and open subpaths ignore it.
 pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
@@ -828,7 +858,10 @@ impl WidthTool {
                 return None;
             }
             let closed = path.subpaths.get(sub).is_some_and(|sp| sp.closed);
-            let prof_t = st.profile_t(t, closed);
+            let mut prof_t = st.profile_t(t, closed);
+            if Self::runs_round(cx, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
+                prof_t = WidthProfile::off_seam(prof_t);
+            }
             let (left, right) = sides_at(st, prof_t);
             Some((d, Spot { owner, id, sub, t: prof_t, p: q, n: left_normal(tan), left, right }))
         };
@@ -855,11 +888,17 @@ impl WidthTool {
         (p.1 == q.1 && p.2 == q.2 && closed_stroke(cx.doc, owner)).then_some((a, b))
     }
 
+    /// Whether `owner`'s widths run round its closed subpaths as one loop: its profile has a smooth
+    /// seam ([`WidthProfile::smooth_seam`]).
+    fn runs_round(cx: &ToolContext, owner: NodeId) -> bool {
+        stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(WidthProfile::smooth_seam) && closed_stroke(cx.doc, owner)
+    }
+
     /// The seam entries omitted from every subpath of this stroke.
     fn hidden_seam(cx: &ToolContext, owner: NodeId) -> [Option<usize>; 2] {
         let Some((a, b)) = Self::merged_seam(cx, owner) else { return [None, None] };
-        let at_weight = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.seam_is_weight());
-        [at_weight.then_some(a), Some(b)]
+        let free = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.free_seam());
+        [free.then_some(a), Some(b)]
     }
 
     /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`, optionally
@@ -1117,7 +1156,7 @@ impl WidthTool {
         }
         let Some(pr) = stroke_of(cx.doc, id).and_then(|s| s.profile.as_ref()) else { return vec![] };
         let seam = Self::merged_seam(cx, id);
-        let hidden = seam.map_or([None, None], |(a, b)| [pr.seam_is_weight().then_some(a), Some(b)]);
+        let hidden = seam.map_or([None, None], |(a, b)| [pr.free_seam().then_some(a), Some(b)]);
         (0..pr.points.len()).filter(|i| !hidden.contains(&Some(*i)) && self.is_selected(id, pr.points[*i].0, seam.is_some())).collect()
     }
 
@@ -1145,7 +1184,13 @@ impl WidthTool {
             }
             _ => {}
         }
-        several.then(|| Group { points: st.profile.as_ref().map(|p| p.points.clone()).unwrap_or_default(), moving, fixed, half: st.width / 2.0 })
+        several.then(|| Group {
+            points: st.profile.as_ref().map(|p| p.points.clone()).unwrap_or_default(),
+            moving,
+            fixed,
+            half: st.width / 2.0,
+            smooth: Self::runs_round(cx, id),
+        })
     }
 
     /// Before a Copy press replaces the selection, check whether a plain press at `t` would
@@ -1197,9 +1242,10 @@ impl WidthTool {
                     // The seam point of a closed stroke stays where it is ([`Self::group`]).
                     (true, _, Some((id, ts))) if d.mode == Mode::Move => {
                         let fixed = d.group.as_ref().map(|g| g.fixed.as_slice()).unwrap_or_default();
+                        let stop = |t: f64| d.group.as_ref().map_or(t, |g| g.stop(t));
                         let stationary = |t: f64| fixed.iter().any(|s| (s - t).abs() <= SAME_T);
                         let selected_seam = ts.iter().any(|t| stationary(*t));
-                        let mut places: Vec<_> = ts.into_iter().map(|t| if stationary(t) { t } else { (t + dt).clamp(0.0, 1.0) }).collect();
+                        let mut places: Vec<_> = ts.into_iter().map(|t| if stationary(t) { t } else { stop(t + dt) }).collect();
                         // A new endpoint step separates the two formerly shared entries. Keep
                         // both selected, including when the selection was stored at the end.
                         if selected_seam && d.group_points().is_some_and(|points| vectorcraft_doc::WidthProfile::matched_seam(&points).is_none()) {
@@ -1549,10 +1595,15 @@ impl Tool for WidthTool {
                         } else {
                             d.move_dt = next_t - d.spot.t;
                         }
-                        if d.mode == Mode::Move && d.group.is_some() {
+                        if Self::runs_round(cx, d.spot.owner) {
+                            next_t = WidthProfile::off_seam(next_t);
+                        }
+                        if d.mode == Mode::Move
+                            && let Some(g) = &d.group
+                        {
                             let unclamped = d.spot.t + d.move_dt;
-                            if unclamped <= 0.0 || unclamped >= 1.0 {
-                                let clamped = unclamped.clamp(0.0, 1.0);
+                            let clamped = g.stop(unclamped);
+                            if unclamped <= 0.0 || unclamped >= 1.0 || clamped != unclamped {
                                 let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
                                 if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
                                     (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
@@ -1857,6 +1908,28 @@ mod tests {
             let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 300.0, 200.0));
             assert_eq!(preview(&actions).0, "stroke.widthPoint.set");
         }
+    }
+
+    /// Two points slid together along a closed path whose width runs on across the start: the one
+    /// that reaches the start stops just short of it and stays selected, and the width still runs
+    /// on there.
+    #[test]
+    fn a_group_move_to_a_smooth_start_stops_short_of_it() {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let (mut d, id) = doc_square(points);
+        let (s, p) = (Selection::default(), paint());
+        let mut tool = WidthTool { selected: Some((id, vec![0.25, 0.75])), ..Default::default() };
+        let c = cx(&d, &s, &p);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 200.0, 300.0));
+        let (command, params) = preview(&actions);
+        assert_eq!(command, "stroke.widthProfile.set");
+        let points = serde_json::from_value::<Vec<(f64, f64, f64)>>(params["points"].clone()).unwrap();
+        assert!(WidthProfile::has_smooth_seam(&points), "{points:?}");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 300.0));
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        assert_eq!(tool.selected_indices(&cx(&d, &s, &p), id), vec![1, 2], "{:?}", tool.selected);
     }
 
     #[test]

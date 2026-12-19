@@ -349,6 +349,9 @@ struct ProfileSample {
 #[derive(Clone, Debug)]
 struct PreparedProfile {
     samples: Vec<ProfileSample>,
+    /// Both profiles run on across the start ([`WidthProfile::smooth_seam`]; an even width does
+    /// too), so every step between them does.
+    smooth: bool,
 }
 
 /// Thin sorted profile sample positions `at` down to `max_len` entries using chord width error
@@ -427,8 +430,11 @@ impl PreparedProfile {
         at.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
         // Each profile is a smooth curve through its own points: samples between the positions keep
         // both curves' shapes where the other profile's points and steps change the tangents. Two
-        // profiles with points at the same positions need none (so a preset on both keys stays it).
-        let same_positions = x.points.len() == y.points.len() && x.points.iter().zip(&y.points).all(|(p, q)| (p.0 - q.0).abs() <= 1e-12);
+        // profiles with points at the same positions and the same wrapping behavior need none
+        // (so a preset on both keys stays it).
+        let same_positions = x.smooth_seam() == y.smooth_seam()
+            && x.points.len() == y.points.len()
+            && x.points.iter().zip(&y.points).all(|(p, q)| (p.0 - q.0).abs() <= 1e-12);
         if let Some(limit) = max_points
             && !same_positions
             && at.len() > limit
@@ -438,6 +444,8 @@ impl PreparedProfile {
         let span_budget = max_points.unwrap_or(4096);
         let per_span = if same_positions { 1 } else { (span_budget / at.len().max(1)).clamp(1, 8) };
         let mut samples = Vec::with_capacity(at.len() * per_span + 2);
+        let even = |w: &WidthProfile| w.points.windows(2).all(|q| q[0].1 == q[1].1 && q[0].2 == q[1].2);
+        let smooth = (x.smooth_seam() || y.smooth_seam()) && [x, y].iter().all(|w| w.smooth_seam() || even(w));
         for (k, &p) in at.iter().enumerate() {
             let (xb, xa, x_step) = eval_source_at(x, p);
             let (yb, ya, y_step) = eval_source_at(y, p);
@@ -451,15 +459,22 @@ impl PreparedProfile {
             {
                 for j in 1..per_span {
                     let f = p + (q - p) * j as f64 / per_span as f64;
+                    // Keep added samples away from the smooth seam pair.
+                    if smooth && (f.abs() <= 1e-6 || (f - 1.0).abs() <= 1e-6) {
+                        continue;
+                    }
                     samples.push(ProfileSample { p: f, a: x.at(f), b: y.at(f) });
                 }
             }
         }
-        Self { samples }
+        Self { samples, smooth }
     }
 
     fn at(&self, t: f64) -> WidthProfile {
-        let points = self.samples.iter().map(|s| (s.p, lerp_f64(s.a.0, s.b.0, t), lerp_f64(s.a.1, s.b.1, t))).collect();
+        let mut points: Vec<_> = self.samples.iter().map(|s| (s.p, lerp_f64(s.a.0, s.b.0, t), lerp_f64(s.a.1, s.b.1, t))).collect();
+        if self.smooth {
+            WidthProfile::snap_seam(&mut points);
+        }
         WidthProfile { points }
     }
 }
@@ -1535,9 +1550,14 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
 /// Samples of width profile `p` reoriented along `o`. When `o.seam() > 0.0`, the span cut by
 /// `seam` gets `CUT_SAMPLES` interior samples (independent of total knot count) so cutting a span
 /// keeps its curve shape, while extra samples on remaining spans stay within a small total budget.
+/// A profile with a smooth seam turns without samples and stays smooth ([`WidthProfile::shifted_by`]).
 fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
     const CUT_SAMPLES: usize = 32;
     let seam = o.seam();
+    if seam > 0.0 && p.smooth_seam() {
+        let turned = p.shifted_by(1.0 - seam);
+        return if o.reversed { reorient_profile_points(&turned, Orient { start: 0.0, ..o }) } else { turned };
+    }
     let other_spans = if seam > 0.0 {
         p.points.windows(2).filter(|w| w[1].0 - w[0].0 > 1e-9 && !(w[0].0 < seam - 1e-12 && w[1].0 > seam + 1e-12)).count()
     } else {
@@ -6940,6 +6960,43 @@ mod tests {
         }
         let lens = WidthProfile::lens();
         assert_eq!(lerp_profile(Some(&lens), Some(&lens), 0.5).and_then(|p| p.preset_id()), Some("lens"));
+    }
+
+    /// Between keys whose widths run on across the start of a closed path, so do the steps' widths;
+    /// a key with ends of its own keeps them. A key turned to start elsewhere stays smooth too.
+    #[test]
+    fn steps_between_smooth_seams_have_smooth_seams() {
+        let looped = |at: f64, width: f64| {
+            let mut points = vec![(0.0, 1.0, 1.0), (at, width, width), (at + 0.5, 1.0, 1.0), (1.0, 1.0, 1.0)];
+            WidthProfile::snap_seam(&mut points);
+            WidthProfile { points }
+        };
+        let (a, b) = (looped(0.25, 6.0), looped(0.1, 3.0));
+        for other in [Some(&b), None] {
+            let step = lerp_profile(Some(&a), other, 0.5).unwrap();
+            assert!(step.smooth_seam(), "{step:?}");
+        }
+        let near = looped(0.000005, 6.0);
+        assert!(near.smooth_seam());
+        let step = lerp_profile(Some(&near), Some(&b), 0.5).unwrap();
+        assert!(step.smooth_seam(), "{step:?}");
+        let step = lerp_profile(Some(&a), Some(&WidthProfile::lens()), 0.5).unwrap();
+        assert!(!step.smooth_seam() && (step.at(0.0).0 - a.at(0.0).0 / 2.0).abs() < 1e-9, "{step:?}");
+        let own = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 6.0, 6.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        assert!(!own.smooth_seam());
+        let step = lerp_profile(Some(&a), Some(&own), 0.0).unwrap();
+        for u in [0.1, 0.9] {
+            assert!((step.at(u).0 - a.at(u).0).abs() < 5e-3, "at {u}: {step:?}");
+        }
+
+        for reversed in [false, true] {
+            let turned = reorient_profile_points(&a, Orient { start: 0.4, reversed, closed: true, fold: None });
+            assert!(turned.smooth_seam(), "{turned:?}");
+            for u in [0.05, 0.3, 0.7, 0.95] {
+                let from = if reversed { 0.4 - u } else { 0.4 + u };
+                assert!((turned.at(u).0 - a.at(from.rem_euclid(1.0)).0).abs() < 1e-6, "{reversed} at {u}: {turned:?}");
+            }
+        }
     }
 
     #[test]

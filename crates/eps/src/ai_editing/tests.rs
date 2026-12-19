@@ -9672,6 +9672,21 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
         let got = back_prof.at(path_t);
         assert!((got.0 - want.0).abs() < 2e-2 && (got.1 - want.1).abs() < 2e-2, "t={path_t}: got={got:?} want={want:?}");
     }
+    // Widths that run on across the start of a closed path still do, though the file rounds them.
+    for start in [0.0, 0.3] {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
+        let smooth = vectorcraft_doc::WidthProfile { points };
+        let (n, _, _) = read_one(|doc| {
+            let mut stroke = StrokeLayer::new(black_fill(), 4.0);
+            (stroke.profile, stroke.profile_start) = (Some(smooth.clone()), start);
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects: vec![drop_shadow()], contents_index: None };
+            Node::path(doc.alloc_id(), shapes::ellipse(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+        });
+        let back = n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile");
+        assert!(back.smooth_seam(), "{start}: {back:?}");
+        assert_eq!(back.points.len(), smooth.points.len(), "{start}: {back:?}");
+    }
     // A CMYK document: a CMYK and a spot fill, a CMYK stroke, and an effect's CMYK color stay as they are.
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;

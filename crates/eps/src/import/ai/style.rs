@@ -1018,6 +1018,9 @@ fn width_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
         .collect();
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     let uniform = points.iter().all(|(_, l, r)| (l - 1.0).abs() < 1e-9 && (r - 1.0).abs() < 1e-9);
+    // Positions and widths are written with four decimals: a width that ran on across the start of a
+    // closed path then still does.
+    WidthProfile::settle_seam(&mut points, 1e-4);
     (!uniform).then_some(WidthProfile { points })
 }
 

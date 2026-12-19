@@ -1272,6 +1272,27 @@ fn adjoining_changes_reach_both_points_at_a_closed_paths_seam() {
     assert_eq!(points(&app, id), vec![(0.0, 2.0, 2.0), (0.25, 2.0, 2.0), (0.5, 2.0, 2.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)]);
 }
 
+/// On a closed path whose width runs on across the start, Adjust Adjoining looks for the nearest
+/// points round the loop past the start, and the width still runs on there after OK.
+#[test]
+fn adjust_adjoining_looks_past_a_smooth_seam() {
+    let (mut app, id) = closed_app();
+    let points = |app: &VectorcraftApp| points(app, id);
+    for (t, width) in [(0.2, 20.0), (0.4, 10.0)] {
+        app.run("stroke.widthPoint.set", json!({"id": id, "t": t, "left": width, "right": width})).unwrap();
+    }
+    let before = points(&app);
+    assert_eq!(before.iter().map(|q| q.0).collect::<Vec<_>>(), [0.0, 0.2, 0.4, 0.7, 1.0]);
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
+    set(&app, "adjustAdjoining", json!(true));
+    set(&app, "side1", json!(40));
+    ok(&mut app).unwrap();
+    let after = points(&app);
+    let inner: Vec<_> = after[1..4].iter().map(|q| q.1).collect();
+    assert_eq!(inner, [4.0, 2.0, 2.0], "the point at 0.7 is next to the one at 0.2, past the start");
+    assert!(vectorcraft_doc::WidthProfile::has_smooth_seam(&after) && after[0].1 > before[0].1, "{after:?}");
+}
+
 /// [`app`]'s line with width points at a quarter (4 + 2 pt), the middle (4 + 4 pt) and three
 /// quarters (2 + 6 pt).
 fn three_app() -> (VectorcraftApp, u64) {
