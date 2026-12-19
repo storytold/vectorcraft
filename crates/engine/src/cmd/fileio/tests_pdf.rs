@@ -1047,6 +1047,38 @@ fn printing_with_artboards_ignored_warns_about_a_damaged_image() {
     }
 }
 
+/// With artboards ignored, a tile range that only the flattened art reaches is checked on the
+/// flattened sheets: a damaged image on another tile gives no warning.
+#[test]
+fn printing_rechecks_a_damaged_image_when_flattening_makes_the_tile_range_valid() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": 5.0 - at.x0, "dy": 5.0 - at.y0})).unwrap();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([30, 200, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let good = s.execute("file.place", &json!({"name": "good.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap()["ids"][0]
+        .as_u64()
+        .unwrap();
+    let at = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(good)).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [good], "dx": 60.0 - at.x1, "dy": 5.0 - at.y0})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 30})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [r["id"]], "opacity": 50})).unwrap();
+    // The raster border creates a second tile beyond the intact image, away from the damaged image.
+    let settings = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "2",
+        "artboards": "ignore", "advanced": {"flattenerPreset": "High Resolution"}});
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(settings.clone()).unwrap();
+    let error = vectorcraft_pdf::preview(&s.doc().unwrap().doc, &set).err().expect("the original art has only one tile");
+    assert!(error.to_string().contains("tileRange"), "{error}");
+    let v = s.execute("file.print", &json!({"format": "pdf", "settings": settings})).unwrap();
+    assert!(!warnings(&v).iter().any(|w| w == NOTE), "{}", v["warnings"]);
+}
+
 #[test]
 fn export_pdf_writes_a_path() {
     let mut s = session(2);

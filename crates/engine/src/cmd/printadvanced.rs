@@ -117,7 +117,7 @@ pub(crate) fn prepare_noting(
             {
                 output_notes.undecoded
             }
-            (None, _) => output_notes.undecoded,
+            (None, None) => output_notes.undecoded,
             _ if !output_notes.undecoded_anywhere => false,
             _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
         }
