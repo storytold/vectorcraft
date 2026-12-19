@@ -898,6 +898,25 @@ fn collect_for_export_menu_items_insert_engine_steps() {
     }
 }
 
+/// An inserted Ungroup step holds `includeClipGroups` as Ungroup Keeps Clipping Masks sets it at insertion, and
+/// plays that way whatever the preference is at playback.
+#[test]
+fn an_inserted_ungroup_step_holds_the_ungroup_keeps_clipping_masks_setting() {
+    for on in [false, true] {
+        let (mut app, _, ids) = app_with_two_rectangles();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.ungroup"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.ungroup".to_string(), json!({"includeClipGroups": !on}))]);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": !on})).unwrap();
+        let clip = app.run("object.clippingMask.make", json!({"ids": ids})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [clip]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let kept = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(clip)).is_some();
+        assert_eq!(kept, on, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]

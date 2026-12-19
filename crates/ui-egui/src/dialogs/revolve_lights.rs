@@ -183,7 +183,7 @@ impl RowStyle {
             panel: cx.color(colors.surface.panel),
             muted: cx.color(colors.text.muted),
             light: cx.color(colors.status.warn.solid),
-            accent: cx.color(colors.accent.solid),
+            accent: cx.color(colors.accent.indicator),
             axis_x: cx.color(colors.data.red),
             axis_y: cx.color(colors.data.green),
             axis_z: cx.color(colors.data.blue),

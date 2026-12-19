@@ -2,6 +2,7 @@ mod adjust;
 mod aisave;
 mod altmenubar;
 mod automation;
+mod autosave;
 pub(super) mod background;
 mod clipboard;
 mod contextmenu;

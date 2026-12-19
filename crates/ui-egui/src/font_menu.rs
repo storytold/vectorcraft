@@ -174,10 +174,20 @@ impl PickerHold {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// How far ahead of the system's clock [`added_clock`] is on this thread: a test passes a recheck time with it.
+    pub(crate) static ADDED_CLOCK_AHEAD: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
 /// The time the Recently Added filter counts back from. On wasm, which has no installed fonts to date,
 /// the Unix epoch.
 fn added_clock() -> SystemTime {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    {
+        SystemTime::now() + ADDED_CLOCK_AHEAD.get()
+    }
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
         SystemTime::now()
     }

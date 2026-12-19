@@ -257,6 +257,28 @@ fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
     }
 }
 
+/// In a translated interface Define Grid's Units menu shows the units in that language.
+#[test]
+fn define_grid_shows_its_units_in_the_interface_language() {
+    use crate::i18n::LangExt as _;
+    let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+    let millimeters = crate::i18n::tr(pt, "Millimeters");
+    assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+    crate::i18n::set_current(pt);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "units", json!("millimeters")).unwrap();
+    panel.frame();
+    panel.frame();
+    let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, (true, false), "{:?}", panel.values());
+}
+
 /// Leaving a Define Grid number field on text that is not a number cancels the typing, and the field goes back to the
 /// value it had before it.
 #[test]
