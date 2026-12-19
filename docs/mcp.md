@@ -13855,7 +13855,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Repeater panel shows Rotation. Every layout shows Clipped, Colorizer, Scaling, Scale Min, Scale Max,
   Rotate By Tone, and Tone Rotation.
   Preview and OK apply the dialog's values to the selected
-  Repeater. OK keeps the changes as one undo step, and a recorded Action uses the selection at playback.
+  Repeater. OK keeps the changes as one undo step, with no step recorded when the values are unchanged, and a recorded Action uses the selection at playback.
   The layouts' own options stay in the Repeater panel. Options… shows the Repeater panel when the selection
   includes a Repeater target and either has multiple repeat targets or the preference is off.
 

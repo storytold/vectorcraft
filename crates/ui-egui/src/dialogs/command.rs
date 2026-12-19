@@ -1909,6 +1909,33 @@ mod tests {
         ));
     }
 
+    /// After an Undo and a Redo of another edit while Grid Repeat Options is open, Preview and OK leave the document as
+    /// it is and the dialog asks to be reopened.
+    #[test]
+    fn grid_repeat_options_refuse_after_undo_and_redo_of_another_edit() {
+        let (mut app, id) = prepared("object.repeat.options");
+        app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = id_of(&app);
+
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.redo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        assert_eq!(cols(&app), 2);
+        set(&mut app, "cols", json!(4));
+        set(&mut app, "preview", json!(true));
+        assert_eq!(app.session.doc().unwrap().doc, before, "Preview leaves the restored document unchanged");
+        answer_ok(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before, "OK leaves the restored document unchanged");
+        assert_eq!(id_of(&app), dialog, "the dialog stays open");
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Reopen this dialog after Undo, Redo or a canceled edit")
+        ));
+    }
+
     #[test]
     fn repeater_options_preview_keeps_an_outside_edit_on_cancel() {
         let mut app = with_repeater(true);
@@ -2093,6 +2120,42 @@ mod tests {
         let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
         assert_eq!(action.steps.len(), MAX_ACTION_STEPS - 1);
         assert!(action.steps.iter().all(|step| step.command == "object.group"));
+    }
+
+    /// With a full recording and a command journaled after the make, Cancel cannot take the make out of the recording:
+    /// its Undo meets the recording's limit, the repeat stays, and the journal is left as it was.
+    #[test]
+    fn repeat_make_cancel_with_a_full_recording_after_a_selection_change() {
+        use crate::panels::actions::START_RECORDING;
+        use vectorcraft_engine::script::actions::MAX_ACTION_STEPS;
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+
+        app.run(START_RECORDING, json!({})).unwrap();
+        let start = app.session.journal.len();
+        for _ in 0..MAX_ACTION_STEPS - 1 {
+            app.session.journal.push(("object.group".to_string(), json!({})));
+        }
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.session.journal.since(start).len(), MAX_ACTION_STEPS);
+        assert!(repeat_value(&app, "cols").is_some());
+        let step = app.session.doc().unwrap().history.step();
+        // Run through the session because the UI refuses another recorded command when the recording is full.
+        app.session.execute("select.set", &json!({"ids": []})).unwrap();
+        assert_eq!(app.session.doc().unwrap().history.step(), step);
+        assert_eq!(app.session.journal.since(start).len(), MAX_ACTION_STEPS + 1);
+        let before = app.session.doc().unwrap().doc.clone();
+        let journal = app.session.journal.clone();
+        app.ui.status.clear();
+
+        answer_cancel(&mut app);
+        assert!(!app.ui.status.is_empty(), "the status bar shows the recording limit error");
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel leaves the repeat in the document");
+        assert_eq!(app.session.journal, journal);
     }
 
     /// Object › Repeat › Options… on a Repeater shows the Repeater panel. With Preferences › General › Repeat ›
