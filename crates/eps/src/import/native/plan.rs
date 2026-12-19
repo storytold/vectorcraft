@@ -389,7 +389,14 @@ fn has_made_words(
 
 /// Preserve unlimited ordinary evidence first. The remaining words in counted holders use the
 /// same whole-object direct and joined reservation as the all-readable plan.
-fn has_threaded_words(words: &Placed, near: &[(usize, &String)], content: &[Content], spelled: &[String], checks: &mut WordChecks, thread: ThreadMatch<'_>) -> Option<bool> {
+fn has_threaded_words(
+    words: &Placed,
+    near: &[(usize, &String)],
+    content: &[Content],
+    spelled: &[String],
+    checks: &mut WordChecks,
+    thread: ThreadMatch<'_>,
+) -> Option<bool> {
     let mut remaining = vec![];
     for entry in words {
         let (word, _) = entry;
@@ -419,7 +426,8 @@ fn has_threaded_words(words: &Placed, near: &[(usize, &String)], content: &[Cont
     // exact spelling and repaint work against the threaded layout budget.
     let counted = near.iter().filter(|(slot, _)| thread.matches.takes.contains_key(slot)).count();
     checks.0 = checks.0.checked_sub(remaining.len().checked_mul(counted)?)?;
-    let holders = fallback_page_holders(near.iter().map(|(slot, _)| *slot), content, spelled, thread.known, &mut thread.matches.holders, thread.budget)?;
+    let holders =
+        fallback_page_holders(near.iter().map(|(slot, _)| *slot), content, spelled, thread.known, &mut thread.matches.holders, thread.budget)?;
     let by: Vec<_> = holders.iter().collect();
     match match_page_object(remaining.into_iter(), &by, &mut thread.matches.takes, thread.unknown, thread.budget, false)? {
         ThreadReservation::Matched => Some(true),
@@ -680,7 +688,13 @@ fn compare_page_type(
     // each with where it is.
     let mut objects: Vec<(Vec<Option<Rect>>, Placed, bool)> = shown
         .iter()
-        .map(|o| (o.iter().map(|n| if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds() } else { None }).collect(), if count.is_some() { placed_words(o) } else { vec![] }, false))
+        .map(|o| {
+            (
+                o.iter().map(|n| if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds() } else { None }).collect(),
+                if count.is_some() { placed_words(o) } else { vec![] },
+                false,
+            )
+        })
         .collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
@@ -757,7 +771,10 @@ fn compare_page_type(
         let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
         let unavailable = shares.unknown.contains(&slot);
         let threaded = shares.known.contains_key(&slot);
-        let holder = if count.is_some() && !unavailable && let NodeKind::Text(t) = &node.kind {
+        let holder = if count.is_some()
+            && !unavailable
+            && let NodeKind::Text(t) = &node.kind
+        {
             let text = shares.known.get(&slot).map_or_else(|| t.plain_text(), Clone::clone);
             let [a, b, ..] = t.xf.as_coeffs();
             Some(Arc::new(Holder {
@@ -794,12 +811,15 @@ fn compare_page_type(
                 // Ordinary matches do not change any occurrence table. A path-box match must
                 // remain in the object transaction until every piece has been accepted.
                 if !counted && !unknown_held[index] {
-                    budget = words.iter().try_fold(budget, |left, (word, _)| left.checked_sub(holder.spelled.len().saturating_add(word.len()).max(1)))?;
+                    budget =
+                        words.iter().try_fold(budget, |left, (word, _)| left.checked_sub(holder.spelled.len().saturating_add(word.len()).max(1)))?;
                     words.retain(|(word, _)| !holder.spelled.contains(word.as_str()));
                 }
                 let path_pieces = if two && !threaded {
                     rects.iter().enumerate().filter_map(|(piece, r)| r.filter(|r| holds([parts[0]; 2], r)).map(|_| piece)).collect()
-                } else { vec![] };
+                } else {
+                    vec![]
+                };
                 holders[index].push(PageHolder { holder: Arc::clone(holder), counted, path_pieces });
             }
         }
@@ -868,9 +888,11 @@ impl At {
         }
         let make = |range: std::ops::Range<usize>| {
             let start = self.glyph_positions[range.start].1;
-            let look = look[range.clone()].iter().zip(&self.glyph_positions[range]).map(|(&(face, gid, em, _), &(_, point))| {
-                (face, gid, em, [steps(point.x - start.x, 0.01), steps(point.y - start.y, 0.01)])
-            }).collect();
+            let look = look[range.clone()]
+                .iter()
+                .zip(&self.glyph_positions[range])
+                .map(|(&(face, gid, em, _), &(_, point))| (face, gid, em, [steps(point.x - start.x, 0.01), steps(point.y - start.y, 0.01)]))
+                .collect();
             At { start: Some(start), look: Some(look), ..unknown() }
         };
         [make(0..split), make(split..look.len())]
@@ -1068,15 +1090,18 @@ fn reserve_threaded_matches_with_usage<'a>(
         // A valid joined alternative can release a direct occurrence needed by an exclusive
         // copy. Keep its candidate edges for the component, but leave its object for the final
         // transactional comparison. An exhausted detection affects this component alone.
-        let local_words: Option<Vec<_>> = component.iter().map(|&j| {
-            if let Some(holders) = holders {
-                let by: Vec<_> = holders[j].iter().collect();
-                if has_join_candidate(words[j].iter().copied(), &by, budget)? {
-                    return Some(vec![]);
+        let local_words: Option<Vec<_>> = component
+            .iter()
+            .map(|&j| {
+                if let Some(holders) = holders {
+                    let by: Vec<_> = holders[j].iter().collect();
+                    if has_join_candidate(words[j].iter().copied(), &by, budget)? {
+                        return Some(vec![]);
+                    }
                 }
-            }
-            Some(words[j].clone())
-        }).collect();
+                Some(words[j].clone())
+            })
+            .collect();
         let Some(local_words) = local_words else {
             for j in component {
                 if !words[j].is_empty() {
@@ -1352,7 +1377,11 @@ impl Takes {
                     if before != after {
                         groups.insert(anchor, after);
                         if let Some(changes) = undo {
-                            changes.push(TakeUndo { word: w, previous, place: Some(PlaceUndo { anchor, look: look.clone(), previous: Some(before) }) });
+                            changes.push(TakeUndo {
+                                word: w,
+                                previous,
+                                place: Some(PlaceUndo { anchor, look: look.clone(), previous: Some(before) }),
+                            });
                         }
                     }
                     return Some(true);
@@ -1374,7 +1403,9 @@ impl Takes {
                 taken.next = next + i + w.len();
                 if let Some((cell, look)) = place {
                     taken.places.entry(look.clone()).or_default().insert(cell, PlaceBounds { min: cell, max: cell });
-                    if undo.is_some() { inserted = Some(PlaceUndo { anchor: cell, look: look.clone(), previous: None }); }
+                    if undo.is_some() {
+                        inserted = Some(PlaceUndo { anchor: cell, look: look.clone(), previous: None });
+                    }
                 }
                 true
             }
@@ -1830,7 +1861,13 @@ fn prepare_threaded_words(shown: &[Vec<Arc<Node>>], owner: &[Option<usize>], reg
 
 /// The actual flowed words and the drawing direction of a made text slot. Fallback uses its
 /// original frame region, without laying out its glyphs again.
-fn fallback_page_holder(content: &[Content], spelled: &[String], known: &std::collections::HashMap<usize, String>, slot: usize, budget: &mut usize) -> Option<PageHolder> {
+fn fallback_page_holder(
+    content: &[Content],
+    spelled: &[String],
+    known: &std::collections::HashMap<usize, String>,
+    slot: usize,
+    budget: &mut usize,
+) -> Option<PageHolder> {
     let Content::Made(node, Some(region), _) = content.get(slot)? else { return None };
     let NodeKind::Text(t) = &node.kind else { return None };
     let plain;
@@ -1864,13 +1901,15 @@ fn fallback_page_holders(
     cache: &mut std::collections::HashMap<usize, PageHolder>,
     budget: &mut usize,
 ) -> Option<Vec<PageHolder>> {
-    slots.map(|slot| {
-        let holder = match cache.entry(slot) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(fallback_page_holder(content, spelled, known, slot, budget)?),
-        };
-        Some(holder.clone())
-    }).collect()
+    slots
+        .map(|slot| {
+            let holder = match cache.entry(slot) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(fallback_page_holder(content, spelled, known, slot, budget)?),
+            };
+            Some(holder.clone())
+        })
+        .collect()
 }
 
 /// Check ordinary evidence and covered regions only for competing candidates, component by
@@ -2045,7 +2084,8 @@ pub(super) fn plan(
             _ => String::new(),
         })
         .collect();
-    let mut threaded_matches = FallbackMatches { takes: shares.known.keys().map(|&slot| (slot, Takes::default())).collect(), holders: Default::default() };
+    let mut threaded_matches =
+        FallbackMatches { takes: shares.known.keys().map(|&slot| (slot, Takes::default())).collect(), holders: Default::default() };
     let prepared = if shares.known.is_empty() {
         None
     } else {
@@ -2712,7 +2752,9 @@ mod tests {
         let result = |s, x, reverse| {
             let mut content = vec![Content::Made(Box::new(text(1, s)), Some(region), false)];
             let mut shown = [vec![page_piece(2, 20.0), page_piece(3, x)]];
-            if reverse { shown[0].reverse(); }
+            if reverse {
+                shown[0].reverse();
+            }
             see_page_type(&mut content, &[Some([path, glyphs])], &shown, Some(std::slice::from_ref(&info)))
         };
         for reverse in [false, true] {
@@ -2810,7 +2852,10 @@ mod tests {
         let NodeKind::Text(t) = &mut word.kind else { panic!("type") };
         t.xf = Affine::translate(glyph_box.center() - before.center());
         let page_box = word.visual_bounds().unwrap();
-        assert!(path_box.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(page_box).area() < 0.5 * page_box.area(), "the page word lies outside original path geometry");
+        assert!(
+            path_box.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(page_box).area() < 0.5 * page_box.area(),
+            "the page word lies outside original path geometry"
+        );
         assert!(glyph_box.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(page_box).area() >= 0.5 * page_box.area());
         let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         let made = vec![Some((Box::new(Node::new(NodeId(1), NodeKind::Text(Box::new(first)))), Some(first_rect))), Some((Box::new(path), None))];
@@ -2855,7 +2900,8 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let ordinary = Rect::new(100.0, 0.0, 400.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let frames = [(0, 0, "TWO IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "NO", [second; 2]), (1, 1, "", [far; 2]), (2, 0, "A", [ordinary; 2])];
+        let frames =
+            [(0, 0, "TWO IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "NO", [second; 2]), (1, 1, "", [far; 2]), (2, 0, "A", [ordinary; 2])];
         let result = review_page_comparison(&frames, &[("TWO", 150.0), ("TWO INA", 150.0)]);
         assert_eq!((result.left_out, result.unchecked), (0, false));
         let result = review_page_comparison(&frames, &[("TWO", 150.0), ("TWO INA", 180.0)]);
@@ -3095,7 +3141,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(100.0, 0.0, 300.0, 20.0));
-        let mut infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let mut infos: Vec<_> =
+            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
         let page = |id, x| {
             let mut piece = text(id, "INA");
@@ -3103,9 +3150,19 @@ mod tests {
             t.xf = Affine::translate((x, 14.0));
             vec![Arc::new(piece)]
         };
-        for (shown, unchecked) in [(vec![page(10, 150.0)], false), (vec![page(10, 150.0), page(11, 150.0)], false), (vec![page(10, 150.0), page(11, 175.0)], true)] {
+        for (shown, unchecked) in
+            [(vec![page(10, 150.0)], false), (vec![page(10, 150.0), page(11, 150.0)], false), (vec![page(10, 150.0), page(11, 175.0)], true)]
+        {
             let mut warn = vec![];
-            let content = plan(&infos, &[None, None], vec![frame(1, "IN\nA", first), frame(2, "", second), None], None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+            let content = plan(
+                &infos,
+                &[None, None],
+                vec![frame(1, "IN\nA", first), frame(2, "", second), None],
+                None,
+                Affine::IDENTITY,
+                [&shown, &[]],
+                &mut warn,
+            );
             assert!(!matches!(&content[2], Content::Page(parts) if !parts.is_empty()), "the unread slot must not take joined threaded type");
             assert_eq!(warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), unchecked, "{warn:?}");
         }
@@ -3123,7 +3180,9 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let ordinary = Rect::new(100.0, 0.0, 400.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let mut infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None })).collect();
+        let mut infos: Vec<_> = (0..2)
+            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
+            .collect();
         infos.extend((2..4).map(|story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None }));
         let make = || vec![frame(1, "TWO IN", first), frame(2, "", far), frame(3, "NO", second), frame(4, "", far), frame(5, "A", ordinary), None];
         let page = |id, s, x| {
@@ -3136,7 +3195,10 @@ mod tests {
             let shown = [page(10, "TWO", 150.0), page(11, "TWO INA", x)];
             let mut warn = vec![];
             let content = plan(&infos, &[None, None, None, None], make(), None, Affine::IDENTITY, [&shown, &[]], &mut warn);
-            let parts = match &content[5] { Content::Page(parts) => parts.as_slice(), _ => &[] };
+            let parts = match &content[5] {
+                Content::Page(parts) => parts.as_slice(),
+                _ => &[],
+            };
             assert_eq!(parts.iter().map(|n| n.id).collect::<Vec<_>>(), if spare { vec![NodeId(11)] } else { vec![] });
             assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
         }
