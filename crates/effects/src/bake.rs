@@ -168,6 +168,22 @@ impl Drop for RepeaterBudget {
     }
 }
 
+/// Sets [`IN_REPEATER`] until it is dropped.
+struct InRepeater;
+
+impl InRepeater {
+    fn enter() -> Self {
+        IN_REPEATER.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for InRepeater {
+    fn drop(&mut self) {
+        IN_REPEATER.with(|c| c.set(false));
+    }
+}
+
 /// Whether `n` is a Repeater that applies its boundary's effects to its copies.
 fn is_distorted_repeater(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
@@ -195,13 +211,12 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
 fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
-    IN_REPEATER.with(|c| c.set(true));
+    let _inside = InRepeater::enter();
     let baked = vectorcraft_doc::live::with_placement_work(&mut left, || {
         let m = bake();
         let used = m.as_ref().map_or(0, Node::count_with_masks);
         (m, used)
     });
-    IN_REPEATER.with(|c| c.set(false));
     REPEATER_LEFT.with(|c| c.set(Some(left)));
     baked.and_then(|(m, _)| m)
 }

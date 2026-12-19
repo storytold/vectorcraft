@@ -1765,6 +1765,15 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// After a bake of a distorted Repeater panics, the next one on the thread is charged again.
+#[test]
+fn a_panic_in_a_distorted_repeater_leaves_the_next_one_charged() {
+    let caught = std::panic::catch_unwind(|| charged_to_repeaters(|| panic!("a panic in the bake")));
+    assert!(caught.is_err());
+    assert!(!IN_REPEATER.with(std::cell::Cell::get));
+    assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None);
+}
+
 /// A hidden distorted Repeater that the export leaves out takes nothing from the objects the
 /// shown ones may generate, also in a document without symbols.
 #[test]

@@ -1700,10 +1700,16 @@ impl RepeatSpec {
     /// The same expansion, reserving the cost of its output before cloning any source art.
     pub(crate) fn expand_bounded(&self, doc: Option<&Document>, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
         self.expand_with(doc, |instances| {
-            if instances == 0 {
+            if instances.is_empty() {
                 return true;
             }
-            let per_copy = self.repeated().iter().fold(1usize, |count, node| count.saturating_add(node.count_with_masks()));
+            // Each copy is a group of the source it places, or of every source.
+            let sources: Vec<usize> = self.repeated().iter().map(|node| node.count_with_masks()).collect();
+            let every = sources.iter().fold(1usize, |count, source| count.saturating_add(*source));
+            let copies = instances.iter().fold(0usize, |total, instance| {
+                let copy = instance.source.map_or(every, |index| sources.get(index).map_or(1, |source| source.saturating_add(1)));
+                total.saturating_add(copy)
+            });
             // The clip path and its group. A compound boundary becomes one path that keeps only
             // its own opacity mask ([`Self::expand_with`]).
             let clipping = match (&self.kind, self.boundary()) {
@@ -1716,13 +1722,13 @@ impl RepeatSpec {
             // The group that carries the boundary's distortion effects; a clipped Repeater's clip
             // group carries them itself.
             let distortion = usize::from(self.distortion_effects().is_some_and(|(clipped, _)| !clipped));
-            reserve(instances.saturating_mul(per_copy).saturating_add(clipping).saturating_add(distortion))
+            reserve(copies.saturating_add(clipping).saturating_add(distortion))
         })
     }
 
-    fn expand_with(&self, doc: Option<&Document>, fits: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+    fn expand_with(&self, doc: Option<&Document>, fits: impl FnOnce(&[RepeatInstance]) -> bool) -> Option<Vec<Node>> {
         let instances = self.placed_instances(doc);
-        if !fits(instances.len()) {
+        if !fits(&instances) {
             return None;
         }
         let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance)).collect();
@@ -3690,6 +3696,24 @@ mod tests {
         assert!(r.instances(None) > 1);
         let b = r.bounds(None).unwrap();
         assert_eq!(b, Rect::new(0.0, 0.0, 100.0, 100.0), "clipped to the boundary");
+    }
+
+    #[test]
+    fn a_repeater_reserves_the_source_each_copy_places() {
+        let pair = Arc::new(Node::group(NodeId(3), vec![sq(0.0, 0.0, 10.0), sq(0.0, 0.0, 5.0)]));
+        let mut r = RepeatSpec::repeater(vec![sq(0.0, 0.0, 10.0), pair], sq(0.0, 0.0, 100.0));
+        for selection in [SourceSelection::Together, SourceSelection::Cycle] {
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            grid.source_selection = selection;
+            let reserved = Cell::new(0);
+            let bounded = r.expand_bounded(None, |n| {
+                reserved.set(n);
+                true
+            });
+            let made: usize = bounded.unwrap().iter().map(Node::count_with_masks).sum();
+            assert!(made > 0);
+            assert_eq!(reserved.get(), made, "{selection:?}");
+        }
     }
 
     #[test]
