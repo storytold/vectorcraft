@@ -1841,9 +1841,12 @@ impl Session {
 
     /// The topmost editable object of the active document under `p` with `options`, kept with the
     /// hit of the Selection tool's hover at the same point ([`vectorcraft_tools::select::selection_hit`]).
-    pub fn selection_hit(&self, p: Point, options: vectorcraft_doc::hit::HitOptions) -> Option<vectorcraft_doc::hit::Hit> {
+    /// `smart_guides`: Smart Guides are on, so with the Selection tool the tool's hover may look inside
+    /// unfilled closed paths next.
+    pub fn selection_hit(&self, p: Point, options: vectorcraft_doc::hit::HitOptions, smart_guides: bool) -> Option<vectorcraft_doc::hit::Hit> {
         let st = self.active()?;
-        vectorcraft_tools::select::selection_hit(Some(&self.preview_memo), &st.doc, (st.uid, st.revision), p, options).0
+        let note_interiors = smart_guides && self.tool_id() == "selection";
+        vectorcraft_tools::select::selection_hit(Some(&self.preview_memo), &st.doc, (st.uid, st.revision), p, options, note_interiors).0
     }
 
     /// How many times [`Self::selection_hit`] and the Selection tool's hover hit-tested a document

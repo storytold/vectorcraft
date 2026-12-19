@@ -397,7 +397,7 @@ fn undisturbed<T>(mut run: impl FnMut() -> T) -> T {
 }
 
 /// The kept hit tells art hit only inside an unfilled closed path from other hits: asked with Select Inside Unfilled
-/// Shapes off, it answers as a hit test without it does, and one asked for first without it is found again with it.
+/// Shapes off, it answers as a hit test without it does, and one asked for first without it then looks inside the path.
 #[test]
 fn a_kept_hit_inside_an_unfilled_path_answers_with_and_without_its_preference() {
     let mut d = Document::new(500.0, 500.0);
@@ -406,19 +406,72 @@ fn a_kept_hit_inside_an_unfilled_path_answers_with_and_without_its_preference() 
     let path = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
     d.insert(Some(layer), 0, Node::path(id, path, vectorcraft_doc::Appearance::default())).unwrap();
     let (s, p) = (Selection::default(), paint());
-    let (with_first, after_first, without_first, after_both) = undisturbed(|| {
-        let memo = PreviewMemo::default();
-        let off = ToolContext { revision: (1, 1), preview_memo: Some(&memo), unfilled_interiors: false, ..cx(&d, &s, &p) };
-        let on = ToolContext { unfilled_interiors: true, ..off };
-        let leaf = |c: &ToolContext, x: f64| hit_under(c, Point::new(x, 120.0)).map(|h| h.leaf);
-        let with_first = (leaf(&on, 120.0), leaf(&off, 120.0));
-        let after_first = memo.hit_tests();
-        (with_first, after_first, (leaf(&off, 130.0), leaf(&on, 130.0), leaf(&on, 130.0)), memo.hit_tests())
-    });
-    assert_eq!(with_first, (Some(id), None));
-    assert_eq!(after_first, 1, "one test answers both");
-    assert_eq!(without_first, (None, Some(id), Some(id)));
-    assert_eq!(after_both, 3, "a miss without the preference does not answer with it");
+    // With Smart Guides off nothing looks inside the path after a miss, so the miss does not note the path.
+    for (smart_guides, both) in [(true, 2), (false, 3)] {
+        let (with_first, after_first, without_first, after_both) = undisturbed(|| {
+            let memo = PreviewMemo::default();
+            let off = ToolContext { revision: (1, 1), preview_memo: Some(&memo), unfilled_interiors: false, smart_guides, ..cx(&d, &s, &p) };
+            let on = ToolContext { unfilled_interiors: true, ..off };
+            let leaf = |c: &ToolContext, x: f64| hit_under(c, Point::new(x, 120.0)).map(|h| h.leaf);
+            let with_first = (leaf(&on, 120.0), leaf(&off, 120.0));
+            let after_first = memo.hit_tests();
+            (with_first, after_first, (leaf(&off, 130.0), leaf(&on, 130.0), leaf(&on, 130.0)), memo.hit_tests())
+        });
+        assert_eq!(with_first, (Some(id), None), "Smart Guides {smart_guides}");
+        assert_eq!(after_first, 1, "one test answers both, Smart Guides {smart_guides}");
+        assert_eq!(without_first, (None, Some(id), Some(id)), "Smart Guides {smart_guides}");
+        assert_eq!(after_both, both, "tests after a miss is asked for again with the preference, Smart Guides {smart_guides}");
+    }
+}
+
+/// With Select Inside Unfilled Shapes off, Distance Guides and a held Shaper original shape ask for the art under the
+/// pointer before Smart Guides look for a center inside an unfilled closed path. Both share one hit test over empty
+/// space, inside an unfilled path and over filled art, and the hover is the one found without a kept hit.
+#[test]
+fn a_hover_hit_tests_once_when_smart_guides_look_inside_unfilled_paths_last() {
+    let (mut d, a, filled) = two_rects(Rect::new(300.0, 120.0, 400.0, 180.0));
+    let (layer, unfilled) = (d.layers[0].id, d.alloc_id());
+    let path = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+    d.insert(Some(layer), 0, Node::path(unfilled, path, vectorcraft_doc::Appearance::default())).unwrap();
+    let mut masked = d.clone();
+    masked.mask_edit = Some(vectorcraft_doc::MaskEdit { object: a, layer });
+    let (s, p) = (Selection { objects: vec![a], ..Default::default() }, paint());
+    let inside = Point::new(350.0, 350.0);
+    let points = [Point::new(250.0, 250.0), inside, Point::new(350.0, 150.0)];
+    // What a move to `at` and the cursor there give.
+    let hover = |c: &ToolContext, e: PointerEvent| {
+        let mut tool = SelectionTool::default();
+        tool.pointer(c, &e);
+        let cursor = tool.cursor(c, e.pos, e.mods);
+        (tool.distance, tool.hover, cursor, hit_under(c, e.pos).map(|h| h.leaf))
+    };
+    for (name, doc, held) in [("Distance Guides", &d, true), ("a mask being edited", &masked, false)] {
+        let plain = ToolContext { unfilled_interiors: false, ..cx(doc, &s, &p) };
+        let event = |at: Point| if held { alt(PointerKind::Move, at.x, at.y) } else { ev(PointerKind::Move, at.x, at.y) };
+        let (found, tests) = undisturbed(|| {
+            let memo = PreviewMemo::default();
+            let kept = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..plain };
+            let mut counts = Vec::new();
+            let found = points.map(|at| {
+                let before = memo.hit_tests();
+                let found = hover(&kept, event(at));
+                counts.push(memo.hit_tests() - before);
+                found
+            });
+            (found, counts)
+        });
+        assert_eq!(tests, [1, 1, 1], "{name}: hit tests over empty space, inside an unfilled path and over filled art");
+        assert_eq!(found, points.map(|at| hover(&plain, event(at))), "{name}: the hover without a kept hit");
+        if held {
+            let board = Some(DistanceTo::Artboard(0));
+            assert_eq!(found.map(|f| f.0), [board, board, Some(DistanceTo::Object(filled))]);
+            assert_eq!(found[1].1, Some((inside, "center")));
+            assert_eq!(found.map(|f| f.3), [None, None, Some(filled)]);
+            // With the preference on, the unfilled path is what the distance is measured to.
+            let on = ToolContext { unfilled_interiors: true, ..plain };
+            assert_eq!(hover(&on, event(inside)).0, Some(DistanceTo::Object(unfilled)));
+        }
+    }
 }
 
 /// Art read from a placed file can change what is hit with the document as it was, so a read makes the next hit be

@@ -240,7 +240,8 @@ pub(super) fn selection_hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Opt
     let unfilled_interiors = app.session.prefs.select_inside_unfilled_shapes;
     hit_with(app, p, zoom, |_, p, opt| {
         let skip_guides = opt.skip_guides || app.session.guides_locked();
-        app.session.selection_hit(p, vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, skip_guides, ..opt })
+        let opt = vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, skip_guides, ..opt };
+        app.session.selection_hit(p, opt, app.ui.view.smart_guides)
     })
 }
 

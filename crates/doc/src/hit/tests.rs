@@ -244,6 +244,36 @@ fn a_selection_click_that_hits_nothing_walks_the_document_once() {
     assert_eq!(objects_at(&d, p, INTERIORS, None), vec![frame]);
 }
 
+/// Asked for in two steps, the hit without and then with unfilled interiors is the one a hit test gives, and both
+/// together test no more leaves than one hit test with them: over nothing, inside an unfilled path and over a stroke.
+#[test]
+fn a_hit_test_in_two_steps_tests_the_leaves_of_one() {
+    let mut d = Document::new(300.0, 300.0);
+    for i in 0..10 {
+        let corner = open_corner(&mut d, f64::from(i));
+        d.insert(Some(d.layers[0].id), 99, corner).unwrap();
+    }
+    let frame = d.alloc_id();
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::path(frame, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), look)).unwrap();
+    for (p, interior) in [(Point::new(250.0, 250.0), false), (Point::new(50.0, 50.0), true), (Point::new(200.0, 150.0), false)] {
+        let (both, at_once) = leaves_tested(|| hit_test(&d, p, INTERIORS));
+        let ((first, rest), in_steps) = leaves_tested(|| {
+            let (hit, passed) = hit_test_noting_unfilled_interiors(&d, p, SELECTING);
+            assert_eq!(passed, interior, "{p:?}");
+            (hit, passed.then(|| hit_test_in_unfilled_interiors(&d, p, SELECTING)).flatten())
+        });
+        assert_eq!(first, hit_test(&d, p, SELECTING), "{p:?}");
+        assert_eq!(first.or(rest), both, "{p:?}");
+        assert_eq!(in_steps, at_once, "{p:?}");
+    }
+    // By path only and in Outline view no hit test looks inside, so there is no second step.
+    for opt in [HitOptions { path_only: true, ..INTERIORS }, HitOptions { outline: true, ..INTERIORS }] {
+        assert_eq!(hit_test_noting_unfilled_interiors(&d, Point::new(50.0, 50.0), opt), (None, false));
+    }
+}
+
 /// A hit test that does not look inside unfilled closed paths measures none of their interiors.
 #[test]
 fn a_hit_test_without_unfilled_interiors_measures_no_interior() {

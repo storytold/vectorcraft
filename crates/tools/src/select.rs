@@ -47,8 +47,8 @@ use std::collections::HashMap;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{
-    Hit, HitKind, HitOptions, compound_part_at, hit_test, hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, painted_stroke_hit,
-    selected_hidden_at,
+    Hit, HitKind, HitOptions, compound_part_at, hit_test, hit_test_in_unfilled_interiors, hit_test_noting_unfilled_interiors,
+    hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
@@ -574,31 +574,38 @@ struct HitKey {
     /// The placed files read ([`vectorcraft_doc::placed_document::reads_revision`]).
     placed_reads: u64,
     at: Point,
-    /// With `unfilled_interiors` off; [`KeptHit::interiors`] holds whether they were looked in.
+    /// With `unfilled_interiors` off; [`KeptHit::hit`] answers with and without them.
     options: HitOptions,
 }
 
 /// The hit at one [`HitKey`].
 struct KeptHit {
     key: HitKey,
-    hit: Option<Hit>,
-    /// The hit lies only inside an unfilled closed path.
-    interior_only: bool,
-    /// Whether unfilled closed paths were looked in where nothing else was hit.
-    interiors: bool,
+    hit: KeptArt,
 }
 
-impl KeptHit {
-    /// What [`selection_hit`] answers for `key`, with or without the insides of unfilled closed
-    /// paths. None when the hit is another key's, or `interiors` asks for a look inside not yet made.
-    fn answer(&self, key: &HitKey, interiors: bool) -> Option<(Option<Hit>, bool)> {
-        if self.key != *key {
-            return None;
+/// What lies under the point of a [`KeptHit`].
+enum KeptArt {
+    /// The hit with and without the insides of unfilled closed paths.
+    Either(Option<Hit>),
+    /// Nothing, and whether an unfilled closed path holds the point was not noted.
+    Unnoted,
+    /// Nothing but an unfilled closed path holding the point, whose inside was not looked in.
+    Unlooked,
+    /// The hit inside an unfilled closed path, where nothing else is hit.
+    Interior(Hit),
+}
+
+impl KeptArt {
+    /// What [`selection_hit`] answers, with or without the insides of unfilled closed paths. None
+    /// when `interiors` asks for a look inside not yet made.
+    fn answer(&self, interiors: bool) -> Option<(Option<Hit>, bool)> {
+        match self {
+            Self::Either(hit) => Some((hit.clone(), false)),
+            Self::Interior(hit) if interiors => Some((Some(hit.clone()), true)),
+            Self::Unnoted | Self::Unlooked if interiors => None,
+            Self::Interior(_) | Self::Unnoted | Self::Unlooked => Some((None, false)),
         }
-        if !interiors {
-            return Some((if self.interior_only { None } else { self.hit.clone() }, false));
-        }
-        (self.interiors || self.hit.is_some()).then(|| (self.hit.clone(), self.interior_only))
     }
 }
 
@@ -756,7 +763,7 @@ impl PreviewMemo {
     }
 
     /// How many times [`selection_hit`] hit-tested the document: each hit it could not answer from
-    /// the last one.
+    /// the last one. A look inside unfilled closed paths that finishes the last one is part of it.
     pub fn hit_tests(&self) -> u64 {
         self.0.try_borrow().map_or(0, |st| st.hit_tests)
     }
@@ -823,38 +830,58 @@ fn remembered<T: Clone>(cx: &ToolContext, slot: impl Fn(&mut Measured) -> &mut O
 /// an unfilled closed path ([`hit_test_with_unfilled_interior_origin`]). `memo` keeps the last hit, so
 /// the tool's hover, its cursor and the canvas's hover outline hit-test the document once for a point
 /// and not again while the pointer rests. `revision` is [`ToolContext::revision`]; without a memo, or
-/// once anything in the key changes, the document is hit-tested.
+/// once anything in the key changes, the document is hit-tested. With `note_interiors`, for callers
+/// whose point Smart Guides may look inside unfilled closed paths at next, a hit asked for without the
+/// insides of those paths notes whether one holds `p`. One asked for with them then finishes that hit
+/// test: it looks only inside those paths, and only when one holds `p`.
 pub fn selection_hit(
     memo: Option<&PreviewMemo>,
     doc: &vectorcraft_doc::Document,
     revision: (u64, u64),
     p: Point,
     options: HitOptions,
+    note_interiors: bool,
 ) -> (Option<Hit>, bool) {
     let Some(memo) = memo else { return hit_test_with_unfilled_interior_origin(doc, p, options) };
     let interiors = options.unfilled_interiors;
     let outside = || (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
     let (live, placed_reads) = outside();
     let key = HitKey { revision, live, placed_reads, at: p, options: HitOptions { unfilled_interiors: false, ..options } };
+    let mut begun = false;
     if let Ok(st) = memo.0.try_borrow()
-        && let Some(answer) = st.hit.as_ref().and_then(|kept| kept.answer(&key, interiors))
+        && let Some(kept) = st.hit.as_ref().filter(|kept| kept.key == key)
     {
-        return answer;
-    }
-    let (hit, interior_only) = hit_test_with_unfilled_interior_origin(doc, p, options);
-    if let Ok(mut st) = memo.0.try_borrow_mut() {
-        st.hit_tests += 1;
-        // Inputs that changed during the test leave the hit unkept.
-        if outside() == (live, placed_reads) {
-            st.hit = Some(KeptHit { key, hit: hit.clone(), interior_only, interiors });
+        match kept.hit.answer(interiors) {
+            Some(answer) => return answer,
+            None => begun = matches!(kept.hit, KeptArt::Unlooked),
         }
     }
-    (hit, interior_only)
+    let hit = if !begun && !interiors && !note_interiors {
+        hit_test(doc, p, options).map_or(KeptArt::Unnoted, |hit| KeptArt::Either(Some(hit)))
+    } else {
+        let (painted, passed_interior) = if begun { (None, true) } else { hit_test_noting_unfilled_interiors(doc, p, options) };
+        if !passed_interior {
+            KeptArt::Either(painted)
+        } else if interiors {
+            hit_test_in_unfilled_interiors(doc, p, options).map_or(KeptArt::Either(None), KeptArt::Interior)
+        } else {
+            KeptArt::Unlooked
+        }
+    };
+    let answer = hit.answer(interiors).unwrap_or_default();
+    if let Ok(mut st) = memo.0.try_borrow_mut() {
+        st.hit_tests += u64::from(!begun);
+        // Inputs that changed during the test leave the hit unkept.
+        if outside() == (live, placed_reads) {
+            st.hit = Some(KeptHit { key, hit });
+        }
+    }
+    answer
 }
 
 /// The object a press of the selection tools at `p` would hit ([`selection_hit`]).
 fn hit_under(cx: &ToolContext, p: Point) -> Option<Hit> {
-    selection_hit(cx.preview_memo, cx.doc, cx.revision, p, cx.selection_hit_options()).0
+    selection_hit(cx.preview_memo, cx.doc, cx.revision, p, cx.selection_hit_options(), cx.smart_guides).0
 }
 
 /// Selection bounds used for the bounding box: visual bounds as drawn with Use Preview Bounds
@@ -1686,7 +1713,7 @@ impl SelectionTool {
             Some((h, sources)) => (Some(h), Some(sources), false),
             None if probe_unfilled => {
                 let options = HitOptions { unfilled_interiors: true, ..options };
-                let (hit, interior_only) = selection_hit(cx.preview_memo, cx.doc, cx.revision, p, options);
+                let (hit, interior_only) = selection_hit(cx.preview_memo, cx.doc, cx.revision, p, options, true);
                 (hit, cx.isolation, interior_only)
             }
             None => (hit_under(cx, p), cx.isolation, false),
