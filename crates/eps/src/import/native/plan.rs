@@ -2769,6 +2769,22 @@ mod tests {
         assert_eq!((result.left_out, result.unchecked), (0, false));
         let distinct = review_page_comparison(&frames, &[("IN", 150.0), ("INA", 185.0)]);
         assert!(distinct.left_out > 0 || distinct.unchecked);
+
+        // The counted holder can instead be the tail. Derive its page start from the actual
+        // joined glyph layout, not the start of the first character of the word.
+        let glyph_start = |s, byte| {
+            let mut piece = text(1, s);
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            t.xf = Affine::IDENTITY;
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            layout.glyphs.iter().find(|g| g.byte == byte).map(|g| t.xf * g.xf * Point::ZERO).unwrap()
+        };
+        let tail_x = 150.0 + glyph_start("INA", 2).x - glyph_start("A", 0).x;
+        let frames = [(0, 0, "A", [second; 2]), (0, 1, "", [far; 2]), (1, 0, "IN", [first; 2])];
+        let repaint = review_page_comparison(&frames, &[("A", tail_x), ("INA", 150.0)]);
+        assert_eq!((repaint.left_out, repaint.unchecked), (0, false));
+        let distinct = review_page_comparison(&frames, &[("A", tail_x + 35.0), ("INA", 150.0)]);
+        assert!(distinct.left_out > 0 || distinct.unchecked);
     }
 
     #[test]
