@@ -247,7 +247,8 @@ fn a_click_on_the_replayed_rail_runs_its_command_once() {
     assert_eq!(h.app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
     let (fill, stroke) = crate::panels::current_paints(&h.app);
     assert_ne!(fill, stroke);
-    let swap = control(&h, "Swap Fill and Stroke");
+    let [_, _, swap, _] = crate::panels::proxy_names(&h.ctx);
+    let swap = control(&h, &swap);
     h.click(swap);
     assert_eq!(crate::panels::current_paints(&h.app), (stroke, fill));
 }
