@@ -8453,8 +8453,8 @@ fn a_held_run_applies_only_with_the_params_it_was_started_with() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
-/// A clipboard import is refused while a run holds the documents: the run's end would put back the
-/// clipboard it started with.
+/// A clipboard import and a copy of Repeater geometry are refused while a run holds the documents:
+/// the run's end would put back the clipboard it started with.
 #[test]
 fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     use cmd::plugin::FilterRun;
@@ -8463,7 +8463,9 @@ fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     install_select_all_then_remove(&mut s, id);
     rect(&mut s, 10.0, "#ff0000");
     FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
-    assert!(matches!(s.execute("clipboard.importText", &json!({"text": "Hello"})), Err(EngineError::PluginBusy)));
+    for (command, params) in [("clipboard.importText", json!({"text": "Hello"})), ("object.repeater.geometry.copy", json!({}))] {
+        assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
+    }
     s.end_plugin_calls();
     run(&mut s, "clipboard.importText", json!({"text": "Hello"}));
     run(&mut s, "plugin.remove", json!({"id": id}));

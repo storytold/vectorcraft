@@ -872,6 +872,79 @@ fn a_midpoint_location_typed_key_by_key_ends_at_the_typed_value() {
     assert_eq!(rig.number("Location"), Some(60.0));
 }
 
+#[test]
+fn a_stop_location_typed_key_by_key_commits_when_another_stop_is_clicked() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.3, "color": "#808080"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    panel.click("Color stop 2 of 3");
+    assert_eq!(panel.app().session.selected_stop(), Some(1));
+    let original = fill(&panel.app()).gradient.stops;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click_role("Location", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("6");
+    let mut expected = original.clone();
+    expected[1].offset = 0.06;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the first key previews 6%");
+    panel.type_text("0");
+    expected[1].offset = 0.6;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the second key previews 60%");
+    assert!(panel.app().session.in_interaction(), "typing opens a preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+
+    panel.click("Color stop 3 of 3");
+    assert_eq!(panel.app().session.selected_stop(), Some(2));
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the click keeps the typed location");
+    assert!(!panel.app().session.in_interaction(), "the marker click closes the Location preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original stops");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_midpoint_location_typed_key_by_key_commits_when_a_stop_is_clicked() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    panel.click("Midpoint 1");
+    assert_eq!(panel.app().session.selected_gradient_midpoint(), Some(0));
+    let original = fill(&panel.app()).gradient.stops;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click_role("Location", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("6");
+    let mut expected = original.clone();
+    expected[0].midpoint = 0.13;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the first key previews the lower midpoint limit");
+    panel.type_text("0");
+    expected[0].midpoint = 0.6;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the second key previews 60%");
+    assert!(panel.app().session.in_interaction(), "typing opens a preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+
+    panel.click("Color stop 2 of 2");
+    assert_eq!(panel.app().session.selected_stop(), Some(1));
+    assert_eq!(panel.app().session.selected_gradient_midpoint(), None);
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the click keeps the typed midpoint");
+    assert!(!panel.app().session.in_interaction(), "the marker click closes the Location preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original midpoint");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
 /// A Location typed for a diamond and left unfinished by a click on a stop of the ramp keeps its value on that
 /// diamond's midpoint (a value outside the midpoint range at its nearer end), one Undo puts it back, and the stop takes
 /// the selection. Escape instead puts the midpoint back and records nothing.
