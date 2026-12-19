@@ -1518,6 +1518,22 @@ fn saved_views_store_and_restore_the_view() {
     assert!(!menu_entries(&app).iter().any(|e| e.command.as_deref() == Some("view.goto2")));
 }
 
+/// `view.setZoom` refuses a zoom of 0 or less and leaves the view as it was; a zoom above 0 past
+/// the range is clamped.
+#[test]
+fn set_zoom_refuses_a_zoom_of_zero_or_less() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.run("view.setZoom", json!({"zoom": 200, "center": [10, 20]})).unwrap();
+    let before = app.view().map(|v| (v.zoom, v.center)).unwrap();
+    for params in [json!({"zoom": 0}), json!({"zoom": -50, "center": [0, 0]})] {
+        assert_eq!(app.run("view.setZoom", params.clone()).unwrap_err(), "`zoom` must be a percentage above 0", "{params}");
+        assert_eq!(app.view().map(|v| (v.zoom, v.center)).unwrap(), before, "{params}");
+    }
+    app.run("view.setZoom", json!({"zoom": 0.001})).unwrap();
+    assert!(app.view().unwrap().zoom > 0.0);
+}
+
 /// Effect › 3D and Materials › 3D (Classic) › Extrude & Bevel (Classic)… opens its effect dialog,
 /// after Materials…, and nowhere else.
 #[test]
