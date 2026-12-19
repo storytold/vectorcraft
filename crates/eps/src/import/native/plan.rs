@@ -561,8 +561,13 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], count: Optio
 /// Apply known-holder reservations after ordinary and unknown coverage has been established.
 /// The caller still performs geometric marking for each slot, including reserved objects.
 fn apply_threaded_reservations(
-    objects: &mut [(Vec<Rect>, Placed, bool)], eligible: &mut [Vec<usize>], unknown_held: &mut [bool], reserved: &mut [bool],
-    shares: &ThreadedShares, order: &[usize], budget: &mut usize,
+    objects: &mut [(Vec<Rect>, Placed, bool)],
+    eligible: &mut [Vec<usize>],
+    unknown_held: &mut [bool],
+    reserved: &mut [bool],
+    shares: &ThreadedShares,
+    order: &[usize],
+    budget: &mut usize,
 ) -> bool {
     for (j, (_, words, _)) in objects.iter().enumerate() {
         if unknown_held[j] || words.is_empty() {
@@ -646,7 +651,8 @@ fn compare_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], count: O
         // threaded holder can spend an occurrence. Reserve competing copies jointly.
         if !reserved && shares.known.contains_key(&slot) {
             reserved = true;
-            allocation_unchecked = apply_threaded_reservations(&mut objects, &mut eligible, &mut unknown_held, &mut reserved_known, &shares, &order, &mut budget);
+            allocation_unchecked =
+                apply_threaded_reservations(&mut objects, &mut eligible, &mut unknown_held, &mut reserved_known, &shares, &order, &mut budget);
         }
         let c = &content[slot];
         let Content::Made(node, region, _) = c else { continue };
@@ -885,7 +891,11 @@ fn competing_components(eligible: &[Vec<usize>], order: &[usize]) -> Vec<Vec<usi
 }
 
 fn reserve_threaded_matches(
-    words: &[Vec<&(String, At)>], eligible: &[Vec<usize>], order: &[usize], spelled: &[String], budget: &mut usize,
+    words: &[Vec<&(String, At)>],
+    eligible: &[Vec<usize>],
+    order: &[usize],
+    spelled: &[String],
+    budget: &mut usize,
 ) -> Vec<ThreadReservation> {
     let mut result = vec![ThreadReservation::Unmanaged; words.len()];
     for component in competing_components(eligible, order) {
@@ -902,9 +912,7 @@ fn reserve_threaded_matches(
 /// Reserve single remaining words in competing holders. Copies with equal candidate sets and
 /// compatible repaint bounds consume one occurrence. Multiword or unresolved allocations are
 /// unchecked instead of spending another object's known occurrence.
-fn reserve_competing_words(
-    words: &[Vec<&(String, At)>], eligible: &[Vec<usize>], spelled: &[String], budget: &mut usize,
-) -> Vec<ThreadReservation> {
+fn reserve_competing_words(words: &[Vec<&(String, At)>], eligible: &[Vec<usize>], spelled: &[String], budget: &mut usize) -> Vec<ThreadReservation> {
     // Initialize every competing demand to unchecked. An exhausted allocation cannot claim a
     // match or omission for a demand it has not resolved.
     let mut result: Vec<_> = words.iter().map(|w| if w.is_empty() { ThreadReservation::Unmanaged } else { ThreadReservation::Unchecked }).collect();
@@ -1298,7 +1306,12 @@ fn prepare_threaded_words(shown: &[Vec<Arc<Node>>], owner: &[Option<usize>], reg
 /// Check ordinary evidence and covered regions only for competing candidates, component by
 /// component. An exhausted component stays unchecked without disabling unrelated prepared words.
 fn reserve_fallback_matches(
-    p: &PreparedWords, shown: &[Vec<Arc<Node>>], content: &[Content], spelled: &[String], shares: &ThreadedShares, budget: &mut usize,
+    p: &PreparedWords,
+    shown: &[Vec<Arc<Node>>],
+    content: &[Content],
+    spelled: &[String],
+    shares: &ThreadedShares,
+    budget: &mut usize,
 ) -> Vec<ThreadReservation> {
     let mut result = vec![ThreadReservation::Unmanaged; shown.len()];
     for component in competing_components(&p.eligible, &p.order) {
@@ -1314,10 +1327,14 @@ fn reserve_fallback_matches(
                 }
                 let Some(r) = extent(object) else { continue };
                 *budget = budget.checked_sub(content.len())?;
-                let near: Vec<_> = content.iter().enumerate().filter_map(|(slot, c)| {
-                    let Content::Made(_, Some(region), _) = c else { return None };
-                    (!region.intersect(r).is_zero_area()).then_some(slot)
-                }).collect();
+                let near: Vec<_> = content
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, c)| {
+                        let Content::Made(_, Some(region), _) = c else { return None };
+                        (!region.intersect(r).is_zero_area()).then_some(slot)
+                    })
+                    .collect();
                 if near.iter().any(|slot| shares.unknown.contains(slot)) {
                     continue;
                 }
@@ -2099,7 +2116,11 @@ mod tests {
     #[test]
     fn rejected_multiword_object_does_not_hide_a_confirmed_shortage() {
         let at = At { piece: 0, byte: 0, len: 3, start: None, look: None };
-        let placed = [vec![("two".to_owned(), at.clone()), ("extra".to_owned(), at.clone())], vec![("two".to_owned(), at.clone())], vec![("two".to_owned(), at)]];
+        let placed = [
+            vec![("two".to_owned(), at.clone()), ("extra".to_owned(), at.clone())],
+            vec![("two".to_owned(), at.clone())],
+            vec![("two".to_owned(), at)],
+        ];
         let words: Vec<Vec<_>> = placed.iter().map(|p| p.iter().collect()).collect();
         let eligible = [vec![0, 1], vec![0], vec![0]];
         let spelled = vec!["two".to_owned(); 2];
@@ -2121,7 +2142,9 @@ mod tests {
         let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
         let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
         let distant = Rect::new(10000.0, 10000.0, 10200.0, 10100.0);
-        let mut infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None })).collect();
+        let mut infos: Vec<_> = (0..2)
+            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
+            .collect();
         infos.extend((0..1000).map(|_| SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None }));
         let mut made = vec![frame(1, "TWO", wide), frame(2, "", tail_a), frame(3, "TWO", narrow), frame(4, "", tail_b)];
         made.extend((0..1000).map(|i| frame(i + 100, "", distant)));
@@ -2159,7 +2182,8 @@ mod tests {
         let regions: Vec<_> = regions.into_iter().enumerate().collect();
         let p = prepare_threaded_words(&shown, &[None, None, None], &regions, &mut budget).unwrap();
         assert_eq!(p.eligible, [vec![0, 1], vec![0], vec![2]]);
-        let shares = ThreadedShares { known: [(0, "TWO".into()), (1, "TWO".into()), (2, "TWO".into())].into_iter().collect(), unknown: Default::default() };
+        let shares =
+            ThreadedShares { known: [(0, "TWO".into()), (1, "TWO".into()), (2, "TWO".into())].into_iter().collect(), unknown: Default::default() };
         let mut budget = 0;
         let spelled = vec!["two".to_owned(); 3];
         let result = reserve_fallback_matches(&p, &shown, &content, &spelled, &shares, &mut budget);
@@ -2178,7 +2202,10 @@ mod tests {
         assert!(matches!(first.as_slice(), [ThreadReservation::Matched, ThreadReservation::Matched]));
         let mut budget = 1000 - budget;
         let result = reserve_threaded_matches(&words, &eligible, &[0, 1, 2, 3], &spelled, &mut budget);
-        assert!(matches!(result.as_slice(), [ThreadReservation::Matched, ThreadReservation::Matched, ThreadReservation::Unchecked, ThreadReservation::Unchecked]));
+        assert!(matches!(
+            result.as_slice(),
+            [ThreadReservation::Matched, ThreadReservation::Matched, ThreadReservation::Unchecked, ThreadReservation::Unchecked]
+        ));
     }
 
     /// A threaded frame takes a word of the page as many times as it shows it: the page's "TWO" in
