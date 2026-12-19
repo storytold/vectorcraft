@@ -21479,9 +21479,13 @@ every step. A stroke with a color or gradient on the front key against a back ke
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
 gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or
 removes it. When the keys' fills and strokes do not line up row by row, only each key's top fill and top stroke follow
-these rules; the steps take their other rows from the nearer key, so a lower stroke switches halfway. A pattern fill or stroke against no paint switches halfway instead. When one of two path keys is a single
-point, the point takes the other key's fills and strokes first (see below), so the steps show the other key's stroke
-whichever key is in front, and a filled point adds no fill to steps toward an unfilled path. `starts` gives, per object, the anchor the blend starts from (as the Blend
+these rules; the steps take their other rows from the back key until halfway through the color transition and from
+the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
+steps. A pattern fill or stroke against no paint switches halfway through the color transition too. When one of two
+path keys is a single point, the point takes the other key's fills and strokes first (see below), whichever key is
+in front. Where both keys paint a stroke, the point keeps its own, and the two strokes blend as those of any other
+pair of keys do (a pattern still switches halfway through the color transition); a point with no painted stroke shows the other key's stroke on every step. A filled point adds no fill to
+steps toward an unfilled path. `starts` gives, per object, the anchor the blend starts from (as the Blend
 tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
 in a group, in order; an index past the last anchor or an interior anchor on an open path is an error.
 A closed subpath starts at the chosen anchor; an open path's last anchor runs it the other way. Steps

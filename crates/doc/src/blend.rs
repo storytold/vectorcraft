@@ -850,7 +850,7 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
 }
 
 /// Find the key that supplies each drawn arrowhead end. When both keys supply the same end,
-/// use the nearer key because all strokes share the same contour order.
+/// use the key nearer in the color transition (`tc`) because all strokes share one contour order.
 fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> (Option<Side>, Option<Side>) {
     let near = if tc < 0.5 { Side::A } else { Side::B };
     let (mut start, mut end) = (None, None);
