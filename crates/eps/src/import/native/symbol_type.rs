@@ -179,7 +179,7 @@ fn symbol_content(
         info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);
-    let made = make_slots(&infos, &stories, Some(template), to, notes);
+    let made = make_slots(&infos, &stories, Some(template), to, notes, |_| false);
     let mut regions = vec![];
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
