@@ -401,11 +401,9 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         let pick = |st: &crate::DocState| {
             let doc = &st.doc;
             let outputs = dataset_output_extensions(&run, doc, &remembered_options(st, &ext), &ext);
-            // A numbered export skips the files already there as it runs ([`rewrite_paths`]).
-            let unnumbered: Vec<_> = outputs.iter().filter(|output| output.step_number == 1).cloned().collect();
             // Only the source file itself may be replaced by its own output ([`same_entry`]).
             let existing = |stem: &str| {
-                dataset_existing_outputs(run.dest_folder, stem, &unnumbered, doc).iter().any(|out| !same_entry(out, std::path::Path::new(path)))
+                dataset_existing_outputs(run.dest_folder, stem, &outputs, doc).iter().any(|out| !same_entry(out, std::path::Path::new(path)))
             };
             picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref())
         };
@@ -1244,7 +1242,8 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
         doc.artboards.len() > 1
     } else if is_save {
         // An EPS save with Use Artboards writes `<name>_<artboard>.eps` for two or more artboards; a
-        // step that turns the option off writes no artboard files.
+        // step that turns the option off writes no artboard files. A step that gives neither counts
+        // them, since a save without options takes the ones the document was last saved with.
         match format_id {
             "vectorcraft" | "template" | "ai" | "ait" => !doc.artboards.is_empty() && given("separateArtboards") != Some(false),
             "eps" => doc.artboards.len() > 1 && given("useArtboards") != Some(false),
@@ -1359,11 +1358,15 @@ fn dataset_output_exists(folder: Option<&str>, stem: &str, outputs: &[DatasetOut
     !dataset_existing_outputs(folder, stem, outputs, doc).is_empty()
 }
 
-/// The files and folders of [`dataset_output_paths`] that already exist ([`existing_outputs`]).
+/// The files and folders of [`dataset_output_paths`] that already exist ([`existing_outputs`]), each
+/// output under its unnumbered name. An export planned with a number may still write that name, after
+/// an export that wrote only artboard files; one that gets a number skips the files already there as
+/// it runs ([`rewrite_paths`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> Vec<std::path::PathBuf> {
     let Some(folder) = folder else { return Vec::new() };
-    existing_outputs(folder, dataset_output_paths(Some(folder), stem, outputs, doc))
+    let unnumbered: Vec<_> = outputs.iter().map(|output| DatasetOutput { step_number: 1, ..output.clone() }).collect();
+    existing_outputs(folder, dataset_output_paths(Some(folder), stem, &unnumbered, doc))
 }
 
 /// The `paths`, files and folders directly inside `folder`, that already exist, in a folder the batch
@@ -2699,6 +2702,63 @@ mod tests {
         let r = batch_into(&src, &dest, json!({}), commands);
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(file_names(&dest), ["a.html", "a.jpg"], "{r}");
+
+        // Two exports whose images differ in extension each keep the image map they write.
+        let dest = tmp("keep-map-steps");
+        let step = |format: &str| json!({"command": "document.export", "params": {"format": format, "imageMap": "client"}});
+        let r = batch_into(&src, &dest, json!({}), json!([step("jpg"), step("jpeg")]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["a-2.html", "a-2.jpeg", "a.html", "a.jpg"], "{r}");
+    }
+
+    /// An export after one that wrote only artboard files takes the unnumbered name, so a file
+    /// already there with the name of its image map numbers the source file's or data set's name.
+    #[test]
+    fn batch_keeps_an_existing_image_map_when_a_later_export_is_unnumbered() {
+        let src = tmp("keep-map-later-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 2})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let dest = tmp("keep-map-later-out");
+        std::fs::write(dest.join("a.html"), b"keep").unwrap();
+        let boards = json!({"command": "document.export", "params": {"format": "jpg", "useArtboards": true}});
+        let mapped = json!({"command": "document.export", "params": {"format": "jpg", "imageMap": "client"}});
+        let r = batch_into(&src, &dest, json!({}), json!([boards.clone(), mapped.clone()]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
+        let written = ["a-2-Artboard-1.jpg", "a-2-Artboard-2.jpg", "a-2.html", "a-2.jpg", "a.html"];
+        assert_eq!(file_names(&dest), written, "{r}");
+
+        let dest = tmp("keep-map-later-data-set-out");
+        std::fs::write(dest.join("a.html"), b"keep").unwrap();
+        s.execute("dataset.new", &json!({"name": "a"})).unwrap();
+        let p = json!({
+            "source": "datasets", "datasetFileNaming": "dataSetName",
+            "destinationFolder": dest.to_string_lossy(),
+            "commands": [boards, mapped]
+        });
+        let r = s.execute("action.batch", &p).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), written, "{r}");
+    }
+
+    /// A later number of an export counts what is already in the destination folder as the first one
+    /// does: a file with the name of its image map and a link that leads nowhere.
+    #[test]
+    fn a_numbered_export_skips_an_existing_image_map_and_a_dangling_link() {
+        let dest = tmp("number-existing");
+        std::fs::write(dest.join("a-2.html"), b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dest.join("missing.jpg"), dest.join("a-3.jpg")).unwrap();
+        let next = if cfg!(unix) { 4 } else { 3 };
+        let mut output =
+            DatasetOutput { ext: "jpg".into(), step_number: 1, artboards: false, joiner: "-", folder: false, picked: Vec::new(), map: Some("html") };
+        let names = output.number_export("a", &[], Some(&dest.to_string_lossy()), |name| name == "a.jpg");
+        assert_eq!(output.step_number, next);
+        assert_eq!(names, [format!("a-{next}.jpg"), format!("a-{next}.html")]);
     }
 
     /// A destination folder the batch may write but not read still keeps its files: the write
@@ -3446,9 +3506,10 @@ mod tests {
         s.prefs.ease_arc_ends = false;
         let commands = json!([place, place, {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": true}}]);
         let saved_limit = CAPTURE_LIMIT.replace(limit);
-        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands}));
+        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands, "stopOnError": false}));
         CAPTURE_LIMIT.set(saved_limit);
         let err = result.unwrap_err().to_string();
+        assert!(err.contains("action step 2 (`library.use`) failed:"), "{err}");
         assert!(err.contains("replay capture exceeds"), "{err}");
         assert!(!s.prefs.ease_arc_ends, "the step after the one that passed the limit never runs");
     }
