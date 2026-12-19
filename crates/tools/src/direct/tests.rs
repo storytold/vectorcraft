@@ -99,6 +99,9 @@ fn anchors_are_picked_before_the_segments_through_them() {
     assert_ne!(press(&c, 105.0, 100.5), corner, "past the default reach (4.5 px)");
     let large = ToolContext { anchor_size: 7, ..cx(&d, &s, &p) };
     assert_eq!(press(&large, 106.0, 100.5), corner, "Size 7 draws them 9 px wide");
+    let small = ToolContext { anchor_size: 1, selection_tolerance: 2.0, ..cx(&d, &s, &p) };
+    assert_eq!(press(&small, 102.8, 100.0), corner, "Size 1 draws them 2 px wide (reach 3.0 px)");
+    assert_ne!(press(&small, 103.2, 100.0), corner, "past Size 1 reach (3.0 px)");
     let loose = ToolContext { selection_tolerance: 8.0, ..cx(&d, &s, &p) };
     assert_eq!(press(&loose, 107.5, 100.5), corner);
     // On screen: at 200% the reach is half as far in the document.
