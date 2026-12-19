@@ -13622,7 +13622,9 @@ the ink of its glyphs without the reach of its raster effects. Shadows and glows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
-the distance from the shadow's edge where blurring occurs. In one object, the art of at
+the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
+are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
+of the path. In one object, the art of at
 most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
 without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.

@@ -43,7 +43,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
+use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
@@ -485,6 +485,122 @@ fn collinear(points: &[Point]) -> bool {
     !len.is_normal() || points.iter().all(|p| far.cross(*p - o).abs() <= 1e-9 * len * len)
 }
 
+/// The filled area of a clip group's clipping path in the measurement frame.
+struct ClipRegion {
+    bounds: Rect,
+    rule: FillRule,
+    /// The edges of the outline, each subpath closed, with curves as lines at most
+    /// [`Self::FLATNESS`] from them. `None` for more than [`Self::MAX_EDGES`].
+    edges: Option<Vec<Line>>,
+    /// How many more edges can be compared with the boxes of members ([`Self::MAX_EDGES`]).
+    left: Cell<usize>,
+}
+
+impl ClipRegion {
+    const FLATNESS: f64 = 1e-3;
+
+    /// Most edges an outline can have, and most that one group compares with the boxes of its
+    /// members. Past it, a member is cut by the box of the region.
+    const MAX_EDGES: usize = 1 << 20;
+
+    /// The area `outline` fills by `rule` in the frame `a`, `None` when it fills nothing.
+    fn new(outline: &BezPath, rule: FillRule, a: Affine) -> Option<Self> {
+        if !encloses_area(outline) {
+            return None;
+        }
+        let mut outline = outline.clone();
+        outline.apply_affine(a);
+        Some(Self { bounds: outline.bounding_box(), rule, edges: Self::edges(&outline), left: Cell::new(Self::MAX_EDGES) })
+    }
+
+    /// The edges of `outline`, `None` as soon as there are more than [`Self::MAX_EDGES`].
+    fn edges(outline: &BezPath) -> Option<Vec<Line>> {
+        let mut edges = Vec::new();
+        let (mut start, mut at) = (Point::ZERO, Point::ZERO);
+        // The last one closes the last subpath.
+        for el in outline.iter().chain([PathEl::ClosePath]) {
+            match el {
+                PathEl::MoveTo(p) => {
+                    edges.push(Line::new(at, start));
+                    (start, at) = (p, p);
+                }
+                PathEl::ClosePath => {
+                    edges.push(Line::new(at, start));
+                    at = start;
+                }
+                _ => craft_geom::flatten([PathEl::MoveTo(at), el], Self::FLATNESS, |cut| {
+                    if let PathEl::LineTo(p) = cut {
+                        edges.push(Line::new(at, p));
+                        at = p;
+                    }
+                }),
+            }
+            if edges.len() > Self::MAX_EDGES {
+                return None;
+            }
+        }
+        Some(edges)
+    }
+
+    /// The box of the part of the region inside `r`, `None` when the region shows nothing of `r`.
+    /// Past [`Self::MAX_EDGES`] it calls `limited` and gives the part of `r` in the region's box.
+    fn shown(&self, r: Rect, limited: impl Fn()) -> Option<Rect> {
+        let part = overlap(r, self.bounds)?;
+        if part == self.bounds {
+            return Some(part);
+        }
+        let Some((edges, left)) = self.edges.as_deref().and_then(|e| Some((e, self.left.get().checked_sub(e.len())?))) else {
+            limited();
+            return Some(part);
+        };
+        self.left.set(left);
+        // The part's box is spanned by the edges inside `r` and the corners of `r` inside the region.
+        let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
+        let corners = corners.into_iter().filter(|p| self.contains(edges, *p)).map(|p| Rect::from_points(p, p));
+        let cut = edges.iter().filter_map(|l| line_box_in(*l, r)).chain(corners).reduce(|x, y| x.union(y))?;
+        // A region that only touches `r` shows nothing of it.
+        if cut.width() <= craft_geom::EPS && r.width() > craft_geom::EPS || cut.height() <= craft_geom::EPS && r.height() > craft_geom::EPS {
+            return None;
+        }
+        // Sides moved by no more than the flattening stay where the region's own box has them.
+        let side = |cut: f64, part: f64| if (cut - part).abs() <= 2.0 * Self::FLATNESS { part } else { cut };
+        Some(Rect::new(side(cut.x0, part.x0), side(cut.y0, part.y0), side(cut.x1, part.x1), side(cut.y1, part.y1)))
+    }
+
+    fn contains(&self, edges: &[Line], p: Point) -> bool {
+        let winding: i32 = edges
+            .iter()
+            .filter(|l| (l.p0.y <= p.y) != (l.p1.y <= p.y))
+            .map(|l| {
+                let down = l.p1.y > l.p0.y;
+                let right = (l.p1 - l.p0).cross(p - l.p0) < 0.0;
+                if right == down { if down { 1 } else { -1 } } else { 0 }
+            })
+            .sum();
+        match self.rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        }
+    }
+}
+
+/// The box of the part of `l` inside `r`.
+fn line_box_in(l: Line, r: Rect) -> Option<Rect> {
+    let d = l.p1 - l.p0;
+    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+    for (at, d, low, high) in [(l.p0.x, d.x, r.x0, r.x1), (l.p0.y, d.y, r.y0, r.y1)] {
+        if d == 0.0 {
+            if at < low || at > high {
+                return None;
+            }
+        } else {
+            let (s, t) = ((low - at) / d, (high - at) / d);
+            (from, to) = (from.max(s.min(t)), to.min(s.max(t)));
+        }
+    }
+    (from <= to).then(|| Rect::from_points(l.p0 + d * from, l.p0 + d * to))
+}
+
 /// The paint in the measurement frame and, when Rasterize needs it, on the document's pixel grid.
 /// `empty` when nothing is painted: a Rasterize with Create Clipping Mask cut the paint to an
 /// outline that fills nothing. The boxes of empty paint still give the area a later Rasterize
@@ -574,8 +690,11 @@ impl RasterBounds {
             let frame = if a == Affine::IDENTITY {
                 whole
             } else {
-                let past = [page.x0 - whole.x0, page.y0 - whole.y0, whole.x1 - page.x1, whole.y1 - page.y1].into_iter().fold(0.0, f64::max);
-                grown_in(self.frame, past, a).intersect(a.transform_rect_bbox(whole))
+                // The frame's box grows by what the turned room on the page's four sides spans in it.
+                let room = Rect::new(whole.x0 - page.x0, whole.y0 - page.y0, whole.x1 - page.x1, whole.y1 - page.y1);
+                let room = a.with_translation(Vec2::ZERO).transform_rect_bbox(room);
+                let f = self.frame;
+                Rect::new(f.x0 + room.x0, f.y0 + room.y0, f.x1 + room.x1, f.y1 + room.y1).intersect(a.transform_rect_bbox(whole))
             };
             return Self { frame, page: self.page.map(|_| whole), extent, empty };
         }
@@ -812,9 +931,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     let parts = clip.clip_paint();
                     if whole {
                         // The clipping path's fill and the members paint inside the clip.
-                        let region = crate::clip_outline(clip).map(|(g, _)| outline_bounds(&g, a, false).frame);
+                        let region = crate::clip_outline(clip).and_then(|(g, rule)| ClipRegion::new(&g, rule, a));
                         let inside = parts.fill.iter().chain(members.iter().map(|c| &**c));
-                        let shown = region.and_then(|r| inside.filter_map(|c| overlap(paint(c).bounds?, r)).reduce(|x, y| x.union(y)));
+                        let limited = || self.symbols.mark_preview_work_limit();
+                        let shown = region.and_then(|r| inside.filter_map(|c| r.shown(paint(c).bounds?, limited)).reduce(|x, y| x.union(y)));
                         out.add(Painted { bounds: shown, raster: false });
                         if let Some(b) = &parts.background {
                             out.add(paint(b));

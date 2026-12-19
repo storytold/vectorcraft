@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point, shapes};
+use craft_geom::{PathData, Point, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind, OrientedBox, Symbol};
@@ -216,6 +216,62 @@ fn a_clip_groups_effects_spread_from_the_art_its_clip_shows() {
     assert_measured_as_painted(d, g, 1e-6, "hidden art");
 }
 
+#[test]
+fn a_clip_groups_effects_spread_from_the_filled_part_of_its_clip() {
+    let triangle = PathData::single(SubPath::polyline(&[(100.0, 100.0), (200.0, 100.0), (100.0, 200.0)].map(Point::from), true));
+    // A square with a square hole.
+    let outer = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let mut hole = shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0));
+    hole.reverse();
+    let frame = PathData::new(outer.subpaths.into_iter().chain(hole.subpaths).collect());
+    let circle = shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0));
+    for (what, clip, art, right) in [
+        ("the triangle's empty corner", &triangle, Rect::new(175.0, 175.0, 185.0, 185.0), None),
+        ("inside the triangle", &triangle, Rect::new(110.0, 110.0, 120.0, 120.0), Some(220.0)),
+        // The slanted side passes 150, 150 and cuts the square's right side off.
+        ("across the triangle's side", &triangle, Rect::new(130.0, 140.0, 190.0, 150.0), Some(260.0)),
+        ("in the hole", &frame, Rect::new(140.0, 140.0, 160.0, 160.0), None),
+        ("across the hole's side", &frame, Rect::new(110.0, 140.0, 160.0, 160.0), Some(220.0)),
+        ("around the clip", &frame, Rect::new(50.0, 50.0, 250.0, 250.0), Some(300.0)),
+        ("the circle's empty corner", &circle, Rect::new(101.0, 101.0, 108.0, 108.0), None),
+        ("the circle's top", &circle, Rect::new(140.0, 90.0, 160.0, 130.0), Some(260.0)),
+    ] {
+        let mut d = doc();
+        let clip = path(&mut d, clip.clone(), Appearance::default());
+        let art = path(&mut d, shapes::rectangle(art), Appearance::basic(black(), Paint::None, 0.0));
+        let mut g = with(group(&mut d, vec![clip, art]), &[shadow(100.0, 0.0)]);
+        g.set_clips(true);
+        let id = insert(&mut d, g);
+        let pixels = painted(&d).unwrap_or_default();
+        for measured in [effects::preview::bounds_of(&d, &[id], true).unwrap(), selection_box(&d, id, 0.0)] {
+            assert!((measured.x1 - right.unwrap_or(200.0)).abs() < 1e-6, "{what}: {measured:?}");
+            assert!(right.is_none() || (pixels.x1 - measured.x1).abs() <= 0.5, "{what}: {measured:?}, painted {pixels:?}");
+        }
+        assert_eq!(right.is_none(), pixels == Rect::ZERO, "{what}: {pixels:?}");
+    }
+}
+
+#[test]
+fn members_past_the_clip_work_limit_are_cut_by_the_clips_box() {
+    // Every member lies in the empty corner of a triangle with 2,000 anchors on its slanted side.
+    // 2^20 edges are enough to compare 400 members, and not 600.
+    let measure = |count: usize| {
+        let mut d = doc();
+        let slant = (0..2000).map(|i| f64::from(i) / 20.0).map(|t| (200.0 - t, 100.0 + t));
+        let corners: Vec<Point> = [(100.0, 100.0)].into_iter().chain(slant).chain([(100.0, 200.0)]).map(Point::from).collect();
+        let clip = path(&mut d, PathData::single(SubPath::polyline(&corners, true)), Appearance::default());
+        let members = std::iter::once(clip).chain((0..count).map(|_| square(&mut d, 175.0, 175.0, 10.0))).collect();
+        let mut g = with(group(&mut d, members), &[shadow(100.0, 0.0)]);
+        g.set_clips(true);
+        let id = insert(&mut d, g);
+        let m = effects::preview::Measure { preview: true, glyphs: false };
+        let exact = effects::preview::checked_bounds_of_with(&d, &[id], m).is_ok();
+        (effects::preview::bounds_of(&d, &[id], true).unwrap().x1, exact)
+    };
+    assert_eq!(measure(400), (200.0, true));
+    assert_eq!(measure(600), (285.0, false));
+}
+
 /// A group of `count` instances of a 10 pt square that Offset Path draws 1 pt larger on every side,
 /// the last one 100 pt right of the others, with `fx` on the group.
 fn instances(d: &mut Document, count: usize, fx: &[Effect]) -> NodeId {
@@ -231,7 +287,7 @@ fn instances(d: &mut Document, count: usize, fx: &[Effect]) -> NodeId {
     insert(d, g)
 }
 
-/// The box the selection controls show for `id` in a frame turned by `angle`.
+/// The box the selection controls show for `id` in a frame turned by `angle` degrees.
 fn selection_box(d: &Document, id: NodeId, angle: f64) -> Rect {
     let frame = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
     let m = effects::preview::Measure { preview: true, glyphs: false };
@@ -343,11 +399,42 @@ fn a_groups_effects_reach_around_what_filters_and_marks_paint() {
 }
 
 #[test]
+fn a_turned_frame_holds_what_an_svg_filter_paints_at_its_corners() {
+    let angle = -45.0;
+    let flood = |at: f64| {
+        let xml = format!(
+            r##"<filter id="Flood" filterUnits="userSpaceOnUse" x="{at}" y="{at}" width="50" height="50"><feFlood flood-color="#ff0000"/></filter>"##
+        );
+        effect("svg.filter", json!({"xml": xml}))
+    };
+    // The flood lies past the square's lower right corner, which a frame turned by 45° has on its side.
+    let mut d = doc();
+    let n = square(&mut d, 100.0, 100.0, 50.0);
+    let id = insert(&mut d, with(n, &[flood(250.0)]));
+    let pixels = painted(&d).unwrap().inflate(-0.5, -0.5);
+    assert!(pixels.x1 > 290.0 && pixels.y1 > 290.0, "{pixels:?}");
+    let pixels = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse().transform_rect_bbox(pixels);
+    let measured = selection_box(&d, id, angle);
+    assert!(measured.contains_rect(pixels), "{measured:?} {pixels:?}");
+    // A filter that stays inside the box of a thin turned rectangle does not widen it.
+    let turned = OrientedBox { angle, rect: Rect::ZERO }.to_doc();
+    let thin = |fx: &[Effect]| {
+        let mut d = doc();
+        let corners = [(200.0, 0.0), (400.0, 0.0), (400.0, 10.0), (200.0, 10.0)].map(|p| turned * Point::from(p));
+        let n = path(&mut d, PathData::single(SubPath::polyline(&corners, true)), Appearance::basic(black(), Paint::None, 0.0));
+        let id = insert(&mut d, with(n, fx));
+        selection_box(&d, id, angle)
+    };
+    let (plain, filtered) = (thin(&[]), thin(&[flood(180.0)]));
+    assert!(near(plain, filtered, 1e-6), "{plain:?} {filtered:?}");
+}
+
+#[test]
 fn a_radial_blur_reaches_as_far_in_a_turned_frame_as_on_the_page() {
     let mut d = doc();
     let n = path(&mut d, shapes::ellipse(Rect::new(160.0, 160.0, 240.0, 240.0)), Appearance::basic(black(), Paint::None, 0.0));
     let id = insert(&mut d, with(n, &[effect("blur.radial", json!({"amount": 50, "method": "zoom"}))]));
-    let (page, turned) = (selection_box(&d, id, 0.0), selection_box(&d, id, std::f64::consts::FRAC_PI_4));
+    let (page, turned) = (selection_box(&d, id, 0.0), selection_box(&d, id, 45.0));
     assert!(page.width() > 100.0, "{page:?}");
     assert!((turned.width() - page.width()).abs() < 0.1 && (turned.height() - page.height()).abs() < 0.1, "{turned:?} {page:?}");
     let pixels = painted(&d).unwrap();
