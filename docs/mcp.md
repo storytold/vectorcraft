@@ -14523,8 +14523,9 @@ A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjus
 on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
 uniform stroke. A point next to both halves of a discontinuous point changes once.
 A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
-the stroke's weight; the seam is then no longer smooth. Built-in profiles, open paths, closed paths that start at a
-corner, and strokes whose seam is still at the stroke's weight from an earlier edit keep their widths at the start.
+the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Built-in profiles,
+open paths, closed paths that start at a corner, and strokes whose seam is still at the stroke's weight from an
+earlier edit keep their widths at the start.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
 adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an

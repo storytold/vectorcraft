@@ -1786,6 +1786,37 @@ mod tests {
     use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Node, Selection, WidthProfile};
 
+    /// Every subpath must be closed and start at a smooth anchor.
+    #[test]
+    fn smooth_closed_start_requires_smooth_closed_members() {
+        let corner = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)], true);
+        let mut smooth = corner.clone();
+        smooth.anchors[0].h_in = Point::new(80.0, 100.0);
+        smooth.anchors[0].h_out = Point::new(130.0, 100.0);
+        let mut angled = smooth.clone();
+        angled.anchors[0].h_in = Point::new(100.0, 80.0);
+        let mut open = smooth.clone();
+        open.closed = false;
+
+        for (sp, expected) in [(smooth.clone(), true), (angled, false), (corner.clone(), false), (open, false)] {
+            let mut d = Document::new(500.0, 500.0);
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::path(id, PathData::single(sp), Appearance::default_art())).unwrap();
+            assert_eq!(smooth_closed_start(&d, id), expected);
+        }
+
+        for (second, expected) in [(corner, false), (smooth.clone(), true)] {
+            let mut d = Document::new(500.0, 500.0);
+            let (c, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+            let first = Arc::new(Node::path(a, PathData::single(smooth.clone()), Appearance::default()));
+            let second = Arc::new(Node::path(b, PathData::single(second), Appearance::default()));
+            let mut comp = Node::new(c, NodeKind::Compound { children: vec![first, second], rule: Default::default() });
+            comp.appearance = Appearance::default_art().into();
+            d.insert(Some(d.layers[0].id), 0, comp).unwrap();
+            assert_eq!(smooth_closed_start(&d, c), expected);
+        }
+    }
+
     #[test]
     fn retained_width_picks_follow_isolation_for_delete_and_overlays() {
         let (mut d, id) = doc_three_points();
