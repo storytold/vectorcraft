@@ -116,23 +116,29 @@ fn timings_room() -> LiveRoom {
 /// Shows the status bar's pointer position readout and timings in the rooms the bar left for them in this pass. Call
 /// it after the window's shell, outside the status slot, so the slot replays while only these readouts change.
 pub fn status_readouts(app: &VectorcraftApp, ui: &mut Ui) {
-    pointer_room().show(ui, |ui| {
-        // With no hover point the axes stay empty and keep their width.
-        let (pointer, suffix) = pointer_readout(app);
-        Row::new().gap(Gap::Item).show(ui, |ui, _| {
-            let pointer = PointerReadout { texts: &pointer, suffix };
-            let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
-        });
+    pointer_room().show(ui, |ui| pointer_content(app, ui));
+    timings_room().show(ui, |ui| timings_content(app, ui));
+}
+
+/// The pointer position readout in its room.
+fn pointer_content(app: &VectorcraftApp, ui: &mut Ui) {
+    // With no hover point the axes stay empty and keep their width.
+    let (pointer, suffix) = pointer_readout(app);
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        let pointer = PointerReadout { texts: &pointer, suffix };
+        let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
     });
-    timings_room().show(ui, |ui| {
-        let lang = crate::i18n::current();
-        let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
-        let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
-        let times = timing_readout(app, render, ui_name);
-        Row::new().gap(Gap::Item).show(ui, |ui, _| {
-            let timings = Timings { times: &times, render_name: render, ui_name };
-            let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
-        });
+}
+
+/// The timings in their room.
+fn timings_content(app: &VectorcraftApp, ui: &mut Ui) {
+    let lang = crate::i18n::current();
+    let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
+    let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
+    let times = timing_readout(app, render, ui_name);
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        let timings = Timings { times: &times, render_name: render, ui_name };
+        let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
     });
 }
 
@@ -165,12 +171,13 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Each group's row stays outside its memoized view, so the bar sees the row's rank. The pointer position and the
     // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
     // bar, so the bar replays while only they change.
+    let shown: &VectorcraftApp = app;
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
-            let _ = pointer_room().reserve(ui);
+            let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
-            let _ = timings_room().reserve(ui);
+            let _ = timings_room().reserve(ui, |ui| timings_content(shown, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
@@ -776,6 +783,28 @@ mod tests {
             assert!(panel.texts().iter().any(|(text, _)| text.ends_with(&shown)), "frame {frame} shows{shown}: {:?}", panel.texts());
         }
         assert_eq!(bar_runs(), bar, "the bar's body runs in none of the 30 frames");
+    }
+
+    /// The whole window runs one pass in each of thirty frames that write a new frame time.
+    #[test]
+    fn a_window_whose_frame_time_changes_runs_one_pass_a_frame() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut time = 0.0;
+        let mut frame = |ms: f64| {
+            time += 0.25;
+            app.now_override = Some(time);
+            app.perf.frame_ms = ms;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0)));
+            let input = egui::RawInput { time: Some(time), screen_rect, ..Default::default() };
+            crate::testing::app_frame(&mut app, &ctx, input).platform_output.num_completed_passes
+        };
+        for _ in 0..8 {
+            frame(4.0);
+        }
+        let passes: Vec<_> = (0..30_u32).map(|n| frame(4.5 + f64::from(n) * 0.5)).collect();
+        assert_eq!(passes, vec![1; 30], "a new frame time costs no extra pass");
     }
 
     /// The readouts stand where the bar drew them when they were drawn inside it: their tops on the top of the
