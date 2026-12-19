@@ -286,6 +286,30 @@ fn standalone_materialx_preserves_base_color_alpha_and_opacity() {
     let opacity = map(Role::Opacity).to_luma16();
     assert_eq!(opacity.get_pixel(0, 0).0[0], 16513);
     assert_eq!(opacity.get_pixel(1, 0).0[0], 16448);
+
+    // The data-map sample is the decoded red channel, including for non-RGB files.
+    let cmyk = craft_image_codecs::Image::from_raw(
+        2,
+        1,
+        craft_image_codecs::ChannelLayout::Cmyk,
+        craft_image_codecs::SampleType::U8,
+        vec![0, 0, 0, 0, 0, 0, 0, 255],
+    )
+    .unwrap();
+    let cmyk = craft_image_codecs::encode(&cmyk, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    command(&mut s, "material.setMap", json!({"name":name,"role":"opacity","dataBase64":vectorcraft_format::base64_encode(&cmyk)}));
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let mut archive = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let xml = archive.read("material.mtlx", 1 << 20).unwrap().unwrap();
+    let imported = super::formats::import("material.mtlx", xml, |path| {
+        archive.read(path, 1 << 20).map_err(|e| e.to_string())?.ok_or_else(|| format!("Missing map {path}"))
+    })
+    .unwrap();
+    let opacity = &imported.images[&imported.preset.surface.maps[&Role::Opacity].key];
+    let (opacity, _) = vectorcraft_doc::decode::decode_within(&opacity.bytes, 1 << 20).unwrap().unwrap();
+    assert_eq!(opacity.to_luma16().get_pixel(0, 0).0[0], 32896);
+    assert_eq!(opacity.to_luma16().get_pixel(1, 0).0[0], 0);
 }
 
 /// A color3 tint times a float image samples just the first channel as linear data.
