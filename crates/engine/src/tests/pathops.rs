@@ -1819,6 +1819,28 @@ fn split_into_grid_cells() {
     assert!(s.execute("object.path.splitIntoGrid", &json!({"rows": 0})).is_err());
 }
 
+/// Synthetic fractional origins must not turn zero requested cell sizes into positive cells.
+#[test]
+fn split_into_grid_refuses_zero_cells_before_adding_fractional_origin() {
+    for params in [
+        json!({"rows": 2, "columns": 1, "rowGutter": 12, "totalHeight": 12}),
+        json!({"rows": 2, "columns": 1, "rowGutter": 12, "height": 0}),
+        json!({"rows": 1, "columns": 2, "columnGutter": 12, "totalWidth": 12}),
+        json!({"rows": 1, "columns": 2, "columnGutter": 12, "width": 0}),
+    ] {
+        let mut s = session();
+        let original = rect(&mut s, 4.1, 4.1, 100.0, 100.0);
+        let before = history(&s);
+        let selected = s.doc().unwrap().selection.objects.clone();
+        let result = s.execute("object.path.splitIntoGrid", &params);
+        assert!(result.is_err(), "zero-sized grid unexpectedly accepted: {params}: {result:?}");
+        assert!(s.doc().unwrap().doc.node(original).is_some());
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+        assert_eq!(history(&s), before);
+        assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
+    }
+}
+
 /// Split Into Grid's documented options: a gutter for the rows and one for the columns, the size
 /// of each row and column or of the whole grid, and guides along the row and column edges. Several
 /// selected paths give one grid over them all, painted as the topmost one, where it was.
