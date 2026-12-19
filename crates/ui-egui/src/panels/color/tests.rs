@@ -1134,14 +1134,15 @@ fn with_no_document_the_color_panel_is_dimmed() {
     };
     let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
     panel.frame();
-    assert!(!panel.enabled("Fill"), "no document: the Fill well is dimmed");
+    let fill = crate::panels::proxy_names(panel.ctx())[0].clone();
+    assert!(!panel.enabled(&fill), "no document: the Fill well is dimmed");
     assert_eq!(recolors(&panel.app()), [false, false], "no document: Invert and Complement are off");
     let invert = CommandRef::from(ColorPanelCommand::Invert).id;
     let refused = panel.app().run(&invert, json!({}));
     assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "no document: Invert gives an error, {refused:?}");
     panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
     panel.frame();
-    assert!(panel.enabled("Fill"), "a document: the Fill well takes input");
+    assert!(panel.enabled(&fill), "a document: the Fill well takes input");
     assert_eq!(recolors(&panel.app()), [true, true], "a document: Invert and Complement are on");
     // A None fill left behind by the last document closed gives the same error.
     panel.app().run("paint.setFill", json!({"none": true})).unwrap();

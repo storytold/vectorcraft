@@ -52,7 +52,7 @@ use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::gradient::{MAX_REPEATS, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
+use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{
     Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
     GradientStop, Paint,
@@ -1662,8 +1662,11 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 (None, Some(s)) => percent(s.offset),
                 _ => 0.0,
             };
+            // A diamond's Location takes the midpoint range, so a keystroke outside it ("6" on the way to "60") keeps
+            // its text while the field holds the value to the range.
+            let range = if mid.is_some() { percent(*MIDPOINT_RANGE.start())..=percent(*MIDPOINT_RANGE.end()) } else { 0.0..=100.0 };
             let location = NumberField::new(tl!("Location"), Bind::given(Some(loc)))
-                .range(0.0..=100.0)
+                .range(range)
                 .unit("%")
                 .enabled(shown_at.is_some() || mid.is_some())
                 .edit_target((target, selected, mid))
@@ -1952,7 +1955,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let midpoints = midpoint_selectable(app);
     let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
-        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
+        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap).midpoint_range(MIDPOINT_RANGE))
         .fields(false)
         .midpoints(midpoints)
         .sampler(&sampler)
