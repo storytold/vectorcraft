@@ -203,6 +203,7 @@ impl Session {
             press_options_stored: false,
             press_type_selection: None,
             press_point: None,
+            press_left_dialog_preview: false,
             ruler_guide: None,
             ruler_origin: None,
             port_marks: Default::default(),
