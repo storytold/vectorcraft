@@ -145,6 +145,7 @@ fn the_history_state_limit_discards_the_saved_redo_bookmark_when_it_trims_symbol
 
     let st = s.doc().unwrap();
     assert!(st.doc.symbol_edit.is_some());
+    assert_eq!(st.history.undo.len(), 5, "the limit keeps five steps");
     assert!(st.history.undo.iter().all(|e| e.doc.symbol_edit.is_some()));
     assert!(st.history.bookmark(id).is_none());
 }
@@ -162,6 +163,7 @@ fn the_shared_history_budget_discards_the_saved_redo_bookmark_when_it_trims_symb
 
     let st = s.doc().unwrap();
     assert!(st.doc.symbol_edit.is_some());
+    assert_eq!(st.history.undo.len(), History::MIN_STEPS, "the budget keeps the last steps");
     assert!(st.history.undo.iter().all(|e| e.doc.symbol_edit.is_some()));
     assert!(st.history.bookmark(id).is_none());
 }
