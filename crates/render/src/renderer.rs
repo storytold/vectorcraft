@@ -22,7 +22,7 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
@@ -100,6 +100,8 @@ impl Renderer {
             outline_plain: PtrMap::default(),
             outline_sources: PtrMap::default(),
             flat_layer_bounds: None,
+            wide_layers: PtrMap::default(),
+            wide_layers_dropped: 0,
             kept: PtrMap::default(),
             symbols: vec![],
             plugin_revision: 0,
@@ -107,6 +109,7 @@ impl Renderer {
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),
+            raster_ppi: 0,
             painting_plugins: false,
             paint_names: 0,
             strokes: PtrMap::default(),
@@ -121,6 +124,7 @@ impl Renderer {
             fx_placement: None,
             stamp: 0,
             alpha: 1.0,
+            band: None,
             contexts: Vec::new(),
             resources: Resources::new(),
             stats: FrameStats::default(),
@@ -394,6 +398,7 @@ impl Renderer {
             let before = self.stats;
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let band_fallbacks = crate::rasterize_band_fallbacks();
+            let decode_failures = crate::paint::decode_failures();
             let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
@@ -412,6 +417,7 @@ impl Renderer {
                 self.stats = before;
                 crate::fx::restore_band_work_fallbacks(work_fallbacks);
                 crate::fx::restore_rasterize_band_fallbacks(band_fallbacks);
+                crate::paint::restore_decode_failures(decode_failures);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
                 self.ink_retry = true;
@@ -577,6 +583,14 @@ impl Renderer {
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
         self.geom.retain(|_, e| g - e.stamp <= 3);
+        // A wide layer's member boxes stay while its own bounds stay in `geom`: a frame that culls
+        // the whole layer does not look at them.
+        let geom = &self.geom;
+        self.wide_layers.retain(|&(_, mode), versions| {
+            versions
+                .retain(|e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.layer) as usize | mode)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer)));
+            !versions.is_empty()
+        });
         self.outline_plain.retain(|_, e| g - e.2 <= 3);
         self.outline_sources.retain(|_, e| g - e.2 <= 3);
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
