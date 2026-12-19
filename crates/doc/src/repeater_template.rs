@@ -123,9 +123,16 @@ fn ordered_template_placements(
     if matched.is_empty() {
         return Some(Vec::new());
     }
-    let narrowest = |side: fn(&Rect) -> f64| matched.iter().map(|(_, _, bounds, _)| side(bounds)).fold(f64::INFINITY, f64::min);
-    let columns = tile_indices(region.x0, region.x1, tile.x0, tile.width(), narrowest(Rect::width))?;
-    let rows = tile_indices(region.y0, region.y1, tile.y0, tile.height(), narrowest(Rect::height))?;
+    let columns = tile_indices((region.x0, region.x1), tile.x0, tile.width(), |offset| {
+        matched.iter().any(|(_, _, bounds, _)| reaches((bounds.x0 + offset, bounds.x1 + offset), (region.x0, region.x1)))
+    })?;
+    let rows = tile_indices((region.y0, region.y1), tile.y0, tile.height(), |offset| {
+        matched.iter().any(|(_, _, bounds, _)| reaches((bounds.y0 + offset, bounds.y1 + offset), (region.y0, region.y1)))
+    })?;
+    // With no column to place in, the rows would cost work that the limit below does not see.
+    if columns.is_empty() || rows.is_empty() {
+        return Some(Vec::new());
+    }
     let count = |range: &Range<i64>| usize::try_from(range.end.checked_sub(range.start)?).ok();
     let budget = count(&columns)?.checked_mul(count(&rows)?)?.checked_mul(matched.len())?;
     if budget > MAX_REPEATER_CELLS {
@@ -154,20 +161,34 @@ fn ordered_template_placements(
 
 /// Whether an area overlaps the region by more than the rounding of their shared edge.
 fn overlaps(area: Rect, region: Rect) -> bool {
-    let common = area.intersect(region);
-    let reaches = |overlap: f64, area: f64, region: f64| overlap > area.min(region) * STEP_SLACK;
-    reaches(common.width(), area.width(), region.width()) && reaches(common.height(), area.height(), region.height())
+    reaches((area.x0, area.x1), (region.x0, region.x1)) && reaches((area.y0, area.y1), (region.y0, region.y1))
 }
 
-/// Indices of the grid tiles that overlap this half-open interval. A tile that overlaps it by less
-/// than [`overlaps`] asks of the `narrowest` area is left out.
-fn tile_indices(min: f64, max: f64, origin: f64, step: f64, narrowest: f64) -> Option<Range<i64>> {
-    let slack = narrowest.min(max - min) / step * STEP_SLACK;
-    let first = ((min - origin) / step + slack).floor();
-    let end = ((max - origin) / step - slack).ceil().max(first + 1.0);
+/// [`overlaps`] along one axis.
+fn reaches(area: (f64, f64), region: (f64, f64)) -> bool {
+    let overlap = area.1.min(region.1) - area.0.max(region.0);
+    overlap > (area.1 - area.0).min(region.1 - region.0) * STEP_SLACK
+}
+
+/// Indices of the grid tiles that can overlap the region along one axis. `reached` tells whether
+/// any area of the tile at an offset overlaps it. Every tile with such an area is included.
+fn tile_indices(region: (f64, f64), origin: f64, step: f64, reached: impl Fn(f64) -> bool) -> Option<Range<i64>> {
+    // The quotients are rounded, so start one tile further out on each side.
+    let first = ((region.0 - origin) / step).floor() - 1.0;
+    let end = ((region.1 - origin) / step).ceil() + 1.0;
     // Adjacent integers must remain distinct when converted back to floating-point offsets.
     let exact = -((1_u64 << 53) as f64)..=(1_u64 << 53) as f64;
-    (exact.contains(&first) && exact.contains(&end) && end > first).then_some(first as i64..end as i64)
+    let mut tiles = (exact.contains(&first) && exact.contains(&end)).then_some(first as i64..end as i64)?;
+    // Drop the added tile and one that only touches the region, so neither counts toward the work limit.
+    for _ in 0..2 {
+        if !tiles.is_empty() && !reached(tiles.start as f64 * step) {
+            tiles.start += 1;
+        }
+        if !tiles.is_empty() && !reached((tiles.end - 1) as f64 * step) {
+            tiles.end -= 1;
+        }
+    }
+    Some(tiles)
 }
 
 fn positive(bounds: Rect) -> bool {
@@ -245,6 +266,52 @@ mod tests {
         let narrow = NamedTile { name: "narrow", bounds: Rect::new(0.0, 0.0, 1e-5, 1.0) };
         let copies = template_placements(tile, Rect::new(0.0, 0.0, 1e5 + 5e-5, 1.0), &[narrow], &[narrow]).unwrap();
         assert_eq!(copies.len(), 2);
+    }
+
+    #[test]
+    fn a_tile_far_from_the_template_that_overlaps_the_target_by_a_sliver_gets_a_copy() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let wide = NamedTile { name: "wide", bounds: tile };
+        let half = NamedTile { name: "half", bounds: Rect::new(0.0, 0.0, 0.5, 1.0) };
+        let source = |name| NamedTile { name, bounds: tile };
+        let (low, high) = (1_000_000.0, 1_000_001.0);
+        // Both slivers are just over one part in a billion of the tile's width.
+        let slivers = [
+            (Rect::new(low - 1.05e-9, 0.0, high, 1.0), 999_999.0),
+            (Rect::new(low, 0.0, high + 1.05e-9, 1.0), 1_000_001.0),
+            (Rect::new(0.0, low - 1.05e-9, 1.0, high), 999_999.0),
+            (Rect::new(0.0, low, 1.0, high + 1.05e-9), 1_000_001.0),
+        ];
+        for (target, past) in slivers {
+            // A narrower area in the template does not change where the wide one goes.
+            for (areas, sources) in [(&[wide][..], &[source("wide")][..]), (&[wide, half][..], &[source("wide"), source("half")][..])] {
+                let copies = template_placements(tile, target, areas, sources).unwrap();
+                let wide: Vec<_> = copies.iter().filter(|copy| copy.area == 0).map(|copy| copy.area_transform.translation()).collect();
+                assert_eq!(wide.len(), 2, "{target:?}");
+                assert!(wide.iter().any(|at| at.x.max(at.y) == past), "{target:?}: {wide:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_past_the_target_by_rounding_do_not_count_toward_the_work_limit() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let area = NamedTile { name: "unit", bounds: tile };
+        let width = super::MAX_REPEATER_CELLS as f64;
+        for error in [-1e-10, 0.0, 1e-10] {
+            let target = Rect::new(-error, -error, width + error, 1.0 + error);
+            let copies = template_placements(tile, target, &[area], &[area]).map(|copies| copies.len());
+            assert_eq!(copies, Some(super::MAX_REPEATER_CELLS), "off by {error}");
+        }
+    }
+
+    #[test]
+    fn a_long_target_that_misses_every_area_does_not_visit_its_tiles() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let right = NamedTile { name: "corner", bounds: Rect::new(0.5, 0.5, 1.0, 1.0) };
+        for target in [Rect::new(0.1, 0.0, 0.2, 1e12), Rect::new(0.0, 0.1, 1e12, 0.2)] {
+            assert_eq!(template_placements(tile, target, &[right], &[right]).map(|copies| copies.len()), Some(0), "{target:?}");
+        }
     }
 
     #[test]
