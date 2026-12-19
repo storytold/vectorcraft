@@ -5,7 +5,7 @@ use super::compound::{can_edit_clip, can_make_clip, clip_edit, clip_make, clip_r
 use super::pixelgrid::set_pixel_aligned;
 use super::props::set_props;
 use super::shape::{expand_shape, set_live_shape};
-use super::transform::{move_cmd, nudge, reflect, rotate, scale, shear, transform, transform_again};
+use super::transform::{move_cmd, nudge, reflect, rotate, scale, set_length, shear, transform, transform_again};
 use super::{CommandSpec, cmd, has_doc, has_selection, has_selection_or_guides};
 use crate::Session;
 use crate::cmd::edit::no_symbol_part;
@@ -53,6 +53,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?: [id…] (selected first; default: the selection), sx: % (along the bounding box's width), sy?: % (along its height), origin?: [x,y] (a page point), basis?: \"box\"|\"page\" (box, the default: sx and sy follow the bounding box, turned with rotated objects until Reset Bounding Box; page: the page's axes; a saved step without basis, recorded before it, plays along the page's axes), copy?, strokes?: bool (Scale Strokes & Effects: stroke weights, dashes and effect distances scale; off keeps them, type strokes included), corners?: bool (Scale Corners: live corner radii scale), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), typeAreas?: bool (area type: the frame is reshaped and the text reflows at its size), guideBox?: bool (default true: the guide paths made from ruler guides get their boxes turned with them, and the journal notes it whatever is selected; false, and a saved step without it, leave their boxes square to the page), guideLines?: bool (default true: a ruler guide turned to an angle other than a multiple of 90° stays a ruler guide at that angle, running edge to edge, and the journal notes it whatever is selected; false, and a saved step without it, make it a guide path, except an angled artboard guide that misses its artboard or touches only one of its corners, which stays a ruler guide)} (strokes/corners default to the preferences). With anchors selected with Direct Selection (and no copy), only those anchors and their handles transform, about the centre of their own box.",
             has_selection,
             scale
+        ),
+        cmd!(
+            "object.setLength",
+            "Set Length",
+            [],
+            None,
+            "{length: pt (must be > 0), origin?: [x,y], copy?, strokes?: bool, corners?: bool, patterns?: bool} (Path Length panel) uniformly scales the selection, about its centre by default, so the summed length of every path in it (a compound path's and a selected group's paths included) becomes `length`",
+            has_selection,
+            set_length
         ),
         cmd!(
             "object.reflect",
