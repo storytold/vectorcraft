@@ -1,0 +1,204 @@
+use std::io::Cursor;
+
+use craft_mesh::{AlphaMode, Scene, TextureRef, UvTransform, Wrap};
+use image::{DynamicImage, RgbaImage};
+use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialPreset, MaterialWrap};
+
+use super::formats::{MAX_BYTES, ReadResult};
+use super::package::Exported;
+
+fn failure(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+fn wrap(mode: MaterialWrap) -> Wrap {
+    match mode {
+        MaterialWrap::Repeat => Wrap::Repeat,
+        MaterialWrap::Clamp => Wrap::Clamp,
+        MaterialWrap::Mirror => Wrap::Mirror,
+    }
+}
+
+struct Export<'a> {
+    doc: &'a Document,
+    preset: &'a MaterialPreset,
+    scene: Scene,
+    bytes: usize,
+    warnings: Vec<String>,
+}
+
+impl Export<'_> {
+    /// glTF core images are PNG or JPEG, with base and emissive maps in sRGB. Decode the
+    /// source within the same budget as importing a material and make an interoperable PNG.
+    fn load(&self, role: Role) -> ReadResult<Option<RgbaImage>> {
+        let Some(map) = self.preset.surface.maps.get(&role) else { return Ok(None) };
+        let blob = self.doc.images.get(&map.key).ok_or("A material map is missing")?;
+        let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, 256 << 20).map_err(failure)?.ok_or("Material image is too large")?;
+        let color = matches!(role, Role::BaseColor | Role::Emissive);
+        let image = if color && !map.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
+        let mut rgba = image.to_rgba8();
+        if color && map.linear {
+            for pixel in rgba.pixels_mut() {
+                for value in &mut pixel.0[..3] {
+                    *value = (craft_texture::linear_to_srgb(f32::from(*value) / 255.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
+        if role == Role::Normal && self.preset.surface.normal_y_down {
+            for pixel in rgba.pixels_mut() {
+                pixel.0[1] = 255 - pixel.0[1];
+            }
+        }
+        Ok(Some(rgba))
+    }
+
+    fn texture(&mut self, name: &str, image: RgbaImage) -> ReadResult<TextureRef> {
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image).write_to(&mut png, image::ImageFormat::Png).map_err(failure)?;
+        let bytes = png.into_inner();
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        if self.bytes > MAX_BYTES {
+            return Err("Material images exceed the export size limit".into());
+        }
+        let index = self.scene.images.len();
+        self.scene.images.push(craft_mesh::Image { name: name.into(), mime_type: Some("image/png".into()), data: Some(bytes), ..Default::default() });
+        let s = &self.preset.surface;
+        Ok(TextureRef {
+            image: index,
+            uv_set: 0,
+            wrap: s.wrap.map(wrap),
+            transform: Some(UvTransform { offset: s.offset, rotation: s.rotation.to_radians(), scale: s.repeat }),
+        })
+    }
+
+    fn single(&mut self, name: &str, role: Role) -> ReadResult<Option<TextureRef>> {
+        self.load(role)?.map(|image| self.texture(name, image)).transpose()
+    }
+
+    fn base(&mut self) -> ReadResult<(Option<TextureRef>, bool)> {
+        let color = self.load(Role::BaseColor)?;
+        let opacity = self.load(Role::Opacity)?;
+        if color.is_none() && opacity.is_none() {
+            return Ok((None, false));
+        }
+        let (w, h) = dimensions(&[color.as_ref(), opacity.as_ref()]);
+        let mut color = resize(color, w, h, [255; 4]);
+        if let Some(opacity) = opacity {
+            let opacity = resize(Some(opacity), w, h, [255; 4]);
+            for (pixel, alpha) in color.pixels_mut().zip(opacity.pixels()) {
+                pixel.0[3] = ((u16::from(pixel.0[3]) * u16::from(alpha.0[0]) + 127) / 255) as u8;
+            }
+        }
+        let transparent = color.pixels().any(|p| p.0[3] < 255);
+        Ok((Some(self.texture("Base color", color)?), transparent))
+    }
+
+    fn metallic_roughness(&mut self) -> ReadResult<Option<TextureRef>> {
+        let rough = self.load(Role::Roughness)?;
+        let metal = self.load(Role::Metallic)?;
+        if rough.is_none() && metal.is_none() {
+            return Ok(None);
+        }
+        let (w, h) = dimensions(&[rough.as_ref(), metal.as_ref()]);
+        let rough = resize(rough, w, h, [255; 4]);
+        let metal = resize(metal, w, h, [255; 4]);
+        let packed = RgbaImage::from_fn(w, h, |x, y| image::Rgba([255, rough.get_pixel(x, y).0[0], metal.get_pixel(x, y).0[0], 255]));
+        Ok(Some(self.texture("Metallic roughness", packed)?))
+    }
+
+    fn normal(&mut self) -> ReadResult<Option<TextureRef>> {
+        if let Some(image) = self.load(Role::Normal)? {
+            if self.preset.surface.maps.contains_key(&Role::Height) {
+                self.warnings.push("The glTF material carries its normal map; keep the texture-set package for the separate height map.".into());
+            }
+            return Ok(Some(self.texture("Normal", image)?));
+        }
+        let Some(height) = self.load(Role::Height)? else { return Ok(None) };
+        let (w, h) = dimensions(&[Some(&height)]);
+        let height = resize(Some(height), w, h, [0; 4]);
+        let mut limits = craft_texture::Limits::default();
+        limits.max_side = 4096;
+        limits.max_pixels = 4096 * 4096;
+        limits.max_bytes = limits.max_pixels * 16;
+        let gray =
+            craft_texture::Image::try_generate(w, h, craft_texture::Kind::Gray, &limits, |x, y| [f32::from(height.get_pixel(x, y).0[0]) / 255.0; 4])
+                .map_err(failure)?;
+        let mut options = craft_texture::normal::HeightNormalOptions::default();
+        options.strength = self.preset.surface.height_scale;
+        let normal = craft_texture::normal::try_height_to_normal(&gray, &options, &limits).map_err(failure)?;
+        let image = RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba(normal.get(i64::from(x), i64::from(y), false).map(|p| (p.clamp(0.0, 1.0) * 255.0).round() as u8))
+        });
+        self.warnings.push("The height map was converted to a tangent-space normal map for glTF.".into());
+        Ok(Some(self.texture("Normal", image)?))
+    }
+}
+
+/// Fit the largest map into a 4096-side export plane, holding the limit before merging
+/// mismatched input dimensions. Its axes retain the normalized texture coordinates.
+fn dimensions(images: &[Option<&RgbaImage>]) -> (u32, u32) {
+    let (w, h) = images.iter().flatten().fold((1, 1), |(w, h), image| (w.max(image.width()), h.max(image.height())));
+    let scale = f64::from(4096u32.min(w.max(h))) / f64::from(w.max(h));
+    ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
+}
+
+fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4]) -> RgbaImage {
+    image.map_or_else(
+        || RgbaImage::from_pixel(w, h, image::Rgba(default)),
+        |image| if image.dimensions() == (w, h) { image } else { image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle) },
+    )
+}
+
+pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -> ReadResult<Exported> {
+    let s = &preset.surface;
+    let mut export = Export { doc, preset, scene: Scene::default(), bytes: 0, warnings: vec![] };
+    let (base_color_texture, transparent) = export.base()?;
+    let base_color = s.base_color.unwrap_or([1.0; 4]);
+    let alpha_mode = match s.alpha {
+        MaterialAlpha::Opaque => AlphaMode::Opaque,
+        MaterialAlpha::Mask => AlphaMode::Mask(s.alpha_cutoff),
+        MaterialAlpha::Blend => AlphaMode::Blend,
+        MaterialAlpha::Auto if transparent || base_color[3] < 1.0 => AlphaMode::Blend,
+        MaterialAlpha::Auto => AlphaMode::Opaque,
+    };
+    let material = craft_mesh::Material {
+        name: preset.name.clone(),
+        base_color,
+        metallic: s.metallic as f32,
+        roughness: s.roughness as f32,
+        emissive: s.emissive,
+        alpha_mode,
+        double_sided: true,
+        unlit: s.unlit,
+        base_color_texture,
+        metallic_roughness_texture: export.metallic_roughness()?,
+        normal_texture: export.normal()?,
+        normal_scale: s.normal_scale,
+        occlusion_texture: export.single("Occlusion", Role::AmbientOcclusion)?,
+        occlusion_strength: s.occlusion_strength,
+        emissive_texture: export.single("Emissive", Role::Emissive)?,
+        ..Default::default()
+    };
+    export.scene.materials.push(material);
+    let mut limits = craft_mesh::Limits::default();
+    limits.max_data_bytes = MAX_BYTES;
+    let glb = craft_mesh::gltf::write_glb(&export.scene, &limits).map_err(failure)?;
+    let bytes = if json_file {
+        // Use the shared glTF writer's validated JSON and binary chunks, replacing its single
+        // GLB buffer with a data URI to make a self-contained JSON glTF file.
+        let (json, bin) = craft_mesh::gltf::split_glb(&glb).map_err(failure)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(json).map_err(failure)?;
+        if let Some(bin) = bin {
+            if let Some(buffer) = doc.get_mut("buffers").and_then(serde_json::Value::as_array_mut).and_then(|buffers| buffers.first_mut()) {
+                buffer["uri"] = serde_json::Value::String(format!("data:application/octet-stream;base64,{}", vectorcraft_format::base64_encode(bin)));
+            }
+        }
+        serde_json::to_vec_pretty(&doc).map_err(failure)?
+    } else {
+        glb
+    };
+    if bytes.len() > MAX_BYTES {
+        return Err("The exported material exceeds the file size limit".into());
+    }
+    Ok(Exported { bytes, warnings: export.warnings })
+}

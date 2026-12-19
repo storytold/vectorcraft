@@ -56,6 +56,13 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         import_presets(app, import, what, serde_json::json!({"dataBase64": vectorcraft_format::base64_encode(bytes)}))?;
         return Ok(Value::Null);
     }
+    if opens == Some(OpensAs::Material) {
+        let params = match path {
+            Some(path) => json!({"path": path}),
+            None => json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}),
+        };
+        return open_material(app, params);
+    }
     if opens == Some(OpensAs::Library) {
         return crate::panels::libraries::import(app, json!({"dataBase64": vectorcraft_format::base64_encode(bytes)})).map(|_| Value::Null);
     }
@@ -102,6 +109,8 @@ pub enum OpensAs {
     SwatchLibrary,
     /// A graphic style library: opened in the library panel.
     StyleLibrary,
+    /// A 3D material imported into the active document.
+    Material,
 }
 
 /// What the status bar calls the presets of an export presets file.
@@ -143,11 +152,27 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
         Some(OpensAs::Library)
     } else if vectorcraft_engine::cmd::swatchlib::LIBRARY_EXTS.contains(&ext.as_str()) {
         Some(OpensAs::SwatchLibrary)
+    } else if matches!(ext.as_str(), "mtlx" | "gltf" | "glb" | "zip") {
+        Some(OpensAs::Material)
     } else if ext == vectorcraft_doc::style_libs::STYLES_EXT {
         Some(OpensAs::StyleLibrary)
     } else {
         None
     }
+}
+
+fn open_material(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err(tl!("Open a drawing before importing a material.").into());
+    }
+    let result = app.run("material.import", params)?;
+    if let Some(name) = result["name"].as_str() {
+        crate::panels::three_d::opened_material(app, name)?;
+    }
+    if let Some(warnings) = result["warnings"].as_array().filter(|w| !w.is_empty()) {
+        app.status(warnings.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+    }
+    Ok(result)
 }
 
 /// Open a document through the engine loader with the `document.open` options in `p` →
@@ -506,7 +531,14 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.
     app.session.finish_plugin_loads();
-    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("document", open_dialog_folder(app), fileio::open_filters()) };
+    let request = PickRequest {
+        kind: PickKind::OpenMany,
+        ..open_request(
+            "document",
+            open_dialog_folder(app),
+            fileio::open_filters().chain(std::iter::once(("3D materials", &["zip", "mtlx", "gltf", "glb"][..]))),
+        )
+    };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
@@ -866,6 +898,10 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         install_module(app, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
+    }
+    // Material files may name textures beside them. The material importer reads them within its own limits.
+    if opens_as(path) == Some(OpensAs::Material) {
+        return open_material(app, json!({"path": path}));
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;

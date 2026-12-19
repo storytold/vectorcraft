@@ -1,0 +1,145 @@
+use std::io::Cursor;
+
+use serde_json::{Value, json};
+use vectorcraft_doc::{Document, MaterialMapRole as Role, NodeId};
+
+use crate::Session;
+
+fn command(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params).unwrap()
+}
+
+fn png() -> Vec<u8> {
+    let image = image::RgbaImage::from_fn(8, 4, |x, _| image::Rgba(if x < 4 { [255, 20, 20, 255] } else { [20, 20, 255, 255] }));
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+}
+
+fn texture_zip() -> Vec<u8> {
+    let mut zip = craft_zip::Writer::new();
+    zip.add("Sample_BaseColor.png", &png(), craft_zip::Compression::Stored).unwrap();
+    zip.finish().unwrap()
+}
+
+fn set_up() -> Session {
+    let mut s = Session::new();
+    command(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    s
+}
+
+fn import(s: &mut Session) -> String {
+    command(s, "material.import", json!({"name": "Sample.zip", "dataBase64": vectorcraft_format::base64_encode(&texture_zip())}))["name"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn painted(doc: &Document) -> ([u8; 4], [u8; 4]) {
+    let rendered = vectorcraft_render::Renderer::new().render_region_with(
+        doc,
+        craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0),
+        1.0,
+        &vectorcraft_render::RenderOptions::default(),
+    );
+    let pixel = |x, y| {
+        let start = ((y * rendered.width + x) * 4) as usize;
+        <[u8; 4]>::try_from(&rendered.pixels[start..start + 4]).unwrap()
+    };
+    (pixel(25, 50), pixel(75, 50))
+}
+
+/// Import, apply and save a live, textured plane through the same commands the panel runs.
+/// The image map must actually draw two different colors and survive without its library entry.
+#[test]
+fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let id = NodeId(command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap());
+    command(&mut s, "effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"rotationX":0,"rotationY":0,"rotationZ":0,"shade":false}}));
+    let before = s.doc().unwrap().history.undo.len();
+    command(&mut s, "material.apply", json!({"name": name, "ids":[id.0]}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
+    let doc = &s.doc().unwrap().doc;
+    let fx = &doc.node(id).unwrap().appearance.effects[0];
+    assert_eq!(fx.params["render"]["mode"], "rendered");
+    let rendered = painted(doc);
+    assert!(rendered.0[0] > rendered.0[2] && rendered.1[2] > rendered.1[0], "expected the two painted halves: {rendered:?}");
+    command(&mut s, "material.delete", json!({"name": name}));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.materials.is_empty());
+    assert_eq!(painted(doc), rendered);
+    let back = vectorcraft_format::load(&vectorcraft_format::save_file(doc)).unwrap();
+    assert!(back.materials.is_empty());
+    assert_eq!(painted(&back), rendered, "the applied texture resources survive native save");
+    command(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
+}
+
+/// The open-format package keeps mapping parameters and original map bytes. Its MaterialX
+/// document is valid XML, and the glTF formats can re-import their editable base-color map.
+#[test]
+fn material_package_and_gltf_exchange_keep_the_surface() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let original = s.doc().unwrap().doc.material(&name).unwrap().clone();
+    for format in ["zip", "gltf", "glb"] {
+        let exported = command(&mut s, "material.export", json!({"name": name, "format": format}));
+        let file = format!("Exchange.{format}");
+        let data = exported["dataBase64"].as_str().unwrap();
+        let imported = command(&mut s, "material.import", json!({"name": file, "dataBase64": data, "materialName": format!("Reimport {format}")}));
+        let doc = &s.doc().unwrap().doc;
+        let back = doc.material(imported["name"].as_str().unwrap()).unwrap();
+        assert_eq!(back.surface.base_color, original.surface.base_color);
+        assert_eq!(back.surface.roughness, original.surface.roughness);
+        assert_eq!(back.surface.metallic, original.surface.metallic);
+        let map = &back.surface.maps[&Role::BaseColor];
+        assert!(doc.images.contains_key(&map.key));
+        if format == "zip" {
+            assert_eq!(back.surface, original.surface);
+            let bytes = vectorcraft_format::base64_decode(data).unwrap();
+            let mut archived = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+            let mtlx = archived.read("material.mtlx", 1 << 20).unwrap().unwrap();
+            assert!(craft_materialx::Document::parse(&mtlx).is_ok());
+        }
+    }
+}
+
+/// Bad textures and unknown resource keys do not create an entry or an undo step.
+#[test]
+fn invalid_material_input_is_transactional() {
+    let mut s = set_up();
+    let original = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut zip = craft_zip::Writer::new();
+    zip.add("Sample_BaseColor.png", b"invalid image", craft_zip::Compression::Stored).unwrap();
+    assert!(
+        s.execute(
+            "material.import",
+            &json!({
+                "name":"bad.zip","dataBase64":vectorcraft_format::base64_encode(&zip.finish().unwrap())
+            })
+        )
+        .is_err()
+    );
+    assert!(s.execute("material.new", &json!({"name":"Missing","surface":{"maps":{"baseColor":{"key":"missing"}}}})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn user_material_library_files_are_separate_from_document_entries() {
+    let directory = vectorcraft_testkit::TempDir::new("user-material-library");
+    let mut s = set_up();
+    s.material_library_dir = Some(directory.to_string_lossy().into_owned());
+    let name = import(&mut s);
+    let saved = command(&mut s, "material.library.save", json!({"name": name}));
+    let id = saved["id"].as_str().unwrap();
+    assert_eq!(command(&mut s, "material.library.list", json!({}))["materials"].as_array().unwrap().len(), 1);
+    command(&mut s, "material.delete", json!({"name": name}));
+    command(&mut s, "material.library.load", json!({"id": id}));
+    command(&mut s, "material.library.remove", json!({"id": id}));
+    assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
+    assert!(command(&mut s, "material.library.list", json!({}))["materials"].as_array().unwrap().is_empty());
+}

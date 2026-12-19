@@ -30,6 +30,11 @@ craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
+craft-texture = { workspace = true }
+craft-materialx = { workspace = true }
+craft-mesh = { workspace = true }
+craft-pbr = { workspace = true, features = ["mesh", "materialx"] }
+craft-zip = { workspace = true }
 craft-objects = { workspace = true, optional = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }

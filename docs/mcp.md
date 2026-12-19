@@ -9220,7 +9220,7 @@ a Redo or a canceled edit that put back an earlier state, if one of those object
 
 `ui.threeDMaterials {}` (**Effect › 3D and Materials › Materials…**) opens the 3D and Materials
 panel. If the first selected object has a 3D effect, the command brings the Materials page
-forward. Otherwise the panel shows the graphics library and explains how to add a 3D effect. Opening the
+forward. Otherwise the panel shows the material and graphics libraries and explains how to add a 3D effect. Opening the
 panel makes no document edit. The command is unavailable during Presentation Mode.
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
@@ -9230,13 +9230,35 @@ material draws the surface as it was drawn before materials existed; in shaded r
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
 `inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). A `material` that
-is not an object, a key other than `roughness` and `metallic`, a value that is not a number from 0 to 1, and
-`material` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic) are refused before the document
-changes. See [three-d.md](three-d.md#material-properties).
+is not an object or that contains invalid surface parameters is refused before the document changes. The three
+Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"material":{"roughness":0.3,"metallic":1}}}}}
 ```
+
+## Material library
+
+- `material.list {}` and `material.get {name,builtIn?}` read the document's materials and built-in scalar presets.
+- `material.import {path | dataBase64+name,materialName?}` imports a texture-set ZIP/folder, image, MaterialX,
+  glTF or GLB. The external references of MaterialX or glTF must resolve within the source file's folder and
+  the caller's allowed read paths. The result contains the material name and any import warnings.
+- `material.new {name,surface?}`, `material.set {name,surface}`, `material.rename {name,newName}` and
+  `material.delete {name}` edit the document's library as undoable changes. `material.setMap {name,role,path |
+  dataBase64 | clear:true,normalYDown?,linear?}` changes one existing material map.
+- `material.apply {name,builtIn?,ids?|id?}` applies a copy to the selected or given objects. A shape without a
+  3D effect gets Extrude & Bevel. Library maps use Rendered mode. `material.clear {ids?|id?}` restores the
+  default scalar material. Applying, clearing and editing a document material use one undo step each.
+- `material.export {name,builtIn?,format?,path?}` writes an open texture and MaterialX ZIP (`zip` or `mtlx`),
+  glTF or GLB. Without a path it returns `dataBase64`. Warnings describe unsupported representations.
+- `material.library.list {}`, `material.library.save {name,builtIn?}`, `material.library.load {id}` and
+  `material.library.remove {id}` manage the desktop user Materials library. Removal affects its package only.
+
+An applied surface can write its base color, image map keys, scalar roughness and metallic, normal convention
+and strength, occlusion, emissive color, alpha settings, repeat tiling, rotation, offset and wrap values in the
+effect's `material` object. The native format keeps the referenced image resources.
+
+See [the material library](three-d.md#material-library) for the file and rendering limits.
 
 ## 3D object type
 

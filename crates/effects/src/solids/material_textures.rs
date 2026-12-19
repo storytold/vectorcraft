@@ -1,0 +1,280 @@
+use std::sync::{Arc, Weak};
+
+use craft_raster3d::{Material, TexInfo, Vertex, srgb_to_linear};
+use craft_texture::{Image, Kind, Limits};
+use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
+
+use super::SolidMesh;
+
+const MAP_SIDE: u32 = 1024;
+const MAX_MAP_BYTES: u64 = 256 << 20;
+const MAX_TEXELS: usize = 8 << 20;
+
+const INVALID: &str = "A material texture is missing, invalid or over the texture limits";
+
+#[derive(Clone, Copy)]
+struct Slots {
+    base: i32,
+    mr: i32,
+    normal: i32,
+    ao: i32,
+    emissive: i32,
+    transparent: bool,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self { base: -1, mr: -1, normal: -1, ao: -1, emissive: -1, transparent: false }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Textures {
+    pub info: Vec<TexInfo>,
+    pub pixels: Vec<[f32; 4]>,
+    slots: Vec<Slots>,
+}
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_side = MAP_SIDE;
+    limits.max_pixels = u64::from(MAP_SIDE) * u64::from(MAP_SIDE);
+    limits.max_bytes = limits.max_pixels * 16;
+    limits
+}
+
+fn err<E>(_: E) -> String {
+    INVALID.into()
+}
+
+fn size(w: u32, h: u32) -> (u32, u32) {
+    let longest = w.max(h).max(1);
+    let scale = f64::from(MAP_SIDE.min(longest)) / f64::from(longest);
+    ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
+}
+
+fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result<Option<Image>, String> {
+    let Some(reference) = surface.maps.get(&role) else { return Ok(None) };
+    let blob = doc.and_then(|d| d.images.get(&reference.key)).ok_or(INVALID)?;
+    let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_MAP_BYTES).map_err(err)?.ok_or(INVALID)?;
+    let color = matches!(role, Role::BaseColor | Role::Emissive);
+    let image = if color && !reference.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
+    let (w, h) = size(image.width(), image.height());
+    // Limit the float conversion to the render-size image. The original is retained for export.
+    let image = image.resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgba32f();
+    let kind = if color || role == Role::Normal { Kind::Color } else { Kind::Gray };
+    Image::try_generate(w, h, kind, &limits(), |x, y| {
+        let mut p = image.get_pixel(x, y).0.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        if color && !reference.linear {
+            p[..3].iter_mut().for_each(|v| *v = srgb_to_linear(*v));
+        }
+        if role == Role::Normal && surface.normal_y_down {
+            p[1] = 1.0 - p[1];
+        }
+        p
+    })
+    .map(Some)
+    .map_err(err)
+}
+
+fn same_size(images: &[Option<&Image>]) -> (u32, u32) {
+    images.iter().flatten().fold((1, 1), |(w, h), image| (w.max(image.width()), h.max(image.height())))
+}
+
+impl Textures {
+    /// Prepare each distinct surface once. Checking bounds validates the referenced image
+    /// headers without decoding or allocating their float planes.
+    pub(super) fn prepare(doc: Option<&Document>, meshes: &[SolidMesh], decode: bool) -> Result<Self, String> {
+        let mut out = Self::default();
+        if meshes.iter().all(|mesh| mesh.surface.is_none()) {
+            return Ok(out);
+        }
+        let mut known: Vec<(&SurfaceMaterial, Slots)> = vec![];
+        for mesh in meshes {
+            let slots = if let Some(surface) = mesh.surface.as_deref() {
+                if let Some((_, slots)) = known.iter().find(|(s, _)| *s == surface) {
+                    *slots
+                } else {
+                    if known.len() == vectorcraft_doc::MaterialPreset::MAX {
+                        return Err(INVALID.into());
+                    }
+                    for map in surface.maps.values() {
+                        let bytes = &doc.and_then(|d| d.images.get(&map.key)).ok_or(INVALID)?.bytes;
+                        let (w, h) = vectorcraft_doc::header_size(bytes).ok_or(INVALID)?;
+                        if u64::from(w) * u64::from(h) * 4 > MAX_MAP_BYTES {
+                            return Err(INVALID.into());
+                        }
+                    }
+                    let slots = if decode {
+                        out.add_surface(doc, surface)?
+                    } else {
+                        Slots {
+                            transparent: surface.maps.contains_key(&Role::Opacity) || surface.maps.contains_key(&Role::BaseColor),
+                            ..Slots::default()
+                        }
+                    };
+                    known.push((surface, slots));
+                    slots
+                }
+            } else {
+                Slots::default()
+            };
+            out.slots.push(slots);
+        }
+        Ok(out)
+    }
+
+    fn add(&mut self, image: &Image, wrap: [MaterialWrap; 2]) -> Result<i32, String> {
+        let count = image.width() as usize * image.height() as usize;
+        if self.pixels.len().saturating_add(count) > MAX_TEXELS {
+            return Err(INVALID.into());
+        }
+        self.pixels.try_reserve(count).map_err(err)?;
+        let offset = self.pixels.len() as u32;
+        let index = self.info.len() as i32;
+        let wrap_id = |mode| match mode {
+            MaterialWrap::Repeat => 0,
+            MaterialWrap::Clamp => 1,
+            MaterialWrap::Mirror => 2,
+        };
+        self.info.push(TexInfo { offset, width: image.width(), height: image.height(), wrap_u: wrap_id(wrap[0]), wrap_v: wrap_id(wrap[1]) });
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                self.pixels.push(image.get(i64::from(x), i64::from(y), false));
+            }
+        }
+        Ok(index)
+    }
+
+    fn add_surface(&mut self, doc: Option<&Document>, surface: &SurfaceMaterial) -> Result<Slots, String> {
+        let mut slots = Slots::default();
+        let base = load(doc, surface, Role::BaseColor)?;
+        let opacity = load(doc, surface, Role::Opacity)?;
+        if base.is_some() || opacity.is_some() {
+            let (w, h) = same_size(&[base.as_ref(), opacity.as_ref()]);
+            let combined = Image::try_generate_uv(w, h, Kind::Color, &limits(), |u, v| {
+                let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample(u, v, true));
+                pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_gray(u, v, true));
+                pixel
+            })
+            .map_err(err)?;
+            slots.transparent = combined.data().as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 1.0);
+            slots.base = self.add(&combined, surface.wrap)?;
+        }
+        let rough = load(doc, surface, Role::Roughness)?;
+        let metal = load(doc, surface, Role::Metallic)?;
+        if rough.is_some() || metal.is_some() {
+            let (w, h) = same_size(&[rough.as_ref(), metal.as_ref()]);
+            // The shared rasterizer multiplies the packed channels by the scalar material
+            // factors. Missing channels are therefore 1, so their factor is unchanged.
+            let resize = |image: Option<Image>| -> Result<Image, String> {
+                match image {
+                    Some(image) => image.try_resize(w, h, true, &limits()).map_err(err),
+                    None => Image::try_filled(w, h, Kind::Gray, [1.0; 4], &limits()).map_err(err),
+                }
+            };
+            let rough = resize(rough)?;
+            let metal = resize(metal)?;
+            let mut sources = craft_texture::packing::OrmSources::default();
+            sources.roughness = Some(&rough);
+            sources.metallic = Some(&metal);
+            let packed = craft_texture::packing::try_pack_orm(&sources, &limits()).map_err(err)?;
+            slots.mr = self.add(&packed, surface.wrap)?;
+        }
+        let mut normal = load(doc, surface, Role::Normal)?;
+        if normal.is_none() {
+            if let Some(height) = load(doc, surface, Role::Height)? {
+                let mut options = craft_texture::normal::HeightNormalOptions::default();
+                options.strength = surface.height_scale;
+                normal = Some(craft_texture::normal::try_height_to_normal(&height, &options, &limits()).map_err(err)?);
+            }
+        }
+        if let Some(normal) = normal {
+            slots.normal = self.add(&normal, surface.wrap)?;
+        }
+        if let Some(ao) = load(doc, surface, Role::AmbientOcclusion)? {
+            slots.ao = self.add(&ao, surface.wrap)?;
+        }
+        if let Some(emissive) = load(doc, surface, Role::Emissive)? {
+            slots.emissive = self.add(&emissive, surface.wrap)?;
+        }
+        Ok(slots)
+    }
+
+    pub(super) fn has_normal(&self, index: usize) -> bool {
+        self.slots.get(index).is_some_and(|slots| slots.normal >= 0)
+    }
+
+    pub(super) fn apply(&self, index: usize, mesh: &SolidMesh, material: &mut Material) {
+        let Some(surface) = mesh.surface.as_ref() else { return };
+        let slots = self.slots.get(index).copied().unwrap_or_default();
+        if let Some(color) = surface.base_color {
+            material.base = color;
+        }
+        material.normal_scale = surface.normal_scale;
+        material.occlusion_strength = surface.occlusion_strength;
+        material.emissive = surface.emissive;
+        material.tex_base = slots.base;
+        material.tex_mr = slots.mr;
+        material.tex_normal = slots.normal;
+        material.tex_occlusion = slots.ao;
+        material.tex_emissive = slots.emissive;
+        material.unlit |= surface.unlit;
+        material.alpha_cutoff = surface.alpha_cutoff;
+        material.alpha_mode = match surface.alpha {
+            MaterialAlpha::Opaque => 0,
+            MaterialAlpha::Mask => 1,
+            MaterialAlpha::Blend => 2,
+            MaterialAlpha::Auto => u32::from(slots.transparent || material.base[3] < 1.0) * 2,
+        };
+    }
+}
+
+/// A transform shared by every map of the material, applied before sampling.
+fn uv(surface: &SurfaceMaterial, [u, v]: [f32; 2]) -> [f32; 2] {
+    let (sin, cos) = surface.rotation.to_radians().sin_cos();
+    let (u, v) = (u * surface.repeat[0], v * surface.repeat[1]);
+    [cos * u + sin * v + surface.offset[0], cos * v - sin * u + surface.offset[1]]
+}
+
+/// Map the mesh's already-authored UVs and derive tangent frames with the shared MikkTSpace
+/// implementation when relief maps need them. VectorCraft creates a separate corner for each
+/// triangle, so no tangent discontinuity needs a vertex split.
+pub(super) fn mapped_vertices(mesh: &SolidMesh, vertices: &mut [Vertex], tangents: bool) {
+    let Some(surface) = mesh.surface.as_ref() else { return };
+    for vertex in vertices.iter_mut() {
+        vertex.uv = uv(surface, vertex.uv);
+    }
+    if !tangents {
+        return;
+    }
+    use craft_mesh_ops::glam::{Vec2, Vec3};
+    let mut tangent_mesh = craft_mesh_ops::Mesh {
+        positions: vertices.iter().map(|v| Vec3::from_array(v.pos)).collect(),
+        normals: vertices.iter().map(|v| Vec3::from_array(v.normal)).collect(),
+        uvs: vertices.iter().map(|v| Vec2::from_array(v.uv)).collect(),
+        indices: mesh.mesh.triangles.iter().flatten().copied().collect(),
+        ..Default::default()
+    };
+    tangent_mesh.compute_tangents();
+    for (vertex, tangent) in vertices.iter_mut().zip(tangent_mesh.tangents) {
+        vertex.tangent = tangent.to_array();
+    }
+}
+
+/// A weak reference keeps the image allocation's address unique while a rendered result is
+/// cached, without keeping the potentially large image data alive.
+pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Vec<Weak<Vec<u8>>> {
+    let mut found = Vec::new();
+    if let Some(doc) = doc {
+        for map in meshes.iter().filter_map(|m| m.surface.as_ref()).flat_map(|s| s.maps.values()) {
+            if let Some(blob) = doc.images.get(&map.key) {
+                let handle = Arc::downgrade(&blob.bytes);
+                if !found.iter().any(|previous| Weak::ptr_eq(previous, &handle)) {
+                    found.push(handle);
+                }
+            }
+        }
+    }
+    found
+}

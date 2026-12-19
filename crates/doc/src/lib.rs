@@ -168,6 +168,8 @@ mod artboard;
 mod canvas_range;
 mod document;
 mod document_ext;
+mod materials;
+pub use materials::{MaterialAlpha, MaterialMap, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
 mod document_guides;
 mod graphic_style;
 mod guides;
@@ -306,6 +308,9 @@ pub struct Document {
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
+    /// Materials available in this document. Applied surfaces are copied into the 3D effect.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "materials::read_materials")]
+    pub materials: Shared<Vec<MaterialPreset>>,
     /// Character styles (besides the built-in [Normal Character Style], which may be redefined here).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
     pub char_styles: Shared<Vec<TextStyleDef>>,

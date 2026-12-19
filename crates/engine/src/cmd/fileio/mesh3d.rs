@@ -144,6 +144,11 @@ pub(crate) fn image_maps(textures: &[Option<Texture>]) -> Vec<bool> {
 /// its texture). `textures` holds the picture of each part that has one, in the order of `parts`.
 pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<Vec<(String, Vec<u8>)>, String> {
     check_parts(parts)?;
+    if parts.iter().any(|part| part.surface.is_some()) {
+        return Err(
+            "Export the applied surface with the Materials panel. Export 3D Object currently writes the scalar material and mapped graphics.".into(),
+        );
+    }
     let (images, image) = images(parts.len(), textures);
     let maps: Vec<bool> = images.iter().map(|(_, map)| map.is_some()).collect();
     let names = mesh_file_names(stem, format, &maps)?;

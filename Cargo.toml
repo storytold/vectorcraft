@@ -57,6 +57,11 @@ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "6360d
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
+craft-texture = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
+craft-materialx = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
+craft-mesh-ops = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
+craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37", default-features = false, features = ["gltf"] }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # The craft-objects clipboard payload other Craft apps paste: objects, text, images and their resources.
 craft-objects = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
