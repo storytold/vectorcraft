@@ -70,11 +70,6 @@ impl Clipboard {
         for (name, options) in &self.symbol_options {
             options.give(&mut d, name);
         }
-        // Objects past a standard canvas's limit are written on an infinite canvas, which the reader
-        // keeps them on; a copy within the limit stays a standard canvas, which older versions read.
-        if d.clone().drop_beyond_canvas().objects > 0 {
-            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
-        }
         let side = Side {
             symbol_options: self.symbol_options.keys().cloned().collect(),
             source_artboard: self.source_artboard,

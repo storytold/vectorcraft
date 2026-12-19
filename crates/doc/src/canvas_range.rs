@@ -58,6 +58,13 @@ fn rect_in_range(r: Rect, limit: f64) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| in_range(*v, limit))
 }
 
+impl CanvasKind {
+    /// Whether every side of `rect` is within this canvas's coordinate limit.
+    pub fn contains_rect(self, rect: Rect) -> bool {
+        rect_in_range(rect, self.coord_limit())
+    }
+}
+
 fn in_range(v: f64, limit: f64) -> bool {
     v.is_finite() && v.abs() <= limit
 }
@@ -199,6 +206,19 @@ fn drop_guides(layer: &mut Arc<Node>, out: &impl Fn(&Node) -> bool, dropped: &mu
 }
 
 impl Document {
+    /// Whether reading this document on `canvas` would remove objects, artboards or guides,
+    /// or reset the ruler origin.
+    pub fn has_beyond_canvas(&self, canvas: CanvasKind) -> bool {
+        let limit = canvas.coord_limit();
+        let far = |n: &Node| beyond(n, limit);
+        self.artboards.iter().any(|a| !rect_in_range(a.rect, limit))
+            || self.layers.iter().any(|l| reach(l, &far).is_some())
+            || self.saved_guides.iter().any(|g| !in_range(g.pos, limit))
+            || self.ruler_guides().iter().any(|g| !in_range(g.pos, limit))
+            || !in_range(self.ruler_origin.x, limit)
+            || !in_range(self.ruler_origin.y, limit)
+    }
+
     /// Remove what a read file has beyond the canvas ([`Document::coord_limit`], or not finite): objects
     /// (see [`BeyondCanvas::objects`]; a top-level layer clipping by a path beyond it is emptied
     /// and stops clipping), artboards with their ruler origins and artboard guides (their ids

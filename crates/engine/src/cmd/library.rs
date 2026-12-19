@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, Node, NodeId, TextStyleDef};
+use vectorcraft_doc::{Appearance, CanvasKind, Node, NodeId, TextStyleDef};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::Clipboard;
@@ -1035,11 +1035,17 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
     let bounds = clip.bounds().ok_or_else(|| bad(cmd, "the selection draws nothing"))?;
     let mut doc = clip.to_document();
     let board = bounds.inflate(1.0, 1.0);
+    if !CanvasKind::Infinite.contains_rect(board) {
+        return Err(bad(cmd, "the graphic's artboard lies beyond the canvas"));
+    }
     // One artboard round the art: what the thumbnail shows.
     doc.artboards.truncate(1);
     match doc.artboards.first_mut() {
         Some(a) => a.rect = board,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
+    }
+    if !CanvasKind::Standard.contains_rect(board) {
+        doc.canvas = CanvasKind::Infinite;
     }
     let name = match roots.as_slice() {
         [one] => st.doc.node(*one).map(|n| n.display_name()).unwrap_or_default(),
@@ -1167,6 +1173,9 @@ fn pattern_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Library
     match doc.artboards.first_mut() {
         Some(a) => a.rect = r,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
+    }
+    if !CanvasKind::Standard.contains_rect(r) {
+        doc.canvas = CanvasKind::Infinite;
     }
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));

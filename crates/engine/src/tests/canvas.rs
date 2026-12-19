@@ -71,7 +71,7 @@ fn file_new_takes_the_canvas_and_refuses_other_values() {
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
     assert_eq!(canvas(&s), CanvasKind::Standard, "a new document is standard by default");
-    for bad in [json!("Infinite"), json!("endless"), json!(true), json!(1)] {
+    for bad in [json!("Infinite"), json!("endless"), json!(true), json!(1), Value::Null] {
         let e = s.execute("file.new", &json!({"canvas": bad})).unwrap_err().to_string();
         assert!(e.contains("canvas must be standard or infinite"), "{bad}: {e}");
     }

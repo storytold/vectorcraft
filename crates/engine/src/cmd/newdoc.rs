@@ -370,7 +370,7 @@ impl DocSettings {
                 _ => return Err(bad(cmd, format!("colorMode must be rgb or cmyk, not `{m}`"))),
             };
         }
-        if let Some(c) = p.get("canvas").filter(|v| !v.is_null()) {
+        if let Some(c) = p.get("canvas") {
             self.canvas = canvas_param(c, cmd)?;
         }
         if let Some(v) = p.get("rasterEffectsPpi").filter(|v| !v.is_null()) {
