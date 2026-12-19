@@ -568,3 +568,44 @@ fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
     let moved = inline_table_in_columns(30.0);
     assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
 }
+
+/// A table cell like DesignCraft's tightest (a 16.5 pt row, insets 4 at the top and bottom and 6
+/// at the sides, 8.5 pt text on 11 pt leading) pastes as type that shows its line where the
+/// cell's insets put it. Its exploded frame has no bottom inset, so the frame's inset is 0 and
+/// its other sides move in by their insets.
+#[test]
+fn a_tight_table_cell_pastes_with_its_text_shown_at_its_insets() {
+    use craft_objects::model::{CellFormat, CellFormatId, Insets, Leading, Table, TableRow};
+    let text = "Ink Plum";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    let attrs = CharAttrs { leading: Leading::Points(11.0), ..CharAttrs::new(FontId(0), 8.5) };
+    payload.stories =
+        vec![Story { text: text.into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(text.len(), attrs)], frames: vec![] }];
+    let mut table = Table::new(vec![80.0], vec![TableRow::new(16.5)]);
+    table.formats = vec![CellFormat { insets: Insets { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 }, ..CellFormat::default() }];
+    if let Some(cell) = table.cell_mut(0, 0) {
+        (cell.format, cell.story) = (Some(CellFormatId(0)), Some(StoryId(0)));
+    }
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Table(table))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    assert!(!report.dropped().contains(&Feature::TextInsets), "{:?}", report.dropped());
+    let mut texts = vec![];
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind {
+                texts.push((**t).clone());
+            }
+        });
+    }
+    let [t] = texts.as_slice() else { panic!("one cell's type: {texts:?}") };
+    assert_eq!(t.plain_text(), text);
+    assert!(t.area.inset.abs() < 1e-9, "{}", t.area.inset);
+    let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    let bounds = frame.bounds().unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(bounds.x0, 6.0) && near(bounds.x1, 74.0) && near(bounds.y0, 4.0) && near(bounds.y1, 16.5), "{bounds:?}");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert!(!layout.overflow && layout.lines.len() == 1, "overset: {} lines, overflow {}", layout.lines.len(), layout.overflow);
+}
