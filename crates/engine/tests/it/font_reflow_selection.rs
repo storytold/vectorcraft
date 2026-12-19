@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
@@ -26,11 +26,11 @@ fn missing_font_story(family: &str) -> (Session, [u64; 3], String) {
     (session, [a, b, c], story)
 }
 
-fn refresh(session: &mut Session, family: &str) {
+fn refresh(session: &mut Session, family: &str) -> Value {
     let postscript = format!("{}-Regular", family.replace(' ', ""));
     let font = named_copy(true, (family, "Regular", "Version 1.000", &postscript)).unwrap();
     assert_eq!(FontDb::global().add_font(font), 1);
-    session.execute("text.rescanFonts", &json!({})).unwrap();
+    session.execute("text.rescanFonts", &json!({})).unwrap()
 }
 
 /// A missing font is supplied after the Type tool selected one word of a threaded story.
@@ -45,7 +45,8 @@ fn refreshing_fonts_keeps_the_selected_word_of_a_reflowed_story() {
         let (anchor, caret) = if next_frame { (before + word.len(), before) } else { (before, before + word.len()) };
         session.set_tool_option("textSelection", &json!({"editing": b, "anchor": anchor, "caret": caret}));
 
-        refresh(&mut session, family);
+        let result = refresh(&mut session, family);
+        assert!(result["warning"].is_null(), "an editable range has no warning");
 
         let (first, middle, last) = (text(&mut session, a), text(&mut session, b), text(&mut session, c));
         assert_eq!(first + &middle + &last, story, "refresh only changes layout");
@@ -77,12 +78,13 @@ fn refreshing_fonts_does_not_leave_a_wrong_selection_when_the_range_cannot_be_ed
             session.execute("select.set", &json!({"ids": [b]})).unwrap();
         }
         session.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": end}));
-        refresh(&mut session, family);
+        let result = refresh(&mut session, family);
         let (first, middle, final_frame) = (text(&mut session, a), text(&mut session, b), text(&mut session, c));
         assert!(final_frame.contains(last), "the last selected word moved out of the middle frame");
         assert_eq!(first + &middle + &final_frame, story);
         assert!(session.tool_options()["editing"].is_null(), "an unrepresentable type selection ends editing");
         assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([]));
+        assert_eq!(result["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
         if let Ok(result) = session.execute("type.changeCase", &json!({"case": "upper"})) {
             assert_eq!(result["ids"], json!([]));
         }
@@ -97,7 +99,8 @@ fn refreshing_fonts_keeps_the_whole_story_selected_after_select_all() {
     session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": 0, "caret": 0}));
     session.execute("select.all", &json!({})).unwrap();
     assert_eq!(session.tool_options()["story"], json!(frames));
-    refresh(&mut session, family);
+    let result = refresh(&mut session, family);
+    assert!(result["warning"].is_null(), "the whole story stays selected");
     assert_eq!(session.tool_options()["story"], json!(frames));
     assert_eq!(frames.iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
 }
@@ -110,7 +113,8 @@ fn refreshing_fonts_keeps_the_caret_at_the_same_character_in_the_story() {
     let word = middle.split_whitespace().last().unwrap();
     let before = middle.find(word).unwrap() + 2;
     session.set_tool_option("textSelection", &json!({"editing": b, "anchor": before, "caret": before}));
-    refresh(&mut Session::new(), family);
+    let result = refresh(&mut Session::new(), family);
+    assert!(result["warning"].is_null());
     session.poll_fonts();
     let last = text(&mut session, c);
     let after = last.find(word).expect("the word flows to the last frame") + 2;
