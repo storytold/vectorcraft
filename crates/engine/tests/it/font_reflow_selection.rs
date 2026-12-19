@@ -83,6 +83,10 @@ fn refreshing_fonts_does_not_leave_a_wrong_selection_when_the_range_cannot_be_ed
         assert_eq!(first + &middle + &final_frame, story);
         assert!(session.tool_options()["editing"].is_null(), "an unrepresentable type selection ends editing");
         assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([]));
+        if let Ok(result) = session.execute("type.changeCase", &json!({"case": "upper"})) {
+            assert_eq!(result["ids"], json!([]));
+        }
+        assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
     }
 }
 
