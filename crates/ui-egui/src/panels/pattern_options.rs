@@ -318,6 +318,75 @@ mod tests {
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
 
+    fn brick_repeat(grid_type: TileType, offset: f64) -> (VectorcraftApp, NodeId) {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let art = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let repeat = app.run("object.repeat.grid", json!({"ids": [art], "rows": 2, "cols": 2})).unwrap();
+        app.run("object.repeat.options", json!({"gridType": grid_type.id(), "brickOffset": offset})).unwrap();
+        (app, NodeId(repeat["id"].as_u64().unwrap()))
+    }
+
+    fn stored_grid(app: &VectorcraftApp, id: NodeId) -> (u32, TileType) {
+        let doc = &app.session.active().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("expected a repeat") };
+        let RepeatKind::Grid { cols, grid_type, .. } = &spec.kind else { panic!("expected a grid repeat") };
+        (*cols, *grid_type)
+    }
+
+    fn pump_repeat_options(app: &mut VectorcraftApp, ctx: &egui::Context) {
+        for _ in 0..2 {
+            crate::dialogs::host::pump(app, ctx);
+        }
+    }
+
+    #[test]
+    fn repeat_options_keeps_custom_brick_offset_on_unchanged_ok() {
+        let offset = 0.25;
+        let tile = TileType::BrickByRow { offset };
+        let (mut app, repeat) = brick_repeat(tile, offset);
+        let (_, before) = stored_grid(&app, repeat);
+        assert_eq!(before, tile, "the fixture has a custom row stagger");
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = crate::dialogs::host::top_dialog(&app).expect("Repeat Options opened");
+        let ctx = app.ui_ctx.clone().unwrap();
+        let host = app.dialogs().unwrap();
+        host.with(|h| h.confirm_by_id(&ctx, dialog));
+        pump_repeat_options(&mut app, &ctx);
+
+        assert_eq!(host.with(|h| h.held_state(dialog)), Some(craft::ui::dialog::HeldOk::Accepted));
+        assert_eq!(stored_grid(&app, repeat).1, before, "unchanged OK preserves the stored row stagger");
+    }
+
+    #[test]
+    fn repeat_options_keeps_custom_brick_offset_during_preview_and_cancel() {
+        let offset = 0.75;
+        let tile = TileType::BrickByColumn { offset };
+        let (mut app, repeat) = brick_repeat(tile, offset);
+        let (cols, before_tile) = stored_grid(&app, repeat);
+        assert_eq!(before_tile, tile, "the fixture has a custom column stagger");
+        let before_doc = app.session.active().unwrap().doc.clone();
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = crate::dialogs::host::top_dialog(&app).expect("Repeat Options opened");
+        let ctx = app.ui_ctx.clone().unwrap();
+        let host = app.dialogs().unwrap();
+        host.with(|h| h.set_json_field(&ctx, dialog, "preview", json!(true))).unwrap();
+        pump_repeat_options(&mut app, &ctx);
+        let edited_cols = cols + 1;
+        host.with(|h| h.set_json_field(&ctx, dialog, "cols", json!(edited_cols))).unwrap();
+        pump_repeat_options(&mut app, &ctx);
+        let (live_cols, live_tile) = stored_grid(&app, repeat);
+
+        host.with(|h| h.cancel_by_id(&ctx, dialog));
+        pump_repeat_options(&mut app, &ctx);
+
+        assert_eq!(live_cols, edited_cols, "the column edit reached the document during Preview");
+        assert_eq!(live_tile, before_tile, "the live column edit preserves the stored stagger");
+        assert_eq!(app.session.active().unwrap().doc, before_doc, "Cancel restores the original document");
+    }
+
     /// A panel over a document with one pattern, "Dots", in editing mode.
     fn editing_panel() -> Panel {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
