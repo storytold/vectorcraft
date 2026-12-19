@@ -66,6 +66,18 @@ pub(crate) fn ui_context() -> egui::Context {
     ctx
 }
 
+/// What `run` gives in a run during which no placed file was read: tests run in parallel, and a read by another one makes
+/// the document be hit-tested again ([`vectorcraft_doc::placed_document::reads_revision`]), which a count must not include.
+pub(crate) fn without_placed_reads<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        let before = vectorcraft_doc::placed_document::reads_revision();
+        let out = run();
+        if vectorcraft_doc::placed_document::reads_revision() == before {
+            return out;
+        }
+    }
+}
+
 /// One frame of the whole app on `ctx` as the hosts run it (kb.C26): the app has the window's context, as the hosts
 /// hand it when they create the app, gives the input of the frame
 /// (`embed::before_input`, once, as the hosts call it), the window draws with `raw`, and the app takes what the runtime
