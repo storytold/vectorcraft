@@ -388,7 +388,7 @@ file names in `files`.
 
 Open **Type > Create Font** with or without a drawing. Under
 **Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a standalone TTF, OTF, or WOFF 1.0 file. The
+then choose a standalone TTF, OTF, WOFF 1.0, or WOFF2 file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
@@ -405,9 +405,16 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
-WOFF data may expand to at most 32 MiB.
-In the web build, **Choose TTF, OTF, or WOFF** checks the chosen file's
-size before reading it and refuses a file over 32 MiB.
+WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
+the table sizes in the WOFF2 table directory, the decompressed table data,
+and the most bytes the rebuilt font can take, which is checked before the
+font is rebuilt. The header's `totalSfntSize` value is not used. A WOFF2
+font collection is rejected, and so is a WOFF2 file that lists a table twice
+or gives a table a transform version the format does not define. A
+transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
+glyph bounds, and a font with short `loca` offsets keeps them.
+In the web build, **Choose TTF, OTF, WOFF, or WOFF2** checks the chosen
+file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires
