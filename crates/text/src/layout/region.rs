@@ -1156,10 +1156,7 @@ fn text_wrap_around_group_members_excludes_the_overlap_but_preserves_a_hole() {
     group.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
     doc.insert(layer, usize::MAX, group).unwrap();
 
-    for (invert, expected) in [
-        (false, &[(0.0, 20.0), (30.0, 45.0), (90.0, 100.0)][..]),
-        (true, &[(20.0, 30.0), (45.0, 90.0)][..]),
-    ] {
+    for (invert, expected) in [(false, &[(0.0, 20.0), (30.0, 45.0), (90.0, 100.0)][..]), (true, &[(20.0, 30.0), (45.0, 90.0)][..])] {
         doc.node_mut(group_id).unwrap().extras_mut().wrap = Some(TextWrap { offset: 0.0, invert });
         vectorcraft_doc::text::resolve_wrap(None, &mut doc);
         let NodeKind::Text(text) = &doc.node(text_id).unwrap().kind else { panic!("the area text") };
@@ -1172,11 +1169,7 @@ fn text_wrap_around_group_members_excludes_the_overlap_but_preserves_a_hole() {
 fn a_group_wrap_with_no_union_budget_keeps_text_out_of_overlapping_members() {
     let mut path = craft_geom::shapes::rectangle(Rect::new(20.0, 10.0, 65.0, 90.0));
     path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(55.0, 10.0, 80.0, 90.0)).subpaths);
-    let mut wrap = vectorcraft_doc::WrapShape {
-        path,
-        member_ends: vec![1],
-        wrap: vectorcraft_doc::TextWrap { offset: -10.0, invert: false },
-    };
+    let mut wrap = vectorcraft_doc::WrapShape { path, member_ends: vec![1], wrap: vectorcraft_doc::TextWrap { offset: -10.0, invert: false } };
     let mut cells = Region::cells(&Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1), &LayoutOptions::default(), &[]);
     let mut budget = 0;
     cells[0].wraps = flat_wrap(&wrap, &mut budget).into();
@@ -1802,11 +1795,8 @@ fn text_keeps_the_inset_beside_a_wrap_object_along_the_line() {
     let shape = PathData::from_bezpath(&Rect::new(40.0, 40.0, 60.0, 60.0).to_path(0.1));
     let opts = LayoutOptions { inset: 5.0, ..LayoutOptions::default() };
     for (invert, want) in [(false, vec![(5.0, 35.0), (65.0, 95.0)]), (true, vec![(45.0, 55.0)])] {
-        let wrap = vectorcraft_doc::WrapShape {
-            member_ends: Vec::new(),
-            path: shape.clone(),
-            wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert },
-        };
+        let wrap =
+            vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: shape.clone(), wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert } };
         assert_spans(&cell_spans(&frame, &opts, &[wrap], 45.0, 55.0)[0], &want);
     }
 }

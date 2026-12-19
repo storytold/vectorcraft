@@ -519,11 +519,8 @@ fn single_line_composer_measures_a_line_across_its_tallest_glyph() {
     let runs = vec![run("Destroy all creatures ", sans(12.0)), run("X", sans(36.0)), run(" or less. Then draw a card.", sans(12.0))];
     let object = Rect::new(narrow + 6.0, 26.0, w + 10.0, 300.0);
     let mut beside = area(runs.clone(), Rect::new(0.0, 0.0, w, 300.0));
-    beside.wrap = vec![vectorcraft_doc::WrapShape {
-        member_ends: Vec::new(),
-        path: PathData::from_bezpath(&object.to_path(0.1)),
-        wrap: Default::default(),
-    }];
+    beside.wrap =
+        vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
     let mut shaped = stepped(w, narrow, 20.0, 300.0);
     shaped.runs = runs;
     for (name, mut t) in [("stepped frame", shaped), ("text wrap", beside)] {
