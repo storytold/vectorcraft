@@ -73,7 +73,7 @@ fn pieces(s: &mut Session, op: &str) -> Vec<(Paint, PathData, FillRule)> {
 }
 
 fn area(p: &(Paint, PathData, FillRule)) -> f64 {
-    vectorcraft_pathops::area(&p.1, p.2)
+    craft_pathops::area(&p.1, p.2)
 }
 
 fn bounds(ps: &[(Paint, PathData, FillRule)]) -> Rect {

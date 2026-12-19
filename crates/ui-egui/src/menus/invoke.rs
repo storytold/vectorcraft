@@ -1,4 +1,4 @@
-use super::state::{SUBJECT_COMMANDS, enabled, has_subject, waits_for_ime};
+use super::state::{SUBJECT_COMMANDS, has_subject, waits_for_ime};
 use super::{Value, VectorcraftApp, json};
 
 /// What a menu click runs: items whose label ends with "…" and that carry default params open a
@@ -12,6 +12,7 @@ pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
         && !matches!(
             id,
             "effect.dialog"
+                | "edit.preferences"
                 | "window.panel"
                 | "window.brightness"
                 | "view.screenMode"
@@ -73,6 +74,8 @@ pub(crate) fn graph_dialog(app: &mut VectorcraftApp, id: &str) -> Result<Value, 
     crate::dialogs::graph_type::open(app)
 }
 
+/// Runs a UI action, opening its dialog when it needs input. Menu, shortcut, and palette callers check availability
+/// before dispatch. A panel can edit a covered document and bring it back into view.
 pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if waits_for_ime(app, id) {
         return;
@@ -88,8 +91,8 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if vectorcraft_engine::waits_for_plugin_loads(id) {
         app.session.finish_plugin_loads();
     }
-    // A shortcut or a palette pick on a filter plug-in does nothing while its menu item is dimmed.
-    if id == "plugin.dialog" && !enabled(app, id) {
+    // A filter plug-in needs an active document.
+    if id == "plugin.dialog" && app.session.active().is_none() {
         return;
     }
     if SUBJECT_COMMANDS.contains(&id)
@@ -132,7 +135,27 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // Object → Align aligns to what the align buttons align to, unless the call names `to`. With
     // anchors selected (Direct Selection) it sends its params unchanged, and the points align to
     // their own bounds.
-    let p = if id == "object.align" { crate::panels::align::menu_align_params(app, p) } else { p };
+    let mut p = if id == "object.align" { crate::panels::align::menu_align_params(app, p) } else { p };
+    // Change Case changes the characters the Type tool selects, not its whole object (#8521).
+    let mut case_selection = None;
+    if id == "type.changeCase" && p.is_object() && ["id", "ids", "start", "end"].iter().all(|k| p.get(k).is_none()) {
+        match crate::panels::character::text_editing_kept(app) {
+            // After Select All in threaded text the Type tool selects the whole story: every frame
+            // changes, in thread order (#8521).
+            Ok(Some(_)) if let Some(frames) = crate::panels::character::text_story(app) => {
+                p["ids"] = json!(frames.iter().map(|f| f.0).collect::<Vec<_>>());
+            }
+            Ok(Some((text, a, b))) if a != b => {
+                p["id"] = json!(text.0);
+                p["start"] = json!(a.min(b));
+                p["end"] = json!(a.max(b));
+                let before = app.session.active().map_or(0, |st| story_start(&st.doc, text));
+                case_selection = Some((text, a.min(b), before));
+            }
+            Ok(_) => {}
+            Err(e) => return app.status(e),
+        }
+    }
     // Image Trace traces off the UI thread, with its progress (#3098).
     if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
         if let Err(e) = crate::trace_runs::start(app, id, p, false) {
@@ -170,6 +193,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     app.placing.for_user = id.starts_with("edit.paste");
     let r = app.run(id, p);
     app.placing.for_user = false;
+    if let (Ok(done), Some(selected)) = (&r, case_selection) {
+        keep_case_selection(app, selected, done);
+    }
     if let Err(e) = r {
         // The command runner records the status update for Use Profile Defaults.
         if id != "file.newProfiles.applyDefaults" {
@@ -178,6 +204,108 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());
     }
+}
+
+/// After Change Case on the characters the Type tool selects in `text`, from `start`, the Type tool
+/// keeps those characters selected, up to the `end` the command `done` gives: a case can be longer or
+/// shorter in bytes (`ſ` upper case is `S`), and in threaded text characters after the selection
+/// flow into or out of the frame, so the old end would cover other characters. `before` is the
+/// bytes of the story's text in the frames before `text` before the change. The changed characters
+/// are found again from their place in the story, since the change can also flow them, or the
+/// characters before them, into another frame: the Type tool then edits the frame that holds the
+/// first of them, and selects them up to that frame's end. The anchor stays at the end of the
+/// selection it was at (#8521). In the same frame it moves only the selection (`select`, from the
+/// anchor to the caret), so the tool still knows the text it edits and Undo leaves a caret, as after
+/// any change.
+fn keep_case_selection(app: &mut VectorcraftApp, (text, start, before): (vectorcraft_doc::NodeId, usize, usize), done: &Value) {
+    let Some(end) = done.get("end").and_then(Value::as_u64).and_then(|e| usize::try_from(e).ok()) else { return };
+    let end = end.max(start);
+    let o = app.session.tool_options();
+    if o.get("editing").and_then(Value::as_u64) != Some(text.0) {
+        return;
+    }
+    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
+    select_in_story(app, text, before + start, end - start, backward);
+}
+
+/// The Type tool, editing frame `text`, selects the `bytes` bytes of its story's text from byte
+/// `at_story`, up to the end of the frame that holds the first of them, with the anchor at the end
+/// when `backward`. It edits that frame when it can enter it.
+pub(crate) fn select_in_story(app: &mut VectorcraftApp, text: vectorcraft_doc::NodeId, at_story: usize, bytes: usize, backward: bool) {
+    let Some((frame, at, len)) = app.session.active().and_then(|st| story_place(&st.doc, text, at_story)) else { return };
+    let (start, end) = (at, (at + bytes).min(len));
+    let (anchor, caret) = if backward { (end, start) } else { (start, end) };
+    if frame == text {
+        app.session.set_tool_option("select", &json!({"start": anchor, "end": caret}));
+        return;
+    }
+    let Some(st) = app.session.active() else { return };
+    let in_selection =
+        |st: &vectorcraft_engine::DocState| std::iter::successors(Some(frame), |f| st.doc.parent_of(*f)).any(|f| st.selection.contains(f));
+    let selected = in_selection(st);
+    // A frame the Type tool cannot enter (hidden, locked, on a locked artboard, or outside the group
+    // in isolation mode) is not edited: the tool keeps a caret in `text`, at the side the
+    // characters flowed out of.
+    let side = match st.doc.node(text).map(|n| &n.kind) {
+        Some(vectorcraft_doc::NodeKind::Text(t)) if at_story >= story_start(&st.doc, text) => t.plain_text().len(),
+        _ => 0,
+    };
+    let enterable = st.doc.is_editable_with(&st.doc.locked_artboards(), frame)
+        && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)));
+    if !enterable {
+        app.session.set_tool_option("select", &json!({"start": side, "end": side}));
+        return;
+    }
+    // Another frame: the Type tool edits it, and it is selected, as a click in it selects it, with
+    // `select.set`, so an action being recorded selects it too. When it is selected already, the
+    // selection stays as it is (its key object too), and the query `text.getRange` of no
+    // characters runs instead. After either command the Type tool takes the frame's text, so Undo
+    // leaves a caret in it.
+    app.session.set_tool_option("textSelection", &json!({"editing": frame.0, "anchor": anchor, "caret": caret}));
+    let r = if selected {
+        app.run("text.getRange", json!({"id": frame.0, "start": start, "end": start}))
+    } else {
+        app.run("select.set", json!({"ids": [frame.0]}))
+    };
+    if r.is_err() || !app.session.active().is_some_and(in_selection) {
+        // The selection could not change (an action being recorded is full): the Type tool goes
+        // back to `text`, with the caret where the characters left it.
+        app.session.set_tool_option("textSelection", &json!({"editing": text.0, "anchor": side, "caret": side}));
+    }
+    if let Err(e) = r {
+        app.status(e.to_string());
+    }
+}
+
+/// The bytes of the text of the frames before frame `id` in its story ([`Document::story_of`]).
+///
+/// [`Document::story_of`]: vectorcraft_doc::Document::story_of
+pub(crate) fn story_start(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> usize {
+    doc.story_of(id)
+        .into_iter()
+        .take_while(|f| *f != id)
+        .filter_map(|f| match doc.node(f).map(|n| &n.kind) {
+            Some(vectorcraft_doc::NodeKind::Text(t)) => Some(t.plain_text().len()),
+            _ => None,
+        })
+        .sum()
+}
+
+/// The frame of the story of text `id` that holds byte `at` of the story's text, with that byte in
+/// the frame and the length of the frame's text; at the end of the story, the last frame and its end.
+fn story_place(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, at: usize) -> Option<(vectorcraft_doc::NodeId, usize, usize)> {
+    let mut start = 0;
+    let mut last = None;
+    for f in doc.story_of(id) {
+        let Some(vectorcraft_doc::NodeKind::Text(t)) = doc.node(f).map(|n| &n.kind) else { continue };
+        let len = t.plain_text().len();
+        if at < start + len {
+            return Some((f, at - start, len));
+        }
+        start += len;
+        last = Some((f, len, len));
+    }
+    last.filter(|_| at == start)
 }
 
 /// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, Repeat, type, graph and View commands open when called without
@@ -203,6 +331,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Pixel Snapping Options: a dialog with the current options.
     if id == "view.snapToPixel.options" && p.as_object().is_none_or(|o| o.is_empty()) {
         crate::dialogs::pixel_snap_options::open(app);
+        return true;
+    }
+    // Repeat Options on a Repeater opens its style.
+    if id == "object.repeat.options" && p.as_object().is_none_or(|o| o.is_empty()) && crate::panels::repeater::any_selected(app) {
+        if let Err(e) = crate::dialogs::repeater_style::open(app) {
+            app.status(e);
+        }
         return true;
     }
     // Repeat Options: a dialog with the selected repeat's current values.
@@ -400,4 +535,32 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_options_opens_repeater_style_when_invoked_without_params() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let steps = app.session.active().unwrap().history.undo.len();
+        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
+        let host = app.dialogs().unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        invoke(&mut app, "object.repeat.options", json!({}));
+        assert!(host.with(|host| host.open_serial(style).is_some()));
+        host.with(|host| host.cancel_by_id(&ctx, style));
+        invoke(&mut app, "object.repeat.options", json!({"hSpacing": 5}));
+        assert!(host.with(|host| host.open_serial(style).is_none()));
+        assert!(app.ui.status.contains("object.repeater.options"), "{}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    }
 }

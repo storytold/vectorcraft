@@ -75,6 +75,11 @@ pub fn installed(effect_id: &str) -> Option<std::sync::Arc<crate::Plugin>> {
     registry::get(plugin_id(effect_id)?).filter(|p| p.manifest().kind == Kind::Effect)
 }
 
+/// Is a live-effect plug-in installed? The answer stands until [`registry::revision`] changes.
+pub fn any_installed() -> bool {
+    registry::any(|p| p.manifest().kind == Kind::Effect)
+}
+
 /// What a live effect is given besides its geometry: the object's appearance and where in it the
 /// effect sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

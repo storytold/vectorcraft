@@ -355,9 +355,10 @@ fn the_menu_follows_the_selection() {
     let mut app = app();
     let (a, b) = (rect(&mut app, 0.0, 0.0), rect(&mut app, 50.0, 50.0));
     app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
-    for label in ["Group", "Join", "Make Clipping Mask", "Make Compound Path", "Objects on Path", "Bring to Front", "Move…"] {
+    for label in ["Group", "Make Clipping Mask", "Make Compound Path", "Objects on Path", "Bring to Front", "Move…"] {
         assert!(has(&app, label), "{label} in {:?}", labels(&app));
     }
+    assert!(!has(&app, "Join"), "closed rectangles have no ends to join");
     assert!(!has(&app, "Ungroup") && !has(&app, "Isolate Selected Group"));
     app.run("object.group", json!({})).unwrap();
     assert!(has(&app, "Ungroup") && has(&app, "Isolate Selected Group"));
@@ -376,6 +377,11 @@ fn the_menu_follows_the_selection() {
     let nodes = menus::context_items(&app);
     assert!(!matches!(nodes.first(), Some(Node::Separator)) && !matches!(nodes.last(), Some(Node::Separator)));
     assert!(nodes.windows(2).all(|w| !matches!(w, [Node::Separator, Node::Separator])));
+
+    app.run("path.create", json!({"d": "M200 0 L250 50"})).unwrap();
+    assert!(has(&app, "Join"), "an open path can be closed");
+    app.run("path.join", json!({})).unwrap();
+    assert!(!has(&app, "Join"), "the joined path is now closed");
 }
 
 /// The labels of the context menu's isolation items.

@@ -161,7 +161,7 @@ impl DensityTarget {
 }
 
 /// The selected editable sets as they exist now. Undo may reuse their IDs for newly created art.
-fn selected_sets(app: &VectorcraftApp) -> Vec<(NodeId, Weak<Node>)> {
+pub(crate) fn selected_sets(app: &VectorcraftApp) -> Vec<(NodeId, Weak<Node>)> {
     let Some(st) = app.session.active() else { return vec![] };
     let editable = st.doc.editable();
     st.selection

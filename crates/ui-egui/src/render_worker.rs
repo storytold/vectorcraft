@@ -4,13 +4,16 @@
 //! render synchronously so edits never lag behind overlays, after a first frame that renders here
 //! too: the UI thread waits for it only briefly (`canvas::raster::FIRST_FRAME_GRACE`).
 
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvError, SyncSender, TrySendError, channel, sync_channel};
+#[cfg(test)]
+use std::sync::mpsc::{Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft::platform::clock::monotonic_ms;
 use craft_geom::Affine;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_render::effects::stroke::{trim_generation, with_trim_inner_lobes};
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
 
 use crate::CacheKey;
@@ -41,6 +44,7 @@ pub struct Job {
 
 pub struct Done {
     pub key: CacheKey,
+    pub contour_fallback: bool,
     /// The document rendered, and the options it was rendered with.
     pub doc: Arc<Document>,
     pub opts: RenderOptions,
@@ -60,6 +64,26 @@ pub struct Done {
     pub deferred: bool,
 }
 
+/// What the worker sends back for a job: its frame, or the key of a frame whose pixels were
+/// dropped because the stroke trimming setting changed while it was drawn.
+enum Completion {
+    /// A finished frame, drawn with its key's stroke trimming setting.
+    Rendered(Box<Done>),
+    /// The key of a frame discarded while the stroke trimming setting changed.
+    Discarded(Box<CacheKey>),
+}
+
+/// The sending side of a controlled worker ([`Worker::test_channel`]): tests send finished frames.
+#[cfg(test)]
+pub(crate) struct TestDoneSender(Sender<Completion>);
+
+#[cfg(test)]
+impl TestDoneSender {
+    pub(crate) fn send(&self, done: Done) -> Result<(), &'static str> {
+        self.0.send(Completion::Rendered(Box::new(done))).map_err(|_| "the worker's receiver has closed")
+    }
+}
+
 /// Render `job` as the worker thread does: inside the job's automation roots and deferred
 /// effects, with the worker's renderer `r` and its last frame `kept`.
 pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFrame>, job: Job) -> Done {
@@ -71,6 +95,7 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
         doc: job.doc,
         opts: job.opts,
         img: frame.img,
+        contour_fallback: frame.contour_fallback,
         ms,
         moved: frame.moved,
         reused: frame.reused,
@@ -79,31 +104,109 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
     }
 }
 
+/// The job that waits for the worker thread: a newer one replaces it.
+type Waiting = Mutex<Option<Job>>;
+
+fn lock(waiting: &Waiting) -> MutexGuard<'_, Option<Job>> {
+    waiting.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The canvas's end of the jobs. It does not keep the job that waits: the worker thread frees it
+/// when it ends.
+struct Queue {
+    waiting: Weak<Waiting>,
+    signal: SyncSender<()>,
+}
+
+impl Queue {
+    /// Put `job` in place of the one that waits. False when the worker thread has ended.
+    fn send(&self, job: Job) -> bool {
+        let Some(waiting) = self.waiting.upgrade() else { return false };
+        // Freed at the end of this call, after the lock: a document takes time to free.
+        let _replaced = lock(&waiting).replace(job);
+        !matches!(self.signal.try_send(()), Err(TrySendError::Disconnected(())))
+    }
+}
+
+/// The worker thread's end of the jobs: the one that waits, and a signal that one was put there.
+pub(crate) struct Jobs {
+    waiting: Arc<Waiting>,
+    queued: Receiver<()>,
+}
+
+impl Jobs {
+    /// The canvas's end of the jobs, and the worker thread's.
+    fn channel() -> (Queue, Self) {
+        let waiting = Arc::<Waiting>::default();
+        // One signal stands for the one job that waits.
+        let (signal, queued) = sync_channel(1);
+        (Queue { waiting: Arc::downgrade(&waiting), signal }, Self { waiting, queued })
+    }
+
+    /// The newest job, waiting for one; an error once the worker's owner has dropped it.
+    pub(crate) fn recv(&self) -> Result<Job, RecvError> {
+        loop {
+            self.queued.recv()?;
+            // Empty when the job signaled replaced one that was then taken for the signal before.
+            if let Some(job) = self.take() {
+                return Ok(job);
+            }
+        }
+    }
+
+    /// The newest job, if one waits.
+    #[cfg(test)]
+    pub(crate) fn try_recv(&self) -> Result<Job, TryRecvError> {
+        let signal = self.queued.try_recv();
+        self.take().ok_or(signal.err().unwrap_or(TryRecvError::Empty))
+    }
+
+    fn take(&self) -> Option<Job> {
+        lock(&self.waiting).take()
+    }
+}
+
 pub struct Worker {
-    tx: Sender<Job>,
-    rx: Receiver<Done>,
+    tx: Queue,
+    rx: Receiver<Completion>,
     pub pending: Option<CacheKey>,
 }
 
 impl Worker {
     /// Spawn the worker thread (None on wasm, where rendering stays synchronous).
     pub fn spawn(ctx: egui::Context) -> Option<Self> {
+        Self::spawn_with_render(ctx, trim_generation, render)
+    }
+
+    /// Spawn with the generation reader and frame renderer used for each job.
+    pub(crate) fn spawn_with_render(
+        ctx: egui::Context,
+        generation: impl Fn() -> u64 + Send + 'static,
+        mut draw: impl FnMut(&mut Renderer, &mut Option<crate::canvas::KeptFrame>, Job) -> Done + Send + 'static,
+    ) -> Option<Self> {
         if cfg!(target_arch = "wasm32") {
             return None;
         }
-        let (tx, jobs) = channel::<Job>();
-        let (done_tx, rx) = channel::<Done>();
+        let (tx, jobs) = Jobs::channel();
+        let (done_tx, rx) = channel();
         std::thread::Builder::new()
             .name("vectorcraft-render".into())
             .spawn(move || {
                 let mut r = Renderer::new();
                 let mut kept = None;
-                while let Ok(mut job) = jobs.recv() {
-                    // Skip stale jobs: only the newest matters.
-                    while let Ok(newer) = jobs.try_recv() {
-                        job = newer;
-                    }
-                    if done_tx.send(render(&mut r, &mut kept, job)).is_err() {
+                while let Ok(job) = jobs.recv() {
+                    let trim_before = generation();
+                    // The frame draws strokes as the job's key asks, whatever the process-wide setting.
+                    let done = with_trim_inner_lobes(job.key.trim_inner_stroke_lobes, || draw(&mut r, &mut kept, job));
+                    let trim_after = generation();
+                    // Let the canvas retry when trimming changed during the render.
+                    let completion = if trim_before == trim_after {
+                        Completion::Rendered(Box::new(done))
+                    } else {
+                        kept = None;
+                        Completion::Discarded(Box::new(done.key))
+                    };
+                    if done_tx.send(completion).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -115,20 +218,21 @@ impl Worker {
 
     /// A controlled worker: tests receive jobs and decide when a frame completes.
     #[cfg(test)]
-    pub(crate) fn test_channel() -> (Self, Receiver<Job>, Sender<Done>) {
-        let (tx, jobs) = channel();
+    pub(crate) fn test_channel() -> (Self, Jobs, TestDoneSender) {
+        let (tx, jobs) = Jobs::channel();
         let (done_tx, rx) = channel();
-        (Self { tx, rx, pending: None }, jobs, done_tx)
+        (Self { tx, rx, pending: None }, jobs, TestDoneSender(done_tx))
     }
 
-    /// Queue `job`, unless the job pending is the same frame. Whether it was queued.
+    /// Queue `job` in place of the one that waits, unless the job pending is the same frame.
+    /// Whether it was queued.
     pub fn submit(&mut self, job: Job) -> bool {
         if self.pending.as_ref() == Some(&job.key) {
             return false;
         }
         self.pending = Some(job.key.clone());
         // A worker that has stopped renders nothing: the canvas keeps the frame it shows.
-        self.tx.send(job).is_ok()
+        self.tx.send(job)
     }
 
     /// The newest finished frame, if any.
@@ -142,18 +246,30 @@ impl Worker {
         self.newest(Some(first))
     }
 
-    /// The newest of `first` and the frames finished since, the pending job cleared when it is
-    /// the one.
-    fn newest(&mut self, first: Option<Done>) -> Option<Done> {
+    /// Wait for the next completion in a controlled render test.
+    #[cfg(test)]
+    pub(crate) fn wait_for_completion(&mut self) -> Option<Done> {
+        let completion = self.rx.recv().expect("the worker completes the job");
+        self.newest(Some(completion))
+    }
+
+    /// The newest completion, clearing the pending job even when its pixels were discarded.
+    fn newest(&mut self, first: Option<Completion>) -> Option<Done> {
         let mut last = first;
         while let Ok(d) = self.rx.try_recv() {
             last = Some(d);
         }
-        if let Some(d) = &last
-            && self.pending.as_ref() == Some(&d.key)
-        {
+        let last = last?;
+        let key = match &last {
+            Completion::Rendered(done) => &done.key,
+            Completion::Discarded(key) => key.as_ref(),
+        };
+        if self.pending.as_ref() == Some(key) {
             self.pending = None;
         }
-        last
+        match last {
+            Completion::Rendered(done) => Some(*done),
+            Completion::Discarded(_) => None,
+        }
     }
 }

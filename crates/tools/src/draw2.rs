@@ -9,16 +9,17 @@ mod family;
 mod gesture;
 
 use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{Cap, Join};
 
 use crate::{Action, PenPose, Tool, ToolContext};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
-    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_remove, curvature_smooth,
+    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
+    curvature_smooth,
 };
 pub use family::FamilyTool;
 pub use gesture::{GestureTool, can_smooth};
@@ -38,6 +39,12 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// Fidelity the tools and their Tool Options take (100 px) at the lowest zoom (3.13 %), about 3195 pt.
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
+
+/// How near (points) the other end of the path it continues a closing `path.freehand` stroke fitted
+/// at `fidelity` ends on that end: four Fidelities, at least 6 pt and at most 400 pt.
+pub fn closing_reach(fidelity: f64) -> f64 {
+    (fidelity * 4.0).clamp(6.0, 400.0)
+}
 
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;
@@ -87,6 +94,21 @@ pub fn min_fidelity(id: &str) -> f64 {
 /// [`MIN_BRUSH_SIZE`].
 pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
     (size + variation * (2.0 * pressure.clamp(0.0, 1.0) - 1.0)).max(MIN_BRUSH_SIZE)
+}
+
+/// The status message when a stroke that varies with pressure could not follow the pen because it
+/// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+
+/// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
+/// every point (`Some(false)`). Clear it when any point
+/// read less (`Some(true)`). Return no action when the release kept no pressure samples (`None`).
+/// The input comes from [`GestureTool::released_light`].
+pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
+    match released_light? {
+        false => Some(Action::Status(NO_PEN_PRESSURE.into())),
+        true => Some(Action::ClearStatus(NO_PEN_PRESSURE.into())),
+    }
 }
 
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
@@ -465,12 +487,8 @@ fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     v
 }
 
-/// Nearest anchor within `tol`: (path, subpath, anchor).
-pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
-    anchor_in(cx, candidate_paths(cx), p, tol)
-}
-
-/// [`hit_anchor`] on the [`anchor_owners`], selected type on a path's path included.
+/// Nearest anchor within `tol` on the [`anchor_owners`], selected type on a path's path included:
+/// (path, subpath, anchor).
 pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     anchor_in(cx, anchor_owners(cx), p, tol)
 }
@@ -523,7 +541,7 @@ pub(crate) fn insert_anchor((id, si, seg, t): (NodeId, usize, usize, f64)) -> Ac
     Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))
 }
 
-/// Delete the anchor [`hit_anchor`] or [`anchor_in`] found.
+/// Delete the anchor [`hit_owner_anchor`] or [`anchor_in`] found.
 pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
     Action::Exec("path.removeAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))
 }

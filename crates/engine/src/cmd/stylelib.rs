@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
-use vectorcraft_doc::{Document, GraphicStyle, PatternDef, StyleLibrary};
+use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
 use super::menucmds::squash;
 use super::swatchlib::{
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with) → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with); refuses to save a style whose pattern tile contains an image or placed document → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes) → {library: id, name, count}",
             always,
             load
         ),
@@ -135,12 +135,36 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 /// name), else the library's added (under a free name). Returns the name it has in `d`.
 fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str) -> String {
     let Some(def) = lib.patterns.iter().find(|p| p.name == name) else { return name.to_string() };
-    if let Some(same) = d.patterns.iter().find(|p| PatternDef { name: def.name.clone(), ..(*p).clone() } == *def) {
+    if let Some(same) = matching_pattern(d, def) {
         return same.name.clone();
     }
     let new = unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
-    super::patterncmds::add_pattern(d, PatternDef { name: new.clone(), ..def.clone() });
+    let art = copy_tile_art(d, &def.art);
+    super::patterncmds::add_pattern(d, PatternDef { name: new.clone(), art, ..def.clone() });
     new
+}
+
+fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    art.iter().map(|node| Arc::new(d.reid(node))).collect()
+}
+
+fn tile_options(pattern: &PatternDef) -> PatternDef {
+    PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
+}
+
+fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    // A fresh document supplies the same IDs to identical sequences, including masks and their members.
+    copy_tile_art(&mut Document::new(1.0, 1.0), art)
+}
+
+/// Compare the options and the artwork a library adds after the artwork is detached from its drawing.
+fn matching_pattern<'a>(d: &'a Document, def: &PatternDef) -> Option<&'a PatternDef> {
+    let wanted = tile_options(def);
+    let mut candidates = d.patterns.iter().filter(|p| p.art.len() == def.art.len() && tile_options(p) == wanted);
+    candidates.clone().find(|p| p.art == def.art).or_else(|| {
+        let mut wanted_art = None;
+        candidates.find(|p| tile_art_for_comparison(&p.art) == *wanted_art.get_or_insert_with(|| tile_art_for_comparison(&def.art)))
+    })
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
@@ -179,33 +203,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|g| seen.insert(g.name.as_str()));
-    // Styles the document already has (same name and look) are reused, not added again.
-    let d = &s.doc()?.doc;
-    let (existing, fresh): (Vec<&GraphicStyle>, Vec<&GraphicStyle>) =
-        picked.iter().partition(|g| d.graphic_style(&g.name).is_some_and(|x| x.same_look(g)));
     let undo_before = s.doc()?.history.undo.len();
-    // Library name → the name it got in the document.
-    let added: Vec<(String, String)> = if fresh.is_empty() {
-        vec![]
-    } else {
-        s.edit("Add to Graphic Styles", |d, _| {
-            let mut renamed = HashMap::new();
-            let mut out = vec![];
-            for g in fresh {
-                let new = adopt(d, &lib, g, &mut renamed);
-                out.push((g.name.clone(), new.name.clone()));
-                d.graphic_styles.push(new);
-            }
-            Ok(out)
-        })?
-    };
-    let doc_name = |lib_name: &str| added.iter().find(|(l, _)| l == lib_name).map_or_else(|| lib_name.to_string(), |(_, n)| n.clone());
+    let placed = add_plain(s, &lib, &picked)?;
     let mut out = json!({
         "library": shown_library_id(s, &info.id),
-        "added": added.iter().map(|(_, n)| n).collect::<Vec<_>>(),
-        "existing": existing.iter().map(|g| &g.name).collect::<Vec<_>>(),
+        "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
+        "existing": placed.iter().filter(|(_, added)| !*added).map(|(name, _)| name).collect::<Vec<_>>(),
     });
-    let first = picked.first().map(|g| doc_name(&g.name));
+    let first = placed.first().map(|(name, _)| name);
     let ids = p.get("ids").filter(|v| !v.is_null());
     let targets = ids.is_some() || !super::appearance::appearance_targets(s, &json!({}))?.is_empty();
     if let Some(name) = first.filter(|_| apply && targets) {
@@ -221,15 +226,119 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<Vec<(String, bool)>> {
+    let d = &s.doc()?.doc;
+    let existing: Vec<Option<String>> = picked.iter().map(|g| reusable_plain_style(d, lib, g)).collect();
+    if existing.iter().all(Option::is_some) {
+        return Ok(existing.into_iter().flatten().map(|name| (name, false)).collect());
+    }
+    s.edit("Add to Graphic Styles", |d, _| {
+        let mut renamed = HashMap::new();
+        Ok(picked
+            .iter()
+            .zip(existing)
+            .map(|(g, existing)| {
+                if let Some(name) = existing {
+                    return (name, false);
+                }
+                let new = adopt(d, lib, g, &mut renamed);
+                let name = new.name.clone();
+                d.graphic_styles.push(new);
+                (name, true)
+            })
+            .collect())
+    })
+}
+
+/// A style can keep the tile it already names when its options and artwork match the library's.
+fn reusable_plain_style(d: &Document, lib: &StyleLibrary, style: &GraphicStyle) -> Option<String> {
+    let name = unique_name(&style.name, |name| d.graphic_style(name).is_some_and(|have| !matches_plain_style(d, lib, have, style)));
+    d.graphic_style(&name).map(|_| name)
+}
+
+fn matches_plain_style(d: &Document, lib: &StyleLibrary, have: &GraphicStyle, style: &GraphicStyle) -> bool {
+    let mut candidate = style.clone();
+    for (item, have_item) in candidate.appearance.items.iter_mut().zip(&have.appearance.items) {
+        let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
+        let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern) else { continue };
+        let Paint::Pattern { pattern: kept, .. } = have_item.paint() else { return false };
+        if !d.pattern(kept).is_some_and(|p| {
+            p.art.len() == def.art.len()
+                && tile_options(p) == tile_options(def)
+                && (p.art == def.art || tile_art_for_comparison(&p.art) == tile_art_for_comparison(&def.art))
+        }) {
+            return false;
+        }
+        pattern.clone_from(kept);
+    }
+    have.same_look(&candidate)
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.saveLibrary";
     let st = s.doc()?;
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let names = names_param(p, C)?;
     let lib = StyleLibrary::from_document(&st.doc, &names, name).map_err(|e| bad(C, e))?;
+    // The library has the tile art, but its file bytes live elsewhere in the document.
+    if let Some(tile) = lib.patterns.iter().find(|tile| pattern_tile_uses_files(tile))
+        && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
+    {
+        return Err(bad(
+            C,
+            format!(
+                "Graphic style `{}` uses pattern tile `{}`, which contains an image or placed document. Save the drawing to keep the tile's artwork.",
+                style.name, tile.name
+            ),
+        ));
+    }
+    check_library_tiles(&lib, C, "Save the drawing to keep the tile artwork.")?;
     let mut out = json!({ "count": lib.len() });
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
     Ok(out)
+}
+
+fn pattern_tile_uses_files(tile: &PatternDef) -> bool {
+    tile.art.iter().any(|root| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+            found |= matches!(node.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_));
+        });
+        found
+    })
+}
+
+/// Do `warnings` hold the file's own note that its listed graphic styles couldn't be read? A placed
+/// EPS file's note, which comes in prefixed, doesn't count.
+fn styles_unread(warnings: &[String]) -> bool {
+    warnings.iter().any(|w| w == vectorcraft_eps::STYLES_UNREAD)
+}
+
+/// A style library stores vector tiles without separate artwork and paint resources.
+/// The imported document still owns those resources; refuse a library that would lose them.
+fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<()> {
+    for tile in &lib.patterns {
+        let mut unsupported = false;
+        for node in &tile.art {
+            vectorcraft_doc::swatches::walk_with_masks(node, &mut |part| {
+                unsupported |= !matches!(part.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+                    || vectorcraft_doc::swatches::node_paints(part).any(|paint| match paint {
+                        Paint::Solid { swatch, .. } => swatch.is_some(),
+                        Paint::Gradient(gradient) => gradient.swatch.is_some() || gradient.gradient.stops.iter().any(|stop| stop.swatch.is_some()),
+                        Paint::Pattern { .. } => true,
+                        Paint::None => false,
+                    })
+                    || part.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some()));
+            });
+        }
+        if unsupported && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name)) {
+            return Err(bad(
+                cmd,
+                format!("graphic style `{}` uses pattern tile `{}` with artwork the library cannot keep. {recovery}", style.name, tile.name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
@@ -243,9 +352,36 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if loaded.preview_only {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
-                StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
+                let check_tiles = !loaded.restored
+                    && (matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps")
+                        || (loaded.format.id == "pdf" && loaded.editor_copy)
+                        || vectorcraft_pdf::is_postscript(bytes));
+                if check_tiles && let Some(warning) = loaded.warnings.iter().find(|warning| vectorcraft_eps::is_graphic_style_tile_loss(warning)) {
+                    return Err(bad(C, warning.clone()));
+                }
+                // Its listed styles couldn't be read: the document's are the default ones.
+                if styles_unread(&loaded.warnings) {
+                    return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
+                }
+                let library = StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))?;
+                if check_tiles {
+                    check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
+                }
+                Ok(library)
             }
         }
     })?;
     Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::styles_unread;
+    use vectorcraft_eps::STYLES_UNREAD;
+
+    #[test]
+    fn only_the_files_own_unread_style_note_refuses_its_library() {
+        assert!(!styles_unread(&[format!("a placed EPS file: {STYLES_UNREAD}")]));
+        assert!(styles_unread(&[STYLES_UNREAD.to_string()]));
+    }
 }

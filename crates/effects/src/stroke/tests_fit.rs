@@ -49,6 +49,7 @@ fn fitted_dashes_take_a_subpath_with_no_segments() {
     let mut lone = BezPath::new();
     lone.move_to((0.0, 0.0));
     assert!(dash(&lone, &fitted(&[10.0, 5.0], 0.0)).is_some_and(|d| d.path.elements().is_empty()));
+    assert!(dash(&lone, &fitted(&[0.0, 10.0], 0.0)).is_some_and(|d| d.path.elements().is_empty()));
 }
 
 #[test]
