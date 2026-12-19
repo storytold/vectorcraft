@@ -394,6 +394,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     }
                 }
                 if clicked(&Button::new(tl!("Remove from Library")).show(ui)) {
+                    let id = id.clone();
                     crate::dialogs::confirm::ask_then(
                         app,
                         tl!("Remove this material from your library?"),
