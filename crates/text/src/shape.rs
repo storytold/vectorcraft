@@ -1,5 +1,6 @@
 //! Shaping: text runs -> positioned glyphs in points (before line breaking).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use skrifa::MetadataProvider;
 use skrifa::charmap::Charmap;
 use skrifa::instance::Size;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
-use vectorcraft_doc::{CharStyle, Digits, InlineArt};
+use vectorcraft_doc::{CharStyle, Digits, InlineArt, TextRun};
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
@@ -758,8 +759,6 @@ pub(crate) fn shape_runs(
         // A span's style is the style of its first source run.
         let Some(primary) = run_face(db, faces, source_runs.start, st) else { continue };
         let pmap = primary.skrifa().map(|f| f.charmap());
-        // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
-        let small_caps = st.small_caps.is_some() && !st.all_caps;
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
@@ -772,16 +771,18 @@ pub(crate) fn shape_runs(
             let level = level_at(i);
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
-            let face = if drawn_chars(cluster, st.digits).all(|c| in_face(pmap.as_ref(), c)) {
+            // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
+            let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
                 primary.clone()
             } else if let Some(f) = cache.get(cluster) {
                 f.clone()
             } else {
-                let f = fallback_face(db, &primary, pmap.as_ref(), cluster, st.digits);
+                let f = fallback_face(db, &primary, pmap.as_ref(), &cluster_chars(cluster, st).collect::<String>());
                 cache.insert(cluster, f.clone());
                 f
             };
-            let small = small_caps && c.is_lowercase();
+            // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
+            let small = small_capital(cluster, st);
             let next_script = shaping_script(c);
             let strong_script = (!matches!(next_script, Script::Common | Script::Inherited)).then_some(next_script);
             // Combining marks, zero width joiners and non-joiners, and variation selectors stay
@@ -1404,15 +1405,64 @@ pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '
     craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
 }
 
-/// The characters one face needs to draw all of `text` in style `st`: those of [`drawn_chars`],
-/// which the layout picks a face by, and the capitals it then draws in that face for All Caps, and
-/// for the lowercase letters of synthesized Small Caps.
-pub fn cased_chars<'a>(text: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
-    let (all_caps, small_caps) = (st.all_caps, st.small_caps.is_some());
-    drawn_chars(text, st.digits).flat_map(move |c| {
-        let capitals = (all_caps || (small_caps && c.is_lowercase())).then(|| c.to_uppercase());
-        std::iter::once(c).chain(capitals.into_iter().flatten())
+/// The characters one face needs to draw all of `text` in style `st`, which the layout picks a face
+/// by: those of [`drawn_chars`], with the capitals in place of the letters as typed for All Caps,
+/// and for the lowercase letters of synthesized Small Caps.
+pub fn cased_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
+    text.graphemes(true).flat_map(|cluster| cluster_chars(cluster, st))
+}
+
+/// The text of `runs` in the pieces it is shaped in, each with the style of its first run: adjacent
+/// runs that shape alike (a change of color) are one piece, so a letter and its mark in two such
+/// runs are one grapheme cluster. Inline graphics, which are drawn without a glyph, are left out.
+pub fn shaped_texts(runs: &[TextRun]) -> Vec<(&CharStyle, Cow<'_, str>)> {
+    shaped_pieces(runs).into_iter().filter(|p| !p.inline).map(|p| (p.st, p.text)).collect()
+}
+
+/// A piece of [`shaped_texts`], or an inline graphic.
+struct Piece<'a> {
+    st: &'a CharStyle,
+    text: Cow<'a, str>,
+    inline: bool,
+}
+
+fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
+    let mut pieces: Vec<Piece<'_>> = vec![];
+    for r in runs.iter().filter(|r| !r.text.is_empty()) {
+        let inline = r.inline.is_some();
+        match pieces.last_mut() {
+            Some(last) if !last.inline && !inline && shapes_alike(last.st, &r.style) => last.text.to_mut().push_str(&r.text),
+            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), inline }),
+        }
+    }
+    pieces
+}
+
+/// The grapheme clusters `runs` are shaped in, in order: how many characters each holds, and whether
+/// they are drawn as capitals: in All Caps, and in synthesized Small Caps when the cluster starts
+/// with a lowercase letter.
+pub fn drawn_clusters(runs: &[TextRun]) -> Vec<(usize, bool)> {
+    let mut clusters = vec![];
+    for Piece { st, text, .. } in shaped_pieces(runs) {
+        clusters.extend(text.graphemes(true).map(|cluster| (cluster.chars().count(), st.all_caps || small_capital(cluster, st))));
+    }
+    clusters
+}
+
+/// [`cased_chars`] of one grapheme cluster, which is drawn in capitals or as typed as a whole.
+fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+    let upper = st.all_caps || small_capital(cluster, st);
+    drawn_chars(cluster, st.digits).flat_map(move |c| {
+        let (typed, capitals) = if upper { (None, Some(c.to_uppercase())) } else { (Some(c), None) };
+        typed.into_iter().chain(capitals.into_iter().flatten())
     })
+}
+
+/// Does synthesized Small Caps draw grapheme cluster `cluster` as smaller capitals: does it start
+/// with a lowercase letter (All Caps draws every letter as a full-size capital)? A mark on its own
+/// is drawn as typed.
+fn small_capital(cluster: &str, st: &CharStyle) -> bool {
+    st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
@@ -1420,14 +1470,15 @@ fn in_face(map: Option<&Charmap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
-/// The face of a grapheme cluster the primary face (charmap `pmap`) lacks a character of: the
-/// first fallback face with all of them, so that a letter's marks are shaped with it and attach to
-/// it (#4491); when there is none, the face its first character takes on its own.
-fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&Charmap<'_>>, cluster: &str, digits: Digits) -> Arc<FontFace> {
+/// The face of a grapheme cluster drawn as `drawn` ([`cluster_chars`]) that the primary face
+/// (charmap `pmap`) lacks a character of: the first fallback face with all of them, so that a
+/// letter's marks are shaped with it and attach to it (#4491); when there is none, the face its
+/// first character takes on its own.
+fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&Charmap<'_>>, drawn: &str) -> Arc<FontFace> {
     craft::font_catalog::cluster_face(
-        cluster,
+        drawn,
         primary,
-        |c| digits.map(c),
+        |c| c,
         |c| in_face(pmap, c),
         |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic),
         |face, c| face.covers(c),

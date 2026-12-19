@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: characters of its text the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
             has_doc,
             fonts
         ),
@@ -1315,12 +1315,16 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
     texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
-    // Each font's runs, objects and the text of its runs.
-    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>)> = BTreeMap::new();
+    // Each font's runs, objects, the text of its runs, and the characters they are drawn in (in the
+    // numeral system, All Caps and Small Caps) by the font that draws them: the font itself, or a
+    // composite font's parts.
+    let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
+    type Drawn = BTreeMap<UsedFont, BTreeSet<char>>;
+    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
     for t in texts {
         let mut seen = BTreeSet::new();
         for r in &t.runs {
-            let font = (r.style.font_family.clone(), r.style.font_style.clone(), r.style.font_version.clone());
+            let font = font_of(&r.style);
             let e = found.entry(font.clone()).or_default();
             e.0 += 1;
             e.2.push(&r.text);
@@ -1328,29 +1332,55 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
                 e.1 += 1;
             }
         }
+        // Layout splits composite type by part, then shapes the runs.
+        let split = db.composite_split(t);
+        let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
+        let clusters = vectorcraft_text::drawn_clusters(split_runs);
+        let mut capitals = clusters.into_iter().flat_map(|(len, capitals)| std::iter::repeat_n(capitals, len));
+        for (i, r) in split_runs.iter().enumerate() {
+            let Some(named) = t.runs.get(from.map_or(i, |from| from.get(i).copied().unwrap_or(i))) else { continue };
+            let drawn = found.entry(font_of(&named.style)).or_default().3.entry(font_of(&r.style)).or_default();
+            for (c, capital) in r.text.chars().zip(capitals.by_ref()) {
+                // An inline graphic is drawn without a glyph.
+                if r.inline.is_some() || c.is_whitespace() {
+                    continue;
+                }
+                for c in vectorcraft_text::drawn_chars(c.encode_utf8(&mut [0; 4]), r.style.digits) {
+                    if capital {
+                        drawn.extend(c.to_uppercase());
+                    } else {
+                        drawn.insert(c);
+                    }
+                }
+            }
+        }
     }
+    // The face type is set in: the version it names when that one is installed.
+    let face_of = |(family, style, version): &UsedFont| {
+        db.resolve(family, style).map(|(f, m)| (db.face_version(family, style, version.as_deref()).unwrap_or(f), m))
+    };
     let list: Vec<Value> = found
         .into_iter()
-        .map(|((family, style, version), (runs, objects, texts))| {
-            // The face the type is set in: the version it names when that one is installed.
-            let mut resolved = db.resolve(&family, &style).map(|(f, m)| (db.face_version(&family, &style, version.as_deref()).unwrap_or(f), m));
-            let (status, lacking) = match db.composite_coverage(&family, &texts) {
+        .map(|(font, (runs, objects, texts, drawn))| {
+            let lacking: BTreeSet<char> = drawn
+                .into_iter()
+                .flat_map(|(font, chars)| {
+                    let face = face_of(&font);
+                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|(f, _)| f.covers(*c)))
+                })
+                .collect();
+            let mut resolved = face_of(&font);
+            let (family, style, version) = font;
+            let status = match db.composite_coverage(&family, &texts) {
                 // A composite font: each character is drawn by the font of the part it falls in, and
                 // the row names the face of the first part that isn't there as named.
                 Some(c) => {
                     if c.status != vectorcraft_text::FontMatch::Exact {
                         resolved = c.face.map(|f| (f, c.status));
                     }
-                    (c.status, c.lacking)
+                    c.status
                 }
-                None => {
-                    let status = resolved.as_ref().map(|(_, m)| *m).unwrap_or(vectorcraft_text::FontMatch::Missing);
-                    let mut lacking: Vec<char> = texts.concat().chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
-                    lacking.sort_unstable();
-                    lacking.dedup();
-                    lacking.retain(|c| !resolved.as_ref().is_some_and(|(f, _)| f.covers(*c)));
-                    (status, lacking)
-                }
+                None => resolved.as_ref().map(|(_, m)| *m).unwrap_or(vectorcraft_text::FontMatch::Missing),
             };
             let mut row = json!({
                 "family": family, "style": style, "runs": runs, "objects": objects,
@@ -2865,6 +2895,39 @@ mod open_tests {
         s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab 雅楽", "font": "Inter"})).unwrap();
         let inter = s.execute("text.fonts", &json!({})).unwrap().as_array().unwrap().iter().find(|f| f["family"] == "Inter").cloned().unwrap();
         assert_eq!(inter["missingGlyphs"], 2, "雅 and 楽 come from a fallback font: {inter}");
+    }
+
+    /// `missingGlyphs` counts the characters drawn: the capitals in All Caps and Small Caps, in a
+    /// font and in a composite font's part.
+    #[test]
+    fn missing_glyphs_are_those_of_the_characters_drawn() {
+        const FAMILY: &str = "Cased Inventory Test";
+        let outline = craft_geom::Shape::to_path(&Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+        let glyphs = ['H', 'x'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+        let info = vectorcraft_text::FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+        for font in [FAMILY, "CF Cased Inventory"] {
+            // The characters the font lacks of "hH " and of "x", as typed and in each case setting.
+            for (case, upper, lower) in [(json!({}), 1, 0), (json!({"allCaps": true}), 0, 1), (json!({"smallCaps": true}), 0, 1)] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                let composite = json!({"name": "CF Cased Inventory", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": FAMILY}}});
+                s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+                let mut total = 0;
+                for (text, missing) in [("hH ", upper), ("x", lower)] {
+                    let id = s.execute("text.create", &json!({"x": 10, "y": 20, "text": text, "font": font})).unwrap()["id"].clone();
+                    if case != json!({}) {
+                        let mut params = case.clone();
+                        params["ids"] = json!([id]);
+                        s.execute("text.setFormat", &params).unwrap();
+                    }
+                    total += missing;
+                    let fonts = s.execute("text.fonts", &json!({})).unwrap();
+                    let row = fonts.as_array().unwrap().iter().find(|f| f["family"] == font).unwrap();
+                    assert_eq!(row["missingGlyphs"], total, "{text:?} with {case}: {row}");
+                }
+            }
+        }
     }
 
     #[test]
