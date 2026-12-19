@@ -342,6 +342,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 /// Cancel: rolls back the preview of the dialog `token` names, and then the edit it was opened after
 /// ([`cancel_undoes`]) while that document is active and the make is still its last edit. The status bar explains
 /// when another document is active, the history changed after the make, or another edit is in progress.
+/// When both the make and Undo will be taken out of the journal, Cancel needs no free recording step.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
     if on_document(app, &open) && !reverted(app, &open) {
@@ -364,7 +365,21 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         return;
     }
     let undo_at = app.session.journal.len();
-    if let Err(e) = app.run("edit.undo", serde_json::json!({})) {
+    let discard_recorded_steps = crate::panels::actions::recording_start(app).is_some_and(|start| start <= journal.start)
+        && undo_at == journal.end
+        && !journal.is_empty()
+        && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command);
+    // Neither step belongs in the recording in this case. Suspend its capacity checks during Undo
+    // so a failed Undo can leave the original journal entry in place.
+    let result = if discard_recorded_steps {
+        let recording = app.ui.recording.take();
+        let result = app.run("edit.undo", serde_json::json!({}));
+        app.ui.recording = recording;
+        result
+    } else {
+        app.run("edit.undo", serde_json::json!({}))
+    };
+    if let Err(e) = result {
         app.status(e);
         return;
     }
@@ -381,10 +396,15 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command)
         && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
         && app.session.take_back_journaled(journal.start, &command).is_some()
-        && let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
-        && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
     {
-        st.history.redo.pop();
+        // Taking back entries preserves the journal's rewrite count. Recount before the next recorded step.
+        app.ui.recording_tail = None;
+        app.ui.recording_checked = None;
+        if let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
+            && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
+        {
+            st.history.redo.pop();
+        }
     }
 }
 
@@ -2041,6 +2061,38 @@ mod tests {
         let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
         let commands: Vec<&str> = action.steps.iter().map(|step| step.command.as_str()).collect();
         assert_eq!(commands, ["edit.undo", "shape.rectangle"], "the Action records Cancel's Undo as it records Edit > Undo");
+    }
+
+    /// Cancel removes the make and its Undo even when the make filled an existing recording.
+    #[test]
+    fn repeat_make_cancel_with_a_full_recording() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+        use vectorcraft_engine::script::actions::MAX_ACTION_STEPS;
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+
+        let recording = app.run(START_RECORDING, json!({})).unwrap();
+        let start = app.session.journal.len();
+        for _ in 0..MAX_ACTION_STEPS - 1 {
+            app.session.journal.push(("object.group".to_string(), json!({})));
+        }
+        let before = app.session.doc().unwrap().doc.clone();
+        let redo_len = app.session.doc().unwrap().history.redo.len();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.session.journal.since(start).len(), MAX_ACTION_STEPS);
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before);
+        assert_eq!(app.session.doc().unwrap().history.redo.len(), redo_len);
+        app.run(STOP_RECORDING, json!({})).unwrap();
+
+        let name = recording["name"].as_str().unwrap();
+        let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
+        assert_eq!(action.steps.len(), MAX_ACTION_STEPS - 1);
+        assert!(action.steps.iter().all(|step| step.command == "object.group"));
     }
 
     /// Object › Repeat › Options… on a Repeater shows the Repeater panel. With Preferences › General › Repeat ›
