@@ -218,7 +218,7 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     if let Some(ink) = glyph_box_in(drawn, n, a, m) {
         return Some(ink);
     }
-    let b = art_box_in(drawn, n, a, m);
+    let b = art_box_in(drawn.next(), n, a, m);
     if !m.preview {
         return b;
     }
@@ -243,9 +243,10 @@ fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
     None
 }
 
-/// The box of `n`'s art, or of the art its geometry effects draw with `m.preview`.
+/// The box of `n`'s art, or of the art its geometry effects draw with `m.preview`. Symbol instances
+/// take from the allowance `drawn` has left, which the members of one object share.
 fn art_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
-    let art = if m.preview { drawn.next().drawn_art(n) } else { None };
+    let art = if m.preview { drawn.drawn_art(n) } else { None };
     art.as_ref().unwrap_or(n).transform_bounds_in(drawn.symbols, a, m.preview)
 }
 

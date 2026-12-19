@@ -216,24 +216,44 @@ fn a_clip_groups_effects_spread_from_the_art_its_clip_shows() {
     assert_measured_as_painted(d, g, 1e-6, "hidden art");
 }
 
+/// A group of `count` instances of a 10 pt square that Offset Path draws 1 pt larger on every side,
+/// the last one 100 pt right of the others, with `fx` on the group.
+fn instances(d: &mut Document, count: usize, fx: &[Effect]) -> NodeId {
+    let art = with(square(d, 0.0, 0.0, 10.0), &[effect("path.offsetPath", json!({"offset": 1}))]);
+    d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    let members = (0..count)
+        .map(|i| {
+            let xf = Affine::translate((if i + 1 == count { 100.0 } else { 0.0 }, 0.0));
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf })
+        })
+        .collect();
+    let g = with(group(d, members), fx);
+    insert(d, g)
+}
+
+/// The box the selection controls show for `id` in a frame turned by `angle`.
+fn selection_box(d: &Document, id: NodeId, angle: f64) -> Rect {
+    let frame = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let m = effects::preview::Measure { preview: true, glyphs: false };
+    effects::preview::bounds_in_with(&d.symbol_boxes(), d.node(id).unwrap(), frame, m).unwrap()
+}
+
 #[test]
 fn a_groups_effects_measure_as_many_symbol_instances_as_its_art() {
     // The last of 3,000 instances is drawn out to 111, and the 4,096 instances an object can measure
     // by their art are enough for the group's box and again for what its effects paint around.
     for (fx, left) in [(vec![shadow(50.0, 0.0)], -1.0), (vec![shadow(50.0, 0.0), rasterize(true, false, 0.0)], -51.0)] {
         let mut d = doc();
-        let art = with(square(&mut d, 0.0, 0.0, 10.0), &[effect("path.offsetPath", json!({"offset": 1}))]);
-        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
-        let members = (0..3000)
-            .map(|i| {
-                let xf = Affine::translate((if i == 2999 { 100.0 } else { 0.0 }, 0.0));
-                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf })
-            })
-            .collect();
-        let g = with(group(&mut d, members), &fx);
-        let id = insert(&mut d, g);
-        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
-        assert!((measured.x0 - left).abs() < 1e-6 && (measured.x1 - 161.0).abs() < 1e-6, "{measured:?}");
+        let id = instances(&mut d, 3000, &fx);
+        for measured in [effects::preview::bounds_of(&d, &[id], true).unwrap(), selection_box(&d, id, 0.0)] {
+            assert!((measured.x0 - left).abs() < 1e-6 && (measured.x1 - 161.0).abs() < 1e-6, "{measured:?}");
+        }
+    }
+    // Past 4,096 the others are measured without their effects, also for what a shadow is cast by.
+    let mut d = doc();
+    let id = instances(&mut d, 4097, &[shadow(50.0, 0.0)]);
+    for measured in [effects::preview::bounds_of(&d, &[id], true).unwrap(), selection_box(&d, id, 0.0)] {
+        assert!((measured.x0 + 1.0).abs() < 1e-6 && (measured.x1 - 160.0).abs() < 1e-6, "{measured:?}");
     }
 }
 
@@ -327,13 +347,7 @@ fn a_radial_blur_reaches_as_far_in_a_turned_frame_as_on_the_page() {
     let mut d = doc();
     let n = path(&mut d, shapes::ellipse(Rect::new(160.0, 160.0, 240.0, 240.0)), Appearance::basic(black(), Paint::None, 0.0));
     let id = insert(&mut d, with(n, &[effect("blur.radial", json!({"amount": 50, "method": "zoom"}))]));
-    let n = d.node(id).unwrap();
-    let measured = |angle: f64| {
-        let frame = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-        let m = effects::preview::Measure { preview: true, glyphs: false };
-        effects::preview::bounds_in_with(&d.symbol_boxes(), n, frame, m).unwrap()
-    };
-    let (page, turned) = (measured(0.0), measured(std::f64::consts::FRAC_PI_4));
+    let (page, turned) = (selection_box(&d, id, 0.0), selection_box(&d, id, std::f64::consts::FRAC_PI_4));
     assert!(page.width() > 100.0, "{page:?}");
     assert!((turned.width() - page.width()).abs() < 0.1 && (turned.height() - page.height()).abs() < 0.1, "{turned:?} {page:?}");
     let pixels = painted(&d).unwrap();
