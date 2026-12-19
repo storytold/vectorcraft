@@ -3,7 +3,7 @@
 use craft_geom::{BezPath, Point, Rect};
 use serde::{Deserialize, Serialize};
 
-use crate::repeater_path::{PathPlacement, visit_path_placements};
+use crate::repeater_path::{PathPlacement, covering_steps, visit_path_placements};
 use crate::repeater_radial::{
     PolygonalSpec, RadialExtent, RingSpacing, SpiralSpec, checked_polygonal_guide, checked_spiral_guide, sunflower_select, visit_concentric_guides,
     visit_swirling_guides,
@@ -119,7 +119,7 @@ impl RepeaterRadial {
     ) -> Vec<T> {
         let extent = radial_extent(area, self.inner_radius);
         let step = path.spacing + if self.absolute_spacing { 0.0 } else { source_height * path.scaling / 100.0 };
-        let count = if path.fixed_count > 0 { path.fixed_count as usize } else { (area.area() / (step * step)).ceil() as usize };
+        let count = if path.fixed_count > 0 { path.fixed_count as usize } else { covering_steps(area.area() / (step * step)) as usize };
         let placement = |at: Point| {
             let direction = at - extent.center;
             PathPlacement { at, angle: direction.y.atan2(direction.x) + std::f64::consts::FRAC_PI_2 }
