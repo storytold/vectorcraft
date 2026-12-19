@@ -672,8 +672,9 @@ image resources needed to draw them travel with native files and copied artwork.
 The library can save a package in the desktop Materials folder. Add to Document imports its contents as
 a separate editable material. Remove from Library deletes that package after confirmation. Export creates a
 ZIP with original texture files, a MaterialX document and material metadata, or a self-contained glTF or GLB.
-The package preserves source credit, map conventions and the application-specific settings. The standalone
-glTF material contains the common metallic-roughness texture channels, with height converted to a normal
+The package preserves source credit, map conventions and the application-specific settings. Its standalone
+MaterialX document combines any base-color image transparency with the opacity map, keeping the original
+maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
 map where necessary. Import and export report unsupported source constructs and representation changes.
 The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
 also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
