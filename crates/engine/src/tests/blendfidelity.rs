@@ -364,10 +364,7 @@ fn expanding_an_outer_blend_keeps_the_generated_inner_blend_middle_step() {
             let a = stretched_blend(d);
             let mut b = d.reid(&a);
             b.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
-            let children = vec![
-                Arc::new(Node::group(d.alloc_id(), vec![Arc::new(a)])),
-                Arc::new(Node::group(d.alloc_id(), vec![Arc::new(b)])),
-            ];
+            let children = vec![Arc::new(Node::group(d.alloc_id(), vec![Arc::new(a)])), Arc::new(Node::group(d.alloc_id(), vec![Arc::new(b)]))];
             let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
             let outer = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
             Ok(d.insert(d.default_layer(), 0, outer)?)

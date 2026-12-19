@@ -5164,7 +5164,7 @@ mod tests {
         // The first grid copy sits at the source position.
         let copy = &copies[0].children().expect("a group of repeated art")[0];
         let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
-        assert!(children.iter().all(|key| key.id == NodeId(0)));
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(0), NodeId(0)]);
         assert_eq!(middle_step(children, spec), before);
     }
 
@@ -5206,10 +5206,7 @@ mod tests {
 
     #[test]
     fn numbering_pattern_tiles_keeps_grouped_blend_matches() {
-        let mut keys: Vec<_> = triangle_blend_keys()
-            .into_iter()
-            .map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path])))
-            .collect();
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
         let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
         let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
         for key in &mut keys {
@@ -5241,10 +5238,7 @@ mod tests {
 
     #[test]
     fn reid_keeps_group_matches_with_a_collapsed_counterpart() {
-        let mut keys: Vec<_> = triangle_blend_keys()
-            .into_iter()
-            .map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path])))
-            .collect();
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
         let extra = Node::path(NodeId(5), shapes::rectangle(Rect::new(5.0, 5.0, 8.0, 8.0)), Appearance::default_art());
         Arc::make_mut(&mut keys[0]).children_mut().unwrap().push(Arc::new(extra));
         let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
@@ -5265,10 +5259,7 @@ mod tests {
 
     #[test]
     fn reid_keeps_group_matches_with_skipped_and_collapsed_members() {
-        let mut keys: Vec<_> = triangle_blend_keys()
-            .into_iter()
-            .map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path])))
-            .collect();
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
         let style = crate::CharStyle { size: 12.0, ..Default::default() };
         let text = crate::TextObject::point(Point::new(5.0, 5.0), "Hi", style);
         let text = Node::new(NodeId(5), NodeKind::Text(Box::new(text)));

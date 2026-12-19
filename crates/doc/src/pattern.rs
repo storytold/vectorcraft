@@ -1745,7 +1745,7 @@ impl RepeatSpec {
                     .iter()
                     .fold(0_u64, |work, node| work.saturating_add(crate::symbols::copy_measurement_cost(node, symbols.measures_exact_geometry())));
                 symbols.charge_repeat_measurement(work)?;
-                let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color, source: instance.source });
+                let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color, source: instance.source }, false);
                 placed.bounds_in_frame(symbols, to_frame, visual)
             });
             if symbols.geometric_work_limit_hit() {
