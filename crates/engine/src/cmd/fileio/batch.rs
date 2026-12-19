@@ -456,7 +456,10 @@ fn run_discarded(
         // with a color-mode step puts them back too, and keeps its own final paints for a commit.
         let kept_paints = s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.preview_paint.is_some());
         if !matches!(command, "file.documentColorMode" | "object.convertDocumentColorMode") && !kept_paints {
+            // Taken as the preview's own, as live, so the cancel puts back the paints from before it.
+            let outer = std::mem::replace(&mut s.previewing, true);
             s.inherit_new_art();
+            s.previewing = outer;
         }
         if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
             s.load_selection_paints();

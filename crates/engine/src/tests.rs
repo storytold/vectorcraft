@@ -6127,6 +6127,40 @@ fn a_dropped_color_mode_preview_replays_with_the_live_new_art_paints() {
     }
 }
 
+/// A dropped preview that selected art with other paints, begun with a dot selected (which gives new
+/// art no look), replays with the new-art paints the live cancel put back, while a shape drawn in the
+/// preview has the paints of the art it selected.
+#[test]
+fn a_dropped_preview_begun_from_a_dot_replays_with_the_opening_new_art_paints() {
+    let mut s = session();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let other = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("path.freehand", &json!({"points": [[100, 100]], "dot": true, "style": "brush"})).unwrap();
+    let opening = s.paint.clone();
+    s.begin_interaction("Select").unwrap();
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    assert_ne!(s.paint.fill, opening.fill, "the preview gives new art the paints of the art it selects");
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint, opening, "the cancel puts back the opening paints");
+    let mut replay = Session::new();
+    let replay_journal = |replay: &mut Session, s: &Session, from: usize| {
+        for (id, p) in s.journal.since(from) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{id} fails on replay: {e}"));
+        }
+    };
+    replay_journal(&mut replay, &s, 0);
+    assert_eq!(replay.paint, s.paint, "replay puts back the opening paints");
+    let replayed = s.journal.len();
+    s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+    replay_journal(&mut replay, &s, replayed);
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay pastes the shape with the paints it was drawn with live");
+}
+
 /// A batch with `discard: true` whose preview has an unknown key, in the preview, in its params or in
 /// a step of a batch preview, or that names an unknown command, as its preview, as a step of a batch
 /// preview or as a step, fails before it ends a preview that is open: that preview stays open and can
