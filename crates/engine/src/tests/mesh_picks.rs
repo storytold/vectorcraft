@@ -130,8 +130,8 @@ fn mesh_slide_is_canceled_when_an_outside_command_renumbers_the_points() {
 
 /// Commands from outside the tool renumber a mesh's points during a slide or an ordinary point
 /// drag: one adds a row, or a row is added and the first one removed, which leaves as many rows as
-/// before. The drag ends without an edit of its own, whether it is released or another tool is
-/// chosen first.
+/// before. The drag ends without an edit of its own, whether it has previewed yet or is only
+/// pressed, and whether it is released or another tool is chosen first.
 #[test]
 fn mesh_drags_end_when_outside_commands_renumber_the_points() {
     let edits = |id: NodeId| {
@@ -139,21 +139,26 @@ fn mesh_drags_end_when_outside_commands_renumber_the_points() {
         let remove = ("object.mesh.deletePoint", json!({"id": id.0, "index": 6}));
         [vec![add.clone()], vec![add, remove]]
     };
-    for (case, shift, real_time, switch) in (0..2).flat_map(|c| (0..8).map(move |b| (c, b & 1 == 0, b & 2 == 0, b & 4 == 0))) {
-        let at = format!("edits {case}, shift {shift}, real time {real_time}, switch tools {switch}");
+    for (case, bits) in (0..2).flat_map(|c| (0..32).map(move |b| (c, b))) {
+        let [shift, real_time, switch, previewed, direct] = [1, 2, 4, 8, 16].map(|bit| bits & bit == 0);
+        let tool = if direct { "directSelection" } else { "mesh" };
+        let at = format!("{tool}, edits {case}, shift {shift}, real time {real_time}, switch tools {switch}, previewed {previewed}");
         let (mut reference, rid) = mesh_session();
         reference.execute("object.mesh.addLine", &json!({"id": rid.0, "x": 35, "y": 35})).unwrap();
         let (mut s, id) = mesh_session();
         s.prefs.real_time_drawing = real_time;
         s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
         let v = ViewInfo::default();
-        s.select_tool("mesh", v).unwrap();
+        s.select_tool(tool, v).unwrap();
         let undo = s.doc().unwrap().history.undo.len();
         let mods = Mods { shift, ..Mods::default() };
-        for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0)] {
-            s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 35.0, 35.0).with_mods(mods), v).unwrap();
+        if previewed {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 45.0, 37.0).with_mods(mods), v).unwrap();
         }
-        assert!(s.doc().unwrap().interaction.is_some(), "{at}: the drag is under way");
+        // The Mesh tool's Shift-press begins its slide with the first drag.
+        let begun = previewed || direct || !shift;
+        assert_eq!(s.doc().unwrap().interaction.is_some(), begun, "{at}: the drag is under way");
         for (cmd, p) in &edits(rid)[case] {
             reference.execute(cmd, p).unwrap();
         }
@@ -175,6 +180,61 @@ fn mesh_drags_end_when_outside_commands_renumber_the_points() {
         assert!(s.doc().unwrap().interaction.is_none(), "{at}: no interaction stays open");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo + steps, "{at}: only the commands are steps");
     }
+}
+
+/// A second press during a drag picks a point of another mesh while the preview still names the
+/// first one. A command that adds a row to the first mesh ends the drag, so its preview moves no
+/// point of the renumbered mesh.
+#[test]
+fn a_command_that_renumbers_the_previewed_mesh_ends_the_drag_after_a_press_on_another_mesh() {
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [other], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("directSelection", v).unwrap();
+    for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0), (PointerKind::Down, 200.0, 200.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+    }
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the first drag's preview is open");
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 10, "y": 20})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), v).unwrap();
+    let mesh = sliding_mesh(&s, id);
+    assert_eq!(mesh.rows, 3);
+    let (mut reference, rid) = mesh_session();
+    for (x, y) in [(35, 35), (10, 20)] {
+        reference.execute("object.mesh.addLine", &json!({"id": rid.0, "x": x, "y": y})).unwrap();
+    }
+    assert_eq!(mesh.points, sliding_mesh(&reference, rid).points, "no point of the first mesh moves");
+    assert!(s.doc().unwrap().interaction.is_none());
+}
+
+/// A second Shift-press on another point during a slide is refused, and the release commits the
+/// slide already shown instead of leaving it open.
+#[test]
+fn a_second_press_during_a_mesh_slide_leaves_no_open_interaction() {
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let before = sliding_mesh(&s, id);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let shifted = Mods { shift: true, ..Mods::default() };
+    for (kind, x, y) in [
+        (PointerKind::Down, 35.0, 35.0),
+        (PointerKind::Drag, 45.0, 37.0),
+        (PointerKind::Down, 10.0, 10.0),
+        (PointerKind::Drag, 20.0, 12.0),
+        (PointerKind::Up, 20.0, 12.0),
+    ] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    assert!(s.doc().unwrap().interaction.is_none(), "the release closes the slide's interaction");
+    let after = sliding_mesh(&s, id);
+    assert!(after.points[4].p.x > before.points[4].p.x + 5.0, "the slide stays");
+    assert_eq!(after.points[0].p, before.points[0].p, "the second point does not move");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
 }
 
 /// A command from outside the tool that moves the whole mesh during a slide leaves the points

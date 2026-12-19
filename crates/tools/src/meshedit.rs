@@ -272,6 +272,12 @@ impl MeshEdit {
         self.drag.is_some()
     }
 
+    /// The meshes whose points the drag under way names by index, from its press on.
+    pub fn dragged_meshes(&self) -> Vec<NodeId> {
+        let Some(d) = &self.drag else { return vec![] };
+        std::iter::once(d.grab.id).chain(d.many.iter().map(|(id, _)| *id).filter(|id| *id != d.grab.id)).collect()
+    }
+
     /// Forget the focused and the picked points.
     pub fn unfocus(&mut self) {
         (self.focus, self.click) = (None, None);

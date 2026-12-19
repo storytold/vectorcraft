@@ -1313,7 +1313,15 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        let mesh_renumbered = !it.dialog && it.preview.as_ref().is_some_and(|(cmd, p)| mesh_points_renumbered(cmd, p, &it.doc, &st.doc));
+        // The tool names the meshes it drags points of from the press on, before the drag's first
+        // preview. After a second press during a drag, the preview can still name points of another mesh.
+        let mesh_renumbered = !it.dialog && {
+            let mut meshes = self.tool.dragged_meshes();
+            if let Some((cmd, p)) = &it.preview {
+                meshes.extend(previewed_meshes(cmd, p));
+            }
+            mesh_points_renumbered(&meshes, &it.doc, &st.doc)
+        };
         let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_renumbered || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art));
@@ -2179,16 +2187,21 @@ fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool
     std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
 }
 
-/// Whether a mesh or an envelope whose points the drag preview `cmd` names by index has other rows
-/// or columns in `doc` than in `began`, the document the drag began from, or a grid in only one of
-/// them.
-fn mesh_points_renumbered(cmd: &str, params: &Value, began: &Document, doc: &Document) -> bool {
+/// The meshes and envelopes whose points the drag preview `cmd` names by index.
+fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
     if !matches!(cmd, "object.mesh.slidePoint" | "object.mesh.movePoint" | "object.mesh.movePoints") {
-        return false;
+        return vec![];
     }
     let items = params.get("items").and_then(Value::as_array).into_iter().flatten();
-    std::iter::once(params).chain(items).filter_map(|p| p.get("id")?.as_u64()).map(NodeId).any(|id| {
-        let size = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
+    std::iter::once(params).chain(items).filter_map(|p| p.get("id")?.as_u64()).map(NodeId).collect()
+}
+
+/// Whether one of `meshes`, the meshes and envelopes whose points a drag names by index, has other
+/// rows or columns in `doc` than in `began`, the document the drag began from, or a grid in only one
+/// of them.
+fn mesh_points_renumbered(meshes: &[NodeId], began: &Document, doc: &Document) -> bool {
+    meshes.iter().any(|id| {
+        let size = |d: &Document| d.node(*id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
         size(began) != size(doc)
     })
 }

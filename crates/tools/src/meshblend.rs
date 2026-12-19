@@ -509,8 +509,9 @@ impl Tool for MeshTool {
             PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(p)).unwrap_or_default(),
             PointerKind::Up => {
                 if let Some(slide) = self.slide.take() {
+                    // A refused press may have come during an earlier slide, which the release commits.
                     if slide.refused {
-                        return vec![];
+                        return self.edit.release(cx).unwrap_or_default();
                     }
                     if slide.started && slide.renumbered(cx) {
                         return self.edit.cancel().unwrap_or_default();
@@ -561,6 +562,9 @@ impl Tool for MeshTool {
     }
     fn busy(&self) -> bool {
         self.slide.is_some() || self.edit.dragging()
+    }
+    fn dragged_meshes(&self) -> Vec<NodeId> {
+        self.edit.dragged_meshes()
     }
     /// Escape during a drag of a mesh point or handle cancels it: the point goes back and the
     /// release does nothing. The arrow keys nudge the picked points.
