@@ -279,6 +279,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G9 Illustrator `.ai` and EPS files from real users
 
+- **Done (#6756, 2026-11-12):** type in a static font whose PostScript name is also an installed variable font's named instance's (a static `Montserrat-Regular.ttf` beside the variable Montserrat) writes that instance's design-space setting and the variable font's version into the saved `.ai`. The app that opens the file takes the name for the instance. Its open result is not checked in this repository. VectorCraft reopens such type in the variable font, and the save reports that as lost attributes. Test `ai_editing::tests::a_static_font_named_like_a_variable_instance_names_the_instance`. Estimate unchanged.
 - **Done (#6740, 2026-11-13):** PDF import preserves Type 3 font text runs as named groups `<g>` when drawn as outlines or color graphics, and reconstructs live text objects in `TextAs::Text` mode when `/ToUnicode` exists and the font is not a colour font (`TextAs::Outlines` produces grouped outlines; `crates/pdf/src/tests/text_placement.rs`). Scores and estimates unchanged.
 
 - **Done (#6388, 2026-11-10):** a saved `.ai`'s text document names, for type in a variable font, where in the font's design space it is set (each axis, the named instance's or the run's own setting) and the font's version, so Montserrat Bold no longer opens as the font's default instance (Thin); two settings of one font are two fonts of the set. Test `ai_editing::tests::variable_font_instances_name_their_design_space`. The PDF part's font naming (#4548) remains with craft-libs. Estimate unchanged.
@@ -958,12 +959,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G16 Localization: remaining language work
 
 - **Evidence (2026-11-06):** Hindi (`hi`): 7,877-row machine-assisted catalog, zero/one singular plurals, desktop font fallback and optional Devanagari craft-fonts fallback; all 55 translation tests pass; native review and a web font remain; scores and estimates unchanged. See [Hindi notes](localization-hi.md).
+- **Evidence (2026-12-08):** Tamil (`ta`): 11,075-row catalog (5,194 rows from the craft-i18n Tamil catalogs, the rest AI-assisted), reviewed in the running app by native speakers, with the 167 rows the European catalogs gained and the 13 rows main's tests asked for reviewed by a native speaker on 2026-12-08; Tamil font names in the desktop font list; the web fetches Noto Sans Tamil when the interface needs it; scores and estimates unchanged.
 
 - **Evidence:** Brazilian Portuguese catalog complete under the tests (menus, literals, messages; one|other plurals; #1914). Vietnamese catalog complete under the tests (menus, literals, messages; one plural form). Czech render-site bypasses reduced in file dialogs, diagnostics, preset names and contributor tooltips; gradient grammar and printer-mark context corrected (see [localization-parity.md](localization-parity.md)). Native review and the remaining missing-language work remain.
 
 - **Missing:** right-to-left interface layout and native review for Arabic; current gaps in other catalogs and native
-  review; Hindi wording/layout review. The web build fetches NanumGothic for Korean and Noto Sans
-  Devanagari for Hindi and Noto Sans Gujarati for Gujarati when the interface needs them
+  review; Hindi wording/layout review. The web build fetches NanumGothic for Korean, Noto Sans
+  Devanagari for Hindi, Noto Sans Gujarati for Gujarati and Noto Sans Tamil for Tamil when the interface needs them
   (`crates/text/web-fonts.txt`, `demand`).
   Hindi now has a catalog and the pinned egui fork shapes Devanagari. Indonesian already has a
   catalog (see [localization-parity.md](localization-parity.md)); it is not an absent language.
@@ -1080,6 +1082,7 @@ trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages giv
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Tamil (`ta`): 11,075-row catalog (5,194 rows from the craft-i18n Tamil catalogs, the rest AI-assisted), reviewed in the running app by native speakers, with the 167 rows the European catalogs gained and the 13 rows main's tests asked for reviewed by a native speaker on 2026-12-08; Tamil font names in the desktop font list; the web fetches Noto Sans Tamil when the interface needs it; scores and estimates unchanged |
 | 2026-11-29 | minor | G17: live-effect plug-ins show overlays on the canvas (`f32-polylines`), never exported or hit-tested; ABI, render and headless canvas regressions. No entry closed, estimates unchanged. |
 | 2026-12-02 | minor | G16: Web: Gujarati can be selected as the interface language; the web fetches Noto Sans Gujarati when the interface needs it (`crates/text/web-fonts.txt`, `demand`), as it does Noto Sans Devanagari for Hindi. Status/error messages remain partial. Scores and estimates unchanged. |
 | 2026-12-02 | minor | G4 type: Language packs UI (#4936): Edit › Preferences › Language Packs lists the installed packs and the packs on the downloadable list (size, spelling, hyphenation, licence) with Install, Remove, progress and errors; a dismissible missing-pack bar over the canvas offers Install when the downloaded list has a pack for a document language without a dictionary, or Get Language Pack before the list is fetched; `proof.packs` reports `missing`; only the person's own click turns downloading on; not on the web (craft-libs#745); scores and estimates unchanged. |
@@ -1101,6 +1104,7 @@ trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages giv
 | 2026-11-19 | minor | G12: Brushes panel item right-click context menu offering Brush Options…, Duplicate Brush, and Delete Brush (disabled if the last remaining brush); right-clicking an unselected brush selects it first, and right-clicking within a multi-selection preserves it offering Duplicate Brushes / Delete Brushes; headless tests in `crates/ui-egui/src/panels/brushes/tests.rs`; scores and estimates unchanged. |
 | 2026-11-19 | minor | G12: Links panel row context menu (Relink…, Go To Link, Update Link, Edit Original, Show in Folder, Embed Image / Unembed…); right-clicking an unselected link row selects it first, and right-clicking within a multi-selection preserves it; headless tests in `crates/ui-egui/src/panels/tests_links.rs`; scores and estimates unchanged. |
 | 2026-11-18 | minor | G12: Layers panel context menu on guide rows (Release Guide, Duplicate, Delete Guide, Lock/Unlock, Hide/Show); regression tests in `crates/ui-egui/src/panels/layers/tests.rs`; scores and estimates unchanged. |
+| 2026-11-12 | minor | G9: `.ai` save: type in a static font whose PostScript name is also an installed variable font's named instance's names that instance's design vector and the variable font's version in the saved `.ai` (#6756). Estimate unchanged. |
 | 2026-11-12 | minor | G8 / #4569: file-font ownership and reclaimable admission implementation; regression sources added, compilation and runtime proof pending. Scores and estimates unchanged. |
 | 2026-11-18 | minor | G4 type: Retype phase 1 (#4934), `type.retype` for outlined text that exactly matches an available font; near matches, the ranked font list and images remain. Scores and estimates unchanged |
 | 2026-11-18 | minor | Production Preflight: output-aware fonts, text overflow, linked files and effective image resolution, clickable findings and automatic rechecking; scores and estimates unchanged. See [production-preflight.md](production-preflight.md) for scope and limits. |

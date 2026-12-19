@@ -238,6 +238,7 @@ pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<(u64, Affi
             e.colorize = None;
             e.colorize_overprint = false;
             e.colorize_opaque = false;
+            e.colorize_clear_on_screen = false;
         }
     }
     n.drop_marks_of_other_kinds();

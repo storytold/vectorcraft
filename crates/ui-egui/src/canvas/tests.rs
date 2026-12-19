@@ -3506,10 +3506,10 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
 /// A Pen drag over a frame the worker drew draws the press's anchor and each move's curve into
 /// that frame, here, in the frame of the press or the move: each shows the document's revision and
 /// queues nothing on the worker. When the frame shown drew effect rasters
-/// from before their objects moved, when a part drawn here would have differed from it, or when
-/// the previous UI patch took over 8 ms, the next move renders on the worker, and the moves after
-/// the worker's frame are drawn here again. A frame of an older revision on
-/// its way does not hold a move back.
+/// from before their objects moved, or when a part drawn here would have differed from it, the
+/// next move renders on the worker, and the moves after the worker's frame are drawn here again.
+/// A frame of an older revision on its way does not hold a move back. After a move whose patch
+/// took over 8 ms, the moves render on the worker.
 #[test]
 fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -3553,17 +3553,10 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         assert_eq!(shown(&app), revision(&app), "move {step}: the curve is drawn in its own frame");
         assert!(side.jobs.try_recv().is_err(), "move {step}: nothing is queued on the worker");
     }
-    for case in ["moved", "differs", "slow"] {
+    for case in ["moved", "differs"] {
         match case {
             "moved" => app.canvas.moved = true,
-            "differs" => app.canvas.whole_frames = true,
-            _ => {
-                let previous = super::raster::TEST_RENDER_MS.replace(20.0);
-                drag(&mut app);
-                super::raster::TEST_RENDER_MS.set(previous);
-                assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
-                assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
-            }
+            _ => app.canvas.whole_frames = true,
         }
         drag(&mut app);
         assert!(shown(&app) < revision(&app), "{case}: the move is not drawn here");
@@ -3596,6 +3589,16 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         }
         drag(&mut app);
         assert_eq!(shown(&app), revision(&app), "drawn here, the frame on its way arrived: {late}");
+    }
+    let previous = super::raster::TEST_RENDER_MS.replace(20.0);
+    drag(&mut app);
+    super::raster::TEST_RENDER_MS.set(previous);
+    assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
+    assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
+    for step in 0..3 {
+        drag(&mut app);
+        assert!(shown(&app) < revision(&app), "move {step} after the costly patch is not drawn here");
+        assert!(side.render(), "move {step} after the costly patch renders on the worker");
     }
     frame(&mut app, &ctx, vec![button(at, false)]);
     app.canvas.worker = None;
