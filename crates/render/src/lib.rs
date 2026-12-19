@@ -16,6 +16,7 @@ pub mod encode;
 mod freeform;
 mod fx;
 mod group;
+mod guard;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
@@ -238,6 +239,10 @@ pub struct Renderer {
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
+    /// While a stroke of a shape cut to the guard band is drawn: the band without the stroke reach
+    /// and the flattening tolerance (document units) that its outlines, heads, clips and gradient
+    /// slices are cut with ([`guard`]).
+    band: Option<(Rect, f64)>,
     /// The contexts kept for the next frames, with the threads they draw on, the last used last: a
     /// frame of the size of one reuses it instead of making a context and its threads. Two are
     /// kept, so a view's frames and the parts of them drawn again ([`changed`]) each keep theirs.
