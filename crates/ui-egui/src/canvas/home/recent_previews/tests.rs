@@ -60,13 +60,16 @@ fn a_recent_native_file_uses_its_embedded_preview_and_keeps_the_icon_without_one
 fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
-    use craft::ui::shell::RecentView;
 
     let dir = TempDir::new("home-panel-recent-preview");
     let preview_name = "with-preview.vectorcraft";
     let plain_name = "without-preview.vectorcraft";
     let preview = dir.join(preview_name);
     let plain = dir.join(plain_name);
+    // Home's recent-file rows include the folder in their accessible names.
+    let folder = plain.parent().unwrap().display();
+    let preview_row_name = format!("{preview_name}, {folder}");
+    let plain_row_name = format!("{plain_name}, {folder}");
     let pixel = [230, 30, 20, 255];
     write_document(&preview, Some((pixel, 2)));
     write_document(&plain, None);
@@ -83,14 +86,13 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     {
         let mut app = panel.app();
         app.home_previews = Some(RecentPreviews::with_jobs(panel.ctx(), jobs.clone()));
-        app.ui.home_view = RecentView::Grid;
         app.ui.recent_files = [preview, plain].map(|path| path.to_str().unwrap().to_owned()).into();
     }
 
     panel.frame();
     let before = panel.take_paint();
-    let plain_tile = panel.rect_role(plain_name, Role::LIST_ITEM);
-    let icon = tile_images(&before, plain_tile).next().expect("Home paints the file icon before the stamp probe");
+    let plain_row = panel.rect_role(&plain_row_name, Role::LIST_ITEM);
+    let icon = row_images(&before, plain_row).next().expect("Home paints the file icon before the stamp probe");
 
     jobs.run_all(); // File stamps are collected on the next Home frame.
     panel.frame();
@@ -98,29 +100,29 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     panel.frame();
 
     let after = panel.take_paint();
-    let preview_tile = panel.rect_role(preview_name, Role::LIST_ITEM);
+    let preview_row = panel.rect_role(&preview_row_name, Role::LIST_ITEM);
     let color = egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
     assert!(
-        tile_images(&after, preview_tile).any(|mesh| {
+        row_images(&after, preview_row).any(|mesh| {
             after.textures_delta.set.get(&mesh.texture_id).into_iter().flatten().any(|delta| {
                 let egui::ImageData::Color(image) = &delta.image;
                 !image.pixels.is_empty() && image.pixels.iter().all(|texel| *texel == color)
             })
         }),
-        "the preview tile paints the embedded document color"
+        "the recent-file row paints the embedded document color"
     );
-    let plain_tile = panel.rect_role(plain_name, Role::LIST_ITEM);
+    let plain_row = panel.rect_role(&plain_row_name, Role::LIST_ITEM);
     assert!(
-        tile_images(&after, plain_tile)
+        row_images(&after, plain_row)
             .any(|mesh| { mesh.texture_id == icon.texture_id && mesh.vertices.iter().map(|v| v.uv).eq(icon.vertices.iter().map(|v| v.uv)) }),
         "the document without an embedded preview still paints the same file icon"
     );
 }
 
-fn tile_images(paint: &egui::FullOutput, tile: egui::Rect) -> impl Iterator<Item = Arc<egui::Mesh>> {
+fn row_images(paint: &egui::FullOutput, row: egui::Rect) -> impl Iterator<Item = Arc<egui::Mesh>> {
     crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().filter_map(move |shape| match shape {
         egui::Shape::Mesh(mesh)
-            if mesh.texture_id != egui::TextureId::default() && !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| tile.contains(v.pos)) =>
+            if mesh.texture_id != egui::TextureId::default() && !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| row.contains(v.pos)) =>
         {
             Some(mesh)
         }
