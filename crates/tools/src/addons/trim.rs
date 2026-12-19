@@ -69,6 +69,8 @@ pub struct TrimTool {
     seen: Option<State>,
     /// The `join` option.
     join: Join,
+    /// The `joinEnds` option: weld the new ends a trim leaves to open ends lying on them.
+    join_ends: bool,
 }
 
 /// Whether the stretches a trimmed path keeps side by side stay one path, with the default the
@@ -212,22 +214,32 @@ impl Tool for TrimTool {
             PointerKind::Up => {
                 let Some(start) = self.start else { return vec![] };
                 let mut line = std::mem::take(&mut self.line);
-                let (freehand, moved, join) = (self.freehand, self.moved, self.join.0);
+                let (freehand, moved, join, join_ends) = (self.freehand, self.moved, self.join.0, self.join_ends);
                 self.reset();
                 // A press that stayed near where it started is a click, even when a freehand line
                 // took a few points on the way. One that went farther stays a drag when it comes back.
                 if !moved && start.distance(ev.pos) < cx.tol(MIN_DRAG_PX) {
-                    return vec![Action::Exec(COMMAND.into(), json!({"at": [start.x, start.y], "tolerance": reach(cx), "join": join}))];
+                    return vec![Action::Exec(
+                        COMMAND.into(),
+                        json!({"at": [start.x, start.y], "tolerance": reach(cx), "join": join, "joinEnds": join_ends}),
+                    )];
                 }
                 if !freehand {
                     let r = Rect::from_points(start, ev.pos);
-                    return vec![Action::Exec(COMMAND.into(), json!({"rect": [r.x0, r.y0, r.width(), r.height()], "join": join}))];
+                    return vec![Action::Exec(
+                        COMMAND.into(),
+                        json!({"rect": [r.x0, r.y0, r.width(), r.height()], "join": join, "joinEnds": join_ends}),
+                    )];
                 }
                 if line.last().is_some_and(|p| *p != ev.pos) {
                     line.push(ev.pos);
                 }
                 let points: Vec<_> = line.iter().map(|p| json!([p.x, p.y])).collect();
-                if points.len() < 2 { vec![] } else { vec![Action::Exec(COMMAND.into(), json!({ "points": points, "join": join }))] }
+                if points.len() < 2 {
+                    vec![]
+                } else {
+                    vec![Action::Exec(COMMAND.into(), json!({ "points": points, "join": join, "joinEnds": join_ends }))]
+                }
             }
             _ => vec![],
         }
@@ -279,7 +291,7 @@ impl Tool for TrimTool {
     }
 
     fn options(&self) -> Value {
-        json!({ "join": self.join.0 })
+        json!({ "join": self.join.0, "joinEnds": self.join_ends })
     }
 
     fn set_option(&mut self, key: &str, v: &Value) {
@@ -288,12 +300,17 @@ impl Tool for TrimTool {
         {
             self.join = Join(on);
         }
+        if key == "joinEnds"
+            && let Some(on) = v.as_bool()
+        {
+            self.join_ends = on;
+        }
     }
 
     fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
         use crate::option_check as c;
         match key {
-            "join" => c::boolean(key, v),
+            "join" | "joinEnds" => c::boolean(key, v),
             _ => Err(c::unknown(key)),
         }
     }
@@ -322,7 +339,11 @@ mod tests {
         // No marquee for a press; the rectangle, which nothing crosses, would go whole.
         assert!(t.busy() && matches!(t.overlays(&cx).as_slice(), [Overlay::Path { color: HIGHLIGHT_RED, .. }]));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 100.5, 100.0));
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"at": [100.0, 100.0], "tolerance": 2.0, "join": true}))], "4 px at 200%");
+        assert_eq!(
+            up,
+            vec![Action::Exec(COMMAND.into(), json!({"at": [100.0, 100.0], "tolerance": 2.0, "join": true, "joinEnds": false}))],
+            "4 px at 200%"
+        );
         assert!(!t.busy());
         assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::Knife, "the Knife's cursor, the blade's point on the pointer");
         assert_eq!(Cursor::Knife.precise(), Cursor::Crosshair, "Use Precise Cursors shows the crosshair");
@@ -342,7 +363,7 @@ mod tests {
             [Overlay::Path { color: HIGHLIGHT_RED, .. }, Overlay::Marquee(r)] if *r == Rect::new(140.0, 90.0, 160.0, 130.0)
         ));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 140.0, 90.0));
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"rect": [140.0, 90.0, 20.0, 40.0], "join": true}))]);
+        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"rect": [140.0, 90.0, 20.0, 40.0], "join": true, "joinEnds": false}))]);
         // Escape during a drag: nothing runs on release, and the key is the tool's only then.
         assert!(!t.claims_key(&cx, ToolKey::Escape));
         t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
@@ -365,7 +386,7 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Drag, 1.0, 1.0));
         assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Marquee(r)] if *r == Rect::new(0.0, 0.0, 1.0, 1.0)));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"rect": [0.0, 0.0, 1.0, 1.0], "join": true}))]);
+        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"rect": [0.0, 0.0, 1.0, 1.0], "join": true, "joinEnds": false}))]);
         // A drag that stays within a pixel or two is still a click.
         t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 2.0, 0.0));
@@ -387,7 +408,10 @@ mod tests {
         // Alt at the press decides, so pressing it during the drag keeps the line; points less
         // than a pixel apart are one.
         let up = t.pointer(&cx, &ev(PointerKind::Up, 80.0, 30.0).with_mods(alt));
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"points": [[10.0, 10.0], [40.0, 30.0], [80.0, 30.0]], "join": true}))]);
+        assert_eq!(
+            up,
+            vec![Action::Exec(COMMAND.into(), json!({"points": [[10.0, 10.0], [40.0, 30.0], [80.0, 30.0]], "join": true, "joinEnds": false}))]
+        );
         // A click is a click.
         t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 10.0, 10.0));
@@ -396,11 +420,14 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
         t.pointer(&cx, &ev(PointerKind::Drag, 12.0, 10.0));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 12.0, 11.0));
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"at": [10.0, 10.0], "tolerance": 4.0, "join": true}))]);
+        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"at": [10.0, 10.0], "tolerance": 4.0, "join": true, "joinEnds": false}))]);
         t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
         t.pointer(&cx, &ev(PointerKind::Drag, 40.0, 10.0));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 10.0, 11.0));
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"points": [[10.0, 10.0], [40.0, 10.0], [10.0, 11.0]], "join": true}))]);
+        assert_eq!(
+            up,
+            vec![Action::Exec(COMMAND.into(), json!({"points": [[10.0, 10.0], [40.0, 10.0], [10.0, 11.0]], "join": true, "joinEnds": false}))]
+        );
         // A line past the cap is dropped rather than cut short.
         t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0));
         for i in 1..=MAX_POINTS {
@@ -581,7 +608,7 @@ mod tests {
             t.pointer(&cx, &ev(PointerKind::Down, 125.0, 100.0));
             t.pointer(&cx, &ev(PointerKind::Up, 125.0, 100.0))
         };
-        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"at": [125.0, 100.0], "tolerance": 4.0, "join": true}))]);
+        assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"at": [125.0, 100.0], "tolerance": 4.0, "join": true, "joinEnds": false}))]);
     }
 
     #[test]
