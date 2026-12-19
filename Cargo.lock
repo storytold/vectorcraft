@@ -1713,6 +1713,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-gpu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=186205e37acd11b983fa29003b8f75bfb269181f#186205e37acd11b983fa29003b8f75bfb269181f"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-gpu-device"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=186205e37acd11b983fa29003b8f75bfb269181f#186205e37acd11b983fa29003b8f75bfb269181f"
+dependencies = [
+ "craft-gpu",
+ "log",
+ "pollster 0.4.0",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "craft-gzip"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=186205e37acd11b983fa29003b8f75bfb269181f#186205e37acd11b983fa29003b8f75bfb269181f"
@@ -8509,6 +8530,7 @@ dependencies = [
  "clipboard-win",
  "craft",
  "craft-cdr",
+ "craft-gpu-device",
  "craft-nightly",
  "craft-svg",
  "eframe",
@@ -8528,6 +8550,7 @@ dependencies = [
  "pollster 1.0.1",
  "raw-window-handle",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml",
  "vectorcraft-affinity",
@@ -8733,6 +8756,7 @@ dependencies = [
  "craft-font-catalog",
  "craft-font-store",
  "craft-geom",
+ "craft-gpu-device",
  "craft-image-codecs",
  "craft-jxl",
  "craft-objects",
@@ -9197,6 +9221,7 @@ dependencies = [
  "craft",
  "craft-dwg",
  "craft-geom",
+ "craft-gpu-device",
  "craft-image-codecs",
  "craft-pathops",
  "egui",
@@ -9232,6 +9257,7 @@ dependencies = [
  "vectorcraft-tools",
  "wat",
  "web-time",
+ "wgpu",
 ]
 
 [[package]]
