@@ -1250,29 +1250,10 @@ fn reserve_competing_words<'a>(
                 // A multiword allocation may need backtracking across several capacities. Do not
                 // spend any occurrence on it, but a word absent from all possible holders is a
                 // confirmed omission even without that allocation.
-                for (word, at) in object_words {
-                    let mut possible = false;
-                    for &slot in &eligible[j] {
-                        if let Some(holders) = holders {
-                            *budget = budget.checked_sub(holders[j].len())?;
-                            if !holders[j].iter().any(|page| page.holder.slot == slot && page.covers(at)) {
-                                continue;
-                            }
-                        }
-                        let text = spelled.get(slot)?;
-                        *budget = budget.checked_sub(text.len().saturating_add(word.len()).max(1))?;
-                        if text.contains(word.as_str()) {
-                            possible = true;
-                            break;
-                        }
-                    }
-                    if !possible {
-                        result[j] = ThreadReservation::Unmatched;
-                        break;
-                    }
-                }
-                if result[j] != ThreadReservation::Unmatched {
+                if every_word_has_a_candidate(object_words, &eligible[j], spelled, holders.map(|holders| holders[j]), budget)? {
                     ambiguous_words.extend(object_words.iter().map(|(word, _)| word.as_str()));
+                } else {
+                    result[j] = ThreadReservation::Unmatched;
                 }
                 continue;
             }
@@ -1366,6 +1347,34 @@ fn reserve_competing_words<'a>(
         }
     }
     (result, usage)
+}
+
+/// Independently check each remaining word of a multiword object, without allocating any occurrences.
+/// In the all-made comparison, a holder is a candidate only for the piece its own boxes cover.
+fn every_word_has_a_candidate(
+    words: &[&(String, At)],
+    eligible: &[usize],
+    spelled: &[String],
+    holders: Option<&[PageHolder]>,
+    budget: &mut usize,
+) -> Option<bool> {
+    'word: for (word, at) in words {
+        for &slot in eligible {
+            if let Some(holders) = holders {
+                *budget = budget.checked_sub(holders.len())?;
+                if !holders.iter().any(|page| page.holder.slot == slot && page.covers(at)) {
+                    continue;
+                }
+            }
+            let text = spelled.get(slot)?;
+            *budget = budget.checked_sub(text.len().saturating_add(word.len()).max(1))?;
+            if text.contains(word.as_str()) {
+                continue 'word;
+            }
+        }
+        return Some(false);
+    }
+    Some(true)
 }
 
 /// Measure each candidate holder once for the word. When the counting pass needs its assignments
