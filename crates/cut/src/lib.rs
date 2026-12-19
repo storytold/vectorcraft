@@ -5,8 +5,8 @@
 //!
 //! 1. [`collect`] walks the objects (groups, compound paths and layers down to their paths) and
 //!    flattens every visible path's line into straight moves. Fills and strokes are not looked at:
-//!    a filled shape is its closed outline and a stroked path is its center line. Type, images,
-//!    symbols and live art are left out, each kind with a warning.
+//!    a filled shape is its closed outline and a stroked path is its center line. Text contributes its
+//!    glyph outlines and decorations. Images, symbols and live art are left out with a warning.
 //! 2. [`Layout`] places the design on the media: points become millimeters, then the design is
 //!    scaled, mirrored and turned about its center, moved so that its top-left corner or its center
 //!    lands at the given position, and repeated as copies in rows and columns.
@@ -98,7 +98,7 @@ pub enum Error {
     #[error("{0}")]
     Invalid(String),
     /// The objects hold no path to cut.
-    #[error("nothing to cut: the objects hold no paths (type, images, symbols and live art are left out)")]
+    #[error("nothing to cut: the objects hold no visible paths or text outlines")]
     NothingToCut,
     /// The objects hold more points than a job may.
     #[error("the paths hold more than {} points once flattened", craft_plotter::MAX_POINTS)]

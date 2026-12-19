@@ -25,6 +25,35 @@ fn point(v: &Value) -> (f64, f64) {
 }
 
 #[test]
+fn editable_type_cuts_like_outlines_and_stays_editable() {
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x": 80, "y": 120, "size": 48, "text": "O"})).unwrap());
+    let params = json!({"ids": [text]});
+    let preview = s.execute("cut.preview", &params).unwrap();
+    assert!(preview["paths"].as_array().unwrap().len() > 1, "{preview}");
+    assert_eq!(preview["warnings"], json!([]));
+    let line_id = line(&mut s, &[(10., 10.), (40., 10.)]);
+    let group = id_of(&s.execute("object.group", &json!({"ids": [line_id, text]})).unwrap());
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    let doc = std::sync::Arc::clone(&s.doc().unwrap().doc);
+    let (plan, live) = crate::cmd::cutjob::program(&s, &json!({"ids": [group, text]}), None).unwrap();
+    assert!(plan.toolpaths.len() > preview["paths"].as_array().unwrap().len());
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc));
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let outlined = s.execute("cut.export", &json!({"ids": [group]})).unwrap();
+    assert_eq!(live.to_stream(), vectorcraft_format::base64_decode(outlined["dataBase64"].as_str().unwrap()).unwrap());
+}
+
+#[test]
+fn cut_warns_when_text_runs_out_of_its_frame() {
+    let mut s = session();
+    let params = json!({"x": 20, "y": 20, "area": {"width": 120, "height": 40}, "size": 12, "text": "Test ".repeat(50)});
+    let text = id_of(&s.execute("text.create", &params).unwrap());
+    let preview = s.execute("cut.preview", &json!({"ids": [text]})).unwrap();
+    assert!(preview["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("overflow")));
+}
+
+#[test]
 fn preview_gives_the_cut_in_document_space_and_changes_nothing() {
     let mut s = session();
     let r = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 72, "height": 72})).unwrap());
