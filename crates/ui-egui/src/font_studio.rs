@@ -375,6 +375,12 @@ impl Studio {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
         }
+        if ext == "preflight" {
+            let mut settings = serde_json::to_value(&*self).map_err(|error| error.to_string())?;
+            settings["baseline"] = self.baseline.unwrap_or(800).into();
+            app.run("type.preflightFont", serde_json::json!({"compareDrawing": settings}))?;
+            return Ok(());
+        }
         if ext == "csv" && app.files_host().files().browser_saves() {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
             app.ui.font_import_error = None;
@@ -1644,6 +1650,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 }
                 if ui.button(tr("Validate TTF")).clicked() {
                     action = Some("validate");
+                }
+                if ui.button(tr("Preflight Font File…")).clicked() {
+                    action = Some("preflight");
                 }
             });
             ui.horizontal_wrapped(|ui| {

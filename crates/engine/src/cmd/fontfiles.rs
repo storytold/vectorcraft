@@ -23,9 +23,8 @@ const MAX_NAME: usize = 256;
 const MAX_PATH: usize = 4096;
 /// The most files one `text.addFontFiles` copies: as many as a search keeps.
 const MAX_ADD_FILES: usize = 1_000;
-/// The largest font file a search reads and `text.addFontFiles` copies, and the most bytes one
-/// `text.addFontFiles` copies.
-pub(crate) const MAX_FONT_FILE: u64 = 256 << 20;
+/// The largest font file a search reads, `text.addFontFiles` copies, or the preflight checks.
+pub const MAX_FONT_FILE: u64 = 256 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ADD_BYTES: u64 = 1 << 30;
 /// The extensions of the font files `text.addFontFiles` copies (in any case), besides suitcase
@@ -50,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preflight Font File",
             [],
             None,
-            "{path | dataBase64, name?} inspect a standalone TTF, OTF, WOFF or WOFF2 file before sharing it. Use an allowed path or the file's bytes. Checks the OpenType directory, required table records, outline indexes and checksums and reports the first structural problem. No document or font registration changes. Returns {name, valid, format?, tables?, glyphs?, problem?}.",
+            "{path?, dataBase64?, name?, compareDrawing?} inspect a standalone TTF, OTF, WOFF or WOFF2 file before sharing it. Give exactly one permitted path or the file's bytes. Reports the first structural problem, or names, nominal Unicode coverage, units per em, layout feature tags and inspection warnings. compareDrawing: true compares the current drawing's saved Create Font settings, or provide an object of the current draft font settings. Comparison checks names, mapped characters, horizontal advances and layout feature tags. The command changes no document or font registration. Returns {name, valid, format?, tables?, glyphs?, family?, style?, postscriptName?, namesPartial?, unitsPerEm?, mappedCharacters?, coveragePartial?, layoutFeatures?, layoutFeaturesPartial?, warnings?, comparison?, problem?}.",
             always,
             preflight
         ),
@@ -84,14 +83,23 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn preflight(_: &mut Session, p: &Value) -> Result<Value> {
-    use craft_font_store::{FontBinaryFormat, preflight_font};
+fn preflight(session: &mut Session, p: &Value) -> Result<Value> {
+    use craft_font_store::inspect_font;
     use vectorcraft_format::{base64_decode, base64_decoded_len};
 
     const C: &str = "text.preflightFont";
     let params = p.as_object().ok_or_else(|| bad(C, "Choose a font file or provide its bytes."))?;
-    if params.keys().any(|key| !matches!(key.as_str(), "path" | "dataBase64" | "name")) {
+    if params.keys().any(|key| !matches!(key.as_str(), "path" | "dataBase64" | "name" | "compareDrawing")) {
         return Err(bad(C, "Choose a font file by path or bytes, with an optional name."));
+    }
+    let comparison = match params.get("compareDrawing") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(None),
+        Some(settings @ Value::Object(_)) => Some(Some(settings)),
+        _ => return Err(bad(C, "compareDrawing must be a boolean or an object of font settings.")),
+    };
+    if comparison.is_some() && session.active().is_none() {
+        return Err(bad(C, "Open the drawing to compare before choosing a font file."));
     }
     let path = text_param(p, "path", C)?;
     let bytes = text_param(p, "dataBase64", C)?;
@@ -113,18 +121,119 @@ fn preflight(_: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(C, "Give either the font file path or its bytes.")),
     };
-    Ok(match preflight_font(&data) {
+    Ok(match inspect_font(&data) {
         Ok(report) => {
-            let format = match report.format {
-                FontBinaryFormat::TrueType => "ttf",
-                FontBinaryFormat::OpenTypeCff => "otf",
-                FontBinaryFormat::Woff => "woff",
-                FontBinaryFormat::Woff2 => "woff2",
-            };
-            json!({"name": name, "valid": true, "format": format, "tables": report.tables, "glyphs": report.glyphs})
+            let mut warnings = Vec::new();
+            if report.names_partial {
+                warnings.push("Some font names exceed the inspection limit.");
+            }
+            for (field, value) in [
+                ("The family name is missing.", &report.family),
+                ("The style name is missing.", &report.style),
+                ("The PostScript name is missing.", &report.postscript_name),
+            ] {
+                if value.is_none() && !report.names_partial {
+                    warnings.push(field);
+                }
+            }
+            if report.coverage_partial {
+                warnings.push("The nominal Unicode mapping list is incomplete.");
+            }
+            if report.layout_features_partial {
+                warnings.push("The OpenType layout feature list could not be read completely.");
+            }
+            let features: Vec<_> = report.layout_features.iter().map(|tag| String::from_utf8_lossy(tag)).collect();
+            let mut result = json!({
+                "name": name, "valid": true, "format": report.preflight.format.extension(),
+                "tables": report.preflight.tables, "glyphs": report.preflight.glyphs,
+                "family": report.family, "style": report.style, "postscriptName": report.postscript_name, "namesPartial": report.names_partial,
+                "unitsPerEm": report.units_per_em, "mappedCharacters": report.mappings.len(), "coveragePartial": report.coverage_partial,
+                "layoutFeatures": features, "layoutFeaturesPartial": report.layout_features_partial, "warnings": warnings,
+            });
+            if let Some(settings) = comparison {
+                let doc = &session.doc()?.doc;
+                let expected = crate::font_export::export_for_preflight(doc, report.sfnt_format.extension(), settings)
+                    .and_then(|bytes| inspect_font(&bytes).map_err(|error| error.to_string()));
+                result["comparison"] = match expected {
+                    Ok(expected) => compare_fonts(&expected, &report),
+                    Err(error) => json!({"status":"unavailable", "problem":error}),
+                };
+            }
+            result
         }
         Err(problem) => json!({"name": name, "valid": false, "problem": problem.to_string()}),
     })
+}
+
+/// Describes definite differences and bounds the detail shown to the user, even for a font that
+/// maps thousands of characters. Incomplete inspection never turns missing data into a mismatch.
+fn compare_fonts(expected: &craft_font_store::FontInspection, actual: &craft_font_store::FontInspection) -> Value {
+    use std::collections::BTreeMap;
+
+    let mut findings = Vec::new();
+    let mut differences = 0;
+    let mut difference = |message: std::fmt::Arguments<'_>| {
+        differences += 1;
+        if findings.len() < 32 {
+            findings.push(message.to_string());
+        }
+    };
+    let name = |value: &Option<String>| value.as_deref().unwrap_or("(missing)").to_owned();
+    for (field, want, got) in [
+        ("Family", &expected.family, &actual.family),
+        ("Style", &expected.style, &actual.style),
+        ("PostScript name", &expected.postscript_name, &actual.postscript_name),
+    ] {
+        if want != got && !(want.is_none() && expected.names_partial || got.is_none() && actual.names_partial) {
+            difference(format_args!("{field}: drawing {}, file {}", name(want), name(got)));
+        }
+    }
+    if expected.units_per_em != actual.units_per_em {
+        difference(format_args!("Units per em: drawing {}, file {}", expected.units_per_em, actual.units_per_em));
+    }
+    let expected_advances: BTreeMap<_, _> = expected.mappings.iter().map(|m| (m.character, m.advance)).collect();
+    let actual_advances: BTreeMap<_, _> = actual.mappings.iter().map(|m| (m.character, m.advance)).collect();
+    for (&character, &advance) in &expected_advances {
+        let code = u32::from(character);
+        match actual_advances.get(&character) {
+            None if !actual.coverage_partial => difference(format_args!("U+{code:04X}: the file has no mapped glyph")),
+            Some(&file_advance)
+                if u32::from(advance) * u32::from(actual.units_per_em) != u32::from(file_advance) * u32::from(expected.units_per_em) =>
+            {
+                difference(format_args!("U+{code:04X} horizontal advance: drawing {advance}, file {file_advance}"));
+            }
+            _ => {}
+        }
+    }
+    if !expected.coverage_partial {
+        for character in actual_advances.keys().filter(|ch| !expected_advances.contains_key(*ch)) {
+            difference(format_args!("U+{:04X}: the file maps a character outside the drawing", u32::from(*character)));
+        }
+    }
+    if !actual.layout_features_partial {
+        for tag in expected.layout_features.iter().filter(|tag| actual.layout_features.binary_search(tag).is_err()) {
+            difference(format_args!("Layout feature {} is missing from the file", String::from_utf8_lossy(tag)));
+        }
+    }
+    if !expected.layout_features_partial {
+        for tag in actual.layout_features.iter().filter(|tag| expected.layout_features.binary_search(tag).is_err()) {
+            difference(format_args!("Layout feature {} is outside the drawing's features", String::from_utf8_lossy(tag)));
+        }
+    }
+    let complete = !(expected.names_partial
+        || actual.names_partial
+        || expected.coverage_partial
+        || actual.coverage_partial
+        || expected.layout_features_partial
+        || actual.layout_features_partial);
+    let status = if differences > 0 {
+        "different"
+    } else if complete {
+        "matches"
+    } else {
+        "incomplete"
+    };
+    json!({"status":status, "complete":complete, "differences":differences, "findings":findings})
 }
 
 #[cfg(test)]
@@ -143,13 +252,59 @@ mod preflight_tests {
         let mut writer = Session::new();
         writer.add_document(design, None);
         let mut reader = Session::new();
+        let original = writer.doc().map_err(|e| e.to_string())?.doc.clone();
         for format in ["ttf", "otf", "woff", "woff2"] {
-            let exported = writer.execute("document.exportFont", &json!({"format": format, "family": "Preflight Example"})).map_err(|e| e.to_string())?;
+            let exported =
+                writer.execute("document.exportFont", &json!({"format": format, "family": "Preflight Example"})).map_err(|e| e.to_string())?;
             let checked = reader.execute("text.preflightFont", &json!({"dataBase64": exported["dataBase64"]})).map_err(|e| e.to_string())?;
             assert_eq!(checked["valid"], true, "{format}: {checked}");
             assert_eq!(checked["format"], format);
+            assert_eq!(checked["family"], "Preflight Example");
+            assert!(checked["mappedCharacters"].as_u64().is_some_and(|count| count > 0));
+            let compared = writer
+                .execute("text.preflightFont", &json!({"dataBase64":exported["dataBase64"], "compareDrawing":{"family":"Preflight Example"}}))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(compared["comparison"]["status"], "matches", "{format}: {compared}");
         }
         assert!(reader.active().is_none());
+        assert_eq!(writer.doc().map_err(|e| e.to_string())?.doc, original);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_preflight_compares_actual_drawing_names_metrics_and_character_maps() -> std::result::Result<(), String> {
+        let design = |width: f64, name: &str| -> std::result::Result<Document, String> {
+            let mut doc = Document::new(width, 1000.0);
+            doc.artboards[0].name = name.into();
+            let layer = doc.layers[0].id;
+            let glyph = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 20.0, 100.0, 200.0)), Appearance::default_art());
+            doc.insert(Some(layer), 0, glyph).map_err(|error| error.to_string())?;
+            Ok(doc)
+        };
+        let mut drawing = Session::new();
+        drawing.add_document(design(600.0, "A")?, None);
+        drawing.execute("document.setFontSettings", &json!({"family":"Drawing Family"})).map_err(|e| e.to_string())?;
+        for (width, character) in [(800.0, "A"), (600.0, "B")] {
+            let mut file = Session::new();
+            file.add_document(design(width, character)?, None);
+            let binary = file
+                .execute("document.exportFont", &json!({"format":"ttf", "family":"Other Family", "pairs":format!("{character}{character} -30")}))
+                .map_err(|e| e.to_string())?;
+            let report = drawing
+                .execute("text.preflightFont", &json!({"dataBase64":binary["dataBase64"], "compareDrawing":true}))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(report["valid"], true);
+            assert_eq!(report["comparison"]["status"], "different");
+            let findings = report["comparison"]["findings"].as_array().ok_or("missing findings")?;
+            assert!(findings.iter().filter_map(Value::as_str).any(|finding| finding.contains("Family:")));
+            assert!(findings.iter().filter_map(Value::as_str).any(|finding| finding.contains("Layout feature kern")));
+            if character == "A" {
+                assert!(findings.iter().filter_map(Value::as_str).any(|finding| finding.contains("U+0041 horizontal advance")));
+            } else {
+                assert!(findings.iter().filter_map(Value::as_str).any(|finding| finding.contains("U+0041: the file has no mapped glyph")));
+                assert!(findings.iter().filter_map(Value::as_str).any(|finding| finding.contains("U+0042: the file maps a character outside")));
+            }
+        }
         Ok(())
     }
 
@@ -164,6 +319,8 @@ mod preflight_tests {
         assert_eq!(report["problem"], "Choose a standalone font instead of a font collection.");
         assert!(reader.execute("text.preflightFont", &json!({"path": "sample.ttf", "dataBase64": "YQ=="})).is_err());
         assert!(reader.execute("text.preflightFont", &json!({"dataBase64": null})).is_err());
+        assert!(reader.execute("text.preflightFont", &json!({"dataBase64":"YQ==", "compareDrawing":true})).is_err());
+        assert!(reader.execute("text.preflightFont", &json!({"dataBase64":"YQ==", "compareDrawing":"yes"})).is_err());
         Ok(())
     }
 

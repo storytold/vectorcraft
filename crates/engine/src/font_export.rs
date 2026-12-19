@@ -1775,6 +1775,21 @@ pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, Stri
         .get(KEY)
         .and_then(|saved| serde_json::from_value(saved.clone()).ok())
         .ok_or("Save font settings in each drawing of the collection.")?;
+    export_settings(doc, format, &settings)
+}
+
+/// Builds the same binary the current drawing would export, without writing it or changing the
+/// saved settings. A Create Font comparison can supply its current draft settings.
+pub(crate) fn export_for_preflight(doc: &Document, format: &str, draft: Option<&Value>) -> Result<Vec<u8>, String> {
+    let source = draft.or_else(|| doc.unknown.get(KEY)).ok_or("Choose or save the Create Font settings first.")?;
+    let settings: Settings = serde_json::from_value(source.clone()).map_err(|error| error.to_string())?;
+    if settings.baseline > 1000 || settings.margin > 500 {
+        return Err("Use a baseline from 0 to 1,000 and a margin from 0 to 500.".into());
+    }
+    export_settings(doc, format, &settings)
+}
+
+fn export_settings(doc: &Document, format: &str, settings: &Settings) -> Result<Vec<u8>, String> {
     let mut letters = collect_outlines(
         doc,
         &settings.sequence,

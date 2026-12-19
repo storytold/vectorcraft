@@ -698,6 +698,25 @@ fn create_font_is_available_with_or_without_an_active_drawing() {
 }
 
 #[test]
+fn font_file_preflight_is_available_and_read_only_without_a_drawing() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let picker = crate::tests::picks::scripted(&mut app);
+    let type_menu = menu_nodes("Type");
+    assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.preflightFont"));
+    assert!(enabled(&app, "type.preflightFont"));
+    app.run("type.preflightFont", json!({})).unwrap();
+    assert_eq!(picker.requests().len(), 1);
+    picker.cancel();
+    crate::file_asks::poll(&mut app);
+    assert!(app.session.active().is_none());
+    assert!(picker.written().is_empty());
+    let report = app.run("type.preflightFont", json!({"dataBase64":vectorcraft_svg::base64_encode(b"ttcf")})).unwrap();
+    assert_eq!(report["valid"], false);
+    assert!(report["problem"].as_str().is_some_and(|problem| problem.contains("standalone font")));
+    assert!(app.session.active().is_none());
+}
+
+#[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     let help = menu_nodes("Help");

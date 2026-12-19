@@ -134,7 +134,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.preflightFont",
         "Preflight Font File…",
         "",
-        "{path? | dataBase64?, name?} check a saved TTF, OTF, WOFF or WOFF2 font and show the detected format, table count and glyph count, or the first structural problem. Opens a file picker with no parameters. The report is read-only and does not need a drawing (engine: text.preflightFont).",
+        "{path?, dataBase64?, name?, compareDrawing?} check a saved TTF, OTF, WOFF or WOFF2 font and show names, mapping and glyph counts, layout feature tags, or the first structural problem. Opens a file picker when no file is given. compareDrawing: true uses the drawing's saved font settings, or give the current draft settings object. The report is read-only (engine: text.preflightFont).",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (

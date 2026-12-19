@@ -199,6 +199,16 @@ filled area after rounding to font units.
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance by default.
 
+Use **Type › Preflight Font File** to check a saved standalone TTF, OTF, WOFF or WOFF2 file before sharing it.
+The report identifies the first structural problem, or shows the format, glyph and table counts, family, style,
+PostScript name, nominal Unicode coverage, units per em and layout feature tags. The **Preflight Font File**
+button in Create Font also compares those names, mapped characters, horizontal advances and feature tags with
+the binary the current drawing and draft font settings would export. The report identifies differences by field,
+character code or feature tag. Incomplete inspection is reported explicitly. The check neither writes a font nor
+installs it. Layout feature tags do not establish that every lookup behaves correctly on every platform.
+`text.preflightFont {path?, dataBase64?, name?, compareDrawing?}` requires exactly one permitted path or the
+file's bytes, and needs no drawing unless `compareDrawing` is true (saved font settings) or a draft font settings object.
+
 ### Font metrics
 
 Open **Font metrics** to set the ascender, descender, line gap, cap height,
