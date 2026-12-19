@@ -676,7 +676,7 @@ impl Renderer {
         {
             return self.draw_arc(ctx, f, &plain);
         }
-        if !f.opts.outline && !self.knockout && self.opacity_of(a) <= 0.0 && effects::requires_complete_outlines() {
+        if !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0 && effects::requires_complete_outlines() {
             return;
         }
         if f.patch_rejected() || self.skipped(f, a) {
@@ -717,7 +717,7 @@ impl Renderer {
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
         let Some(mask) = self.mask_values(&sub, m, r.w, r.h) else { return true };
-        let blends = a.blend != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
+        let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
         self.group(ctx, f, Composite { mask: Some(mask), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
                 r.draw_node(c, fr, a, true);
@@ -765,10 +765,11 @@ impl Renderer {
         // applies to colorized images, ordinary images and generated art inside the mask.
         let symbols = f.unseparated;
         let original = symbols.map(crate::SymbolBoxes::document);
-        let opts = if original.is_some() {
-            RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() }
-        } else {
-            RenderOptions { proof: f.opts.proof.clone().filter(|p| p.separations.is_none()), ..f.opts.clone() }
+        let opts = RenderOptions {
+            proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
+            overprint_preview: original.is_none() && f.opts.overprint_preview,
+            coverage_opacity: false,
+            ..f.opts.clone()
         };
         let frame = Frame {
             mt: false,
@@ -816,19 +817,20 @@ impl Renderer {
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
         // a blend layer would composite the whole viewport.
-        let blended = a.blend != vectorcraft_color::BlendMode::Normal;
+        let (opacity, blend) = self.object_composite(f, a);
+        let blended = blend != vectorcraft_color::BlendMode::Normal;
         if let NodeKind::Path { rule, guide: false, .. } = &a.kind
             && !f.opts.outline
             && (!blended || single_plain_fill(a))
             && !a.isolate
             && !fx::has_fx(a)
-            && (self.opacity_of(a) >= 1.0 || painted_items(a) == 1)
+            && (opacity >= 1.0 || painted_items(a) == 1)
             && let Some(bp) = self.path_of(f.symbols, a)
         {
-            self.alpha = self.opacity_of(a).clamp(0.0, 1.0);
+            self.alpha = opacity.clamp(0.0, 1.0);
             self.cur = Some(a.clone());
             if blended {
-                ctx.set_blend_mode(blend_mode(a.blend));
+                ctx.set_blend_mode(blend_mode(blend));
             }
             self.draw_shape(ctx, f, a, &bp, *rule);
             if blended {
@@ -843,8 +845,8 @@ impl Renderer {
             return self.draw_object_fx(ctx, f, a, true);
         }
         if let NodeKind::Text(t) = &a.kind
-            && self.opacity_of(a) >= 1.0
-            && a.blend == vectorcraft_color::BlendMode::Normal
+            && opacity >= 1.0
+            && blend == vectorcraft_color::BlendMode::Normal
             && !a.isolate
             && !fx::has_fx(a)
         {
@@ -979,15 +981,15 @@ impl Renderer {
             return self.draw_object_fx(ctx, f, &Arc::new(n.clone()), false);
         }
         let outline = f.opts.outline;
-        let opacity = self.opacity_of(n);
+        let (opacity, blend) = self.object_composite(f, n);
         // Whether this container's children knock each other out.
         let knockout = !outline && n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        if !outline && (opacity < 1.0 || n.blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
+        if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
             let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
             let comp = Composite {
-                blend: n.blend,
+                blend,
                 editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
                 opacity,
                 isolated: n.isolate,

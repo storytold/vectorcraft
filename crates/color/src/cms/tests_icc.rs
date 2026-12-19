@@ -614,3 +614,16 @@ fn a_cmyk_profile_from_bytes_converts_as_a_loaded_one_without_registering() {
     assert!(matches!(working.with_cmyk_icc(&rgb), Err(CmsError::Unsupported(_))));
     assert!(matches!(working.with_cmyk_icc(b"not a profile"), Err(CmsError::BadProfile(_))));
 }
+
+/// Black-point compensation applies to sRGB → CMYK through a loaded output profile, not only to
+/// CMYK → RGB: the same blue separates with less ink when compensation is on.
+#[test]
+fn black_point_compensation_applies_to_rgb_separation_through_a_loaded_cmyk_profile() {
+    let bytes = craft_cms::Builtin::CoatedFogra39.profile().to_bytes();
+    let load = |bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
+    let (on, off) = (load(true), load(false));
+    let separate = |c: &Cms| c.srgb_to_cmyk([0.0, 0.0, 1.0], Intent::RelativeColorimetric);
+    let (with, without) = (separate(&on), separate(&off));
+    assert_ne!(with, without, "BPC changes how sRGB blue separates");
+    assert!(with.iter().sum::<f32>() < without.iter().sum::<f32>(), "BPC separates sRGB blue with less total ink: {with:?} vs {without:?}");
+}

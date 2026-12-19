@@ -1316,8 +1316,8 @@ mod tests {
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(counts(&app), (states + 2, trees, layouts), "a command runs the states alone");
-        let undo = app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.label));
-        assert_eq!(labels(&app, "edit.undo"), [undo.clone(), undo], "Edit › Undo names the command in both bars");
+        let undo = Some("Undo Fill Color 2 Objects".to_string());
+        assert_eq!(labels(&app, "edit.undo"), [undo.clone(), undo], "Edit › Undo names the command and its objects in both bars");
         assert_ne!(app.menus.laid.revision(), patched, "the in-window bar draws the new name");
 
         // The shortcut in the frame right after a selection change, with no frame between them.

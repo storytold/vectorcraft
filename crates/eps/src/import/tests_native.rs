@@ -1285,6 +1285,96 @@ fn eps_unread_group_uses_printed_page_art() {
     assert!(result.warnings.iter().any(|n| n.contains("`ZZ` (1)")), "{:?}", result.warnings);
 }
 
+/// An unread object whose page art is an image mask in a spot ink takes that art colorized by the
+/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own.
+#[test]
+fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
+    let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
+    let page = format!(
+        "{}\n[/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
+         gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
+        page_square(10, 10)
+    );
+    let result = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&result.document), ["Live", "Mixed"], "{:?}", result.warnings);
+    let mut found = vec![];
+    result.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
+        }
+    });
+    let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == "Spot Red");
+    assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{found:?}");
+    assert!(result.document.swatch("Spot Red").is_some_and(|s| s.spot), "the ink's swatch comes with the page art");
+}
+
+/// The page art an unread object takes when it is an image mask in a spot ink at a tint prints as
+/// that ink: on separations its stencil lands on the ink's plate at the tint and on none of the
+/// process plates of the ink's alternate, and, overprinting, it leaves the process ink of the live
+/// art below on that ink's plate; knocking out, it clears it.
+#[test]
+fn eps_unread_object_s_page_image_mask_separates_onto_its_ink_at_its_tint() {
+    let tint = 0.6;
+    // Live process cyan from (40, 0) to (70, 30), under the unread object at (50, 10).
+    let under = "1 0 0 0 k\n40 0 m\n70 0 L\n70 30 L\n40 30 L\nf";
+    let art = native(&(layer("Live", true, under) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
+    // A 4 × 4 mask over the unread object's 4 points: its set bits, the left half, paint.
+    let plates = |overprint: bool| {
+        let page = format!(
+            "1 0 0 0 setcmykcolor 40 0 moveto 70 0 lineto 70 30 lineto 40 30 lineto closepath fill\n\
+             [/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace {tint} setcolor {overprint} setoverprint\n\
+             gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <c0c0c0c0> imagemask grestore"
+        );
+        let doc = import(&eps(&page, &art)).unwrap().document;
+        assert_eq!(names(&doc), ["Live", "Mixed"]);
+        // One image, the mask, in the layer of the object it fills in for.
+        let images = |layer: &Node| {
+            let mut found = vec![];
+            layer.walk(&mut |n: &Node| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    found.extend(n.visual_bounds());
+                }
+            });
+            found
+        };
+        let (live, mixed) = (images(&doc.layers[0]), images(&doc.layers[1]));
+        let [mask] = mixed.as_slice() else { panic!("one image in Mixed: {mixed:?}") };
+        assert!(live.is_empty(), "no image in Live: {live:?}");
+        let mask = *mask;
+        let settings: vectorcraft_pdf::PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        [false, true].map(|postscript| {
+            let plan =
+                vectorcraft_pdf::plan(&doc, &vectorcraft_pdf::PrintOptions { settings: settings.clone(), postscript, ..Default::default() }).unwrap();
+            // Ink `ink`'s plate over the mask, 4 px a point: the gray at a pixel well inside its
+            // painted (left) half and one well inside its clear (right) half.
+            let plate = |ink: &str| {
+                let i = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|p| p.name == ink)).and_then(|s| s.plate).expect(ink);
+                let img = vectorcraft_testkit::raster::render_region(&plan.plates[i], mask, 4.0);
+                (img.over_white(img.width / 4, img.height / 2)[0], img.over_white(3 * img.width / 4, img.height / 2)[0])
+            };
+            (postscript, plate("Spot Red"), plate("Cyan"), [plate("Magenta"), plate("Yellow")])
+        })
+    };
+    let paper = 250;
+    let at_tint = |gray: u8| (f32::from(gray) - 255.0 * (1.0 - tint)).abs() < 20.0;
+    for overprint in [true, false] {
+        for (postscript, red, cyan, alternate) in plates(overprint) {
+            let case = format!("overprint {overprint}, postscript {postscript}: Spot Red {red:?}, Cyan {cyan:?}, Magenta and Yellow {alternate:?}");
+            assert!(at_tint(red.0) && red.1 >= paper, "the stencil on the spot plate at the tint, paper beside it; {case}");
+            assert!(cyan.1 < 10, "the cyan beside the stencil prints; {case}");
+            // The spot's alternate is magenta and yellow: the stencil prints on neither plate.
+            for (painted, clear) in alternate {
+                assert!(painted >= paper && clear >= paper, "no stencil on the process plates; {case}");
+            }
+            if overprint {
+                assert!(cyan.0 < 10, "the cyan under the stencil prints; {case}");
+            } else {
+                assert!(cyan.0 >= paper, "the stencil knocks the cyan out; {case}");
+            }
+        }
+    }
+}
+
 /// The PDF part `d` as read in points from pages of `k` points a unit (their `UserUnit`): its
 /// pages and art `k` times as large.
 fn in_points(mut d: Document, k: f64) -> Document {
@@ -5834,6 +5924,85 @@ fn type_on_a_path_keeps_its_type_on_a_path_options() {
     // The file's range, 0.25 to the end of the path, stays that stretch of it.
     let (from, to) = flipped.kind.path_span().unwrap();
     assert!(from.abs() < 1e-3 && (to - 0.75).abs() < 1e-3, "{from} {to}");
+}
+
+/// Type on a path is matched with the page's type where its glyphs draw: they stand on the path, so
+/// they lie above the box of a path that turns down after them, and the page's type there is
+/// theirs. Nothing is noted as left out. (By the path's box, which holds the glyphs' feet only, the
+/// page's type had no text object.)
+#[test]
+fn type_on_a_path_takes_the_pages_type_where_its_glyphs_draw() {
+    // An open path of two segments, level from (10, 70) to (80, 70), then down to (90, 58): a box 12
+    // points tall under the level stretch. "TOP" in 30 point Source Sans 3 (bundled, so the glyphs
+    // don't hang on the fonts installed) stands on the level stretch from its start, its capitals
+    // about 20 points tall, all above the box.
+    let (a, b, c) = (canvas(10.0, 70.0), canvas(80.0, 70.0), canvas(90.0, 58.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let doc = document_of(&[path], &[story("TOP\\r", &[0], "/0 0", "/0 0 /1 30.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
+    // The page draws the word where the glyphs stand.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 30 scalefont setfont 10 70 moveto (TOP) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts = text_of(&r.document.layers[0]);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["TOP"], "{:?}", r.warnings);
+    assert!(matches!(texts[0].kind, vectorcraft_doc::TextKind::OnPath { .. }), "{:?}", texts[0].kind);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// The page paints the later frame's flowed text above its original path box. The visual check
+/// retains the editable layer when the only difference is the stored thread's unflowed text.
+#[test]
+fn visible_threaded_path_glyphs_keep_the_native_layer() {
+    let (a, b, c) = (canvas(10.0, 70.0), canvas(80.0, 70.0), canvas(90.0, 58.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let frames = [area_frame(5.0, 5.0, 95.0, 33.0), path];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTOP\\r", &[0, 1], "/0 0", "/0 0 /1 20.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 setrgbcolor /SourceSans3-Regular findfont 20 scalefont setfont 5 13 moveto (ONE) show 10 70 moveto (TOP) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TOP"]);
+    assert!(matches!(text_of(&r.document.layers[0])[1].kind, vectorcraft_doc::TextKind::OnPath { .. }));
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+
+    // An unrelated rectangle the native layer lacks still makes the page artwork differ.
+    let mismatched = format!("{page} 1 0 0 setrgbcolor 80 80 moveto 95 80 lineto 95 95 lineto 80 95 lineto closepath fill");
+    let r = import(&eps(&mismatched, &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+}
+
+/// A wrap object at the right of the preceding area frame does not change its word or the later path frame's glyphs.
+#[test]
+fn a_wrapped_area_keeps_the_visible_threaded_path_layer() {
+    let (a, b, c) = (canvas(10.0, 70.0), canvas(80.0, 70.0), canvas(90.0, 58.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let frames = [area_frame(5.0, 5.0, 95.0, 33.0), path];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTOP\\r", &[0, 1], "/0 0", "/0 0 /1 20.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let wrap = wrap_bar(true).replace("40 ", "80 ").replace("60 ", "85 ");
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1) + &wrap)), &doc);
+    let page = "0 0 0 setrgbcolor /SourceSans3-Regular findfont 20 scalefont setfont 5 13 moveto (ONE) show 10 70 moveto (TOP) show \
+                0 0 1 0 setcmykcolor 80 0 moveto 80 100 lineto 85 100 lineto 85 0 lineto closepath fill";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TOP"]);
+    let texts = text_of(&r.document.layers[0]);
+    assert_eq!(texts[0].wrap.len(), 1);
+    assert!(matches!(texts[1].kind, vectorcraft_doc::TextKind::OnPath { .. }));
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
 /// Area type keeps the rows, columns, gutters and first baseline its frame keeps, and so does

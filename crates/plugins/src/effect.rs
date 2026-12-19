@@ -403,6 +403,12 @@ pub fn paints_output(id: &str) -> bool {
     registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().paint_output)
 }
 
+/// Does live-effect plug-in `id` give the painted pieces it returns an opacity, a blending mode and
+/// effects of their own (its manifest declares `appearanceOutput`)?
+pub fn returns_looks(id: &str) -> bool {
+    registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().appearance_output)
+}
+
 /// Runs live-effect plug-in `id` on `path` (whose reference box is `bounds`), of an object painted
 /// with `paints`: the new geometry, or `None` when the plug-in isn't installed, isn't an effect,
 /// fails, or Safe Mode is on (the caller then keeps the geometry, and the object keeps its effect).

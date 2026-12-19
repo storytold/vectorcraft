@@ -207,7 +207,7 @@ impl EditorPastes {
                 Ok(Ok(text)) => raw
                     .events
                     .push(text.map_or_else(|| egui::Event::PasteImage(Arc::new(egui::ColorImage::new([0, 0], Vec::new()))), egui::Event::Paste)),
-                Ok(Err(error)) => clipboard_key_error(ctx, &error.to_string()),
+                Ok(Err(error)) => clipboard_key_error(ctx, &vectorcraft_ui_egui::sysclip::ClipboardReadError::from(error).to_string()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => clipboard_key_error(ctx, "Clipboard text read stopped"),
             }
@@ -456,7 +456,10 @@ impl WindowsClipboardKeys {
             None
         };
         route_clipboard_keys(&mut raw.events, typing, || {
-            text(text_offer.as_deref()).map(|result| result.inspect_err(|error| clipboard_key_error(ctx, &error.to_string())))
+            text(text_offer.as_deref()).map(|result| {
+                result
+                    .inspect_err(|error| clipboard_key_error(ctx, &vectorcraft_ui_egui::sysclip::ClipboardReadError::from(error.clone()).to_string()))
+            })
         });
         canvas_offer
     }
@@ -1550,15 +1553,17 @@ mod editor_paste_tests {
 
     #[test]
     fn editor_paste_reports_read_errors_and_worker_failure_without_inserting() {
-        for error in [
-            Some(craft::platform::clipboard::ClipboardError::Busy),
-            Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
-            None,
+        for (error, expected) in [
+            (Some(craft::platform::clipboard::ClipboardError::Busy), "another app is using the clipboard. Try pasting again."),
+            (
+                Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
+                "the system clipboard changed. Try pasting again.",
+            ),
+            (None, "Clipboard text read stopped"),
         ] {
             let (ctx, _) = focused();
             let mut pastes = EditorPastes::default();
             let (sender, result) = mpsc::channel();
-            let expected = error.as_ref().map_or_else(|| "Clipboard text read stopped".to_owned(), ToString::to_string);
             if let Some(error) = error {
                 sender.send(Err(error)).unwrap();
             }
@@ -1571,7 +1576,8 @@ mod editor_paste_tests {
             let mut raw = egui::RawInput::default();
             pastes.deliver(&ctx, &mut raw);
             assert!(raw.events.is_empty());
-            assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), Some(expected));
+            let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+            assert_eq!(reported.as_deref(), Some(expected));
         }
     }
 
