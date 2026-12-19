@@ -1507,6 +1507,7 @@ fn mojikumi_narrows_a_lines_first_word_when_looking_for_room() {
         t.para.kinsoku_type = KinsokuShoriType::PushOutOnly;
         let frame = if wrapped {
             t.wrap = vec![WrapShape {
+                member_ends: Vec::new(),
                 path: PathData::from_bezpath(&Rect::new(top, -10.0, 210.0, 40.0).to_path(0.1)),
                 wrap: TextWrap { offset: 0.0, invert: false },
             }];

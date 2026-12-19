@@ -38,6 +38,12 @@ pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
+mod freehand;
+
+/// Maximum input accepted by the FreeHand reader, in bytes.
+pub fn freehand_input_limit() -> usize {
+    vectorcraft_freehand::Limits::default().max_input
+}
 pub(crate) mod imagemap;
 pub(crate) mod importer;
 pub mod jxlread;
@@ -46,7 +52,7 @@ mod load;
 mod mesh3d;
 pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
-    preview_with_clip, preview_with_dcs_key, preview_with_metadata, size_note,
+    preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
 };
 mod heifread;
 pub mod hpgl;
@@ -79,8 +85,8 @@ use serde_json::{Value, json};
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
 pub(crate) use batch::{
-    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,
-    restores_selection, save_without_file, skipped_restoration,
+    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, RESTORED_SELECTION,
+    checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -124,14 +130,15 @@ pub(crate) use psdslices::over as psd_slices;
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
-    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder, file_reads,
-    leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job, save_plan,
-    save_with, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
+    file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
+    save_plan, save_with, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
 };
 pub(crate) use screens::{
-    PARAM_KEYS as SCREEN_PARAM_KEYS, ROW_KEYS as SCREEN_ROW_KEYS, UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS,
-    check_settings as check_screen_settings, export as export_screens, file_names_of as screen_file_names_of, safe_file_name,
-    sharing_names as sharing_screen_names, store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
+    PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
+    UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
+    file_names_of as screen_file_names_of, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
+    with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
@@ -169,18 +176,21 @@ pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use access::write_new_file_with;
-pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
+pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
-pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
+pub use access::{
+    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, read_document_stream, read_document_stream_for,
+    write_file_with, write_save_file, write_save_file_with,
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
-    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_file, read_file_head, shown_link,
-    shown_path, write_file, write_new_file,
+    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
+    shown_link, shown_path, write_file, write_new_file,
 };
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
@@ -224,6 +234,8 @@ mod tests_artboard_fill;
 mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;
+#[cfg(test)]
+mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
 #[cfg(test)]

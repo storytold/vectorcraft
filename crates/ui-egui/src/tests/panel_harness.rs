@@ -150,6 +150,22 @@ impl Panel {
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
 
+    /// What screen readers read in the latest frame, in reading order: each node's depth, role and name.
+    pub(crate) fn read_out(&self) -> Vec<String> {
+        fn walk(tree: &craft::ui::testing::access::AccessTree, key: craft::ui::testing::access::NodeKey, depth: usize, out: &mut Vec<String>) {
+            for child in tree.seen_children_of(key) {
+                out.push(format!("{depth} {:?} {}", tree.role_of(child), tree.name_of(child).unwrap_or_default()));
+                walk(tree, child, depth + 1, out);
+            }
+        }
+        let tree = self.fixture.tree();
+        let mut out = Vec::new();
+        if let Some(root) = tree.root_key() {
+            walk(tree, root, 0, &mut out);
+        }
+        out
+    }
+
     /// The control named `name` in the latest frame.
     fn look(&self, name: &str) -> Target {
         self.fixture.by_label(name).unwrap_or_else(|| panic!("no {name:?} in {:?}", self.names()))
@@ -816,6 +832,24 @@ impl Panel {
     pub(crate) fn controls(&self) -> usize {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
+    }
+
+    /// The role, name, value text and automation key of each interactive node the latest frame shows to assistive
+    /// technology, sorted.
+    pub(crate) fn control_list(&self) -> Vec<String> {
+        let tree = self.fixture.tree();
+        let shown = |key| !tree.is_hidden(key) && craft::ui::testing::access::is_interactive(tree, key);
+        let described = |key| format!("{:?} {:?} {:?} {:?}", tree.role_of(key), tree.name_of(key), tree.value_of(key), tree.key_of(key));
+        let mut list: Vec<String> = tree.keys().into_iter().filter(|key| shown(*key)).map(described).collect();
+        list.sort();
+        list
+    }
+
+    /// The role and name of the node that has the keyboard focus in the latest frame.
+    pub(crate) fn focus_stop(&self) -> String {
+        let tree = self.fixture.tree();
+        let key = tree.focused_key();
+        format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
     }
 
     /// The toggle state of the control named `name`.

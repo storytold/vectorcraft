@@ -1394,6 +1394,7 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
     let switches = [
         ("holdShortcuts", "keyHoldDelay", json!(true), json!(false)),
         ("fontPreview", "fontSamplesOnWhite", json!(true), json!(false)),
+        ("showEastAsianOptions", "warichuPreview", json!(true), json!(false)),
         ("showToolTips", "showToolCards", json!(true), json!(false)),
         ("saveToFileAutomatically", "saveToFileInterval", json!(true), json!(false)),
     ];

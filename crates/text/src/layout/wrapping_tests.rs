@@ -1414,6 +1414,7 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
     use std::rc::Rc;
     let frame = Rect::new(0.0, 0.0, 400.0, 400.0).to_path(0.1);
     let wrap = |r: Rect| vectorcraft_doc::WrapShape {
+        member_ends: Vec::new(),
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
@@ -1476,6 +1477,7 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
     use std::rc::Rc;
     let frame = Rect::new(0.0, 0.0, 400.0, 400.0).to_path(0.1);
     let wraps = [vectorcraft_doc::WrapShape {
+        member_ends: Vec::new(),
         path: PathData::from_bezpath(&Rect::new(180.0, 0.0, 220.0, 400.0).to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];

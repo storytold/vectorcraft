@@ -373,6 +373,11 @@ pub trait Tool: Send {
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
+    /// The meshes and envelopes whose points the drag under way names by index, from its press on.
+    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    fn dragged_meshes(&self) -> Vec<NodeId> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
@@ -563,6 +568,30 @@ pub(crate) mod testutil {
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
         (d, id)
+    }
+
+    /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
+    /// spine that leaves the first key to the right and comes down to `key`, which turns `key` a
+    /// quarter turn about its center. Returns the transform from where the key is stored to where
+    /// it is drawn.
+    pub fn add_turned_blend_key(d: &mut Document, key: Node) -> craft_geom::Affine {
+        use std::sync::Arc;
+        use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, NodeKind};
+        let (l, blend, first, key_id) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), key.id);
+        let first = Node::path(first, shapes::rectangle(Rect::new(-210.0, -110.0, -190.0, -90.0)), Appearance::default_art());
+        let spine = craft_geom::SubPath::polyline(&[Point::new(-200.0, -100.0), Point::new(100.0, -100.0), Point::new(100.0, 100.0)], false);
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(craft_geom::PathData::single(spine)),
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
+        let keys = vec![Arc::new(first), Arc::new(key)];
+        d.insert(Some(l), usize::MAX, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+        let m = vectorcraft_doc::hit::drawn_transform(d, key_id);
+        assert!((m * Point::new(130.0, 100.0)).distance(Point::new(100.0, 130.0)) < 1e-6, "a quarter turn about (100, 100)");
+        m
     }
 
     /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
@@ -855,6 +884,7 @@ pub(crate) mod testutil {
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
             shape_widgets: true,
+            radial_repeat_center: false,
             fill_active: true,
             gradient_stop: None,
             tool_paints: false,
@@ -903,6 +933,7 @@ pub(crate) mod testutil {
             measurement_labels: true,
             transform_tools_guides: true,
             spacing_guides: true,
+            drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,
@@ -933,6 +964,28 @@ pub(crate) mod testutil {
 
     pub fn changing_layout_inputs() -> std::sync::RwLockWriteGuard<'static, ()> {
         LAYOUT_INPUTS.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    thread_local! {
+        /// What [`hold_outside_inputs`] holds on this thread.
+        pub static HELD_OUTSIDE_INPUTS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Lets the outside inputs of this thread's measurements change again once dropped.
+    pub struct HeldOutsideInputs(());
+
+    impl Drop for HeldOutsideInputs {
+        fn drop(&mut self) {
+            HELD_OUTSIDE_INPUTS.set(None);
+        }
+    }
+
+    /// Holds [`crate::select::outside_inputs`] as they are on this thread, for tests that count what
+    /// a [`crate::select::PreviewMemo`] keeps: tests run in parallel, and a font change or a placed
+    /// file read in another one must not drop it.
+    pub fn hold_outside_inputs() -> HeldOutsideInputs {
+        HELD_OUTSIDE_INPUTS.set(Some(crate::select::outside_inputs()));
+        HeldOutsideInputs(())
     }
 }
 

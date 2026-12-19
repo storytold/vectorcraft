@@ -281,6 +281,140 @@ fn previewed_box(a: &[Action]) -> [f64; 4] {
     ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap_or(f64::NAN))
 }
 
+fn check_drawing_spacing_gesture(id: &str) {
+    let (a, b) = (Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0));
+    let gap = b.x0 - a.x1;
+    let doc = doc_holding_paths([a, b].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    let press = Point::new(130.0, 311.0);
+    // One point inside the equal gap and clear of the reference rectangles' alignment targets.
+    let raw = Point::new(a.x0 - gap + 1.0, 369.0);
+
+    for drawing_spacing_guides in [false, true] {
+        let c = ToolContext { drawing_spacing_guides, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+        let preview = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y));
+        let [x, y, w, h] = previewed_box(&preview);
+        let overlays = tool.overlays(&c);
+        // A bare Commit keeps the last preview geometry, including its snapped endpoint.
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
+
+        assert!(Point::new(x, y).distance(press) < 1e-9, "press corner moved: {preview:?}");
+        let expected_x = if drawing_spacing_guides { a.x0 - gap } else { raw.x };
+        let expected = Point::new(expected_x, raw.y);
+        assert!(Point::new(x + w, y + h).distance(expected) < 1e-9, "expected moving corner at {expected:?}: {preview:?}");
+
+        for (left, right) in [(a.x0 - gap, a.x0), (a.x1, b.x0)] {
+            let marked = overlays.iter().any(|o| {
+                matches!(o, Overlay::Line { a, b, color, dashed: false }
+                    if (a.x.min(b.x) - left).abs() < 1e-9 && (a.x.max(b.x) - right).abs() < 1e-9
+                        && a.y == b.y && *color == c.smart_guide_color)
+            });
+            assert_eq!(marked, drawing_spacing_guides, "gap {left}–{right}: {overlays:?}");
+        }
+    }
+}
+
+#[test]
+fn drawing_a_rectangle_snaps_its_moving_edge_to_an_equal_gap() {
+    check_drawing_spacing_gesture("rectangle");
+}
+
+#[test]
+fn drawing_an_ellipse_snaps_its_moving_edge_to_an_equal_gap() {
+    check_drawing_spacing_gesture("ellipse");
+}
+
+#[test]
+fn drawing_spacing_keeps_its_press_targets_until_the_next_gesture() {
+    let doc = doc_holding_paths([Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)].map(craft_geom::shapes::rectangle));
+    let mut selection = Selection::default();
+    selection.set([doc.layers[0].children().unwrap()[0].id]);
+    let paint = paint();
+    let c = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let mut tool = ShapeTool::new("rectangle");
+    let down = PointerEvent::new(PointerKind::Down, 130.0, 311.0);
+    let drag = PointerEvent::new(PointerKind::Drag, 201.0, 369.0);
+    tool.pointer(&c, &down);
+    let first = previewed_box(&tool.pointer(&c, &drag));
+    assert_eq!(first, [130.0, 311.0, 70.0, 58.0]);
+
+    // Replace the shown art with the drag's preview, and advance its revision as a preview does.
+    let [x, y, w, h] = first;
+    let shown = doc_holding_paths([craft_geom::shapes::rectangle(Rect::new(x, y, x + w, y + h))]);
+    let none = Selection::default();
+    let changed = ToolContext { drawing_spacing_guides: true, revision: (0, 1), ..cx(&shown, &none, &paint) };
+    let next = PointerEvent::new(PointerKind::Drag, 202.0, 367.0);
+    assert_eq!(previewed_box(&tool.pointer(&changed, &next)), [130.0, 311.0, 70.0, 56.0]);
+    assert_eq!(tool.key(&changed, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+
+    let empty = doc_holding_paths([]);
+    let fresh = ToolContext { drawing_spacing_guides: true, revision: (1, 0), ..cx(&empty, &none, &paint) };
+    tool.pointer(&fresh, &down);
+    assert_eq!(previewed_box(&tool.pointer(&fresh, &drag)), [130.0, 311.0, 71.0, 58.0]);
+}
+
+#[test]
+fn drawing_spacing_only_uses_axes_free_after_the_corner_snap() {
+    let row = [Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)];
+    let (selection, paint) = (Selection::default(), paint());
+    for (target, expected, label) in [
+        // An already aligned x coordinate still belongs to the alignment snap.
+        (Rect::new(201.0, 100.0, 240.0, 140.0), [130.0, 311.0, 71.0, 58.0], "align"),
+        // Y can align independently while X takes the repeated gap.
+        (Rect::new(20.0, 369.0, 60.0, 420.0), [130.0, 311.0, 70.0, 58.0], "align"),
+        // The anchor wins both axes even though it leaves the moving edge within spacing range.
+        (Rect::new(165.0, 370.0, 199.0, 405.0), [130.0, 311.0, 69.0, 59.0], "anchor"),
+    ] {
+        let doc = doc_holding_paths(row.into_iter().chain([target]).map(craft_geom::shapes::rectangle));
+        let c = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new("rectangle");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+        let a = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 201.0, 369.0));
+        assert_eq!(previewed_box(&a), expected, "{target:?}");
+        assert!(tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == label)), "{target:?}");
+    }
+}
+
+#[test]
+fn drawing_spacing_moves_the_minimum_edge_and_requires_spacing_guides() {
+    let doc = doc_holding_paths([Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    for spacing_guides in [true, false] {
+        let c = ToolContext { drawing_spacing_guides: true, spacing_guides, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new("ellipse");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 410.0, 369.0));
+        let a = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 339.0, 311.0));
+        let [x, y, w, h] = previewed_box(&a);
+        assert_eq!([x + w, y + h], [410.0, 369.0]);
+        assert_eq!([x, y], [if spacing_guides { 340.0 } else { 339.0 }, 311.0]);
+        assert_eq!(
+            tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if a.x == 320.0 && b.x == 340.0 && a.y == b.y)),
+            spacing_guides,
+        );
+    }
+}
+
+#[test]
+fn drawing_spacing_preserves_shift_alt_and_space() {
+    let doc = doc_holding_paths([Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let mut tool = ShapeTool::new("rectangle");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+    let drag = PointerEvent::new(PointerKind::Drag, 201.0, 369.0);
+    let shift = previewed_box(&tool.pointer(&c, &drag.with_mods(Mods { shift: true, ..Mods::default() })));
+    assert_eq!([shift[0], shift[1], shift[2] - shift[3]], [130.0, 311.0, 0.0]);
+    let alt = previewed_box(&tool.pointer(&c, &drag.with_mods(Mods { alt: true, ..Mods::default() })));
+    assert_eq!(alt, [59.0, 253.0, 142.0, 116.0]);
+    assert_eq!(previewed_box(&tool.pointer(&c, &drag)), [130.0, 311.0, 70.0, 58.0]);
+
+    let moved = PointerEvent::new(PointerKind::Drag, 209.0, 369.0).with_mods(Mods { space: true, ..Mods::default() });
+    assert_eq!(previewed_box(&tool.pointer(&c, &moved)), [138.0, 311.0, 70.0, 58.0]);
+    assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if a.x == 200.0 && b.x == 220.0 && a.y == b.y)));
+}
+
 /// An Alt+Shift drag with the Ellipse tool from `center` to `to`: the circle's box as previewed,
 /// and the overlays it shows.
 fn circle_drag(c: &ToolContext, center: Point, to: Point) -> ([f64; 4], Vec<Overlay>) {

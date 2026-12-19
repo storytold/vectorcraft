@@ -28,7 +28,8 @@
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
-//!   a path, or with `data: true`, as `pngBase64`)
+//!   a path, or with `data: true`, as `pngBase64`; `warnings` when an image couldn't be decoded or a
+//!   Rasterize image was made at the resolution of the drawing around it, as a PNG export says)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -52,6 +53,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::rasterfx::with_render_warnings;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -1835,21 +1837,27 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
             let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
             opts.trace_views = trace_views == Some(true);
-            let img = app.canvas.renderer.render_region_with(&doc, r, scale, &opts);
+            let (img, warnings) = with_render_warnings(|| app.canvas.renderer.render_region_with(&doc, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
             };
             let data = data == Some(true);
+            let mut out = json!({"width": img.width, "height": img.height});
+            // As a PNG export says: an image that couldn't be decoded is missing from the picture, and
+            // a Rasterize image was made at the resolution of the drawing around it.
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
             match s("path") {
                 Some(path) => match app.services.write.as_mut() {
-                    Some(w) => wrap(
-                        w(path, &png)
-                            .map(|_| with_data(json!({"path": path, "width": img.width, "height": img.height}), data.then_some(png.as_slice()))),
-                    ),
+                    Some(w) => wrap(w(path, &png).map(|_| {
+                        out["path"] = json!(path);
+                        with_data(out, data.then_some(png.as_slice()))
+                    })),
                     None => err("no writer"),
                 },
-                None => ok(with_data(json!({"width": img.width, "height": img.height}), Some(&png))),
+                None => ok(with_data(out, Some(&png))),
             }
         }
         "app.open" => match p.get("importer").filter(|v| !v.is_null()) {

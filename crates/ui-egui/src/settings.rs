@@ -56,6 +56,11 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     ui.palette_query.clear();
     ui.status.clear();
     ui.open_panel = None;
+    // Open Recent keeps entries past its limit only while a lookup that may remove an entry runs
+    // (`io::note_recent`); the saved list keeps the newest.
+    ui.recent_files.truncate(crate::io::MAX_RECENT_FILES);
+    let files = &ui.recent_files;
+    ui.recent_keys.retain(|p, _| files.contains(p));
     // TOML has no null: the engine preferences are always a table.
     let prefs = app.session.prefs.to_json();
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };
