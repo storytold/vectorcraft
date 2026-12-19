@@ -22,6 +22,7 @@ pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
 pub mod corners;
+pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;

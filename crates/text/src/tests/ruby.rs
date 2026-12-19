@@ -68,6 +68,59 @@ fn horizontal_ruby_sits_above_the_base_and_grows_the_line() {
     assert!(above.y1 <= below.y0 - 1.0, "a gap between ruby and base ink: {} vs {}", above.y1, below.y0);
 }
 
+#[test]
+fn ruby_budget_omission_is_reported_and_base_text_and_annotations_survive() {
+    let db = db();
+    let text = "漢字漢字";
+    let reading = "かんじかんじ";
+    let with_ruby = ruby_text(text, text.len(), reading, 20.0);
+    let annotations = with_ruby.ruby.clone();
+    let opts = LayoutOptions::default();
+    let plain = layout(db, &TextObject::point(Point::ZERO, text, style(20.0)));
+
+    let omitted = crate::layout::layout_with_ruby_work_limit(db, &with_ruby, &opts, 0);
+    assert!(omitted.ruby_omitted);
+    assert!(omitted.ruby.is_empty());
+    assert_eq!(
+        omitted.glyphs.iter().map(|g| (g.font_id, g.gid, g.byte, g.origin, g.advance)).collect::<Vec<_>>(),
+        plain.glyphs.iter().map(|g| (g.font_id, g.gid, g.byte, g.origin, g.advance)).collect::<Vec<_>>(),
+        "omitting Ruby preserves ordinary base layout",
+    );
+    assert_eq!(with_ruby.ruby, annotations, "layout leaves the stored annotations unchanged");
+
+    let ordinary = crate::layout::layout_with_ruby_work_limit(db, &with_ruby, &opts, 1_000);
+    assert!(!ordinary.ruby_omitted);
+    assert!(!ordinary.ruby.is_empty(), "an allowed Japanese reading still renders");
+
+    let default_budget = layout(db, &with_ruby);
+    assert!(!default_budget.ruby_omitted);
+    assert!(!default_budget.ruby.is_empty(), "default proportional budget preserves ordinary disjoint readings");
+}
+
+#[test]
+fn ruby_piece_limit_omits_overlaps_and_keeps_disjoint_readings() {
+    let text = "A\nB\nC\nD";
+    let mut object = TextObject::point(Point::ZERO, text, style(20.0));
+    let plain = layout(db(), &object);
+    assert_eq!(plain.lines.len(), 4);
+    assert_eq!(plain.glyphs.len(), 4);
+
+    object.ruby = vec![RubySpan::new(0, text.len(), "abcd"); 18];
+    let omitted = layout(db(), &object);
+    assert!(omitted.ruby_omitted);
+    assert!(omitted.ruby.is_empty());
+    assert_eq!(omitted.glyphs.len(), plain.glyphs.len());
+
+    object.ruby = text
+        .char_indices()
+        .filter(|(_, character)| *character != '\n')
+        .map(|(start, character)| RubySpan::new(start, start + character.len_utf8(), "x"))
+        .collect();
+    let disjoint = layout(db(), &object);
+    assert!(!disjoint.ruby_omitted);
+    assert_eq!(disjoint.ruby.len(), plain.lines.len());
+}
+
 /// Bullets: a reading over a list paragraph's first characters is centered over those characters,
 /// not over the bullet and the gap before them.
 #[test]

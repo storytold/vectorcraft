@@ -2906,7 +2906,7 @@ impl Session {
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
-                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks));
+                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
                 st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
