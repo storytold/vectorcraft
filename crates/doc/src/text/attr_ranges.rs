@@ -102,6 +102,12 @@ impl CharStyle {
         if check("warichuLines") && !lines.contains(&self.warichu_lines) {
             return Err(out("warichuLines", format!("`warichuLines` must be a whole number from {} to {}", lines.start(), lines.end())));
         }
+        let chars = super::WARICHU_BREAK_CHARS;
+        for (key, value) in [("warichuCharsBefore", self.warichu_chars_before), ("warichuCharsAfter", self.warichu_chars_after)] {
+            if check(key) && !chars.contains(&value) {
+                return Err(out(key, format!("`{key}` must be a whole number from {} to {}", chars.start(), chars.end())));
+            }
+        }
         let scale = super::WARICHU_SCALE;
         for (key, value, lo, hi) in
             [("warichuGap", self.warichu_gap, 0.0, super::MAX_WARICHU_GAP), ("warichuScale", self.warichu_scale, *scale.start(), *scale.end())]

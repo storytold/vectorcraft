@@ -19154,7 +19154,8 @@ dialog open.
 
 ## Warichu
 
-`text.setFormat` and `text.setRangeStyle {warichu?, warichuLines?, warichuGap?, warichuScale?, warichuAlign?}` set the
+`text.setFormat` and `text.setRangeStyle {warichu?, warichuLines?, warichuGap?, warichuScale?, warichuAlign?,
+warichuCharsBefore?, warichuCharsAfter?}` set the
 Character panel menu's Warichu and Warichu Settings of the characters (the menu items show with Show East Asian
 Options). Warichu characters are set at `warichuScale` percent of their size (10 to 100, default 50) and stacked on
 `warichuLines` lines (a whole number from 1 to 6, default 2) inside their line: one above the other in horizontal type
@@ -19169,18 +19170,24 @@ marked `warichu` are stacked with their block instead of being set across the co
 characters are set in their bidi order, so right-to-left text reads from the right. The Insert Aki before the block's
 first character and after its last is space before and after the block. The text is split between the lines where
 their lengths come nearest an even share, after a space or a CJK character when there are enough such places, and
-between any two characters otherwise; a block has no more lines than characters. The block is as long as its longest
-line and is not broken across lines: a block longer than its line stays whole and runs past the line's end, as No Break
+between any two characters otherwise; a block has no more lines than characters. The Line Breaking Options
+`warichuCharsBefore` and `warichuCharsAfter` (whole numbers from 1 to 10, default 1) set the fewest characters a line
+of the block holds before a break to its next line and after one (a ligature counts as every character it draws); a
+line between two breaks holds at least the larger of the two, places after a space or a CJK character are kept when
+they can give every line its characters, and a block too short for its `warichuLines` with them is set on the most
+lines it fills. The block is as long as its
+longest line and is not broken across lines: a block longer than its line stays whole and runs past the line's end, as No Break
 text does. `warichuAlign` sets each line along the block: `"left"`, `"center"` or `"right"` (top, center or bottom in
 vertical type), `"justifyLeft"`, `"justifyCenter"` or `"justifyRight"` (every line but the last spread to the block's
 length, the last set left, centered or right) or `"justifyAll"`. `"auto"`, the default, sets the lines as
 `"justifyLeft"` does. These rules, the ranges and the defaults are VectorCraft's own; the public page
-<https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html> describes the Lines, Line Gap, Scale and
-Alignment settings. Type on a path sets warichu characters at their own size along the path. The canvas and every
-export draw the stacked lines; SVG, PDF and the `.ai` writers write type with warichu as outlines, as they do ruby.
+<https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html> describes the Lines, Line Gap, Scale,
+Alignment and Line Breaking Options settings. Type on a path sets warichu characters at their own size along the
+path. The canvas and every export draw the stacked lines; SVG, PDF and the `.ai` writers write type with warichu as outlines, as they do ruby.
 None of the settings turns `warichu` on. All are saved only when they differ from the defaults, and character styles
 carry them (`charStyle.new`, `charStyle.setAttrs` and `charStyle.edit` refuse a value outside the range). A value
-outside its range is refused with `` `warichuLines` must be a whole number from 1 to 6 `` or
+outside its range is refused with `` `warichuLines` must be a whole number from 1 to 6 ``,
+`` `warichuCharsBefore` must be a whole number from 1 to 10 `` or
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
 undo step; a `text.setFormat` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
@@ -19188,9 +19195,10 @@ blank field's value alone. Alignment is a row of icon buttons, one per `warichuA
 icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
-was. OK with a field that is not a number returns `Lines must be a number`,
-`Line Gap must be a number` or `Scale must be a number` and keeps the dialog open. The dialog's `preview` field is its
-Preview box, which starts as the `warichuPreview` preference sets it (off by default). With Preview on, the text the
+was. The dialog's Line Breaking Options section holds `warichuCharsBefore` (Characters Before Break) and
+`warichuCharsAfter` (Characters After Break). OK with a field that is not a number returns that field's label
+followed by `must be a number` (`Lines must be a number`, `Line Gap must be a number`) and keeps the dialog open. The
+dialog's `preview` field is its Preview box, which starts as the `warichuPreview` preference sets it (off by default). With Preview on, the text the
 dialog opened on shows the changed values as they are edited, and OK keeps them as one undo step; turning Preview off
 or Cancel puts the text back. The dialog writes its Preview box back to `warichuPreview` when it closes or is opened
 again. When the characters of the story a Type tool range is in change while the dialog is open (typing, or an earlier

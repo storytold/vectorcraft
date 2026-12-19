@@ -481,12 +481,15 @@ pub(crate) fn shared_tcy_offsets(app: &VectorcraftApp) -> (Option<f64>, Option<f
 }
 
 /// The Warichu Settings the characters the panels act on share: Lines, Line Gap (document
-/// points), Scale (percent) and Alignment; `None` for each that differs, or with no type.
+/// points), Scale (percent), Alignment and the Line Breaking Options (characters before and after a
+/// break); `None` for each that differs, or with no type.
 pub(crate) struct SharedWarichu {
     pub lines: Option<u8>,
     pub gap: Option<f64>,
     pub scale: Option<f64>,
     pub align: Option<vectorcraft_doc::WarichuAlign>,
+    pub chars_before: Option<u8>,
+    pub chars_after: Option<u8>,
 }
 
 pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
@@ -495,6 +498,8 @@ pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
         gap: shared_effective(app, |s| s.warichu_gap),
         scale: shared(app, |s| s.warichu_scale),
         align: shared(app, |s| s.warichu_align),
+        chars_before: shared(app, |s| s.warichu_chars_before),
+        chars_after: shared(app, |s| s.warichu_chars_after),
     }
 }
 
@@ -2505,7 +2510,7 @@ fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
             "proportionalMetrics": d.proportional_metrics, "tateChuYoko": d.tate_chu_yoko,
             "tcyUpDown": d.tcy_up_down, "tcyLeftRight": d.tcy_left_right, "akiLeft": d.aki_left, "akiRight": d.aki_right,
             "tsume": d.tsume, "warichu": d.warichu, "warichuLines": d.warichu_lines, "warichuGap": d.warichu_gap, "warichuScale": d.warichu_scale,
-            "warichuAlign": d.warichu_align,
+            "warichuAlign": d.warichu_align, "warichuCharsBefore": d.warichu_chars_before, "warichuCharsAfter": d.warichu_chars_after,
             "standardVerticalRoman": d.standard_vertical_roman, "noBreak": d.no_break, "charDirection": "default", "kashidas": d.kashidas,
             "digits": d.digits, "diacriticHorizontal": d.diacritic_horizontal, "diacriticVertical": d.diacritic_vertical,
             "fontHeightReference": d.font_height_reference

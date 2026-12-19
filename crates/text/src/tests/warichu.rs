@@ -80,6 +80,66 @@ fn warichu_settings_set_the_lines_their_gap_and_the_scale() {
     assert!((two.glyphs[3].origin.y - two.glyphs[2].origin.y - 10.0).abs() < 1e-6);
 }
 
+/// How many of the block's `n` glyphs (from the third glyph) each of its lines holds, in order.
+fn per_line(l: &TextLayout, n: usize) -> Vec<usize> {
+    let mut out: Vec<(f64, usize)> = Vec::new();
+    for g in &l.glyphs[2..2 + n] {
+        match out.last_mut() {
+            Some((y, k)) if (*y - g.origin.y).abs() < 1e-9 => *k += 1,
+            _ => out.push((g.origin.y, 1)),
+        }
+    }
+    out.into_iter().map(|(_, k)| k).collect()
+}
+
+/// Line Breaking Options: the line before a split holds at least Characters Before Break and the
+/// line after it at least Characters After Break, and a block too short for its Lines with them is
+/// set on fewer lines.
+#[test]
+fn warichu_line_breaking_options_keep_characters_on_each_side_of_a_split() {
+    let with = |text: &str, lines: u8, before: u8, after: u8| {
+        let st = CharStyle { warichu_lines: lines, warichu_chars_before: before, warichu_chars_after: after, ..marked(20.0) };
+        per_line(&layout(db(), &with_block(text, st)), text.chars().count())
+    };
+    // A wide letter then narrow ones: the even split leaves the wide letter alone on the first line.
+    assert_eq!(with("Wiiii", 2, 1, 1), vec![1, 4]);
+    assert_eq!(with("Wiiii", 2, 3, 1), vec![3, 2]);
+    // Narrow letters then a wide one: the even split leaves it alone on the last line.
+    assert_eq!(with("iiiiW", 2, 1, 1), vec![4, 1]);
+    assert_eq!(with("iiiiW", 2, 1, 2), vec![3, 2]);
+    // A line between two splits holds at least the larger of the two. The even split leaves the wide letter alone on the middle line, which either option fills.
+    assert_eq!(with("iiiiWiiii", 3, 1, 1), vec![4, 1, 4]);
+    let after = with("iiiiWiiii", 3, 1, 3);
+    assert!(after.len() == 3 && after[1] >= 3 && after[2] >= 3, "{after:?}");
+    let before = with("iiiiWiiii", 3, 3, 1);
+    assert!(before.len() == 3 && before[0] >= 3 && before[1] >= 3, "{before:?}");
+    // Too few characters for two lines of two: one line.
+    assert_eq!(with("cde", 2, 2, 2), vec![3]);
+    // Six characters with 3 and 3 fit two lines of the six asked for, not more.
+    assert_eq!(with("cdefgh", 6, 3, 3), vec![3, 3]);
+    // Places after a space that can give every line its characters are kept: the even split's
+    // place after "x " leaves too few for the lines after it, so the split is after "xx " and
+    // the third space, not between letters.
+    assert_eq!(with("xx x x xxxxxxxx", 3, 3, 3), vec![3, 4, 8]);
+}
+
+/// The Line Breaking Options count characters, so a ligature counts as every character it draws:
+/// "fifi" in a font that draws each "fi" as one glyph is two lines of two characters with both
+/// options at 2.
+#[test]
+fn warichu_line_breaking_options_count_the_characters_of_a_ligature() {
+    let lines = |before: u8| {
+        let st = CharStyle { warichu_chars_before: before, warichu_chars_after: 2, ..marked(20.0) };
+        let l = layout(db(), &with_block("fifi", CharStyle { font_family: "Source Serif 4".into(), ..st }));
+        // "ab", the block's two ligature glyphs, then "z".
+        assert_eq!(l.glyphs.len(), 5, "each fi is one glyph");
+        per_line(&l, 2).len()
+    };
+    assert_eq!(lines(2), 2);
+    // Three before the break: no split leaves three, so one line.
+    assert_eq!(lines(3), 1);
+}
+
 /// Alignment: the shorter line is set at the start of the block, centered, at its end or spread
 /// to its length; Auto spreads every line but the last.
 #[test]

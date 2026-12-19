@@ -247,6 +247,8 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
         ("warichuGap", json!(v.warichu_gap)),
         ("warichuScale", json!(v.warichu_scale)),
         ("warichuAlign", json!(v.warichu_align)),
+        ("warichuCharsBefore", json!(v.warichu_chars_before)),
+        ("warichuCharsAfter", json!(v.warichu_chars_after)),
         ("akiLeft", json!(v.aki_left)),
         ("akiRight", json!(v.aki_right)),
         ("tsume", json!(v.tsume)),
@@ -1138,7 +1140,7 @@ fn unused(s: &mut Session, kind: Kind) -> Result<Value> {
 /// `paraStyle.new` takes, or whose name is empty, which are skipped. → (the styles, the names in
 /// `src` of those skipped)
 fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
-    const RANGED: [&str; 32] = [
+    const RANGED: [&str; 34] = [
         "size",
         "h_scale",
         "v_scale",
@@ -1156,6 +1158,8 @@ fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
         "tcyUpDown",
         "tcyLeftRight",
         "warichuLines",
+        "warichuCharsBefore",
+        "warichuCharsAfter",
         "warichuGap",
         "warichuScale",
         "stroke_width",

@@ -2051,6 +2051,62 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
     assert_eq!(settings(&s), before);
 }
 
+/// Warichu Settings › Line Breaking Options (`warichuCharsBefore`, `warichuCharsAfter`): set by
+/// `text.setRangeStyle` and `text.setFormat` in one undo step, saved only when not 1, carried by a
+/// character style, and refused outside 1 to 10 without an edit.
+#[test]
+fn warichu_line_breaking_options_are_set_saved_and_checked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "ab cdef g"})).unwrap()["id"].as_u64().unwrap();
+    let runs = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.runs.clone(),
+        _ => panic!("text"),
+    };
+    let breaks =
+        |s: &Session| runs(s).iter().map(|r| (r.text.clone(), r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>();
+    let saved = serde_json::to_value(&runs(&s)[0].style).unwrap();
+    assert!(saved.get("warichuCharsBefore").is_none() && saved.get("warichuCharsAfter").is_none(), "{saved}");
+
+    // The values the characters already have: no change and no undo step.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setFormat", &json!({"warichuCharsBefore": 1, "warichuCharsAfter": 1})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let p = json!({"id": id, "start": 3, "end": 7, "warichu": true, "warichuCharsBefore": 2, "warichuCharsAfter": 3});
+    s.execute("text.setRangeStyle", &p).unwrap();
+    assert_eq!(breaks(&s), vec![("ab ".to_string(), 1, 1), ("cdef".to_string(), 2, 3), (" g".to_string(), 1, 1)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let saved = serde_json::to_value(&runs(&s)[1].style).unwrap();
+    assert_eq!((&saved["warichuCharsBefore"], &saved["warichuCharsAfter"]), (&json!(2), &json!(3)));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (2, 3), (1, 1)]);
+    let attrs = super::super::textstyles::char_attrs(&runs(&s)[1].style);
+    assert_eq!((attrs["warichuCharsBefore"].clone(), attrs["warichuCharsAfter"].clone()), (json!(2), json!(3)));
+
+    // text.setFormat sets the selected objects' characters; one key leaves the other alone.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("text.setFormat", &json!({"warichuCharsAfter": 4})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(1, 4), (2, 4), (1, 4)]);
+
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, p, want) in [
+        ("text.setFormat", json!({"warichuCharsBefore": 0}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsAfter": 11}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsBefore": 1.5}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": "2"}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+    let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {"warichuCharsBefore": 12}})).unwrap_err();
+    assert!(e.to_string().contains("`warichuCharsBefore` must be a whole number from 1 to 10"), "{e}");
+}
+
 /// Insert Aki Left and Right (Character panel, East Asian options): character attributes in
 /// thousandths of an em, 0 by default and saved only when not 0. Both commands set either side
 /// alone, keeping the other side of every run, in one undo step; a value that is not a number or
