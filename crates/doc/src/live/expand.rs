@@ -1041,19 +1041,17 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
 /// any direction ([`crate::TextObject::char_paint_radius`]), those in the art of the symbols its
-/// instances show included, stretched as the instances place them.
+/// instances show included, stretched as the instances and the cells of Repeaters place them.
 pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
-    let mut o = 0.0f64;
-    art.walk_art(&mut |c| match &c.kind {
-        NodeKind::Text(t) => o = o.max(t.char_paint_radius(c.projection().as_ref())),
-        NodeKind::SymbolInstance { symbol, xf } => {
-            if let Some(art) = symbols.art(symbol) {
-                o = o.max(art.char_reach * symbols.placed_stretch(symbol, *xf));
-            }
+    match &art.kind {
+        NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()),
+        NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |art| art.char_reach * symbols.placed_stretch(symbol, *xf)),
+        NodeKind::Repeat(r) => {
+            let reach: Vec<f64> = r.repeated().iter().map(|n| max_char_reach(n, symbols)).collect();
+            r.reach_of_copies(symbols, &reach)
         }
-        _ => {}
-    });
-    o
+        _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
+    }
 }
 
 #[cfg(test)]

@@ -2134,6 +2134,23 @@ mod tests {
     }
 
     #[test]
+    fn quick_boxes_hold_character_strokes_that_repeater_cells_enlarge() {
+        // The cells are several times as large as the type they fit.
+        let mut d = Document::new(400.0, 400.0);
+        let text = stroked_type(&mut d, 10.0);
+        let boundary = rect(&mut d, Rect::new(0.0, 0.0, 150.0, 150.0), 0.0);
+        let mut repeat = crate::RepeatSpec::repeater(vec![Arc::new(text)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.clipped) = (100.0, 100.0, false);
+        let art = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+        symbol(&mut d, "Cells", vec![art]);
+        let placed = instance(&mut d, "Cells", Affine::scale(2.0));
+        let drawn = placed.visual_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap().inflate(-1e-9, -1e-9);
+        let quick = placed.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        assert_eq!(quick.union(drawn), quick, "{quick:?} holds {drawn:?}");
+    }
+
+    #[test]
     fn a_turned_grid_with_scaled_strokes_is_measured_as_laid_out_on_the_page() {
         let mut d = Document::new(400.0, 400.0);
         let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 2.0));

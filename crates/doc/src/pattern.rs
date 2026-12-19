@@ -1381,6 +1381,29 @@ impl RepeatSpec {
         self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
     }
 
+    /// The farthest paint that reaches `reach[i]` past the `i`th source ([`Self::repeated`]) can
+    /// reach past the copies that draw that source, stretched as [`Self::transforms`] places them.
+    /// The named symbols of Templates are measured by `symbols`, so nested symbols keep the boxes it
+    /// has made.
+    pub(crate) fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
+        let most = reach.iter().copied().fold(0.0, f64::max);
+        // Only a Repeater scales its copies, and paint that reaches nowhere needs no layout. A
+        // clipped Repeater measures as its boundary, which its copies do not paint past.
+        match &self.kind {
+            RepeatKind::Repeater(grid) if grid.clipped => return 0.0,
+            RepeatKind::Repeater(_) if most > 0.0 => {}
+            _ => return most,
+        }
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(symbols));
+        let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
+        let placed = self.placed_in(bounds, interrupted, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default();
+        let copy_reach = |copy: &RepeatInstance| {
+            let reach = copy.source.map_or(most, |index| reach.get(index).copied().unwrap_or(most));
+            reach * crate::image_quad::max_stretch(copy.transform)
+        };
+        placed.kept.iter().map(copy_reach).fold(most, f64::max)
+    }
+
     fn transforms_in(&self, count: &NestedCount) -> Vec<Affine> {
         let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
         self.laid_out_in(bounds, interrupted, count.geometry(), self.kept(count, count.nodes(self.repeated()))).unwrap_or_default().kept
