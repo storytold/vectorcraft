@@ -5891,6 +5891,32 @@ fn threaded_area_type_takes_the_pages_type_in_its_later_frames() {
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// A file with an unread separate text slot uses the fallback planner. The page text of the
+/// later threaded frame still belongs to its own story, rather than the unread point text.
+#[test]
+fn threaded_later_frame_is_kept_when_another_text_slot_needs_page_art() {
+    let frames = [
+        area_frame(10.0, 60.0, 45.0, 80.0),
+        area_frame(55.0, 60.0, 90.0, 80.0),
+        point_frame(20.0, 20.0).replace("/2 << /2 [", "/2 << /0 9 /2 ["),
+    ];
+    let doc = document_of(
+        &frames,
+        &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0"), story("NOTE\\r", &[2], "/0 0", "/0 0 /1 14.0")],
+    )
+    .replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1) + &text_object(1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (TWO) show 20 20 moveto (NOTE) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TWO"]);
+    let texts = text_kinds(&r.document);
+    assert_eq!(texts.iter().filter(|(_, kind)| *kind == "point").map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["NOTE"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("some of the page's type has no text object")), "{:?}", r.warnings);
+}
+
 /// A word of the page's type in a later frame of a thread is that frame's type only when the frame
 /// shows it: a word the story has in another frame, or in its overflow that no frame shows, doesn't
 /// make the page's type there its type, and the page's type is noted as left out.
