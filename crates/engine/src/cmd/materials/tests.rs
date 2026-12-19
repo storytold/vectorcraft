@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, MaterialMapRole as Role, NodeId};
+use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, NodeId};
 
 use crate::Session;
 
@@ -212,6 +212,8 @@ fn standalone_materialx_reopens_with_editable_texture_factors() {
     surface.metallic = 0.75;
     surface.roughness = 0.25;
     surface.occlusion_strength = 0.5;
+    surface.alpha = MaterialAlpha::Mask;
+    surface.alpha_cutoff = 0.375;
     surface.repeat = [2.0, 3.0];
     command(&mut s, "material.set", json!({"name":name,"surface":surface}));
     let exported = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
@@ -234,6 +236,9 @@ fn standalone_materialx_reopens_with_editable_texture_factors() {
     assert_eq!(back.roughness, surface.roughness);
     assert_eq!(back.metallic, surface.metallic);
     assert_eq!(back.repeat, surface.repeat);
+    assert_eq!(back.alpha, MaterialAlpha::Mask);
+    assert_eq!(back.alpha_cutoff, surface.alpha_cutoff);
+    assert_eq!(result["warnings"], json!([]));
     for role in [Role::BaseColor, Role::Metallic, Role::Roughness, Role::Height] {
         assert_eq!(back.maps[&role].key, surface.maps[&role].key);
     }
@@ -276,6 +281,7 @@ fn standalone_materialx_preserves_base_color_alpha_and_opacity() {
     })
     .unwrap();
     assert_eq!(standalone.preset.surface.base_color, surface.base_color);
+    assert!(standalone.warnings.is_empty(), "{:?}", standalone.warnings);
     let map = |role| {
         let blob = &standalone.images[&standalone.preset.surface.maps[&role].key];
         vectorcraft_doc::decode::decode_within(&blob.bytes, 1 << 20).unwrap().unwrap().0
