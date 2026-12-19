@@ -10,6 +10,36 @@ pub struct WidthProfile {
     pub points: Vec<(f64, f64, f64)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StepCluster {
+    lo: f64,
+    hi: f64,
+    before: (f64, f64),
+    after: (f64, f64),
+}
+
+/// Pre-indexed step clusters for `O(log C)` lookup across dense profiles.
+#[derive(Clone, Debug, Default)]
+pub struct StepClusters {
+    clusters: Vec<StepCluster>,
+}
+
+impl StepClusters {
+    /// Return the outer `(before, after)` limits of the step cluster covering `u` (within `1e-12`).
+    pub fn at(&self, u: f64) -> Option<((f64, f64), (f64, f64))> {
+        let i = self.clusters.partition_point(|c| c.hi < u - 1e-12);
+        let c = self.clusters.get(i).filter(|c| c.lo <= u + 1e-12 && c.hi >= u - 1e-12)?;
+        if let Some(next) = self.clusters.get(i + 1).filter(|n| n.lo <= u + 1e-12 && n.hi >= u - 1e-12) {
+            let d_cur = (u - 0.5 * (c.lo + c.hi)).abs();
+            let d_next = (u - 0.5 * (next.lo + next.hi)).abs();
+            if d_next < d_cur {
+                return Some((next.before, next.after));
+            }
+        }
+        Some((c.before, c.after))
+    }
+}
+
 /// A built-in width profile (the Stroke panel's Profile list).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProfilePreset {
@@ -206,6 +236,104 @@ impl WidthProfile {
         for i in [a, b] {
             (points[i].1, points[i].2) = joined;
         }
+    }
+    /// The (left, right) limits at a closed path's seam: `(incoming_to_1, outgoing_from_0)`.
+    /// Unlike [`Self::around`], an interior step near `0` or `1` (within `1e-7`) is not treated
+    /// as a seam step: only knots actually at the boundary (`<= 1e-12` or `>= 1.0 - 1e-12`) can
+    /// step at the seam.
+    pub fn seam_limits(&self) -> ((f64, f64), (f64, f64)) {
+        let p = &self.points;
+        let Some(first) = p.first() else { return ((1.0, 1.0), (1.0, 1.0)) };
+        let i1 = p.partition_point(|q| q.0 < 1.0 - 1e-12).min(p.len() - 1);
+        let k0 = p.partition_point(|q| q.0 <= 1e-12);
+        let o0 = if k0 > 0 { p[k0 - 1] } else { *first };
+        ((p[i1].1, p[i1].2), (o0.1, o0.2))
+    }
+    /// Rotate this profile into path coordinates for a closed subpath whose profile starts at
+    /// `start` (`0..1`): path `0` and `1` sit at profile coordinate `1 - start` with matched knots,
+    /// and the profile's own `0`/`1` seam (`seam_limits`) lands at path `start`.
+    pub fn shifted_by(&self, start: f64) -> Self {
+        let ps = super::normalize_profile_start(start);
+        if ps == 0.0 || self.points.is_empty() {
+            return self.clone();
+        }
+        const CUT_SAMPLES: usize = 32;
+        let seam = 1.0 - ps;
+        let other_spans = self.points.windows(2).filter(|w| w[1].0 - w[0].0 > 1e-9 && !(w[0].0 < seam - 1e-12 && w[1].0 > seam + 1e-12)).count();
+        let other_budget = 256_usize.saturating_sub(self.points.len());
+        let other_samples = 1 + other_budget.checked_div(other_spans).unwrap_or(0).min(7);
+        let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(self.points.len() + CUT_SAMPLES + other_budget);
+        for (idx, &(t, l, r)) in self.points.iter().enumerate() {
+            pts.push((t, (l, r)));
+            if let Some(&(next_t, _, _)) = self.points.get(idx + 1)
+                && next_t - t > 1e-9
+            {
+                let is_cut = t < seam - 1e-12 && next_t > seam + 1e-12;
+                let samples = if is_cut { CUT_SAMPLES } else { other_samples };
+                for k in 1..samples {
+                    let f = t + (next_t - t) * k as f64 / samples as f64;
+                    pts.push((f, self.at(f)));
+                }
+            }
+        }
+        let i = pts.partition_point(|q| q.0 < seam - 1e-12);
+        let j = pts.partition_point(|q| q.0 <= seam + 1e-12).max(i);
+        let (before_s, after_s) = match pts.get(i..j) {
+            Some([p, .., q]) => (p.1, q.1),
+            Some([p]) => (p.1, p.1),
+            _ => (self.at(seam), self.at(seam)),
+        };
+        let (before_seam, after_seam) = self.seam_limits();
+        let mut out = Vec::with_capacity(pts.len() + 4);
+        out.push((0.0, after_s.0, after_s.1));
+        for &(t, (l, r)) in pts.get(j..).unwrap_or_default() {
+            if t < 1.0 - 1e-12 {
+                out.push(((t - seam).clamp(0.0, 1.0), l, r));
+            }
+        }
+        out.push((ps, before_seam.0, before_seam.1));
+        out.push((ps, after_seam.0, after_seam.1));
+        for &(t, (l, r)) in pts.get(..i).unwrap_or_default() {
+            if t > 1e-12 {
+                out.push(((t + ps).clamp(0.0, 1.0), l, r));
+            }
+        }
+        out.push((1.0, before_s.0, before_s.1));
+        Self { points: out }
+    }
+    /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
+    /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
+    pub fn step_clusters(&self) -> StepClusters {
+        let pts = &self.points;
+        let mut clusters = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut end = i;
+            while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
+                end += 1;
+            }
+            if end > i {
+                let mut exact = false;
+                let mut k = i;
+                while k <= end {
+                    let t = pts[k].0;
+                    let mut m = k + 1;
+                    while m <= end && (pts[m].0 - t).abs() <= 1e-12 {
+                        m += 1;
+                    }
+                    if m - k > 1 {
+                        exact = true;
+                        clusters.push(StepCluster { lo: t, hi: t, before: (pts[k].1, pts[k].2), after: (pts[m - 1].1, pts[m - 1].2) });
+                    }
+                    k = m;
+                }
+                if !exact {
+                    clusters.push(StepCluster { lo: pts[i].0, hi: pts[end].0, before: (pts[i].1, pts[i].2), after: (pts[end].1, pts[end].2) });
+                }
+            }
+            i = end + 1;
+        }
+        StepClusters { clusters }
     }
     /// The (left, right) factors just before and just after `t`: they differ only at a
     /// discontinuous point (two points at `t`, within `1e-7`).
@@ -631,5 +759,43 @@ mod tests {
             let (l, r) = p.at(k as f64 / 10.0);
             assert!(!l.is_nan() && r.is_finite(), "{l} {r}");
         }
+    }
+
+    #[test]
+    fn seam_limits_ignore_nearby_interior_steps_and_step_clusters_match_straddling_pairs() {
+        let interior_start = WidthProfile { points: vec![(5e-8, 1.0, 1.0), (5e-8, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(interior_start.seam_limits(), ((0.0, 0.0), (1.0, 1.0)));
+
+        let interior_end = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0 - 5e-8, 1.0, 1.0), (1.0 - 5e-8, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(interior_end.seam_limits(), ((0.0, 0.0), (0.0, 0.0)));
+
+        let straddle = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(straddle.step_clusters().at(0.5), Some(((1.0, 1.0), (0.0, 0.0))));
+        assert_eq!(straddle.step_clusters().at(0.25), None);
+
+        let triple =
+            WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5000000008, 0.5, 0.5), (0.5000000016, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(triple.step_clusters().at(0.5000000016), Some(((1.0, 1.0), (0.0, 0.0))));
+
+        let separate = WidthProfile {
+            points: vec![
+                (0.0, 1.0, 1.0),
+                (0.125, 1.0, 1.0),
+                (0.125, 0.5, 0.5),
+                (0.125 + 5e-10, 0.5, 0.5),
+                (0.125 + 5e-10, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+            ],
+        };
+        assert_eq!(separate.step_clusters().at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
+        assert_eq!(separate.step_clusters().at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
+        assert_eq!(separate.step_clusters().at(0.125 + 2e-10), None);
+
+        // shifted_by rotates a closed profile into path coordinates with matched 0/1 knots and seam_limits at `start`.
+        let shifted = WidthProfile::taper_start().shifted_by(0.25);
+        assert_eq!(shifted.points.first().map(|p| p.0), Some(0.0));
+        assert_eq!(shifted.points.last().map(|p| p.0), Some(1.0));
+        assert_eq!(shifted.seam_limits(), ((0.75, 0.75), (0.75, 0.75)));
+        assert_eq!(shifted.step_clusters().at(0.25), Some(((1.0, 1.0), (0.0, 0.0))));
     }
 }

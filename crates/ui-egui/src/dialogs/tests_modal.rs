@@ -537,10 +537,10 @@ fn path_sliders_cancel_a_refused_preview_during_a_measure_drag() {
     }
 }
 
-/// A Selection drag that joined the edit, pressed but not yet moved, stays in progress when the slider cancels, and
-/// its release records one undo step.
+/// A Selection press opens a new drag after a failed slider preview. The slider's Cancel leaves that drag in progress
+/// and its release records one undo step.
 #[test]
-fn path_sliders_cancel_preserves_a_joined_selection_drag_before_its_first_preview() {
+fn path_sliders_cancel_preserves_a_selection_drag_before_its_first_preview() {
     use vectorcraft_engine::ViewInfo;
     use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -562,16 +562,19 @@ fn path_sliders_cancel_preserves_a_joined_selection_drag_before_its_first_previe
         assert!(app.session.tool_busy());
         assert!(app.session.interaction_joined_by_tool());
         let interaction = app.session.doc().unwrap().interaction.as_ref().unwrap();
-        assert!(!interaction.by_tool());
+        assert!(interaction.by_tool());
+        assert!(interaction.over_dialog_preview);
         assert!(interaction.preview.is_none());
-        assert!(std::sync::Arc::ptr_eq(&interaction.selection, &selection));
+        assert!(!std::sync::Arc::ptr_eq(&interaction.selection, &selection), "{key}: the drag opened a new interaction");
+        assert_eq!(interaction.selection, selection);
+        let drag_selection = interaction.selection.clone();
 
         let r = control(&mut app, "ui.dialog.cancel", json!({"dialog": key}));
         assert_eq!(r["ok"], true, "{key}: {r}");
         assert!(!simplify_slider::showing_of(&app, kind), "{key}");
         assert!(app.session.tool_busy());
         let interaction = app.session.doc().unwrap().interaction.as_ref().unwrap();
-        assert!(std::sync::Arc::ptr_eq(&interaction.selection, &selection));
+        assert!(std::sync::Arc::ptr_eq(&interaction.selection, &drag_selection));
         assert!(interaction.preview.is_none());
         assert_eq!(app.session.active().unwrap().doc, before, "{key}");
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");

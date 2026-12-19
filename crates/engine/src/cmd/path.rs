@@ -455,8 +455,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     let st = s.doc_mut()?;
     if !held && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
         let options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
-        st.last_transform = Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options));
-        st.last_perspective = None;
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
     }
     ok()
 }
@@ -3007,6 +3006,7 @@ mod tests {
         Selection {
             objects: vec![NodeId(90), NodeId(91)],
             anchors: [(NodeId(90), [(0, 3)].into())].into(),
+            pen_endpoint: vectorcraft_doc::selection::PenEndpoint(Some((NodeId(90), (0, 3)))),
             segments: [(NodeId(91), [(0, 1)].into())].into(),
             key: Some(NodeId(90)),
             target: Some(NodeId(91)),

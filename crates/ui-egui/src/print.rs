@@ -777,18 +777,20 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     Ok(v)
 }
 
-fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
+pub(crate) fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
     let Some(first) = warnings.first() else {
         app.status(status);
         return;
     };
     let receipt = warnings.iter().any(|warning| warning == STROKE_OUTLINE_LOBES).then(|| status.clone());
+    let mut parts = vec![status.clone(), first.clone()];
     status.push_str(" — ");
     status.push_str(first);
     if let Some(receipt) = receipt {
         if first != STROKE_OUTLINE_LOBES {
             status.push_str(" — ");
             status.push_str(STROKE_OUTLINE_LOBES);
+            parts.push(STROKE_OUTLINE_LOBES.into());
         }
         warnings.insert(0, receipt);
     }
@@ -802,6 +804,7 @@ fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<
         })
         .collect();
     io::show_with_notes(app, status, warnings);
+    app.ui.status_print_parts = Some((app.ui.status.clone(), parts));
     app.ui.script_print_failure_notes = tracked;
 }
 

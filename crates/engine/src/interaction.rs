@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
 
 /// An in-progress drag: the snapshot the previews are applied to.
@@ -21,8 +23,8 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
-    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
-    /// baseline advances it to the document's next revision.
+    /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
+    /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
@@ -32,18 +34,27 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// Indices of buffered screen exports that finished writing to disk.
+    pub(crate) screen_exports_written: BTreeSet<usize>,
+    /// A direct command changed the drawing preview's selection.
+    pub(crate) preview_selection_changed: bool,
+    /// The drawing preview has explicit new-art paints that automatic reselection should keep.
+    pub(crate) preview_defaults_only: bool,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
     /// A dialog's live preview began it: a command from outside the dialog runs as a step of its
     /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
-    /// (a `file.*` command still runs inside it).
+    /// (commands that read the preview, such as Copy and Export, still run inside it).
     pub dialog: bool,
-    /// A dialog's live preview began it and still owns it. A panel's drag that begins over it
-    /// takes it over: the drag's preview replaces the dialog's, the step gets the drag's label,
-    /// and this flag and [`Interaction::dialog`] are cleared.
+    /// A dialog's live preview began this interaction and still owns it.
+    /// A canvas press or the start of a tool edit cancels it, including a failed preview. A panel gesture
+    /// that takes over the interaction clears it, and saves then write the drawing on show.
     pub dialog_preview: bool,
+    /// A tool edit whose start or press canceled a dialog's live preview
+    /// ([`crate::Session::leave_dialog_preview`]). The dialog waits for the edit to end.
+    pub over_dialog_preview: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
@@ -83,9 +94,10 @@ pub struct Interaction {
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
-    /// A preview drew an object on, or attached one to, a plane held by Automatic Plane
-    /// Positioning: the plane goes back to its place once the drag is committed.
-    pub(crate) plane_placed: bool,
+    /// The point Automatic Plane Positioning held when a preview drew an object on, or attached
+    /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
+    /// holds this point. An inference made during the interaction starts a new hold and clears it.
+    pub(crate) plane_placed: Option<[f64; 3]>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
@@ -107,6 +119,13 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_commands.clear();
+        self.screen_exports_written.clear();
+        self.preview_selection_changed = false;
+        self.preview_defaults_only = false;
+    }
+
     /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
         (tool_paints
@@ -145,6 +164,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// Stamps for objects set aside with the preview, restored only with that preview.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
@@ -155,6 +176,11 @@ pub(crate) struct HeldInteraction {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
+    /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
+    /// command took entries of the interaction's document made before that out of the journal (a canceled undo group).
+    pub(crate) journal_start: Option<usize>,
+    /// The document had an open undo group when the command began.
+    pub(crate) undo_grouped: bool,
     /// The command returned an error.
     pub(crate) refused: bool,
 }
@@ -244,6 +270,9 @@ pub struct UndoGroup {
     pub(crate) redo: Vec<crate::HistoryEntry>,
     /// The earlier cleared redo steps that remain valid if the group is canceled.
     pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    /// The saved Reselect layer target cleared by an edit in this group.
+    pub(crate) undone_target: Option<NodeId>,
+    pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.
@@ -258,12 +287,21 @@ pub struct UndoGroup {
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
+    /// The live and history values of Transform Again when the group began, updated by Undo or Redo
+    /// of a step outside the group. Only a step that follows history updates the live value.
+    /// Cancellation restores both when it drops the group's journal entries, matching journal playback.
+    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
 }
 
-/// A `command.batch` journal entry's number and the steps of it that belong to an undo group, each
-/// with the index of the document it left active when it changed the active document
+/// A `command.batch` journal entry's number and the steps of it that belong to an undo group
 /// ([`UndoGroup::steps`]).
-pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
+pub(crate) type BatchSteps = (usize, Vec<(usize, BatchUndoStep)>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchUndoStep {
+    Command(Option<usize>),
+    Selection,
+}
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
@@ -291,4 +329,8 @@ pub struct UndoScope {
     /// Only used when cancelling a joined scope that converted those colors.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// What Transform Again repeated when the scope began, and the history state's own value then
+    /// ([`crate::DocState::history_transform_again`]): a canceled scope whose journal entries go puts
+    /// both back as they were ([`crate::history::TransformAgain::restore`]).
+    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
 }

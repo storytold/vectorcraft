@@ -8,6 +8,11 @@
 
 pub mod appearance;
 pub mod arrow;
+mod art_bounds;
+pub use art_bounds::KeptArtBounds;
+#[cfg(any(test, feature = "visual-box-count"))]
+#[doc(hidden)]
+pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
@@ -64,7 +69,7 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -75,6 +80,13 @@ pub mod rastersettings;
 mod reach;
 pub mod recolor;
 pub mod repeater;
+pub mod repeater_path;
+pub mod repeater_radial;
+pub mod repeater_recursion;
+pub mod repeater_scatter;
+pub mod repeater_shapes;
+pub mod repeater_sources;
+pub mod repeater_template;
 pub mod resample;
 pub mod selection;
 pub mod separated;
@@ -104,7 +116,7 @@ pub(crate) mod skip;
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
+    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -186,6 +198,15 @@ pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
+
+/// The emitted identifier for a native object after an SVG Source ID edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvgSourceId {
+    pub node: NodeId,
+    /// The sanitized name or custom SVG ID used when this assignment was retained.
+    pub base: String,
+    pub id: String,
+}
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
@@ -352,6 +373,9 @@ pub struct Document {
     /// Foreign data preserved on round-trip.
     #[serde(default, skip_serializing_if = "skip::is_empty_map")]
     pub unknown: Shared<serde_json::Map<String, serde_json::Value>>,
+    /// Named Repeater geometry saved with this drawing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_styles: Shared<std::collections::BTreeMap<String, repeater::RepeaterGrid>>,
     /// Transparency panel → Page Isolated Blending: the page is an isolated transparency group,
     /// so top-level blend modes don't blend with what lies under the page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -423,6 +447,9 @@ pub struct Document {
     /// given) SVG export links with `<script>` elements, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svg_scripts: Vec<String>,
+    /// Existing IDs the SVG Source draft kept, alongside the objects' name or custom ID inputs.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "document::read_svg_source_ids")]
+    svg_source_ids: Shared<Vec<SvgSourceId>>,
     /// Effect › SVG Filters: the SVG filters the document holds (at most [`SvgFilter::MAX`]), in
     /// the order the submenu lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

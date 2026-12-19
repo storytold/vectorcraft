@@ -141,7 +141,7 @@ fn rotate_bounding_box_menu_item_turns_the_box_by_the_dialog_angle() {
 }
 
 /// A live rectangle's Rectangle Properties show one Corner menu for all four corners while Corner
-/// Radius is linked, blank when the corners' kinds differ, and one per corner when it is unlinked.
+/// Radius is linked, mixed when the corners' kinds differ, and one per corner when it is unlinked.
 #[test]
 fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     let mut app = new_app();
@@ -149,11 +149,12 @@ fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     set_pref(&mut app, "singleCornerRadius", true);
     let mut p = panel(app);
     assert!(p.shows("Corner") && !p.shows("Top Left Corner"));
-    assert_eq!(p.value("Corner").map(|s| s.is_empty()), Some(false), "one kind: the menu reads it");
-    // Kinds that differ leave the linked menu blank.
+    assert!(p.value("Corner").is_some_and(|s| !s.is_empty() && s != "Mixed"), "one kind: the menu reads it");
+    // Kinds that differ leave the linked menu with no kind: it reads as mixed.
     p.app().run("object.setLiveShape", json!({"kind": "chamfer", "corners": [2]})).unwrap();
     p.frame();
-    assert!(p.shows("Corner") && blank(p.value("Corner")));
+    assert!(p.shows("Corner"));
+    assert_eq!(p.value("Corner").as_deref(), Some("Mixed"));
     set_pref(&mut p.app(), "singleCornerRadius", false);
     p.frame();
     assert!(!p.shows("Corner") && p.shows("Top Left Corner") && p.shows("Bottom Left Corner"));

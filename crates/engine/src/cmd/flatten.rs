@@ -41,7 +41,7 @@ use vectorcraft_render::effects;
 
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{leaves, node_path, outline_strokes, separate, shape_node};
+use super::pathops::{leaves, node_path, separate, shape_node, try_outline_strokes_with_retry};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;
@@ -52,12 +52,14 @@ mod options;
 mod presets;
 mod report;
 
-pub(crate) use analysis::{carry, outlined_text, see_through_images};
+pub(crate) use analysis::{carry, outlined_text_in_place, see_through_images};
+#[cfg(feature = "craft-objects")]
+pub(crate) use analysis::{instance_group, outlined_text};
 #[cfg(test)]
 pub(crate) use apply::flatten_expanded;
 pub(crate) use apply::{
     expand_transparent_tile_images, flatten_document, flatten_document_noting_in, flatten_expanded_noting_in, has_transparent_tile_images,
-    placed_art_shows_transparency,
+    placed_art_shows_transparency, raster_scale,
 };
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};

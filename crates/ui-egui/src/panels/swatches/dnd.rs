@@ -342,11 +342,20 @@ pub(super) fn on_reorder(app: &mut VectorcraftApp, shown: &[SwatchKey], mv: &Reo
     let Some(d) = app.session.active().map(|st| &st.doc) else { return };
     let names: Vec<String> = mv.keys.iter().map(|k| name_of(k).to_string()).collect();
     let rest: Vec<&SwatchKey> = shown.iter().filter(|s| !mv.keys.iter().any(|k| name_of(k) == name_of(s))).collect();
-    let (target, after) = match rest.get(mv.to) {
-        Some(k) => (Some(name_of(k)), false),
-        None => (rest.last().map(|k| name_of(k)), true),
+    let (target, after) = if let Some(SwatchKey::Group(group)) = &mv.parent {
+        // At the end of a folder, the following library row may belong to a different folder.
+        // Place the swatch after the preceding swatch of this folder, or before its first swatch.
+        let in_group = |k: &&SwatchKey| matches!(k, SwatchKey::Swatch(name) if d.swatch_group_of(name).map_or("", |i| d.swatch_groups[i].name.as_str()) == group);
+        match mv.to.checked_sub(1).and_then(|i| rest.get(i)).filter(|k| in_group(k)) {
+            Some(k) => (Some(name_of(k)), true),
+            None => (rest.get(mv.to).filter(|k| in_group(k)).map(|k| name_of(k)).or_else(|| (!group.is_empty()).then_some(group.as_str())), false),
+        }
+    } else {
+        match rest.get(mv.to) {
+            Some(k) => (Some(name_of(k)), false),
+            None => (rest.last().map(|k| name_of(k)), true),
+        }
     };
-    let target = target.or_else(|| mv.parent.as_ref().map(name_of));
     if let Some(p) = move_params(d, &names, target, after)
         && let Err(e) = app.run("swatch.move", p)
     {

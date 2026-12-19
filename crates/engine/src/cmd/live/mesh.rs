@@ -10,7 +10,7 @@ use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, S
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
-use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
+use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
@@ -238,6 +238,7 @@ pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<(u64, Affi
             e.colorize = None;
             e.colorize_overprint = false;
             e.colorize_opaque = false;
+            e.colorize_clear_on_screen = false;
         }
     }
     n.drop_marks_of_other_kinds();
@@ -325,7 +326,7 @@ impl DotLook {
     /// Check whether a round or projecting cap paints at this closed one-anchor subpath.
     /// Invalid or too-fine dash patterns draw solid. A solid stroke with a width profile draws no dot.
     fn shows_dot(&mut self, i: usize, st: &StrokeLayer, at: Point, path: &PathData) -> std::result::Result<bool, DotCheckError> {
-        let solid_dot = Dot { at: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), t: 0.0 };
+        let solid_dot = Dot { at: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), t: 0.0, closed: self.closed };
         let pattern = if st.dash.is_some() {
             self.patterns.resize_with(self.patterns.len().max(i + 1), || None);
             self.patterns[i].get_or_insert_with(|| dot_pattern(&self.bp, st))
@@ -341,7 +342,7 @@ impl DotLook {
         // Use document stroke width so conversion is independent of the canvas zoom.
         let width = aligned_width(st, self.closed);
         for dot in dots {
-            let (left, right) = st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(dot.t));
+            let (left, right) = st.profile.as_ref().map_or((1.0, 1.0), |p| st.profile_width_at(p, dot.t, dot.closed));
             let (left, right) = (left.max(0.0), right.max(0.0));
             let half = width * (left + right) / 4.0;
             let at = at + dot.at.to_vec2() + Vec2::new(dot.dir.y, -dot.dir.x) * (width * (left - right) / 4.0);
@@ -1249,6 +1250,27 @@ pub(super) fn mesh_move_point(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.mesh.slidePoint";
+    let index = index_param(p, "index", C)?;
+    let target = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let along_row = match str_param(p, "line") {
+        Some("row") => true,
+        Some("column") => false,
+        _ => return Err(bad(C, "line must be row or column")),
+    };
+    check_numbers(p, &["tolerance"], C)?;
+    let tolerance = f64_or(p, "tolerance", 0.1);
+    if !(0.001..=1.0).contains(&tolerance) {
+        return Err(bad(C, "tolerance must be between 0.001 and 1 point"));
+    }
+    with_mesh(s, p, C, "Slide Mesh Point", false, |m| {
+        m.slide_point(index, along_row, target, tolerance)
+            .ok_or_else(|| bad(C, "the point cannot slide on this line within the tolerance and work limit"))
+    })?;
+    ok()
+}
+
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
@@ -1482,9 +1504,7 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
     if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
         g.knockout = vectorcraft_doc::Knockout::Off;
     }
-    g.appearance.effects = n.appearance.effects.clone();
-    g.extras = n.extras.clone();
-    g.bbox_angle = n.bbox_angle;
+    keep_own_look(n, &mut g);
     fix_ids(d, &mut g);
     Ok(g)
 }

@@ -700,7 +700,7 @@ fn tiles_row() -> Param {
                         match &art {
                             Some(art) => {
                                 let image = || blank_if_none([152, 88], |w, h| tile_doc(art, w, h));
-                                Picture::new(name, key_hash, &image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
+                                Picture::new(name, key_hash, image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
                             }
                             None => {
                                 Text::new(label.clone()).show(ui);
@@ -819,7 +819,7 @@ fn tips(ui: &mut Ui, def: &Value, ty: &str, key: Color) {
         let Some(method) = Colorization::parse(id, key) else { continue };
         Row::new().show(ui, |ui, _| {
             let image = || blank_if_none([240, 88], |w, h| tip_doc(def, ty, method, w, h));
-            Picture::new(name, art_hash(&json!([def, method])), &image).revision(revision).aspect(ThumbAspect::new(120, 44)).show(ui);
+            Picture::new(name, art_hash(&json!([def, method])), image).revision(revision).aspect(ThumbAspect::new(120, 44)).show(ui);
             Stack::new().show(ui, |ui, _| {
                 Text::new(name).show(ui);
                 Text::new(about).show(ui);

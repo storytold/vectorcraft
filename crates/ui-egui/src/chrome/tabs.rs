@@ -2,7 +2,7 @@ use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
 use craft::host::target::{Caps, Os};
-use craft::ui::bars::{Bar, BarKind, BreadcrumbBar};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Row;
@@ -77,7 +77,7 @@ pub(super) fn reorder_target(app: &VectorcraftApp, from: usize, before: Option<W
 /// its view in a window; one from a floating window's strip docks here. A middle click closes a tab
 /// as its × does (#6506). On the Home screen no tab is the current one.
 pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let shown = doc_windows::tab_window(app).filter(|_| app.ui.home.is_none());
+    let shown = doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app));
     let tabs: Vec<DocumentTab<Win>> = doc_windows::docked_windows(app)
         .into_iter()
         .filter_map(|w| {
@@ -228,7 +228,7 @@ pub fn step_document(app: &mut VectorcraftApp, forward: bool) -> Result<serde_js
     if n == 0 {
         return Err("no document open".into());
     }
-    let current = crate::doc_windows::current(app).filter(|_| app.ui.home.is_none()).and_then(|c| all.iter().position(|w| *w == c));
+    let current = crate::doc_windows::current(app).filter(|_| !crate::menus::home_showing(app)).and_then(|c| all.iter().position(|w| *w == c));
     let k = match (current, forward) {
         (Some(a), true) => (a + 1) % n,
         (Some(a), false) => (a + n - 1) % n,
@@ -285,11 +285,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
-    let mut surface_clicked = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    Bar::new(tl!("Isolation mode"), BarKind::Options).show(&mut bar_ui, |ui, _| {
-        Row::new().fill().senses_surface().show(ui, |ui, cx| {
+    // The bar must own empty-space presses ahead of the canvas beneath it.
+    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).background_press(BarBackgroundPress::Absorb).show(&mut bar_ui, |ui, _| {
+        Row::new().fill().show(ui, |ui, _| {
             if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
                 if pattern_edit.is_some() {
                     pattern_cmd = Some("object.pattern.done");
@@ -316,13 +316,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                     }
                 }
             }
-            // A click on the bar's own surface, the current object's name included, is the background's.
-            surface_clicked = cx.surface_clicked();
         });
     });
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
-    let leave = surface_clicked && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
+    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
     if let Some((cmd, params)) = nav {
         app.run(cmd, params).ok();
     }

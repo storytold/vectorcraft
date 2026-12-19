@@ -1019,6 +1019,172 @@ fn a_gradient_in_a_patterns_definition_is_placed_from_the_canvas() {
     assert!(geom.start.distance(Point::new(10.0, 0.0)) < 1e-9 && geom.end.distance(Point::new(10.0, -20.0)) < 1e-9, "{geom:?}");
 }
 
+/// An image in a pattern's definition is placed by a matrix written about the canvas point of art
+/// space's origin (here 7941, 7941), as the pattern's gradients are, in Illustrator's data and in
+/// VectorCraft's that says so: `[10 0 0 -10 -7941 7921]` spreads its 2 × 2 pixels over the 20 pt
+/// tile, which it would miss by about 7,900 pt read in plain art space. Data VectorCraft wrote
+/// before that, and other apps', have the matrix in the tile's own space, `[10 0 0 10 0 20]`.
+#[test]
+fn an_image_in_a_patterns_definition_is_placed_from_the_canvas() {
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7921 ]", "[ 10 0 0 10 0 20 ]");
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    for (creator, marker, m) in [
+        ("Adobe Illustrator(R) 24.0", "", about_canvas),
+        (own, marker.as_str(), about_canvas),
+        (own, "", in_tile),
+        ("test", marker.as_str(), in_tile),
+        ("Adobe IllustratorX 1.0", "", in_tile),
+    ] {
+        let tile = rect_path(0.0, 0.0, 20.0, 20.0).replace('\n', "\n%_");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Grain)\n(Grain) 0 0 20 20\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n%_{tile}n\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nABCDEFGHIJKL%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let file = stream(&format!("{pattern}{}", layer(&(rect_path(0.0, 0.0, 1.0, 1.0) + "f\n"))))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        let def = doc.pattern("Grain").unwrap();
+        let mut images = vec![];
+        let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+        while let Some(n) = stack.pop() {
+            match &n.kind {
+                NodeKind::Image(im) => images.push(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 2.0, 2.0))),
+                _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+            }
+        }
+        let [placed] = images[..] else { panic!("{creator} {marker}: {:#?}", def.art) };
+        // The pattern's space is y down: the tile is 0..20 × -20..0 there.
+        let room = def.tile.inflate(1e-6, 1e-6);
+        assert!(
+            def.tile.area() > 0.0 && room.contains(placed.origin()) && room.contains(Point::new(placed.x1, placed.y1)),
+            "{creator} {marker}: {placed:?} in {:?}",
+            def.tile
+        );
+        assert!(placed.area() > 0.9 * def.tile.area(), "{creator} {marker}: {placed:?} covers the tile {:?}", def.tile);
+    }
+}
+
+/// @yoriswind's cases from #10321: an embedded or linked image in a pattern's tile, under creators
+/// with and without the mark, with no `%%Creator` and with no template box. Under this template box
+/// the canvas point of art space's origin is (7860, 8559). Written about it, as Illustrator writes
+/// it (`[2 1 1 -3 -7855 8566]`), and in the tile's own space, as VectorCraft's earlier saves did
+/// (`[2 -1 1 3 5 -7]`), the image's pixel (0, 0) lands at (5, 7) in the pattern's y-down space,
+/// (2, 0) at (9, 9) and (0, 1) at (4, 10). Without a template box, or from a creator the reader
+/// doesn't take that way, the matrix is read in the tile's own space.
+#[test]
+fn pattern_rasters_use_the_canvas_origin_with_legacy_fallback() {
+    let template = "%AI3_TemplateBox: 331.5 367.5 331.5 367.5\n";
+    let canvas_matrix = "[2 1 1 -3 -7855 8566]";
+    let tile_matrix = "[2 -1 1 3 5 -7]";
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    for (creator, marker, template, matrix, linked) in [
+        (Some("Adobe Illustrator(R) 24.0"), "", template, canvas_matrix, false),
+        (Some("Adobe Illustrator"), "", template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), "", template, tile_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), "", tile_matrix, false),
+        (Some("Adobe Illustrator"), "", "", tile_matrix, false),
+        (None, "", template, tile_matrix, false),
+        (Some("Other App"), marker.as_str(), template, tile_matrix, false),
+    ] {
+        let raster = if linked {
+            raster7("(a.tif) 0 XG\n", matrix, (2, 1), "XF", "")
+        } else {
+            format!(
+                "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{matrix} 2 1 0 Xh\n{matrix} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+                 %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+            )
+        };
+        let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 -16 16 0\n{raster}E\n%AI3_EndPattern\n{}", layer(""));
+        let creator_line = creator.map_or_else(String::new, |name| format!("%%Creator: {name}\n"));
+        let header = format!("{creator_line}{marker}{template}");
+        let source = stream(&pattern).replacen("%%Creator: test\n", &header, 1);
+        let result = read(source.as_bytes()).unwrap();
+        let mut images = vec![];
+        result.doc.visit_images(|_, image| images.push(image));
+        assert_eq!(images.len(), 1, "{creator:?}, {matrix}: {:?}", result.warnings);
+        assert_eq!(images[0].link.is_some(), linked);
+        for ((u, v), (x, y)) in [((0.0, 0.0), (5.0, 7.0)), ((2.0, 0.0), (9.0, 9.0)), ((0.0, 1.0), (4.0, 10.0))] {
+            let got = images[0].xf * Point::new(u, v);
+            assert!((got - Point::new(x, y)).hypot() < 1e-9, "{creator:?}, {marker:?}, {matrix}: pixel ({u}, {v}) at {got:?}");
+        }
+    }
+}
+
+/// The asymmetric tile from @yoriswind's replay for #10320: a 20 × 40 tile whose only art is a
+/// 2 × 2 image of four colors over its upper half. Illustrator's data and VectorCraft's with the
+/// mark write the image's matrix about the canvas point (here 7941, 7941), `[10 0 0 -10 -7941 7901]`;
+/// the legacy control, VectorCraft's data without the mark, writes it in the tile's own space,
+/// `[10 0 0 10 0 40]`. All three come in the same: over the upper half, the first row on top. An
+/// image mirrored about the tile's y = 0 would land in the lower half with its rows reversed. A
+/// period of the tiling then needs one instance of the art (what SVG export places in its pattern),
+/// and `.ai` save writes the image once, in the pattern's definition, and reopens it in place.
+#[test]
+fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
+    // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
+    let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
+        let who = format!("{creator} {marker:?}");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Tall)\n(Tall) 0 0 20 40\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nzAAAzAAAzzzA%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let fill = format!("(Tall) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+        let file = stream(&format!("{pattern}{}", layer(&fill)))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        // The color at `p` in the pattern's space, `None` off the image.
+        let colors = |doc: &Document| {
+            let def = doc.pattern("Tall").unwrap();
+            let mut found = vec![];
+            let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+            while let Some(n) = stack.pop() {
+                match &n.kind {
+                    NodeKind::Image(im) => found.push(im.clone()),
+                    _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+                }
+            }
+            let [im] = &found[..] else { panic!("{who}: {:#?}", def.art) };
+            let rgba = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap().to_rgba8();
+            let at = |x: f64, y: f64| {
+                let q = im.xf.inverse() * Point::new(x, y);
+                ((0.0..2.0).contains(&q.x) && (0.0..2.0).contains(&q.y)).then(|| {
+                    let i = (q.y as usize * 2 + q.x as usize) * 4;
+                    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+                })
+            };
+            // The pattern's space is y down: the tile is 0..20 × -40..0, its upper half -40..-20.
+            [at(5.0, -35.0), at(15.0, -35.0), at(5.0, -25.0), at(15.0, -25.0), at(5.0, -15.0), at(15.0, -5.0)]
+        };
+        let want = [Some(red), Some(green), Some(blue), Some(yellow), None, None];
+        let def = doc.pattern("Tall").unwrap();
+        assert_eq!(def.tile, Rect::new(0.0, -40.0, 20.0, 0.0), "{who}");
+        assert_eq!(colors(&doc), want, "{who}");
+        let (pw, ph) = def.period();
+        assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)).len(), 1, "{who}");
+
+        let out = crate::ai_editing::export_ai_editing(&doc, &opts).unwrap();
+        let program = String::from_utf8_lossy(&out.program);
+        assert_eq!(program.matches("%AI5_BeginRaster").count(), 1, "{who}: {:?}", out.warnings);
+        let (_, def_text) = program.split_once("%AI3_BeginPattern: (Tall)").unwrap_or_else(|| panic!("{who}: {:?}", out.warnings));
+        // The saved document's canvas point of art space's origin is (8091, 8141).
+        assert!(def_text.contains("[10 0 0 -10 -8091 8101] 2 2 0 Xh"), "{who}: {def_text}");
+        let (private, _) = crate::ai_editing::private_data(&doc, &opts).unwrap();
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        assert_eq!(colors(&back), want, "{who}, saved and reopened");
+    }
+}
+
 /// A pattern whose definition it can't read whole isn't kept: a fill with it is something the file
 /// has that isn't read, where it shows. Its definition costs nothing else.
 #[test]
@@ -2392,6 +2558,29 @@ fn a_transparency_set_in_a_clipping_group_stays_after_it() {
 }
 
 #[test]
+fn a_fill_rule_set_in_a_clipping_group_stays_after_it() {
+    // GUARDS: `Q` ends a clipping group but doesn't take the fill rule back to what it was at its
+    // `q`: PostScript keeps no fill rule in its graphics state, and the writer sets `XR` only when
+    // the next object's rule differs from the last one written. An even-odd clipping path, then a
+    // ring (a compound of two same-direction subpaths) with no `XR`: restored at `Q`, the ring
+    // filled non-zero and came in as a solid disc.
+    let clip = format!("q\n{RED}{}f\n1 XR\n{}h\nW\nn\nQ\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(0.0, 0.0, 200.0, 100.0));
+    let ring = format!("*u\n{RED}{}f\n{}f\n*U\n", rect_path(40.0, 0.0, 80.0, 40.0), rect_path(50.0, 10.0, 70.0, 30.0));
+    let body = format!("0 XR\n{RED}{}f\n{clip}{RED}{}f\n{ring}", rect_path(0.0, 0.0, 200.0, 100.0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let a = art(&read_ok(&layer(&body)).doc);
+    let rule = |n: &Node| match &n.kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(a.len(), 4, "{a:#?}");
+    assert_eq!(rule(&a[0]), craft_geom::FillRule::NonZero, "the background's own rule");
+    assert!(matches!(a[1].kind, NodeKind::Group { clip: true, .. }), "{:?}", a[1].kind);
+    assert_eq!(rule(&a[2]), craft_geom::FillRule::EvenOdd, "the rule set inside the clipping group");
+    assert!(matches!(a[3].kind, NodeKind::Compound { .. }), "{:?}", a[3].kind);
+    assert_eq!(rule(&a[3]), craft_geom::FillRule::EvenOdd, "the ring keeps its hole");
+}
+
+#[test]
 fn gradients() {
     let defs = "%AI5_BeginGradient: (G)\n(G) 1 2 Bd\n[\n<00FF>\n0\n0 0 0 0 1 0 0 2 1 6 %_BS\n\
                 %_0 0 0 0 1 0 0 2 1 6 40 0 Bs\n%_0 0 0 0 0 0 1 2 0.5 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
@@ -3449,8 +3638,10 @@ fn image_masks_are_colorized_with_the_fill() {
 }
 
 /// A gray image `w` × 1 (`bits` bits a pixel, `alpha` channels, data `data`) whose colour space is
-/// set by `xc` (the operands of `XC`) instead of `/DeviceGray XN`.
-fn ink_image(xc: &str, bits: u32, alpha: u32, w: u32, data: &[u8]) -> Vec<u8> {
+/// set by `xc` (the operands of `XC`) instead of `/DeviceGray XN`, with `flag` as the number after
+/// bin-ascii (ImageMask's place): 2 for samples that are the gray the ink shows (0 at 100 %), 3 for
+/// samples that are the ink's tints (255 at 100 %).
+fn ink_image(xc: &str, bits: u32, alpha: u32, flag: u32, w: u32, data: &[u8]) -> Vec<u8> {
     let mut out = image("[ 1 0 0 1 0 100 ]", (w, 1), ("DeviceGray", 1, alpha), data, data.len() + 3);
     // In place, as bytes: the samples aren't text.
     let mut swap = |from: &[u8], to: &[u8]| {
@@ -3458,17 +3649,18 @@ fn ink_image(xc: &str, bits: u32, alpha: u32, w: u32, data: &[u8]) -> Vec<u8> {
         out.splice(at..at + from.len(), to.iter().copied());
     };
     swap(b"/DeviceGray XN\n", format!("{xc} XC\n").as_bytes());
-    swap(format!(" 8 1 {alpha} 0 1 0 ").as_bytes(), format!(" {bits} 1 {alpha} 0 1 0 ").as_bytes());
+    swap(format!(" 8 1 {alpha} 0 1 0 ").as_bytes(), format!(" {bits} 1 {alpha} 0 1 {flag} ").as_bytes());
     out
 }
 
-/// An image in one ink's Separation space (`n [… (name) /Separation] XC`): its samples are the
-/// ink's tints (255 at 100 %), so it opens as a grayscale image of them, black at 100 %, colorized
-/// by the ink's spot swatch; its alpha channel becomes its opacity mask.
+/// An image in one ink's Separation space (`n [… (name) /Separation] XC`) opens as a grayscale
+/// image of the ink, black at 100 %, colorized by the ink's spot swatch; its alpha channel becomes
+/// its opacity mask. With the number 3 after bin-ascii its samples are the ink's tints (255 at
+/// 100 %), so they are inverted.
 #[test]
 fn separation_images_are_colorized_with_their_ink() {
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let r = read(&ink_image(black, 8, 0, 3, &[0, 128, 255])).unwrap();
+    let r = read(&ink_image(black, 8, 0, 3, 3, &[0, 128, 255])).unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     let a = art(&r.doc);
     let Some(Paint::Solid { color, swatch: Some(swatch), tint }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
@@ -3482,24 +3674,77 @@ fn separation_images_are_colorized_with_their_ink() {
 
     // An RGB alternate gives the ink's colour; an alpha channel becomes the opacity mask.
     let white = "1 [1 1 1 /DeviceRGB (White Ink) /Separation]";
-    let r = read(&ink_image(white, 8, 1, 2, &[255, 255, 255, 0])).unwrap();
+    let r = read(&ink_image(white, 8, 1, 2, 2, &[0, 0, 255, 0])).unwrap();
     let a = art(&r.doc);
     let Some(Paint::Solid { color, swatch: Some(swatch), .. }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
     assert_eq!((swatch.as_str(), color.to_rgba8(1.0)), ("White Ink", Color::rgb(1.0, 1.0, 1.0).to_rgba8(1.0)));
     assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
 
-    // 1 bit a pixel: a set bit is the ink at 100 % (101).
-    let r = read(&ink_image(black, 1, 0, 3, b"\xa0")).unwrap();
+    // 1 bit a pixel (101): with 3 a set bit is the ink at 100 %, with 2 a clear bit is.
+    let r = read(&ink_image(black, 1, 0, 3, 3, b"\xa0")).unwrap();
     let a = art(&r.doc);
     assert!(a[0].extras().colorize.is_some());
     let img = pixels(&r.doc).0;
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 255, 0]);
+    let r = read(&ink_image(black, 1, 0, 2, 3, b"\xa0")).unwrap();
+    assert!(art(&r.doc)[0].extras().colorize.is_some());
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 0, 255]);
 
-    // A device space, and the ink None (which paints nothing), leave the image as it was.
-    for xc in ["/DeviceGray", "1 [0 0 0 1 /DeviceCMYK (None) /Separation]"] {
-        let doc = read(&ink_image(xc, 8, 0, 2, &[0, 200])).unwrap().doc;
+    // A device space, and the ink None (which paints nothing), leave the image as it was, whatever
+    // the number after bin-ascii.
+    for (xc, flag) in [("/DeviceGray", 2), ("/DeviceGray", 3), ("1 [0 0 0 1 /DeviceCMYK (None) /Separation]", 3)] {
+        let doc = read(&ink_image(xc, 8, 0, flag, 2, &[0, 200])).unwrap().doc;
         assert!(art(&doc)[0].extras().colorize.is_none(), "{xc}");
         assert_eq!(pixels(&doc).0.get_pixel(1, 0).0, [200, 200, 200, 255], "{xc}");
+    }
+}
+
+/// Saved files write 2 after bin-ascii for most images in an ink: their samples are the gray the
+/// ink shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
+/// sample), so they open as they are, not inverted.
+#[test]
+fn separation_image_samples_marked_2_are_gray_levels() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    let r = read(&ink_image(ink, 8, 1, 2, 3, &[0, 128, 255, 255, 255, 0])).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert!(
+        matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+        "{:?}",
+        a[0].extras().colorize
+    );
+    assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255], "100 % ink, half, none");
+}
+
+/// Only 2 reads as gray levels: 0, a number no file seen so far writes, and no number at all (the
+/// operands end at bin-ascii) keep the reading from before 2 was told apart, samples as the ink's
+/// tints (255 at 100 %), inverted as 3's are.
+#[test]
+fn separation_image_samples_marked_0_or_unknown_are_still_tints() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    let samples = [0, 128, 255, 255, 255, 0];
+    let unmarked = {
+        let mut data = ink_image(ink, 8, 1, 0, 3, &samples);
+        let (from, to) = (b" 8 1 1 0 1 0 4 4 0 0\n".as_slice(), b" 8 1 1 0 1\n".as_slice());
+        let at = data.windows(from.len()).position(|w| w == from).unwrap();
+        data.splice(at..at + from.len(), to.iter().copied());
+        data
+    };
+    let cases = [("0", ink_image(ink, 8, 1, 0, 3, &samples)), ("7", ink_image(ink, 8, 1, 7, 3, &samples)), ("none", unmarked)];
+    for (flag, data) in cases {
+        let r = read(&data).unwrap();
+        assert!(r.warnings.is_empty(), "flag {flag}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert!(
+            matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+            "flag {flag}: {:?}",
+            a[0].extras().colorize
+        );
+        let img = pixels(&r.doc).0;
+        assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0], "flag {flag}: no ink, half, 100 % ink");
     }
 }
 
@@ -3507,10 +3752,10 @@ fn separation_images_are_colorized_with_their_ink() {
 /// Registration in the Registration colour.
 #[test]
 fn separation_images_of_process_plates_and_registration() {
-    let r = read(&ink_image("1 [0 0 0 1 /DeviceCMYK (Black) /Separation]", 8, 0, 2, &[0, 255])).unwrap();
+    let r = read(&ink_image("1 [0 0 0 1 /DeviceCMYK (Black) /Separation]", 8, 0, 2, 2, &[0, 255])).unwrap();
     assert_eq!(art(&r.doc)[0].extras().colorize.as_deref(), Some(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
     assert!(r.doc.swatches.iter().all(|s| !s.spot), "no spot swatch for a process plate");
-    let r = read(&ink_image("1 [1 1 1 1 /DeviceCMYK (All) /Separation]", 8, 0, 2, &[0, 255])).unwrap();
+    let r = read(&ink_image("1 [1 1 1 1 /DeviceCMYK (All) /Separation]", 8, 0, 2, 2, &[0, 255])).unwrap();
     let swatch = art(&r.doc)[0].extras().colorize.as_deref().and_then(|p| if let Paint::Solid { swatch, .. } = p { swatch.clone() } else { None });
     assert_eq!(swatch.as_deref(), Some(vectorcraft_color::swatch::REGISTRATION));
 }
@@ -3540,7 +3785,7 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
 #[test]
 fn a_reduced_separation_image_keeps_its_ink_and_its_alpha_as_a_mask() {
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let data = ink_image("1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]", 8, 1, 16, &samples);
+    let data = ink_image("1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]", 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&data).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     let a = art(&r.doc);
@@ -3570,10 +3815,10 @@ fn images_and_their_masks_are_stored_with_fast_compression() {
     let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
     assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    let ink = ink_image(black, 8, 1, 2, 2, &[0, 255, 255, 64]);
     assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let ink = ink_image(black, 8, 1, 16, &samples);
+    let ink = ink_image(black, 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");
@@ -9608,6 +9853,35 @@ fn warp_envelopes_read_every_style() {
     }
 }
 
+/// An envelope another app wrote whose contents hold a 1-bit image mask (8 × 2 pixels, 15 by 30
+/// points each, so magnified when compared) and whose drawn art holds the same pixels as an RGB
+/// image with an alpha channel, as a plain image comes in, opens live. The envelope check draws
+/// both with black-and-white colorized images smoothed, as other images are: drawn hard, the live
+/// mask would differ from the drawn image along every pixel edge.
+#[test]
+fn an_envelope_of_an_image_mask_drawn_as_a_plain_image_opens_live() {
+    // Black ('1') pixels take the fill; the mask's 0 bits are those pixels. Both bytes of samples
+    // are ASCII letters, so the mask's binary samples can be written on the contents' `%_` lines.
+    let rows = ["10010110", "10101001"];
+    // Pixels 15 by 30 points: the image fills the grid, 40 20 160 80.
+    let matrix = "[ 15 0 0 30 40 80 ]";
+    let samples: String = rows.iter().map(|r| char::from(!u8::from_str_radix(r, 2).unwrap())).collect();
+    assert!(samples.chars().all(|c| c.is_ascii_alphabetic()), "{samples:?}");
+    let mask = format!("{RED}0 O\n{matrix} 0 0 8 2 8 2 1 1 0 0 1 1\n%%BeginData: 2\r%_XI\r{samples}%_%%EndData\nXH\nF\n");
+    let pixels = || rows.iter().flat_map(|r| r.chars());
+    let rgb: String = pixels().map(|c| if c == '1' { "FF0000" } else { "FFFFFF" }).collect();
+    let alpha: String = pixels().map(|c| if c == '1' { "FF" } else { "00" }).collect();
+    let drawn = format!("%AI5_File:\n%AI5_BeginRaster\n{matrix} 0 0 8 2 8 2 8 3 1 0 0 0 XI\n%{rgb}{alpha}\n%AI5_EndRaster\nF\n");
+    let r = read_ok(&layer(&envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &mask, 2, &drawn)));
+    assert!(!r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let (content, ..) = live_envelope(&a[0]);
+    let mut colorized = 0;
+    content.iter().for_each(|c| c.walk(&mut |n| colorized += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())));
+    assert_eq!(colorized, 1, "the contents keep the image mask: {content:#?}");
+}
+
 /// An envelope made with a mesh opens as a live mesh envelope: its rows and columns, its points
 /// row by row from the top left, and each point's four handles, a moved point and an uneven handle
 /// included.
@@ -14167,4 +14441,69 @@ fn a_version_7_pattern_name_is_read_in_the_encoding_picked() {
     assert!(s.doc.pattern("빨강").is_some(), "{:?}", s.doc.patterns.iter().map(|p| &p.name).collect::<Vec<_>>());
     assert!(matches!(fill(&art(&s.doc)[0]), Paint::Pattern { pattern, .. } if pattern == "빨강"), "{:?}", s.warnings);
     assert_eq!(name_notes(&s).len(), 1, "{:?}", s.warnings);
+}
+
+/// The dictionary after an object that gives it the id `id` (`artId`), as Illustrator writes it.
+fn art_id(id: u32) -> String {
+    format!("%_/ArtDictionary :\n%_{id} /Real (artId) ,\n%_;\n%_\n")
+}
+
+/// The Asset Export collection of the `/Document` dictionary: each asset's key, name and the ids
+/// of the art it holds (`DocumentDict/ExportableAssetsKey`), in the order given.
+fn asset_record(assets: &[(&str, &str, &[u32])]) -> String {
+    let mut s = String::from("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Dictionary :\n");
+    for (key, name, arts) in assets {
+        let arts: String = arts.iter().map(|a| format!("%_1 /Bool ({a}) ,\n")).collect();
+        s += &format!(
+            "%_/Dictionary :\n%_({name}) /UnicodeString (AssetDict/AssetNameKey) ,\n%_/Dictionary :\n{arts}%_; (AssetDict/ArtsKey) ,\n%_; ({key}) ,\n"
+        );
+    }
+    s + "%_; (DocumentDict/ExportableAssetsKey) ,\n%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n"
+}
+
+/// A layer with the id 1 holding a square, a triangle and a circle-like square with the ids 2, 3
+/// and 4, from x 10, 60 and 110.
+fn asset_art() -> String {
+    let mut art = String::new();
+    for (i, id) in [2, 3, 4].into_iter().enumerate() {
+        let x = 10.0 + 50.0 * i as f64;
+        art += &format!("{RED}{}f\n{}", rect_path(x, 10.0, x + 30.0, 40.0), art_id(id));
+    }
+    format!("%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{}0 A\n0 Xw\n{art}\nLB\n%AI5_EndLayer--\n", art_id(1))
+}
+
+/// The assets of `doc` by name, with the left edge of each one's objects.
+fn asset_lefts(doc: &Document) -> Vec<(String, Vec<f64>)> {
+    let left = |id| doc.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.x0).unwrap();
+    doc.assets.iter().map(|a| (a.name.clone(), a.nodes.iter().map(|id| left(*id)).collect())).collect()
+}
+
+/// The Asset Export collection opens with the file (#9231): each asset under its name, holding
+/// the objects whose ids it lists, in the order of the assets' keys. The layer's id, which
+/// Illustrator lists with each asset's art, isn't an object to export.
+#[test]
+fn the_asset_export_collection_opens_with_its_assets_and_their_art() {
+    let record = asset_record(&[("3", "Asset 3", &[4, 1]), ("1", "Asset 1", &[1, 2]), ("2", "Logo", &[3, 1])]);
+    let doc = read_ok(&format!("{record}{}", asset_art())).doc;
+    let want = [("Asset 1".to_string(), vec![10.0]), ("Logo".to_string(), vec![60.0]), ("Asset 3".to_string(), vec![110.0])];
+    assert_eq!(asset_lefts(&doc), want);
+    let ids: std::collections::HashSet<u64> = doc.assets.iter().map(|a| a.id).collect();
+    assert_eq!(ids.len(), 3, "each asset has its own id");
+    assert!(doc.assets.iter().all(|a| doc.node(vectorcraft_doc::NodeId(a.id)).is_none()), "asset ids aren't object ids");
+    // An asset holding two objects keeps both; one whose art is all gone, or that names only the
+    // layer, doesn't open.
+    let record = asset_record(&[("1", "Pair", &[2, 4]), ("2", "Gone", &[9]), ("3", "Layer", &[1])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{record}{}", asset_art())).doc), [("Pair".to_string(), vec![10.0, 110.0])]);
+    // Without the collection, there are no assets.
+    assert!(read_ok(&asset_art()).doc.assets.is_empty());
+}
+
+/// Only the first `/Document` dictionary's Asset Export collection is read: when it has no assets,
+/// a later dictionary's collection doesn't supply them.
+#[test]
+fn an_empty_first_asset_export_collection_is_the_one_read() {
+    let later = asset_record(&[("1", "Later", &[2])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{later}{later}{}", asset_art())).doc), [("Later".to_string(), vec![10.0])]);
+    let doc = read_ok(&format!("{}{later}{}", asset_record(&[]), asset_art())).doc;
+    assert!(doc.assets.is_empty(), "{:?}", asset_lefts(&doc));
 }

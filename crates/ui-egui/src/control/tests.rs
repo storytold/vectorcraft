@@ -959,6 +959,72 @@ fn render_takes_the_artboard_asked_for() {
     assert_eq!([&r["result"]["width"], &r["result"]["height"]].map(Value::as_u64), [Some(64), Some(64)], "null keeps the default: {r}");
 }
 
+/// `ui.render` warns as a PNG export does when an image couldn't be decoded and when a Rasterize
+/// image was made at the resolution of the drawing around it, also when it writes a file, and says
+/// nothing when neither happened.
+#[test]
+fn render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = written.clone();
+    let services = Services {
+        write: Some(Box::new(move |path: &str, _: &[u8]| {
+            sink.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Services::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services).with_control(rx);
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        reply.try_recv().unwrap()
+    };
+    let new = json!({"width": 1100, "height": 80, "units": "Points"});
+    request(&mut app, "engine.execute", json!({"command": "file.new", "params": new}));
+    let r = request(&mut app, "ui.render", json!({}));
+    assert_eq!(r["result"].get("warnings"), None, "{r}");
+
+    // A red PNG whose pixel data is cut short after the first `IDAT` chunk's type, as a document
+    // saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+    app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    app.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    app.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = app.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let r = request(&mut app, "ui.render", json!({}));
+    assert_eq!(r["result"]["warnings"], warnings, "ui.render warns as a PNG export does: {}", r["result"]["warnings"]);
+    let r = request(&mut app, "ui.render", json!({"path": "shot.png"}));
+    assert_eq!(r["result"]["warnings"], warnings, "ui.render with a path: {}", r["result"]["warnings"]);
+    assert_eq!(*written.lock().unwrap(), ["shot.png"]);
+}
+
 /// Each method of the control table reaches its handler and refuses a param of the wrong type before
 /// it changes anything; the app's own commands refuse one too, and omitting it or giving null keeps
 /// its default.
@@ -1464,4 +1530,95 @@ fn render_draws_every_stacks_pixels_after_a_canvas_frame_past_its_budget() {
         .render_options(vectorcraft_render::encode::RasterFormat::Png);
     let want = vectorcraft_render::Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 0.5, &opts).to_png().unwrap();
     assert!(got == want, "ui.render draws as a renderer with no budget does");
+}
+
+/// One host frame of `app` on `ctx` with `raw`: the input the host hands before the frame, then the
+/// UI passes. `pass` runs at the start of each pass.
+fn host_frame(app: &mut VectorcraftApp, ctx: &egui::Context, mut raw: egui::RawInput, mut pass: impl FnMut(&egui::Context)) {
+    app.adopt_context(ctx);
+    app.raw_input(ctx, &mut raw);
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+    let mut out = ctx.run_ui(raw, |ui| {
+        pass(ui.ctx());
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// The input the host hands before the next frame, which publishes the passes of the frame before.
+fn next_input(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+}
+
+/// A frame with a key records one sample of the work before its UI pass (`perf.inputRuns`), which
+/// `frameMs` leaves out, and the next frame's input reports a frame of one pass with no discards.
+#[test]
+fn a_frame_with_a_key_records_one_input_span() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    let before = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    let key = |pressed| egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![key(true), key(false)], ..Default::default() };
+    host_frame(&mut app, &ctx, raw, |_| {});
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    let runs = |perf: &Value| perf["inputRuns"].as_u64().unwrap_or_else(|| panic!("inputRuns is a count: {perf}"));
+    assert_eq!(runs(&perf), runs(&before) + 1, "{before} then {perf}");
+    next_input(&mut app, &ctx);
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(perf["passes"], 1, "{perf}");
+    assert_eq!(perf["discardReasons"], json!([]), "{perf}");
+    assert_eq!(perf["accesskit"], true, "the test window has the access tree on: {perf}");
+    for key in ["frameMs", "inputMs", "dockMs", "canvasMs", "passesMs"] {
+        assert!(perf[key].is_number(), "{key}: {perf}");
+    }
+}
+
+/// A frame whose first pass egui discards reports both passes and the reason once the next frame's
+/// input has run, and a frame that asks for a rerun in every pass lists the request egui denied.
+#[test]
+fn a_discarded_pass_counts_in_the_frame_and_names_its_reason() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            ctx.request_discard("perf test discard");
+        }
+    });
+    next_input(&mut app, &ctx);
+    let spans = &app.spans;
+    assert_eq!(spans.passes, 2, "{spans:?}");
+    assert_eq!(spans.discard_reasons.len(), 1, "{spans:?}");
+    assert!(spans.discard_reasons[0].ends_with(" perf test discard"), "{spans:?}");
+    assert!(spans.discard_reasons[0].starts_with("tests.rs:"), "the reason names the file without its folders: {spans:?}");
+    // The next frame without a discard reports one pass and no reasons.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    next_input(&mut app, &ctx);
+    assert_eq!((app.spans.passes, app.spans.discard_reasons.len()), (1, 0), "{:?}", app.spans);
+    // A request in every pass: the last one, which egui's pass limit denies, is listed too.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| ctx.request_discard("perf test discard"));
+    next_input(&mut app, &ctx);
+    assert!(app.spans.passes > 1, "{:?}", app.spans);
+    assert_eq!(app.spans.discard_reasons.len(), app.spans.passes, "{:?}", app.spans);
+}
+
+/// A window's canvas time adds up within one pass, a later pass of that window (a rerun) replaces
+/// it, and the frame's `canvasMs` adds up each window's last pass.
+#[test]
+fn canvas_time_keeps_each_windows_last_pass() {
+    let mut spans = crate::caches::FrameSpans::default();
+    let (main, floating) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("floating document"));
+    spans.add_canvas(main, 1, 2.0);
+    spans.add_canvas(main, 1, 1.0);
+    spans.add_canvas(floating, 4, 8.0);
+    spans.add_canvas(floating, 5, 0.5);
+    spans.next_passes = 1;
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
+    // A frame that ran no pass of the main window publishes nothing.
+    spans.add_canvas(main, 2, 9.0);
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
 }

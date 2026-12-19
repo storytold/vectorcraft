@@ -23,6 +23,15 @@ pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| outline_of(n).is_some())).collect())
 }
 
+/// The type paths whose gradients can be edited. Graph designs regenerate their own artwork.
+pub(crate) fn gradient_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let mut ids = targets(s, p)?;
+    if let Some(st) = s.active() {
+        ids.retain(|id| !st.doc.is_graph_design_art(*id));
+    }
+    Ok(ids)
+}
+
 /// The stored fills and strokes of `n`'s type path, in paint order (none for anything but type),
 /// read without building the type path's geometry.
 fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
@@ -35,14 +44,16 @@ fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
 /// The fill (`fill`) or stroke of the type paths that `p`'s `item` names, as the Appearance panel
 /// lists them for a selected type path (paint order, from 0). Without `item`, the active row applies
 /// when it has the edited kind in every target; otherwise, and with null, the topmost one applies.
-/// An explicit index that is not a number, or that names no fill (or stroke) of
+/// The active row is a row of the first selected type path, so it does not apply when that path is
+/// generated graph art left out of `ids` ([`gradient_targets`]). An explicit index that is not a number, or that names no fill (or stroke) of
 /// every one of `ids`, is an error of command `cmd`.
 pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<Option<usize>> {
     let index = match p.get("item") {
         None => {
             let active = s.appearance_item().filter(|index| {
-                ids.iter().all(|id| {
-                    s.active().and_then(|st| st.doc.node(*id)).is_some_and(|n| stored_items(n).get(*index).is_some_and(|it| it.is_fill() == fill))
+                s.active().is_some_and(|st| {
+                    st.selection.subjects().first().is_none_or(|first| ids.contains(first) || !st.doc.is_graph_design_art(*first))
+                        && ids.iter().all(|id| st.doc.node(*id).is_some_and(|n| stored_items(n).get(*index).is_some_and(|it| it.is_fill() == fill)))
                 })
             });
             return Ok(active);
