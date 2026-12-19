@@ -6695,7 +6695,8 @@ object loses its paint; a group's members lose their paint, while the group keep
 where all of its visible members overlap: two members that do not overlap clip everything away. Compound
 holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
 made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
-and PDF. Hit testing follows the common region between visible group members. Text is measured by its frame in
+and PDF. A text clipping path on a perspective plane follows its projected glyphs, including its geometry effects.
+Hit testing follows the common region between visible group members. Text is measured by its frame in
 outline view and when no evaluated clipping region is needed.
 
 `object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
