@@ -145,7 +145,7 @@ pub(crate) struct Open {
     /// The text the dialog opened on.
     target: FormatTarget,
     /// The opening stories' frame IDs and, for a Type-tool range, their text ([`story_text`]).
-    text: Option<Vec<(NodeId, Option<String>)>>,
+    text: Option<Vec<StoryFrames>>,
     /// The baseline document and result of the last story comparison.
     story_comparison: Option<(Arc<Document>, bool)>,
     /// The values the dialog opened with.
@@ -201,24 +201,31 @@ fn story_document<'a>(app: &'a VectorcraftApp, preview: &LivePreview) -> Option<
     })
 }
 
-/// The frames of the target's stories in `doc`, each once, a story's frames in thread order, and for a
-/// range the Type tool selects, the characters of each frame: the range's frame-local offsets name other
-/// characters once the text or the frame it starts in changes, as typing or a resized earlier frame does.
-/// For selected objects and a story selected whole, only the frames are listed: the change sets all of
-/// their text, so edited characters do not matter, but a frame threaded on since does.
-fn story_text(doc: &Document, target: &FormatTarget) -> Option<Vec<(NodeId, Option<String>)>> {
+/// The frames of a story in thread order, with the characters of each frame where [`story_text`] compares
+/// them.
+type StoryFrames = Vec<(NodeId, Option<String>)>;
+
+/// The frames of each of the target's stories in `doc`, one list for each story, and for a range the Type
+/// tool selects, the characters of each frame: the range's frame-local offsets name other characters once
+/// the text or the frame it starts in changes, as typing or a resized earlier frame does. For selected
+/// objects and a story selected whole, only the frames are listed: the change sets all of their text, so
+/// edited characters do not matter, but a frame or another story threaded on since does.
+fn story_text(doc: &Document, target: &FormatTarget) -> Option<Vec<StoryFrames>> {
+    let frames_only = |story: Vec<NodeId>| -> StoryFrames { story.into_iter().map(|frame| (frame, None)).collect() };
     match target {
         FormatTarget::Objects(ids, _) => {
             let mut taken = HashSet::new();
-            let mut frames = Vec::new();
+            let mut stories = Vec::new();
             for id in ids {
                 if !taken.contains(id) {
-                    frames.extend(doc.story_of(*id).into_iter().filter(|frame| taken.insert(*frame)).map(|frame| (frame, None)));
+                    let story = doc.story_of(*id);
+                    taken.extend(story.iter().copied());
+                    stories.push(frames_only(story));
                 }
             }
-            Some(frames)
+            Some(stories)
         }
-        FormatTarget::Story(frames) => Some(doc.story_of(*frames.first()?).into_iter().map(|frame| (frame, None)).collect()),
+        FormatTarget::Story(frames) => Some(vec![frames_only(doc.story_of(*frames.first()?))]),
         FormatTarget::Range(id, ..) => doc
             .story_of(*id)
             .into_iter()
@@ -226,7 +233,8 @@ fn story_text(doc: &Document, target: &FormatTarget) -> Option<Vec<(NodeId, Opti
                 NodeKind::Text(t) => Some((frame, Some(t.plain_text()))),
                 _ => None,
             })
-            .collect(),
+            .collect::<Option<StoryFrames>>()
+            .map(|story| vec![story]),
     }
 }
 
@@ -1141,6 +1149,41 @@ mod tests {
         ));
         driver::cancel(&mut app);
         assert_eq!(app.session.active().unwrap().doc.story_of(NodeId(a)), [NodeId(a), NodeId(b), NodeId(c)]);
+    }
+
+    /// Two selected objects threaded into one story stop the preview, and OK is refused, whichever of them
+    /// comes first in the thread.
+    #[test]
+    fn warichu_preview_stops_when_two_selected_objects_are_threaded_together() {
+        for second_first in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+            let mut area = |x: i32, text: &str| {
+                let p = json!({"x": x, "y": 10, "text": text, "size": 12, "area": {"width": 200, "height": 50}});
+                app.run("text.create", p).unwrap()["id"].as_u64().unwrap()
+            };
+            let (a, b) = (area(10, "one"), area(250, "two"));
+            app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
+            app.run("select.set", json!({"ids": [a, b]})).unwrap();
+            app.run("ui.warichuSettings", json!({})).unwrap();
+            assert_eq!(app.warichu.as_ref().unwrap().target, FormatTarget::Objects(vec![NodeId(a), NodeId(b)], None));
+            driver::set(&mut app, "warichuLines", json!(4));
+            driver::pump(&mut app);
+            assert!(settings(&app, a).iter().any(|r| r.1 == 4), "the preview shows");
+
+            let order = if second_first { [b, a] } else { [a, b] };
+            app.run("text.thread.setNeighbor", json!({"id": order[0], "side": "next", "neighbor": order[1]})).unwrap();
+            assert_eq!(app.session.active().unwrap().doc.story_of(NodeId(a)), order.map(NodeId));
+            driver::pump(&mut app);
+            let lines: Vec<u8> = [a, b].iter().flat_map(|&id| settings(&app, id)).map(|r| r.1).collect();
+            assert!(!lines.is_empty() && lines.iter().all(|&n| n == 2), "the preview goes back with {order:?}: {lines:?}");
+            let dialog = craft::ui::dialog::dialog_id(KIND);
+            crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
+            assert!(matches!(
+                app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+                Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("text changed")
+            ));
+        }
     }
 
     /// A selected type object's characters can change while the dialog is open: the change sets all of its
