@@ -402,30 +402,98 @@ fn blend_mode(b: co::BlendMode) -> BlendMode {
     }
 }
 
-/// The path a `file:` URI names; `None` for another scheme.
-fn file_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// The path a `file:` URI names, read as the document links read a stored `file:` URL
+/// ([`craft_docpath::resolve`]): the scheme in any letter case, an empty or `localhost` host,
+/// escapes decoded and the query and fragment left out. A Windows drive or network path is kept on
+/// every platform, and a path rooted without a drive is kept for the document link to anchor; the
+/// document link checks the share when it is followed. `None` for another scheme, an escape that
+/// is not UTF-8, a control character or a relative path.
+pub(super) fn file_path(uri: &str) -> Option<String> {
+    let rest = uri.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("file:")).and(uri.get(5..))?;
+    decoded(rest.split(['?', '#']).next().unwrap_or_default())?;
+    let path = match craft_docpath::resolve(uri, None) {
+        Ok(path) => path,
+        Err(refused @ (craft_docpath::Refused::Network | craft_docpath::Refused::Device)) => network_path(rest, refused)?,
+        Err(_) => return None,
+    };
+    if !rooted(&path) {
+        return None;
+    }
+    path.into_os_string().into_string().ok()
+}
+
+/// Whether `path` is absolute here, starts with a separator, or is a Windows drive path (`C:\`).
+fn rooted(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        || path
+            .to_str()
+            .is_some_and(|path| path.starts_with(['/', '\\']) || matches!(path.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()))
+}
+
+/// The path of `file:` followed by `rest` when the shared reader refused it, `refused`, as another
+/// computer's file or a device path: `//server/share/f`, `////server/share/f`, or a Windows verbatim
+/// path in a URI with an empty authority (`////%3F/UNC/server/share/f`, `////%3F/C:/f`). The server
+/// is the segment before the first separator, decoded on its own; the rest is decoded and split at either
+/// separator. A network path resolves as a link in a document on its share, and a verbatim path in
+/// its plain form. `None` when a path refused as a device is not verbatim, when the server or share
+/// is empty or only dots and spaces, or holds a character Windows allows in neither name (a
+/// separator or one of `: * ? " < > |`), when the server is `localhost`, and for a verbatim path whose
+/// plain form would name another file: a name that ends in a dot or a space, or an empty name before
+/// the last, or a drive prefix with no following separator.
+fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path::PathBuf> {
+    let tail = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
+    let raw = tail.split(['?', '#']).next()?;
+    let (raw_first, raw_remainder) = raw.split_once(['/', '\\']).unwrap_or((raw, ""));
+    let first = decoded(raw_first)?;
+    let remainder = decoded(raw_remainder)?;
+    let mut segments = remainder.split(['/', '\\']);
+    let server = if first == "?" && rest.starts_with("////") {
+        let prefix = segments.next()?;
+        if segments.clone().any(|segment| segment.ends_with(['.', ' '])) || segments.clone().rev().skip(1).any(str::is_empty) {
+            return None;
+        }
+        if matches!(prefix.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            segments.clone().next()?;
+            let path = segments.collect::<Vec<_>>().join(r"\");
+            return craft_docpath::resolve(&format!(r"{prefix}\{path}"), None).ok();
+        }
+        if !prefix.eq_ignore_ascii_case("UNC") {
+            return None;
+        }
+        segments.next()?
+    } else {
+        if refused != craft_docpath::Refused::Network {
+            return None;
+        }
+        &first
+    };
+    let share = segments.next()?;
+    let plain = |part: &str| !part.trim_matches(['.', ' ']).is_empty() && !part.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']);
+    if !plain(server) || !plain(share) || server.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let document = format!(r"\\{server}\{share}\document");
+    let path = segments.collect::<Vec<_>>().join(r"\");
+    craft_docpath::resolve(&format!(r"\\{server}\{share}\{path}"), Some(std::path::Path::new(&document))).ok()
+}
+
+/// `path` with its percent escapes decoded once; `None` when the result is not UTF-8.
+fn decoded(path: &str) -> Option<String> {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| char::from(b).to_digit(16);
-        match (bytes[i], bytes.get(i + 1).and_then(|b| hex(*b)), bytes.get(i + 2).and_then(|b| hex(*b))) {
+    while let Some(&b) = bytes.get(i) {
+        match (b, hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
             (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
+                decoded.extend(u8::try_from(h * 16 + l));
                 i += 3;
             }
-            (b, ..) => {
-                out.push(b);
+            _ => {
+                decoded.push(b);
                 i += 1;
             }
         }
     }
-    let path = String::from_utf8(out).ok()?;
-    // `file:///C:/…` names a Windows path.
-    Some(match path.as_bytes() {
-        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_string(),
-        _ => path,
-    })
+    String::from_utf8(decoded).ok()
 }

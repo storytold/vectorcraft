@@ -215,7 +215,17 @@ fn carry(old: &LiveShape, new: &LiveShape) -> Option<Affine> {
 pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(
         p,
-        &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "recoverRoundedCorners", "relativeRadii", "strokes", "patterns"],
+        &[
+            "constrainPie",
+            "invertPie",
+            "makeSidesEqual",
+            "rectanglesOnly",
+            "recoverRoundedCorners",
+            "relativeRadii",
+            "strokes",
+            "symbolArtStrokes",
+            "patterns",
+        ],
         "object.setLiveShape",
     )?;
     check_numbers(p, &["radius", "sides", "points", "ratio"], "object.setLiveShape")?;
@@ -510,14 +520,17 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // A shape that moves, turns or scales takes the rest of the object along as a transform does:
-    // Scale Strokes & Effects and Transform Patterns come from `strokes` and `patterns` or the
-    // preferences, and are noted in the journal so a replay does the same. Corner radii in the rest
-    // of the object keep their size, as the shape's own do; Scale Corners does not apply.
+    // Scale Strokes & Effects, scaling symbol art strokes and Transform Patterns take their
+    // options as a transform does, with the chosen values recorded for replay. Corner radii in
+    // the rest of the object keep their size, as the shape's own do.
     let carried: Vec<NodeId> = reshaped.iter().filter(|(_, (old, new))| carry(old, new).is_some()).map(|(id, _)| *id).collect();
     let scales = reshaped.values().any(|(old, new)| carry(old, new).is_some_and(|xf| Scaling::factor(xf).is_some()));
     let base = if scales {
         let sc = scaling_options(s, p);
         s.note_journal("strokes", serde_json::json!(sc.strokes));
+        if sc.strokes {
+            s.note_journal("symbolArtStrokes", serde_json::json!(sc.symbol_art_strokes));
+        }
         sc
     } else {
         Scaling::default()
