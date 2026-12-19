@@ -13797,7 +13797,15 @@ Repeats from a held Escape leave the count alone. The canvas preference `boundin
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
-box. `highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
+box. The canvas preference `radialRepeatCenterHandle` (General › Repeat › Show a Center Handle on Radial Repeats,
+off by default) applies on the app's canvas. When enabled, a selected radial repeat whose radius is above 0 shows
+a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
+selection edges and the bounding box are visible (View › Show Edges, View › Show Bounding Box). A drag that moves the center takes one undo step (`object.repeat.options` with
+`center`), and the instance count and the radius stay the same. At a radius of 0, the center handle is hidden and
+the radius handle at the center takes the press. Where a shown center point (Attributes › Show Center)
+lies on the center handle, the point takes precedence over that handle, and a press it
+receives moves the repeat rather than the circle's center.
+`highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
 substituted — ligatures, contextual forms — on screen; Document Setup's Highlight Substituted Glyphs stays
 separate). `highlightSubstitutedFonts` (on by default: the canvas paints pink behind text drawn in a substitute for a
 missing font, in every document). `trimInnerStrokeLobes` (General › Trim Inner Stroke Lobes on Tight Curves,

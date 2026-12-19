@@ -720,6 +720,7 @@ impl Session {
             glyph_snap: self.prefs.glyph_snap,
             corner_widgets: view.corner_widgets,
             shape_widgets: view.shape_widgets,
+            radial_repeat_center: self.prefs.radial_repeat_center_handle,
             fill_active: self.fill_active,
             gradient_stop: pick_stop,
             tool_paints: self.tool_paints(!self.fill_active) || armed_for_tool,
