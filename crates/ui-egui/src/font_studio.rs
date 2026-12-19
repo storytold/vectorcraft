@@ -403,7 +403,7 @@ impl Studio {
             if !file_asks::can(app, PickKind::Open) {
                 return Err("No file picker is available.".into());
             }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff", "woff2"]);
             let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
             let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
@@ -1241,7 +1241,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 let label = tr("Characters to import");
                 ui.label(label);
                 TextField::new(label, Bind::bound(&mut s.import_characters)).show(ui);
-                if Button::new(tr("Choose TTF, OTF, or WOFF")).show(ui).clicked() {
+                if Button::new(tr("Choose TTF, OTF, WOFF, or WOFF2")).show(ui).clicked() {
                     action = Some("import");
                 }
             });
@@ -3182,7 +3182,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF, OTF, or WOFF";
+        let choose = "Choose TTF, OTF, WOFF, or WOFF2";
         panel.focus(choose);
         for picked in [
             Picked::Failed("Test font read failed.".into()),
@@ -3284,7 +3284,7 @@ mod tests {
         panel.type_into("Characters to import", "A");
         let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert_eq!(files.limits(), [Some(limit)]);
         picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. large.ttf exceeds this limit.")));
         file_asks::poll(&mut panel.app());
@@ -3292,7 +3292,7 @@ mod tests {
         assert_eq!(panel.app().ui.font_import_error.as_deref(), Some("Choose a font file of at most 32 MiB."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert_eq!(files.limits(), [Some(limit), Some(limit)]);
         picker.answer(Picked::Cancelled);
         file_asks::poll(&mut panel.app());
@@ -3322,24 +3322,25 @@ mod tests {
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("Save Settings"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
-        panel.focus("Choose TTF, OTF, or WOFF");
-        assert!(panel.focused("Choose TTF, OTF, or WOFF"));
+        panel.focus("Choose TTF, OTF, WOFF, or WOFF2");
+        assert!(panel.focused("Choose TTF, OTF, WOFF, or WOFF2"));
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(picker.requests().is_empty());
         assert!(panel.shows_role("Enter 1 to 256 characters to import.", Role::ALERT));
 
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
+        assert_eq!(picker.requests()[0].filters[0].extensions, ["ttf", "otf", "woff", "woff2"]);
         picker.cancel();
         file_asks::poll(&mut panel.app());
         assert!(panel.app().session.documents().is_empty());
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         picker.fail("Test font read failed.");
         file_asks::poll(&mut panel.app());
         assert!(panel.app().ui.status.contains("Test font read failed."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         picker.answer_contents(&[("proof.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -3349,7 +3350,7 @@ mod tests {
         panel.click("Import font outlines");
         panel.advance(1.);
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert!(panel.app().session.close_document(0));
         panel.frame();
         assert!(panel.shows("Import font outlines"));

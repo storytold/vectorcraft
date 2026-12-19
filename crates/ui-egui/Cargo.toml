@@ -132,7 +132,7 @@ egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-testkit = { workspace = true }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
@@ -140,6 +140,9 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+toml = "1"
 
 [build-dependencies]
 serde_json = { workspace = true }
