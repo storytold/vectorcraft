@@ -289,6 +289,13 @@ signed and published. Every bundled asset is listed with its licence in [`ASSETS
 
 **Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/vectorcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/vectorcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask vectorcraft    # the app
+brew install vectorcraft-cli       # the command-line tool
+```
+
 ### Windows
 
 | Build | Installer | Portable |
@@ -324,6 +331,12 @@ registration, so register the portable copy only when the installer's copy is no
 | Fedora/RHEL/openSUSE | `vectorcraft-<ver>-linux-x86_64.rpm` | `vectorcraft-<ver>-linux-aarch64.rpm` | |
 | Arch Linux | `vectorcraft-<ver>-linux-x86_64.pkg.tar.zst` | `vectorcraft-<ver>-linux-aarch64.pkg.tar.zst` | |
 | Tarball | `vectorcraft-<ver>-linux-x86_64.tar.gz` | `vectorcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
+
+The AppImage also holds the command-line tool. Start it with a leading `--cli`, for example
+`./vectorcraft-<ver>-linux-x86_64.AppImage --cli --help`. For an MCP client, register the AppImage's
+absolute path followed by `--cli` and the `mcp` arguments from
+[Use it from Claude Code and other agents](#use-it-from-claude-code-and-other-agents). A symlink to the
+AppImage named `vectorcraft-cli` starts the command-line tool too.
 
 RISC-V (riscv64) packages are `vectorcraft-<ver>-linux-riscv64.deb`,
 `vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`.

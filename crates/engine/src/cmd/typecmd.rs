@@ -332,19 +332,29 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
 /// (`dynamic_text` on area type, [`block::block_fit`]) sizes each line to the frame: part of the
 /// same undo step as the edit.
 pub(crate) fn refresh_bounds(t: &mut TextObject) {
+    refresh_bounds_with_layout(t);
+}
+
+/// Refresh a text object's caches and let callers reuse the layout that produced them. While the
+/// Type tool edits, the tool and the next frame reuse it too ([`vectorcraft_text::shared_layout`]).
+pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     // Edits that changed the paragraph count keep one paragraph style per paragraph.
     t.normalize_paras();
     block::block_fit(t);
-    refresh_fitted(t);
+    refresh_fitted(t)
 }
 
-/// The part of [`refresh_bounds`] after Block has fitted the lines.
-fn refresh_fitted(t: &mut TextObject) {
+/// The part of [`refresh_bounds_with_layout`] after Block has fitted the lines.
+fn refresh_fitted(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     auto_height(t);
+    let stamp = vectorcraft_text::LayoutStamp::now();
     let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    let lay = Arc::new(lay);
+    vectorcraft_text::share_layout(t, stamp, &lay);
+    lay
 }
 
 /// [`refresh_bounds`] after a change that set the leading of the character at `at` to `leading`
@@ -615,6 +625,17 @@ fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
     Ok(texts)
 }
 
+const RUBY_LAYOUT_OMITTED: &str = "Create Outlines: Ruby readings were omitted by bounded layout; text was left editable";
+
+fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result<()> {
+    if layout.ruby_omitted { Err(EngineError::Other(RUBY_LAYOUT_OMITTED.into())) } else { Ok(()) }
+}
+
+/// Expand propagates this one refusal while leaving its prior handling of other outline errors intact.
+pub(super) fn is_ruby_layout_omission_refusal(error: &EngineError) -> bool {
+    matches!(error, EngineError::Other(message) if message == RUBY_LAYOUT_OMITTED)
+}
+
 /// Text objects among `ids` and their descendants.
 fn text_ids(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     text_ids_where(d, ids, |_| true)
@@ -736,6 +757,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             let Some(n) = d.node(tid).cloned() else { continue };
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            require_complete_ruby_layout(&lay)?;
             let mut children = vec![];
             // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
             // run, before the runs after it, so its outlines go there too.
@@ -1709,6 +1731,16 @@ mod headline_tests {
 #[cfg(test)]
 mod ruby_tests {
     use super::*;
+
+    #[test]
+    fn omitted_ruby_layout_refuses_outline_conversion_with_a_specific_signal() {
+        let mut layout = vectorcraft_text::TextLayout::default();
+        assert!(require_complete_ruby_layout(&layout).is_ok(), "complete ordinary output remains convertible");
+        layout.ruby_omitted = true;
+        let error = require_complete_ruby_layout(&layout).unwrap_err();
+        assert!(is_ruby_layout_omission_refusal(&error));
+        assert!(!is_ruby_layout_omission_refusal(&EngineError::Other("another outline refusal".into())));
+    }
 
     fn session_with_text() -> (Session, u64) {
         let mut s = Session::new();

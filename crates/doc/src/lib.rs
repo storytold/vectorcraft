@@ -8,6 +8,11 @@
 
 pub mod appearance;
 pub mod arrow;
+mod art_bounds;
+pub use art_bounds::KeptArtBounds;
+#[cfg(any(test, feature = "visual-box-count"))]
+#[doc(hidden)]
+pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
@@ -17,6 +22,7 @@ pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
 pub mod corners;
+pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
@@ -80,6 +86,7 @@ pub mod repeater_radial;
 pub mod repeater_recursion;
 pub mod repeater_scatter;
 pub mod repeater_shapes;
+pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
 pub mod selection;
@@ -367,6 +374,9 @@ pub struct Document {
     /// Foreign data preserved on round-trip.
     #[serde(default, skip_serializing_if = "skip::is_empty_map")]
     pub unknown: Shared<serde_json::Map<String, serde_json::Value>>,
+    /// Named Repeater geometry saved with this drawing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_styles: Shared<std::collections::BTreeMap<String, repeater::RepeaterGrid>>,
     /// Transparency panel → Page Isolated Blending: the page is an isolated transparency group,
     /// so top-level blend modes don't blend with what lies under the page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

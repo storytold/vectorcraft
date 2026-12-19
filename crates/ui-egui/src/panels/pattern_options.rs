@@ -89,7 +89,7 @@ fn row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
 /// keeps two selects of one name apart.
 fn choose(ui: &mut Ui, name: &str, salt: &'static str, current: usize, labels: &[&'static str], enabled: bool) -> Option<usize> {
     let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, *l)).collect();
-    let pick = Select::new(name.to_owned(), Bind::given(current), &entries).id_salt(salt).enabled(enabled).show(ui);
+    let pick = Select::new(name.to_owned(), Bind::given(current), &entries).id_salt(salt).keeps_name(true).enabled(enabled).show(ui);
     pick.events.committed().copied()
 }
 
@@ -183,10 +183,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         }
         row(ui, tl!("Overlap:"), |ui, label| {
+            let caption = crate::i18n::colon(label);
             Row::new().show(ui, |ui, _| {
-                let h = choose(ui, label, "po-oh", usize::from(def.overlap.right_in_front), &["Left in Front", "Right in Front"], true);
+                let h = choose(
+                    ui,
+                    &format!("{caption} {}", tl!("Horizontal")),
+                    "po-oh",
+                    usize::from(def.overlap.right_in_front),
+                    &["Left in Front", "Right in Front"],
+                    true,
+                );
                 edits.extend(h.map(|i| json!({ "overlap": { "h": if i == 1 { "right" } else { "left" } } })));
-                let v = choose(ui, label, "po-ov", usize::from(def.overlap.bottom_in_front), &["Top in Front", "Bottom in Front"], true);
+                let v = choose(
+                    ui,
+                    &format!("{caption} {}", tl!("Vertical")),
+                    "po-ov",
+                    usize::from(def.overlap.bottom_in_front),
+                    &["Top in Front", "Bottom in Front"],
+                    true,
+                );
                 edits.extend(v.map(|i| json!({ "overlap": { "v": if i == 1 { "bottom" } else { "top" } } })));
             });
         });
@@ -289,6 +304,7 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
             json!({"instances": instances, "radius": radius, "startAngle": start_angle, "endAngle": end_angle, "reverseOverlap": reverse_overlap})
         }
         RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
+            // The dialog has no brick offset, so the command keeps each selected repeat's own.
             json!({"hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols, "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols})
         }
         RepeatKind::Mirror { angle, .. } => json!({"angle": angle}),
@@ -297,11 +313,133 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
     })
 }
 
+// The Repeat Options tests incur the cost of a full hosted app session and dialog lifecycle to exercise Preview, OK, and Cancel.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
+
+    fn brick_repeat(grid_type: TileType, offset: f64) -> (VectorcraftApp, NodeId) {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let art = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let repeat = app.run("object.repeat.grid", json!({"ids": [art], "rows": 2, "cols": 2})).unwrap();
+        app.run("object.repeat.options", json!({"gridType": grid_type.id(), "brickOffset": offset})).unwrap();
+        (app, NodeId(repeat["id"].as_u64().unwrap()))
+    }
+
+    fn stored_grid(app: &VectorcraftApp, id: NodeId) -> (u32, TileType) {
+        let doc = &app.session.active().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("expected a repeat") };
+        let RepeatKind::Grid { cols, grid_type, .. } = &spec.kind else { panic!("expected a grid repeat") };
+        (*cols, *grid_type)
+    }
+
+    fn pump_repeat_options(app: &mut VectorcraftApp, ctx: &egui::Context) {
+        for _ in 0..2 {
+            crate::dialogs::host::pump(app, ctx);
+        }
+    }
+
+    #[test]
+    fn repeat_options_keeps_custom_brick_offset_on_unchanged_ok() {
+        let offset = 0.25;
+        let tile = TileType::BrickByRow { offset };
+        let (mut app, repeat) = brick_repeat(tile, offset);
+        let (_, before) = stored_grid(&app, repeat);
+        assert_eq!(before, tile, "the fixture has a custom row stagger");
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = crate::dialogs::host::top_dialog(&app).expect("Repeat Options opened");
+        let ctx = app.ui_ctx.clone().unwrap();
+        let host = app.dialogs().unwrap();
+        host.with(|h| h.confirm_by_id(&ctx, dialog));
+        pump_repeat_options(&mut app, &ctx);
+
+        assert_eq!(host.with(|h| h.held_state(dialog)), Some(craft::ui::dialog::HeldOk::Accepted));
+        assert_eq!(stored_grid(&app, repeat).1, before, "unchanged OK preserves the stored row stagger");
+    }
+
+    #[test]
+    fn repeat_options_keeps_custom_brick_offset_during_preview_and_cancel() {
+        let offset = 0.75;
+        let tile = TileType::BrickByColumn { offset };
+        let (mut app, repeat) = brick_repeat(tile, offset);
+        let (cols, before_tile) = stored_grid(&app, repeat);
+        assert_eq!(before_tile, tile, "the fixture has a custom column stagger");
+        let before_doc = app.session.active().unwrap().doc.clone();
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = crate::dialogs::host::top_dialog(&app).expect("Repeat Options opened");
+        let ctx = app.ui_ctx.clone().unwrap();
+        let host = app.dialogs().unwrap();
+        host.with(|h| h.set_json_field(&ctx, dialog, "preview", json!(true))).unwrap();
+        pump_repeat_options(&mut app, &ctx);
+        let edited_cols = cols + 1;
+        host.with(|h| h.set_json_field(&ctx, dialog, "cols", json!(edited_cols))).unwrap();
+        pump_repeat_options(&mut app, &ctx);
+        let (live_cols, live_tile) = stored_grid(&app, repeat);
+
+        host.with(|h| h.cancel_by_id(&ctx, dialog));
+        pump_repeat_options(&mut app, &ctx);
+
+        assert_eq!(live_cols, edited_cols, "the column edit reached the document during Preview");
+        assert_eq!(live_tile, before_tile, "the live column edit preserves the stored stagger");
+        assert_eq!(app.session.active().unwrap().doc, before_doc, "Cancel restores the original document");
+    }
+
+    /// Two selected brick-by-row repeats whose offsets differ.
+    fn two_brick_repeats() -> (VectorcraftApp, [NodeId; 2], [TileType; 2]) {
+        let tiles = [0.25, 0.75].map(|offset| TileType::BrickByRow { offset });
+        let (mut app, first) = brick_repeat(tiles[0], 0.25);
+        let art = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("object.repeat.grid", json!({"ids": [art], "rows": 2, "cols": 2})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.repeat.options", json!({"gridType": "brickByRow", "brickOffset": 0.75})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        let repeats = [first, NodeId(second)];
+        assert_eq!(repeats.map(|r| stored_grid(&app, r).1), tiles, "the fixture has two offsets");
+        (app, repeats, tiles)
+    }
+
+    /// Preview, with Grid Type switched to Grid and back, and OK leave each selected repeat its own brick offset, in one
+    /// undo step; Cancel puts both repeats back.
+    #[test]
+    fn repeat_options_keeps_each_selected_repeats_brick_offset() {
+        for accept in [true, false] {
+            let (mut app, repeats, tiles) = two_brick_repeats();
+            let before_doc = app.session.active().unwrap().doc.clone();
+            let steps = app.session.active().unwrap().history.undo.len();
+
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            let dialog = crate::dialogs::host::top_dialog(&app).expect("Repeat Options opened");
+            let ctx = app.ui_ctx.clone().unwrap();
+            let host = app.dialogs().unwrap();
+            for (field, value) in [("preview", json!(true)), ("gridType", json!("grid")), ("gridType", json!("brickByRow")), ("cols", json!(3))] {
+                host.with(|h| h.set_json_field(&ctx, dialog, field, value)).unwrap();
+                pump_repeat_options(&mut app, &ctx);
+                if app.session.active().unwrap().doc != before_doc {
+                    let shown = repeats.map(|r| stored_grid(&app, r).1);
+                    assert!(shown == tiles || shown == [TileType::Grid; 2], "Preview after {field}: {shown:?}");
+                }
+            }
+            let expected = [(3, tiles[0]), (3, tiles[1])];
+            assert_eq!(repeats.map(|r| stored_grid(&app, r)), expected, "Preview keeps both offsets");
+
+            host.with(|h| if accept { h.confirm_by_id(&ctx, dialog) } else { h.cancel_by_id(&ctx, dialog) });
+            pump_repeat_options(&mut app, &ctx);
+            let undo_steps = app.session.active().unwrap().history.undo.len();
+            if accept {
+                assert_eq!(repeats.map(|r| stored_grid(&app, r)), expected, "OK keeps both offsets");
+                assert_eq!(undo_steps, steps + 1, "OK is one undo step");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(repeats.map(|r| stored_grid(&app, r)), [(2, tiles[0]), (2, tiles[1])], "Undo restores both repeats");
+            } else {
+                assert_eq!(app.session.active().unwrap().doc, before_doc, "Cancel restores the original document");
+                assert_eq!(undo_steps, steps, "Cancel records no undo step");
+            }
+        }
+    }
 
     /// A panel over a document with one pattern, "Dots", in editing mode.
     fn editing_panel() -> Panel {
@@ -310,6 +448,51 @@ mod tests {
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
         Panel::new(app, show)
+    }
+
+    fn check_overlap_names_for_accessible_keyboard_edits(code: &str) {
+        use crate::i18n::{Lang, LangExt};
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        let previous = crate::i18n::current();
+        {
+            let mut panel = editing_panel();
+            panel.app().session.prefs.interface_language = code.into();
+            crate::i18n::set_current(Lang::from_code(code).unwrap());
+            panel.frame();
+            let caption_stem = side_name(tl!("Overlap:"));
+            let caption = crate::i18n::colon(&caption_stem);
+            let horizontal = format!("{caption} {}", tl!("Horizontal"));
+            let vertical = format!("{caption} {}", tl!("Vertical"));
+            for name in [&horizontal, &vertical] {
+                assert!(panel.shows_role(name, Role::COMBO_BOX), "the overlap axis has its own accessible name: {name}");
+            }
+            // The side label paints its colon in a separate text run.
+            assert_eq!(panel.painted(&caption_stem).len(), 1, "the two controls keep one visible caption");
+            let before = editing(&panel.app()).unwrap().0.overlap;
+            for (name, was_front) in [(&horizontal, before.right_in_front), (&vertical, before.bottom_in_front)] {
+                panel.focus(name);
+                assert!(panel.focused_role(name, Role::COMBO_BOX), "accessible focus reaches {name}");
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.key(if was_front { Key::Home } else { Key::End }, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                let after = editing(&panel.app()).unwrap().0.overlap;
+                assert_eq!(after.right_in_front, !before.right_in_front, "the horizontal choice changes only on its own edit");
+                assert_eq!(after.bottom_in_front, if name == &horizontal { before.bottom_in_front } else { !before.bottom_in_front });
+            }
+        }
+        crate::i18n::set_current(previous);
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_english() {
+        check_overlap_names_for_accessible_keyboard_edits("en");
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_german() {
+        check_overlap_names_for_accessible_keyboard_edits("de");
     }
 
     #[test]

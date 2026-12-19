@@ -206,10 +206,10 @@ fn optical_pair_after_separate_combining_mark_uses_base_outline() {
         }
         layout(db(), &TextObject::point(Point::ZERO, text, style)).glyphs.iter().map(|g| (g.byte, g.advance)).collect::<Vec<_>>()
     };
-    let plain = advances("II", false);
-    let plain_zero = advances("II", true);
-    let accented = advances("I\u{30d}I", false);
-    let accented_zero = advances("I\u{30d}I", true);
+    let plain = advances("To", false);
+    let plain_zero = advances("To", true);
+    let accented = advances("T\u{30d}o", false);
+    let accented_zero = advances("T\u{30d}o", true);
     assert_eq!(accented.len(), 3, "the accent has its own glyph");
     assert_eq!(accented[0].0, accented[1].0, "the base and mark share a cluster");
     assert!((accented[0].1 - accented_zero[0].1).abs() < 0.01, "the base keeps its advance");
@@ -245,6 +245,33 @@ fn optical_pair_after_rtl_separate_mark_uses_base_outline() {
         plain.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>() - plain_zero.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>();
     assert!(plain_correction.abs() > 0.1, "Optical adjusts the unmarked pair");
     assert!((correction - plain_correction).abs() < 0.01, "the marked cluster uses the base outline");
+}
+
+/// Capitals with open sides (the arms of `E`, the bar of `T`, the curves of `S`) keep the font's
+/// spacing under Optical instead of closing almost to touching (#12811), while diagonal capital
+/// pairs still close up.
+#[test]
+fn optical_keeps_open_sided_capitals_at_the_fonts_spacing() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, optical_kerning: true, ..CharStyle::default() };
+    let advances = |text: &str, kerning: Option<f64>| {
+        layout(db(), &TextObject::point(Point::ZERO, text, CharStyle { kerning, ..st.clone() })).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+    };
+    for pair in ["KE", "ER", "RN", "TE", "ES", "ST", "EE", "II"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!((optical[0] - zero[0]).abs() <= 2.0, "{pair} stays within 0.02 em of the font's spacing: {optical:?} {zero:?}");
+    }
+    for pair in ["LT", "FA"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!(optical[0] < zero[0] - 1.0, "{pair} closes up: {optical:?} {zero:?}");
+    }
+    let (optical, zero) = (advances("KERN TEST", None), advances("KERN TEST", Some(0.0)));
+    let (optical_width, zero_width) = (optical.iter().sum::<f64>(), zero.iter().sum::<f64>());
+    assert!(optical_width >= zero_width * 0.99, "KERN TEST is not squeezed: {optical_width} against {zero_width}");
+    let cased =
+        |style: CharStyle| layout(db(), &TextObject::point(Point::ZERO, "kern test", style)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(cased(CharStyle { all_caps: true, ..st.clone() }), optical, "All Caps spaces its capitals as typed capitals");
+    let full_size = CharStyle { small_caps: Some(100.0), ..st.clone() };
+    assert_eq!(cased(full_size), optical, "Small Caps at full size spaces its capitals as typed capitals");
 }
 
 /// Optical spaces pairs by the face's own stem spacing (#5336): straight pairs like `nn` keep the
@@ -316,7 +343,7 @@ fn recurring_optical_pairs_have_equal_corrections() {
 #[test]
 fn metrics_pair_survives_transition_to_optical() {
     let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
-    let mut text = TextObject::point(Point::ZERO, "AVV", st);
+    let mut text = TextObject::point(Point::ZERO, "AVl", st);
     let advances = |text: &TextObject| layout(db(), text).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
     let metrics = advances(&text);
     let mut unkerned = text.clone();
@@ -325,7 +352,7 @@ fn metrics_pair_survives_transition_to_optical() {
     edit::style_range(&mut text.runs, 1, 3, |s| s.optical_kerning = true);
     let mixed = advances(&text);
     assert!((mixed[0] - metrics[0]).abs() < 0.01, "the metrics AV pair crosses the mode change");
-    let mut optical = TextObject::point(Point::ZERO, "VV", text.runs[1].style.clone());
+    let mut optical = TextObject::point(Point::ZERO, "Vl", text.runs[1].style.clone());
     let optical_pair = advances(&optical)[0];
     optical.runs[0].style.kerning = Some(0.0);
     assert!((mixed[1] - optical_pair).abs() < 0.01, "the first Optical V keeps its next pair");
@@ -846,7 +873,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let unwrapped = layout(db(), &t);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let half = wrapped(Rect::new(150.0, 0.0, 300.0, 200.0).to_path(0.1));
@@ -864,7 +891,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
 fn a_frame_a_wrap_object_covers_overflows_and_a_complex_wrap_shape_is_laid_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let covered = wrapped(Rect::new(-10.0, -10.0, 310.0, 210.0).to_path(0.1));
@@ -1112,6 +1139,38 @@ fn every_line_composer_balances_ragged_lines() {
         let forced = layout_with(db(), &t, &LayoutOptions { composer: Some(Composer::SingleLine), ..Default::default() });
         assert_eq!(line_texts(&t, &forced), greedy);
     }
+}
+
+/// The Balanced composers set ragged lines, the last one too, closer to the same length than
+/// Every-line does, with every line fitting, and in these rectangular frames in as many lines. Justified lines fill the measure
+/// already: they break as Every-line breaks them.
+#[test]
+fn balanced_composer_evens_out_the_line_lengths() {
+    const S: &str = "Destroy all creatures with toughness X or less.";
+    let w = natural_width("Destroy all creatures with toughness X or", 12.0) + 2.0;
+    let spread = |lines: &[String]| {
+        let widths: Vec<f64> = lines.iter().map(|line| natural_width(line.trim_end(), 12.0)).collect();
+        widths.iter().copied().fold(f64::NEG_INFINITY, f64::max) - widths.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    for (text, width) in [(S, w), (COPY, 190.0), (COPY, 310.0)] {
+        for (justify, composer) in [(Justify::Left, Composer::Balanced), (Justify::Center, Composer::StandardBalanced)] {
+            let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
+            t.para.composer = Composer::EveryLine;
+            let every = line_texts(&t, &layout(db(), &t));
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            let balanced = line_texts(&t, &l);
+            assert_eq!(balanced.len(), every.len(), "as many lines: {balanced:?}");
+            assert_eq!(balanced.concat().replace(' ', ""), every.concat().replace(' ', ""), "nothing is lost");
+            assert!(spread(&balanced) < spread(&every), "{width}: {balanced:?} against {every:?}");
+            assert_eq!(l.lines.len(), balanced.len());
+            assert!(l.lines.iter().all(|line| line.x1 - line.x0 <= width + 1e-6), "every line fits");
+        }
+    }
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 190.0, 4000.0), Justify::JustifyLeft);
+    let every = line_texts(&t, &layout(db(), &t));
+    t.para.composer = Composer::Balanced;
+    assert_eq!(line_texts(&t, &layout(db(), &t)), every, "justified");
 }
 
 /// Every-line evens the rag of a long ragged paragraph: the spread of the line ends is no worse
@@ -1674,7 +1733,7 @@ fn vertical_align_in_a_circle_reflows_and_stays_inside() {
 fn vertical_align_with_text_wrap_flows_again_around_the_object() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
     let obstacle = Rect::new(100.0, 250.0, 200.0, 330.0).to_path(0.1);
-    t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
+    t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
     let top = layout(db(), &t);
     let bottom = layout_with(db(), &t, &valign(VerticalAlign::Bottom));
     assert!(!bottom.overflow);

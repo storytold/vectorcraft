@@ -250,8 +250,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
             }
         });
     }
-    transform_section(app, ui);
-    transform_section::corner_rows(app, ui);
+    selection_sections::transform(app, ui);
     // The Gradient tool: the gradient's type and, for a freeform one, how clicks add points (#921).
     if app.session.tool_id() == "gradient" {
         section(tl!("Gradient")).show(ui, |ui, _| {
@@ -277,26 +276,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         crate::dialogs::dimension::properties_section(app, ui);
     }
     appearance_section::appearance_section(app, ui);
-    section(tl!("Align")).show(ui, |ui, _| {
-        Row::new().wrap(true).show(ui, |ui, _| {
-            super::align::align_buttons(app, ui);
-            // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-            more_options(ui, "align", tl!("More Align options"));
-        });
-    });
+    selection_sections::align(app, ui);
     if n_sel > 1 {
-        pathfinder_section(app, ui);
+        selection_sections::pathfinder(app, ui);
     }
     if anchors != crate::chrome::AnchorControls::None {
         section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
     }
-    section(tl!("Quick Actions")).show(ui, |ui, _| {
-        if is_image {
-            crate::panels::image_trace::trace_button(app, ui);
-        }
-        quick_action_buttons(app, ui);
-        appearance_section::global_edit_row(app, ui);
-    });
+    selection_sections::quick_actions(app, ui, is_image);
 }
 
 /// The Pathfinder section, shown for two or more selected objects. Its Shape Mode buttons are the
@@ -381,6 +368,7 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
         }
         app.ui.quick_actions.hash(&mut h);
     }
+    app.session.prefs.ungroup_keeps_clipping_masks.hash(&mut h);
     h.finish()
 }
 
@@ -397,6 +385,13 @@ pub(crate) fn prepare_memo(app: &mut VectorcraftApp) {
     if app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty()) {
         refresh_quick_actions(app);
     }
+}
+
+/// The key [`prepare_memo`] refreshes the Quick Actions on, while they show: a key that differs from the one the
+/// cache was built for means the panel lists other actions.
+pub(crate) fn quick_actions_version(app: &VectorcraftApp) -> Option<u64> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| quick_actions_key(app))
 }
 
 /// The displayed definitions and command states. The cache's refresh key is internal to Properties.
@@ -449,6 +444,10 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
             kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))),
         )
     });
+    // With Ungroup Keeps Clipping Masks on, Ungroup is offered only when a selected object it acts on is a group
+    // that is neither a clip group nor a clipping path.
+    let ungroups =
+        has_group && (!app.session.prefs.ungroup_keeps_clipping_masks || vectorcraft_engine::cmd::selection_has_ungroup_target(&app.session));
     let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
@@ -467,7 +466,7 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
-    add(has_group, tl!("Ungroup"), "object.ungroup");
+    add(ungroups, tl!("Ungroup"), "object.ungroup");
     add(n_sel == 1 && has_group, tl!("Isolate Group"), "object.isolate");
     add(is_live, tl!("Expand Shape"), "object.expandShape");
     // A dynamic symbol instance with appearance changes of its own: Reset shows the symbol's again.
@@ -484,7 +483,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
         .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))));
     // A type selection's own Quick Actions: Create Outlines, Retype and Find and Replace…
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>).
-    let retype = has_type && (crate::menus::enabled(app, "ui.retype") || crate::menus::enabled(app, "type.retype"));
+    // Retype also accepts outlined paths and placed images through its registered command's selection check.
+    let retype = crate::menus::enabled(app, "type.retype") || (has_type && crate::menus::enabled(app, "ui.retype"));
     add(has_type && crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
     add(retype, tl!("Retype"), "ui.retype");
     add(has_type, tl!("Find and Replace…"), "ui.findAndReplace");
@@ -557,6 +557,7 @@ mod appearance_section;
 mod artboard_sections;
 mod document_sections;
 mod object_sections;
+mod selection_sections;
 mod tool_section;
 mod transform_section;
 mod type_sections;

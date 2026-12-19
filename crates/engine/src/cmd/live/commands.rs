@@ -8,7 +8,7 @@ use super::envelope::{
     env_edit_contents, env_expand, env_info, env_make_mesh, env_make_top, env_make_warp, env_options, env_release, env_reset_mesh, env_reset_warp,
     env_set_mesh_point,
 };
-use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color};
+use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color, mesh_slide_point};
 use super::{CommandSpec, always, cmd, has_doc, has_multi, has_selection};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -209,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Envelope Distort"],
             None,
-            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask) → {ids}",
+            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask, and its effects on a group around the content with the envelope's id) → {ids}",
             has_envelope,
             env_release
         ),
@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),
@@ -276,6 +276,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up} move a point of a gradient mesh or a mesh or warp envelope (its handles follow; a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or with `handle` place that handle end at (x, y)",
             has_doc,
             mesh_move_point
+        ),
+        cmd!(
+            "object.mesh.slidePoint",
+            "Slide Mesh Point",
+            [],
+            None,
+            "{id, index, x, y, line: row|column, tolerance?: pt (0.1; 0.001..1)} slide one interior point of a gradient mesh along its existing mesh line towards (x,y), refitting the adjacent curves without adding grid points; the line stays within tolerance in both directions, otherwise the edit is refused atomically; endpoints and envelopes are refused",
+            has_doc,
+            mesh_slide_point
         ),
         cmd!(
             "object.mesh.movePoints",

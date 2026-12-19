@@ -474,7 +474,7 @@ fn a_batch_step_records_what_it_took_from_the_preferences() {
     let p = &s.journal.last().unwrap().1;
     assert_eq!(
         p["commands"][2]["params"],
-        json!({"sx": 300, "strokes": true, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
+        json!({"sx": 300, "strokes": true, "symbolArtStrokes": false, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
     );
     // Replayed with other preferences, the scale still scales the stroke.
     let r = replayed(&s);
@@ -1880,6 +1880,30 @@ fn a_move_drag_is_named_for_whether_it_copied() {
         s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0], "copy": copy})).unwrap();
         s.commit_interaction().unwrap();
         assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, copy: {copy}");
+    }
+}
+
+/// An interaction begun as "Width Point" or "Copy Width Point" names its undo step for the
+/// command its last preview ran.
+#[test]
+fn a_width_point_drag_is_named_for_whether_it_copied() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("path.create", &json!({"anchors": [{"x": 10, "y": 10}, {"x": 210, "y": 10}]})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id, "t": 0.5, "left": 3, "right": 3})).unwrap();
+    let last = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+    let copy = |t: f64| ("stroke.widthPoint.copy", json!({"id": id, "index": 1, "t": t}));
+    let set = |t: f64| ("stroke.widthPoint.set", json!({"id": id, "index": 1, "t": t, "left": 3, "right": 3}));
+    for (begin, (cmd, params), label) in
+        [("Width Point", copy(0.4), "Copy Width Point"), ("Copy Width Point", set(0.3), "Width Point"), ("Width Point", set(0.2), "Width Point")]
+    {
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction(begin).unwrap();
+        s.preview(cmd, &params).unwrap();
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "begun as {begin}, {cmd}: one new undo step");
+        assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, {cmd}");
     }
 }
 

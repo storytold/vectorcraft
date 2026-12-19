@@ -342,6 +342,24 @@ fn a_swatch_folder_opens_on_click_or_enter_and_back_restores_the_root() {
     }
 }
 
+/// Small, Medium and Large Thumbnail View draw the swatches at three sizes, each smaller than the next, when the
+/// open panel switches between them, and switching back to Small draws the small size again.
+#[test]
+fn the_three_thumbnail_views_draw_three_swatch_sizes() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut panel = Panel::new(app(), show);
+    let mut width = |view: View| {
+        panel.app().ui.swatches_view = view;
+        panel.frame();
+        panel.rect("Red, #ed1c24").width()
+    };
+    let (small, medium, large) = (width(View::SmallThumb), width(View::MediumThumb), width(View::LargeThumb));
+    assert!(small < medium, "Small Thumbnail View draws smaller swatches than Medium ({small} and {medium})");
+    assert!(medium < large, "Medium Thumbnail View draws smaller swatches than Large ({medium} and {large})");
+    assert_eq!(width(View::SmallThumb), small, "switching back to Small Thumbnail View draws the small size again");
+}
+
 #[test]
 fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
     use crate::tests::panel_harness::Panel;
@@ -1655,10 +1673,11 @@ fn the_view_buttons_stand_at_the_end_of_the_fill_stroke_row() {
             let mut panel = Panel::new(app, draw);
             panel.room(vec2(width, 500.0));
             panel.frame();
+            let names = crate::panels::proxy_names(panel.ctx());
             let at = format!("{surface}, {width} wide, find field {find}");
-            let pair = panel.rect("Fill").union(panel.rect("Stroke"));
+            let pair = panel.rect(&names[0]).union(panel.rect(&names[1]));
             let (grid, list) = (panel.rect("Grid View"), panel.rect("List View"));
-            let corner = panel.rect("Default Fill and Stroke");
+            let corner = panel.rect(&names[3]);
             assert!(grid.center().y > corner.top() && grid.center().y < pair.bottom(), "{at}: {grid:?} is on the row of {pair:?}");
             assert!(list.center().y > corner.top() && list.center().y < pair.bottom(), "{at}: {list:?} is on the row of {pair:?}");
             assert!(pair.right() < grid.left() && grid.right() <= list.left(), "{at}: the pair leads and the buttons follow");
@@ -1666,7 +1685,7 @@ fn the_view_buttons_stand_at_the_end_of_the_fill_stroke_row() {
             assert!(start >= 0.0 && end >= 0.0 && (start - end).abs() <= 3.0, "{at}: the row spans the panel, {start} and {end} from its edges");
             let swatches = panel.rect_role("[None], No Color", Role::LIST_ITEM);
             assert!(swatches.top() - pair.bottom() < grid.height(), "{at}: no row between the pair and the swatches: {swatches:?}");
-            let mut toolbar = pair.union(corner).union(panel.rect("Swap Fill and Stroke")).union(grid).union(list);
+            let mut toolbar = pair.union(corner).union(panel.rect(&names[2])).union(grid).union(list);
             if find {
                 let field = panel.rect("Search");
                 toolbar = toolbar.union(field);
@@ -1696,15 +1715,16 @@ fn the_fill_chip_popover_keeps_the_toolbar_inside_its_bounds() {
         let mut panel = Panel::new(app, super::super::properties::show);
         panel.click("Fill");
         panel.frame();
+        let names = crate::panels::proxy_names(panel.ctx());
         let at = format!("Fill popover, find field {find}, Recent Colors {recent}");
         let bounds = panel.rect_role("Fill", Role::DIALOG);
-        let pair = panel.rect_role("Fill", Role::RADIO_BUTTON).union(panel.rect_role("Stroke", Role::RADIO_BUTTON));
-        let corner = panel.rect("Default Fill and Stroke");
+        let pair = panel.rect_role(&names[0], Role::RADIO_BUTTON).union(panel.rect_role(&names[1], Role::RADIO_BUTTON));
+        let corner = panel.rect(&names[3]);
         let (grid, list) = (panel.rect("Grid View"), panel.rect("List View"));
         assert!(grid.center().y > corner.top() && grid.center().y < pair.bottom(), "{at}: Grid View shares the pair's row");
         assert!(list.center().y > corner.top() && list.center().y < pair.bottom(), "{at}: List View shares the pair's row");
         assert!(pair.right() < grid.left() && grid.right() <= list.left(), "{at}: the pair leads and the buttons follow");
-        let mut toolbar = pair.union(corner).union(panel.rect("Swap Fill and Stroke")).union(grid).union(list);
+        let mut toolbar = pair.union(corner).union(panel.rect(&names[2])).union(grid).union(list);
         assert_eq!(panel.shows("Search"), find, "{at}: the popover uses its own find setting");
         if find {
             let field = panel.rect("Search");
@@ -1738,7 +1758,8 @@ fn recent_colors_stand_between_the_fill_stroke_row_and_the_swatches() {
         art_with_two_recent_colors(&mut app);
         let name = chip_name(&app.session.recent_colors[0]);
         let panel = Panel::new(app, draw);
-        let (stroke, list) = (panel.rect("Stroke"), panel.rect("List View"));
+        let names = crate::panels::proxy_names(panel.ctx());
+        let (stroke, list) = (panel.rect(&names[1]), panel.rect("List View"));
         let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
         let swatch = panel.rect_role("[None], No Color", Role::LIST_ITEM);
         assert!(chip.top() >= stroke.bottom() && chip.top() >= list.bottom(), "{chip:?} is under {stroke:?} and {list:?}");
@@ -1759,22 +1780,23 @@ fn the_pair_and_the_view_buttons_work_in_their_shared_row() {
     panel.app().run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
     panel.app().run("paint.setStroke", json!({"color": "#0000ff"})).unwrap();
     panel.frame();
+    let names = crate::panels::proxy_names(panel.ctx());
     let paints = |panel: &Panel| {
         let app = panel.app();
         (app.session.paint.fill.clone(), app.session.paint.stroke.clone())
     };
     let (fill, stroke) = paints(&panel);
-    panel.click("Swap Fill and Stroke");
+    panel.click(&names[2]);
     assert_eq!(paints(&panel), (stroke, fill), "Swap exchanges the two paints once");
     // Each well's outer corner shows while the other well is in front. Setting the stroke made the stroke active.
     assert!(!panel.app().session.fill_active, "the stroke's well is in front");
-    panel.click_at(panel.rect("Fill").left_top() + vec2(2.0, 2.0));
+    panel.click_at(panel.rect(&names[0]).left_top() + vec2(2.0, 2.0));
     assert!(panel.app().session.fill_active, "a click on the fill's well brings it forward");
-    panel.click_at(panel.rect("Stroke").right_bottom() - vec2(2.0, 2.0));
+    panel.click_at(panel.rect(&names[1]).right_bottom() - vec2(2.0, 2.0));
     assert!(!panel.app().session.fill_active, "a click on the stroke's well brings it forward");
-    panel.click_at(panel.rect("Fill").left_top() + vec2(2.0, 2.0));
+    panel.click_at(panel.rect(&names[0]).left_top() + vec2(2.0, 2.0));
     assert!(panel.app().session.fill_active, "a click on the fill's well brings it forward");
-    let corner = panel.rect("Stroke").right_bottom() - vec2(2.0, 2.0);
+    let corner = panel.rect(&names[1]).right_bottom() - vec2(2.0, 2.0);
     let swatch = panel.rect_role("Green, #39b54a", Role::LIST_ITEM).center();
     panel.drag_between(swatch, corner, egui::Modifiers::NONE);
     let (_, dropped) = paints(&panel);
@@ -1795,13 +1817,14 @@ fn the_focused_fill_well_keeps_the_focus_when_another_document_shows() {
     let mut app = app();
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let mut panel = Panel::new(app, show);
+    let names = crate::panels::proxy_names(panel.ctx());
     // The wells are Tab stops; their pointer sense does not request keyboard focus.
     panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-    assert!(panel.focused_role("Fill", Role::RADIO_BUTTON), "Tab focuses the active fill's well");
+    assert!(panel.focused_role(&names[0], Role::RADIO_BUTTON), "Tab focuses the active fill's well");
     panel.app().run("document.activate", json!({"index": 0})).unwrap();
     panel.frame();
     panel.frame();
-    assert!(panel.focused_role("Fill", Role::RADIO_BUTTON), "the fill's well keeps the focus in the other document");
+    assert!(panel.focused_role(&names[0], Role::RADIO_BUTTON), "the fill's well keeps the focus in the other document");
 }
 
 /// The app with a filled rectangle whose fill changed more times than Recent Colors keeps; → it and the recent

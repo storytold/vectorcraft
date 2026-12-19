@@ -62,7 +62,7 @@ impl Shown {
                 view.rect = rect;
             }
         }
-        self.draw(super::status_bar)
+        self.draw(status_bar_and_readouts)
     }
 
     /// The room every following frame shows the chrome in.
@@ -754,9 +754,15 @@ fn status_text<'a>(texts: &'a [StatusText], prefix: &str) -> &'a StatusText {
     texts.iter().find(|t| t.text.starts_with(prefix)).unwrap_or_else(|| panic!("missing {prefix:?}: {texts:?}"))
 }
 
+/// The status bar with its pointer position and timings, as the window fills them in after the bar.
+fn status_bar_and_readouts(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
+    super::status_bar(app, ui);
+    super::status_readouts(app, ui);
+}
+
 /// The status bar shown alone over `app`, in a window 1200 points wide.
 fn status_shown(app: crate::VectorcraftApp) -> Shown {
-    Shown::new(app, egui::vec2(1200.0, 300.0), super::status_bar)
+    Shown::new(app, egui::vec2(1200.0, 300.0), status_bar_and_readouts)
 }
 
 /// An English test document with a status message, its status bar shown in a window 1400 points wide.
@@ -3400,6 +3406,28 @@ fn groups_that_are_off_leave_their_room_to_the_later_groups() {
     bar.app().run("window.control.options", json!({"group": "transform", "visible": false})).unwrap();
     let no_transform = narrowest(&mut bar).expect("they show without Transform");
     assert!(no_transform < all, "without the Transform link's room the Align buttons fit {no_transform} wide, {all} with it");
+}
+
+/// The Control bar's align buttons take in the outside-edge ones while the General preference is on, and leave
+/// them out again when it is turned off.
+#[test]
+fn the_control_bar_shows_the_outside_edge_buttons_with_the_preference() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let ids: Vec<serde_json::Value> =
+        [10, 100].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone()).collect();
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    let mut bar = control_shown(app);
+    let outside = ["Horizontal Align Outside Left", "Horizontal Align Outside Right", "Vertical Align Outside Top", "Vertical Align Outside Bottom"];
+    bar.room(egui::vec2(2400.0, 300.0)).settle();
+    assert!(bar.find("Horizontal Align Left").is_some() && outside.iter().all(|n| bar.find(n).is_none()), "off by default");
+    bar.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": true})).unwrap();
+    bar.settle();
+    assert!(outside.iter().all(|n| bar.find(n).is_some()), "on with the preference");
+    bar.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": false})).unwrap();
+    bar.settle();
+    assert!(outside.iter().all(|n| bar.find(n).is_none()), "off again");
 }
 
 /// With the Artboard tool, the Artboard Options group holds the artboard's own controls and the

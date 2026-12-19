@@ -321,6 +321,24 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN).map(|r| r.4), Some(1.0));
 }
 
+/// The raster a shadow or glow is filtered in is at most `MAX_CONTEXT_SIDE` pixels a side, the
+/// largest drawing context the renderer makes, even when it holds few pixels: a long thin shadow
+/// across the widest view the renderer draws spreads past the view's edges.
+#[test]
+fn a_long_thin_blur_is_filtered_within_the_largest_context_side() {
+    use crate::options::MAX_CONTEXT_SIDE;
+
+    let side = MAX_CONTEXT_SIDE as u16;
+    let reach = Rect::new(-100.0, 1.0, 70_000.0, 3.0);
+    for budget in [PIXEL_BUDGET, DRAG_PIXEL_BUDGET] {
+        let (x0, _, w, h, k) = filter_region_within(reach, (side, 4), 2.0, budget).unwrap();
+        assert!(u32::from(w) <= MAX_CONTEXT_SIDE && u32::from(h) <= MAX_CONTEXT_SIDE, "{w} × {h} at {k} within {budget} pixels");
+        // It still covers the view and the blur's spread on both sides, at that scale, to within
+        // the last raster pixel's rounding.
+        assert!(k < 1.0 && x0 < 0.0 && (f64::from(w) + 1.0) / k >= f64::from(side) + 2.0 * 5.0, "{w} at {k}");
+    }
+}
+
 /// A Rasterize image composed into a raster one band at a time ([`super::raster::image_bands`])
 /// gives the pixels that composing the whole image gives, in a straight view and in a turned one;
 /// each band reads at most the budget's pixels of the image, and the bands cover every row that
@@ -2871,6 +2889,96 @@ fn a_rasterize_image_drawn_in_bands_composes_into_the_effect_raster() {
     assert!(RASTERIZED.get() - before > 1);
     let raster = &r.pixel_fx.values().next().unwrap().image;
     assert_eq!(BAND_DESTINATION.get(), raster.data().as_ptr() as usize, "the bands write directly into the retained effect raster");
+}
+
+/// Coverage keeps the live cutoff and uses the surviving geometry's alpha on either image grid.
+#[test]
+fn bitmap_coverage_keeps_live_pixels_on_whole_banded_and_fallback_grids() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+
+    let mut d = Document::new(12.0, 12.0);
+    let mut path = |rect, opacity| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        Arc::new(n)
+    };
+    let keep = path(Rect::new(1.0, 1.25, 5.0, 11.0), 0.6);
+    let clear = path(Rect::new(7.0, 1.25, 11.0, 11.0), 0.4);
+    let mut group = Node::group(d.alloc_id(), vec![keep, clear]);
+    group.appearance.effects.push(Effect {
+        id: "rasterize".into(),
+        params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let mut r = Renderer::new();
+    let region = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let opts = RenderOptions { coverage_opacity: true, rasterize_bands: true, ..Default::default() };
+    let live_opts = RenderOptions { coverage_opacity: false, ..opts.clone() };
+    r.render_region_with(&d, region, 1.0, &live_opts);
+    let rasterized = RASTERIZED.get();
+    let whole = r.render_region_with(&d, region, 1.0, &opts);
+    assert_eq!(RASTERIZED.get() - rasterized, 1, "the whole image draws once for coverage");
+
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let rasterized = RASTERIZED.get();
+    Renderer::new().render_region_with(&d, region, 1.0, &live_opts);
+    let live_draws = RASTERIZED.get() - rasterized;
+    let (rasterized, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let banded = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert!(live_draws > 1, "the image needs more than one band");
+    assert_eq!(RASTERIZED.get() - rasterized, live_draws, "each band draws once for coverage");
+    assert_eq!(RASTERIZED_FROM_FRAME.get(), from_frame, "the bands stay on the image grid");
+    assert_eq!(whole.pixels, banded.pixels);
+    assert_eq!(whole.pixel(3, 5), [0, 0, 0, 255]);
+    assert_eq!(whole.pixel(9, 5), [0; 4]);
+
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let fallback = Renderer::new().render_region_with(&d, region, 1.0, &RenderOptions { rasterize_bands: false, ..opts.clone() });
+    let fallback_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(fallback_draws, 2, "the fallback draws both sources at output resolution");
+    assert_eq!(fallback.pixel(3, 5), [0, 0, 0, 255]);
+    let edge = fallback.pixel(3, 1);
+    assert!(edge[3] > 0 && edge[3] < 255, "the fallback carries partial edge coverage, got {edge:?}");
+}
+
+/// A Bitmap whose cells are smaller than an output pixel and that falls back to the output grid
+/// keeps coverage only where the live Bitmap keeps pixels: an opaque white fill that the live
+/// Bitmap clears stays clear, though it is fully covered at full opacity.
+#[test]
+fn bitmap_coverage_on_the_fallback_grid_keeps_only_live_pixels() {
+    use super::raster::RASTERIZE_BUDGET;
+
+    let mut d = Document::new(12.0, 12.0);
+    let mut path = |rect, color, opacity| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        Arc::new(n)
+    };
+    let keep = path(Rect::new(1.0, 1.25, 5.0, 11.0), Color::BLACK, 0.6);
+    let clear = path(Rect::new(7.0, 1.25, 11.0, 11.0), Color::WHITE, 1.0);
+    let mut group = Node::group(d.alloc_id(), vec![keep, clear]);
+    group.appearance.effects.push(Effect {
+        id: "rasterize".into(),
+        params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let region = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let opts = RenderOptions { coverage_opacity: true, rasterize_bands: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let live = Renderer::new().render_region_with(&d, region, 1.0, &RenderOptions { coverage_opacity: false, ..opts.clone() });
+    let coverage = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(live.pixel(9, 5)[3], 0, "the live Bitmap clears the white fill");
+    assert_eq!(coverage.pixel(9, 5), [0; 4], "coverage keeps only the pixels the live Bitmap keeps");
+    assert!(live.pixel(3, 5)[3] > 0 && coverage.pixel(3, 5)[3] > 0, "the black fill stays");
 }
 
 /// A large Rasterize inside a band uses the band's resolution, so only the outer Rasterize draws on its own grid.
@@ -6732,6 +6840,52 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0);
     assert!(got.pixel(300, 190).iter().zip(cyan).all(|(a, b)| a.abs_diff(b) <= 1), "the fitting symbol draws on every pass");
     assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
+}
+
+/// A frame that retries its paired ink passes counts an undecodable image as often as a frame
+/// drawn once: the failures of the discarded passes are not kept.
+#[test]
+fn ink_retry_counts_undecodable_images_once() {
+    use crate::ink::Ink;
+    use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind};
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = ColorMode::Cmyk;
+    d.images.insert("cut".into(), ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec()));
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "cut".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((285.0, 160.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, image).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    r.render(&d, 640, 400, view, &opts);
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == Ink::K).unwrap().1;
+    let (crop, copy, rel) = e.shown.take().unwrap();
+    e.image = copy;
+    e.k = 1.0;
+    e.rel = rel;
+    e.view = Some(crop);
+    e.pan = None;
+    let view = Affine::translate((0.5, 0.5)) * view;
+    let (retries, failed) = (crate::renderer::ink_retries(), crate::paint::decode_failures());
+    r.render(&d, 640, 400, view, &opts);
+    let (retried, counted) = (crate::renderer::ink_retries() - retries, crate::paint::decode_failures() - failed);
+    let failed = crate::paint::decode_failures();
+    Renderer::new().render(&d, 640, 400, view, &opts);
+    let fresh = crate::paint::decode_failures() - failed;
+    assert_eq!(retried, 1, "asymmetric trimming retries the planes");
+    assert!(fresh > 0, "the image is counted as undecodable");
+    assert_eq!(counted, fresh, "the retried frame counts the image as often as a frame drawn once");
 }
 
 #[test]

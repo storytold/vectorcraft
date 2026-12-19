@@ -16,6 +16,7 @@ pub mod encode;
 mod freeform;
 mod fx;
 mod group;
+mod guard;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
@@ -24,7 +25,7 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
-pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use fx::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -48,7 +49,7 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, changed, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
+pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
@@ -107,6 +108,17 @@ struct FlatLayerBounds {
     children: Option<Arc<[Rect]>>,
 }
 
+/// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
+/// member's entry is `None` until it has been measured; hidden members, sublayers, guides and
+/// templates stay `None`. `raster_ppi` holds the bits of the raster effects resolution
+/// ([`Document::raster_ppi`]) they were measured at, and `stamp` the frame they were last used in.
+struct WideLayerBoxes {
+    layer: Arc<Node>,
+    boxes: Arc<[Option<Option<Rect>>]>,
+    raster_ppi: u64,
+    stamp: u64,
+}
+
 /// The state of a Rasterize image drawn in bands ([`RenderOptions::rasterize_bands`]).
 #[derive(Clone, Copy)]
 enum RasterizeBand {
@@ -145,6 +157,16 @@ pub struct Renderer {
     /// `outline_plain` keeps its copies.
     outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
+    /// The cull bounds of the members of wide layers, by layer id and the bits of the layer mode
+    /// they were measured in ([`LayerMode`](placed_document::LayerMode); see
+    /// [`Self::wide_layer_boxes`]): a frame culls the members against them without looking up
+    /// each member in `geom`, and an edit keeps the boxes of the members it does not replace.
+    /// A layer's boxes are dropped when `geom` drops the layer's bounds for any reason other
+    /// than age.
+    wide_layers: PtrMap<(NodeId, usize), Vec<WideLayerBoxes>>,
+    /// Counts the times boxes were dropped from `wide_layers`, so that boxes measured across one
+    /// are not kept.
+    wide_layers_dropped: u64,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -216,6 +238,10 @@ pub struct Renderer {
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
+    /// While a stroke of a shape cut to the guard band is drawn: the band without the stroke reach
+    /// and the flattening tolerance (document units) that its outlines, heads, clips and gradient
+    /// slices are cut with ([`guard`]).
+    band: Option<(Rect, f64)>,
     /// The contexts kept for the next frames, with the threads they draw on, the last used last: a
     /// frame of the size of one reuses it instead of making a context and its threads. Two are
     /// kept, so a view's frames and the parts of them drawn again ([`changed`]) each keep theirs.
@@ -244,7 +270,7 @@ pub struct Renderer {
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
-    type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
+    type_edges: FrameCache<(usize, Ink, bool, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,

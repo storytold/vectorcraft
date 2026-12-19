@@ -61,6 +61,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
+        "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
@@ -81,7 +82,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .get("group")
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
-        "window.toolbar" => crate::toolbar::shown(&app.ui),
+        "window.toolbar" => crate::toolbar::shown(&app.ui) && !crate::panel_docking::home_hides_floating_tools(app),
         // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
         // is checked while the Tools panel has it; omitted or null, it turns Advanced on and off. Any other `advanced`,
         // which the command rejects, is never checked.
@@ -251,9 +252,7 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
         let ctx = ctx.filter(|_| window.is_some())?;
         match &pending {
             None => commands::chord(ctx, command),
-            Some(keymap) => {
-                keymap.bindings(command).into_iter().find(|b| b.trigger.press == craft::keymap::PressKind::Single).map(|b| b.trigger.chord)
-            }
+            Some(keymap) => keymap.bindings(command).into_iter().find_map(|b| b.trigger.single_chord()),
         }
     }
 }
@@ -280,7 +279,12 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some() && app.ui.home.is_none()
+    shown_document(app).is_some()
+}
+
+/// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
+pub(crate) fn shown_document(app: &VectorcraftApp) -> Option<u64> {
+    app.session.active().filter(|_| app.ui.home.is_none()).map(|d| d.uid)
 }
 
 /// Whether command `id` requires the active document to be shown, so that the Home screen holds it back while it
@@ -363,6 +367,15 @@ pub(super) fn has_subject(app: &VectorcraftApp) -> bool {
 /// none that would act on text an input method is still composing.
 pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
     why_off(app, id).is_none()
+}
+
+/// Can a panel's or the toolbar's control run engine command `id` now? As [`enabled`], except that the Home screen
+/// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
+pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
+    match vectorcraft_engine::find_command(id) {
+        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        _ => enabled(app, id),
+    }
 }
 
 #[cfg(test)]
@@ -544,6 +557,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.paraStyleOptions.resetPanel" => document_shown() && style_tab_resets(app, true),
         "ui.newArtboard" | "artboard.selectAll" | crate::dialogs::check_spelling::COMMAND => document_shown(),
         "ui.sampleScreenColor" => crate::screen_color::available(app),
+        // As the Fill and Stroke wells that open it, it stays on while Home covers a document.
+        "ui.colorPicker" => app.session.active().is_some(),
         "ui.newBrush" => document_shown(),
         "ui.brushOptions" => document_shown() && crate::dialogs::brush_options::available(app),
         "ui.brushObjectOptions" => document_shown() && crate::dialogs::brush_options::object_available(app),
@@ -583,6 +598,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb" => app.session.active().is_some(),
         // A browser preview opens a file, and the web build has none to open.
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
+        // The web saves by downloading: it makes no automatic saves.
+        "file.saveToFileAutomatically" => !crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

@@ -75,6 +75,11 @@ pub fn installed(effect_id: &str) -> Option<std::sync::Arc<crate::Plugin>> {
     registry::get(plugin_id(effect_id)?).filter(|p| p.manifest().kind == Kind::Effect)
 }
 
+/// Is a live-effect plug-in installed? The answer stands until [`registry::revision`] changes.
+pub fn any_installed() -> bool {
+    registry::any(|p| p.manifest().kind == Kind::Effect)
+}
+
 /// What a live effect is given besides its geometry: the object's appearance and where in it the
 /// effect sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -396,6 +401,12 @@ fn note(id: &str, plugin: &crate::Plugin, origin: Origin, r: std::result::Result
 /// Does live-effect plug-in `id` return painted pieces (its manifest declares `paintOutput`)?
 pub fn paints_output(id: &str) -> bool {
     registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().paint_output)
+}
+
+/// Does live-effect plug-in `id` give the painted pieces it returns an opacity, a blending mode and
+/// effects of their own (its manifest declares `appearanceOutput`)?
+pub fn returns_looks(id: &str) -> bool {
+    registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().appearance_output)
 }
 
 /// Runs live-effect plug-in `id` on `path` (whose reference box is `bounds`), of an object painted

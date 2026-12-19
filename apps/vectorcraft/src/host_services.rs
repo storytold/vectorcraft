@@ -207,7 +207,7 @@ impl EditorPastes {
                 Ok(Ok(text)) => raw
                     .events
                     .push(text.map_or_else(|| egui::Event::PasteImage(Arc::new(egui::ColorImage::new([0, 0], Vec::new()))), egui::Event::Paste)),
-                Ok(Err(error)) => clipboard_key_error(ctx, &error.to_string()),
+                Ok(Err(error)) => clipboard_key_error(ctx, &vectorcraft_ui_egui::sysclip::ClipboardReadError::from(error).to_string()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => clipboard_key_error(ctx, "Clipboard text read stopped"),
             }
@@ -261,11 +261,10 @@ impl egui::plugin::Plugin for WindowsClipboardRouting {
                 },
             )
         });
+        vectorcraft_ui_egui::VectorcraftApp::remember_routed_value_input(ctx, raw);
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
-            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
-                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
-            });
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_| clipboard::prepare_shortcut_paste(Arc::clone(&offer), true));
         }
     }
 }
@@ -457,7 +456,10 @@ impl WindowsClipboardKeys {
             None
         };
         route_clipboard_keys(&mut raw.events, typing, || {
-            text(text_offer.as_deref()).map(|result| result.inspect_err(|error| clipboard_key_error(ctx, &error.to_string())))
+            text(text_offer.as_deref()).map(|result| {
+                result
+                    .inspect_err(|error| clipboard_key_error(ctx, &vectorcraft_ui_egui::sysclip::ClipboardReadError::from(error.clone()).to_string()))
+            })
         });
         canvas_offer
     }
@@ -537,10 +539,9 @@ fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap:
     let platform = Platform::Windows;
     matches!(event, egui::Event::Key { pressed: true, .. })
         && KeyInput::from_egui(event, platform).is_some_and(|input| {
-            bindings.iter().any(|binding| {
-                let chord = &binding.trigger.chord;
-                layout.matches(chord, &input, platform)
-                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            bindings.iter().filter_map(|binding| binding.trigger.chord()).any(|chord| {
+                layout.matches(&chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(&chord, &input.with_shift_needed(false), platform))
             })
         })
 }
@@ -818,15 +819,23 @@ fn read_file_refuses_what_is_not_a_regular_file() {
     assert!(read_file("/dev/zero").is_err());
 }
 
+fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
+    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    Ok(Box::new(file))
+}
+
 /// Read the first `max` bytes of a file (all of it when it is shorter), and nothing past them. Only
 /// a regular file is read.
 fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("{path}: not a file"));
-    }
     let mut out = vec![];
-    std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| e.to_string())?;
+    open_reader(path)?.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -867,8 +876,6 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
-        #[cfg(windows)]
-        clipboard_written_sequence: Some(clipboard::written_sequence),
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
@@ -879,6 +886,7 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_probe: cfg!(target_os = "linux")
             .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
+        open_reader: Some(Box::new(open_reader)),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
         write: Some(Box::new(write_file)),
@@ -1545,15 +1553,17 @@ mod editor_paste_tests {
 
     #[test]
     fn editor_paste_reports_read_errors_and_worker_failure_without_inserting() {
-        for error in [
-            Some(craft::platform::clipboard::ClipboardError::Busy),
-            Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
-            None,
+        for (error, expected) in [
+            (Some(craft::platform::clipboard::ClipboardError::Busy), "another app is using the clipboard. Try pasting again."),
+            (
+                Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
+                "the system clipboard changed. Try pasting again.",
+            ),
+            (None, "Clipboard text read stopped"),
         ] {
             let (ctx, _) = focused();
             let mut pastes = EditorPastes::default();
             let (sender, result) = mpsc::channel();
-            let expected = error.as_ref().map_or_else(|| "Clipboard text read stopped".to_owned(), ToString::to_string);
             if let Some(error) = error {
                 sender.send(Err(error)).unwrap();
             }
@@ -1566,7 +1576,8 @@ mod editor_paste_tests {
             let mut raw = egui::RawInput::default();
             pastes.deliver(&ctx, &mut raw);
             assert!(raw.events.is_empty());
-            assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), Some(expected));
+            let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+            assert_eq!(reported.as_deref(), Some(expected));
         }
     }
 

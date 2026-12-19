@@ -1147,6 +1147,13 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         check_effect_params(id, effect, given)?;
     }
     check_export_options(id, params)?;
+    // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
+    if id == "object.ungroup" {
+        if !matches!(params, Value::Null | Value::Object(_)) {
+            return Err(bad(id, "params must be an object"));
+        }
+        super::switch_or(params, "includeClipGroups", false, id)?;
+    }
     if UNCHECKED.contains(&id) {
         return Ok(());
     }
@@ -1155,15 +1162,36 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     check_member_keys(id, params)?;
     if in_batch {
         crate::schemas::check(spec, params, false)?;
+        match id {
+            crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
+            "document.exportFont" => crate::font_export::check_explicit_options(params)?,
+            _ => {}
+        }
+    }
+    // A batch with `discard: true` checks its preview as a step, and a batch preview's own steps, before
+    // it ends an open preview.
+    if id == "command.batch"
+        && !in_batch
+        && let Some(preview) = params.get("preview")
+        && let Some(preview_id) = preview.get("command").and_then(Value::as_str)
+    {
+        check_params_in(preview_id, preview.get("params").unwrap_or(&Value::Null), preview_id != "command.batch")?;
     }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
         "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
         _ => None,
     };
+    let empty = Value::Object(Default::default());
     for (i, step) in steps.into_iter().flatten().enumerate() {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-            let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
+            let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+            let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
+                "document.exportFont" | crate::font_specimen::COMMAND if id == "action.batch" => {
+                    crate::font_export::check_batch_path(params, step_params, step_id)
+                }
+                _ => Ok(()),
+            });
             // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
             match checked {
                 Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),

@@ -23,7 +23,7 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 }
 
 /// The names the menus list as rows of their own after their fixed rows.
-#[derive(Default, Hash)]
+#[derive(Default, Hash, PartialEq)]
 pub struct Listed {
     /// Whether Path Precision Tools lists its Centerline command.
     pub show_centerline_command: bool,
@@ -91,6 +91,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Save as PDF…", "file.export.pdf"),
                 c("Save for Office Documents…", "document.exportForOffice"),
                 c("Revert", "file.revert"),
+                c("Save Changes to File Automatically", "file.saveToFileAutomatically"),
                 Sep,
                 c("Place…", "file.place"),
                 Sep,

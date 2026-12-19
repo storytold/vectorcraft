@@ -14,6 +14,8 @@ thread_local! {
     pub(super) static OUTLINES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many wrap shapes [`shapes_of`] has copied into text space on this thread (for tests).
     pub(super) static SHAPES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many roots [`items_of`] has walked on this thread (for tests).
+    pub(super) static ROOTS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Outline of a wrap object in document coordinates: its paths, or its bounds for other art.
@@ -41,6 +43,22 @@ fn outline(n: &Node, out: &mut PathData) {
     }
 }
 
+/// Keep the contours of each group member together, so a member's holes remain holes
+/// but overlapping members can be united before measuring the text's line bands.
+fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
+    if let NodeKind::Group { children, clip: false } = &n.kind {
+        for child in children.iter().filter(|child| child.visible) {
+            member_outline(child, out, ends);
+        }
+    } else {
+        let start = out.subpaths.len();
+        outline(n, out);
+        if out.subpaths.len() > start {
+            ends.push(out.subpaths.len());
+        }
+    }
+}
+
 /// The outline area type wraps around for wrap object `n`, in document coordinates, as
 /// [`resolve_wrap`] makes it: a path's subpaths that are closed or have more than two anchors, those
 /// of the shown members of a group or compound path, a clip group's clipping object's, and the
@@ -51,9 +69,21 @@ pub fn wrap_outline(n: &Node) -> PathData {
     pd
 }
 
+#[derive(Clone, Copy)]
 enum Item<'a> {
     Wrap(&'a Node),
     Text(&'a Node),
+}
+
+/// The wrap objects and area text objects under `roots`, bottom first.
+fn items_of<'a>(roots: impl IntoIterator<Item = &'a Node>) -> Vec<Item<'a>> {
+    let mut items = vec![];
+    for root in roots {
+        #[cfg(test)]
+        ROOTS_WALKED.with(|c| c.set(c.get() + 1));
+        collect(root, &mut items);
+    }
+    items
 }
 
 fn collect<'a>(n: &'a Node, out: &mut Vec<Item<'a>>) {
@@ -102,8 +132,8 @@ fn outline_size(n: &Node) -> (usize, usize) {
 }
 
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:
-/// each wrap object's outline (its anchors, plus one for the shape) once for each area text object
-/// below it in its layer.
+/// each wrap object's outline (its anchors, group member boundaries, plus one for the shape)
+/// once for each area text object below it in its layer.
 pub fn wrap_work(doc: &Document) -> usize {
     work(doc, false)
 }
@@ -133,10 +163,10 @@ pub fn changed_wrap_copy_units(before: &Document, doc: &Document) -> usize {
 }
 
 fn stack_work<'a>(roots: impl IntoIterator<Item = &'a Node>, count_subpaths: bool, count_outlines: bool) -> usize {
-    let mut items = vec![];
-    for root in roots {
-        collect(root, &mut items);
-    }
+    items_work(&items_of(roots), count_subpaths, count_outlines)
+}
+
+fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool) -> usize {
     let Some(first_text) = items.iter().position(|item| matches!(item, Item::Text(_))) else { return 0 };
     let mut total = 0usize;
     let mut above = 0usize;
@@ -145,6 +175,8 @@ fn stack_work<'a>(roots: impl IntoIterator<Item = &'a Node>, count_subpaths: boo
             Item::Wrap(n) => {
                 let (anchors, subpaths) = outline_size(n);
                 let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
+                // A group can store at most one member boundary per subpath.
+                let units = units.saturating_add(if matches!(n.kind, NodeKind::Group { clip: false, .. }) { subpaths } else { 0 });
                 if count_outlines {
                     total = total.saturating_add(units);
                 }
@@ -161,11 +193,12 @@ fn stack_work<'a>(roots: impl IntoIterator<Item = &'a Node>, count_subpaths: boo
 /// Each area text object of `layer`, from the top down, with the wrap objects above it in the
 /// layer whose outlines aren't empty, topmost first, each with the shape its outline makes in
 /// document coordinates. Each wrap object's outline is made once.
-fn each_text<'a>(roots: impl IntoIterator<Item = &'a Node>, mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
-    let mut items = vec![];
-    for root in roots {
-        collect(root, &mut items);
-    }
+fn each_text<'a>(roots: impl IntoIterator<Item = &'a Node>, f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
+    each_text_in(&items_of(roots), f);
+}
+
+/// [`each_text`] over `items`, as [`items_of`] gives them.
+fn each_text_in<'a>(items: &[Item<'a>], mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
     let mut above: Vec<(&Node, WrapShape)> = vec![];
     // A wrap object below every area text object of the layer wraps none of them: its outline is
     // not made.
@@ -177,9 +210,15 @@ fn each_text<'a>(roots: impl IntoIterator<Item = &'a Node>, mut f: impl FnMut(&'
                 #[cfg(test)]
                 OUTLINES_MADE.with(|c| c.set(c.get() + 1));
                 let mut pd = PathData::default();
-                outline(n, &mut pd);
+                let mut member_ends = Vec::new();
+                if matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+                    member_outline(n, &mut pd, &mut member_ends);
+                    member_ends.pop();
+                } else {
+                    outline(n, &mut pd);
+                }
                 if !pd.is_empty() {
-                    above.push((n, WrapShape { path: pd, wrap: n.extras().wrap.unwrap_or_default() }));
+                    above.push((n, WrapShape { path: pd, member_ends, wrap: n.extras().wrap.unwrap_or_default() }));
                 }
             }
             Item::Text(n) => f(n, &above),
@@ -199,7 +238,7 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
             SHAPES_COPIED.with(|c| c.set(c.get() + 1));
             let mut path = s.path.clone();
             path.transform(inv);
-            WrapShape { path, wrap: s.wrap }
+            WrapShape { path, member_ends: s.member_ends.clone(), wrap: s.wrap }
         })
         .collect()
 }
@@ -268,7 +307,11 @@ pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId
 }
 
 fn collect_layer_updates(layer: &Node, updates: &mut Vec<(NodeId, Vec<WrapShape>)>) {
-    each_text([layer], |node, above| {
+    collect_item_updates(&items_of([layer]), updates);
+}
+
+fn collect_item_updates(items: &[Item<'_>], updates: &mut Vec<(NodeId, Vec<WrapShape>)>) {
+    each_text_in(items, |node, above| {
         if let NodeKind::Text(text) = &node.kind {
             let shapes = shapes_of(text, above);
             if shapes != text.wrap {
@@ -314,13 +357,11 @@ fn same_wrap_frame(old: &Node, current: &Node) -> bool {
 }
 
 /// The cached shapes to remove when a full rebuild is too expensive.
-fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) -> Option<ReleasedWrap> {
+/// `current` holds the changed layer's items, as [`items_of`] gives them.
+fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
-    let mut old = Vec::new();
-    let mut current = Vec::new();
-    collect(old_layer, &mut old);
-    collect(layer, &mut current);
-    let mut current = current.into_iter().rev().peekable();
+    let old = items_of([old_layer]);
+    let mut current = current.iter().copied().rev().peekable();
     let mut slots = 0;
     let mut removed = Vec::new();
     for item in old.into_iter().rev() {
@@ -352,6 +393,7 @@ fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) ->
                     // The anchors remain shared, but their chunk tables and the subpath lists are copied.
                     for shape in &text.wrap {
                         remaining = remaining.checked_sub(shape.path.subpaths.len())?;
+                        remaining = remaining.checked_sub(shape.member_ends.len())?;
                         for subpath in &shape.path.subpaths {
                             remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
                         }
@@ -374,15 +416,27 @@ pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut us
     let mut remaining = *work;
     let mut rebuild = Vec::new();
     let mut releases = Vec::new();
+    let mut updates = Vec::new();
     for (index, layer) in doc.layers.iter().enumerate() {
         if same_layer(before, index, layer) {
             continue;
         }
-        let units = stack_work([layer.as_ref()], true, true);
+        let items = items_of([layer.as_ref()]);
+        // Without area type the layer has no wrap shapes to resolve.
+        if !items.iter().any(|item| matches!(item, Item::Text(_))) {
+            continue;
+        }
+        let units = items_work(&items, true, true);
+        // No wrap object above area type: the shapes come from these items without a second
+        // walk, and the items are not kept.
+        if units == 0 {
+            collect_item_updates(&items, &mut updates);
+            continue;
+        }
         let saved = units.checked_sub(1).and_then(|cheaper| {
             let old = before.layers.iter().find(|old| old.id == layer.id)?;
             let allowance = remaining.min(cheaper);
-            let release = released_wrap_frames(old, layer, allowance)?;
+            let release = released_wrap_frames(old, &items, allowance)?;
             Some((allowance - release.remaining, release.frames))
         });
         if let Some((cost, frames)) = saved {
@@ -393,7 +447,6 @@ pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut us
             rebuild.push(index);
         }
     }
-    let mut updates = Vec::new();
     for index in rebuild {
         collect_layer_updates(&doc.layers[index], &mut updates);
     }

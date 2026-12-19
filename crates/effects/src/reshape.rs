@@ -1202,6 +1202,12 @@ fn outline_art_with(
         _ => return None,
     };
     outline_nested_text(paint_doc, &mut art, false);
+    if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+        && let Some(shaped) = crate::group::evaluate_container(paint_doc, &art)
+    {
+        // The boundary's effects on a distorted Repeater's copies apply before the Repeater's own.
+        art = shaped;
+    }
     if matches!(n.kind, NodeKind::Text(_)) && !geometry_effects(n).is_empty() {
         // The frame's and runs' effects shape their own art before the whole type's effects.
         crate::group::members_as_drawn(paint_doc, &mut art);
@@ -1666,6 +1672,7 @@ fn as_art_opts(
                     image_rows_overprint(n, &discard_white)
                 };
                 e.colorize_opaque = n.extras().colorize_opaque;
+                e.colorize_clear_on_screen = n.extras().colorize_clear_on_screen;
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();
                 e.embedded_profile = n.extras().embedded_profile;

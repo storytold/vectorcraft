@@ -65,6 +65,7 @@ impl Session {
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
+            repeater_geometry_clipboard: None,
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
@@ -94,9 +95,11 @@ impl Session {
             last_view: ViewInfo::default(),
             preview_memo: Default::default(),
             depth: 0,
+            suppress_step_subject: false,
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
             tool_set_since_reset: false,
@@ -202,6 +205,7 @@ impl Session {
             press_options_stored: false,
             press_type_selection: None,
             press_point: None,
+            press_left_dialog_preview: false,
             ruler_guide: None,
             ruler_origin: None,
             port_marks: Default::default(),
@@ -574,6 +578,8 @@ impl Session {
         // Ruler guides a reader left in the saved list become nodes on their layers.
         doc.guides_into_nodes();
         cmd::dimension::conform(&mut doc);
+        // Type in no thread numbers its list paragraphs from 1 (an edit checks only what it changed).
+        cmd::threads::restart_all_unthreaded_counts(&mut doc);
         // A plane held by Automatic Plane Positioning when the file was saved is back in its place.
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
         self.reset_tool_for_doc_switch();
@@ -607,6 +613,7 @@ impl Session {
         doc.resolve_inline_art();
         doc.guides_into_nodes();
         cmd::dimension::conform(&mut doc);
+        cmd::threads::restart_all_unthreaded_counts(&mut doc);
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
         // In the back, type set in a font named like a composite font is measured again below, in
         // the document's own composite fonts, not in the front document's.
@@ -832,7 +839,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // has now.
         cmd::textwrap::refresh(&before, d);
         if !d.text_threads.is_empty() {
-            cmd::threads::reflow(&before, d);
+            cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
         }
         // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
         // step back.
@@ -854,7 +861,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             let synced = d.clone();
             d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
             if !d.text_threads.is_empty() {
-                cmd::threads::reflow(&synced, d);
+                cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
             }
         }
         if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {

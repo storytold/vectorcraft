@@ -337,6 +337,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     let saved = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
+        // The two places compared below read the file at different times: with an old file time, the
+        // links of both keep the same time.
+        crate::tests_links::settle(&p);
         p.to_string_lossy().into_owned()
     };
     let (pdf_path, native_path) = (saved("page.pdf", &pdf), saved("art.vectorcraft", &native));
@@ -375,6 +378,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
             d.metadata.created = None;
             d
         };
+        let mut kept = true;
+        undated(&sa.doc).update_links(|link| kept &= link.modified.is_some());
+        assert!(kept, "{name}: each link keeps its file's time");
         assert!(undated(&sa.doc) == undated(&sb.doc), "{name}: the same document");
         assert_eq!(sa.selection.objects, sb.selection.objects, "{name}");
         assert_eq!(sa.history.undo.len(), sb.history.undo.len(), "{name}: one undo step");

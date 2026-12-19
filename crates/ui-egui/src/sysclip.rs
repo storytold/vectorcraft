@@ -10,14 +10,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Mutex, OnceLock};
 
-// PLAN: crates/ui-egui/Cargo.toml needs craft-platform with its `clipboard` feature (hub-w1).
-use craft::platform::clipboard::{Clipboard, ClipboardError, Flavor, RGBA8, Written};
+use craft::platform::clipboard::{CRAFT_OBJECTS, ClipCopy, ClipFormat, Clipboard, ClipboardError, ClipboardLimits, CopyPart, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
+use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, BITMAP, DWG, DXF, EMF, EPS, Flavour, HPGL, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image,
-    read_pixels,
+    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
+    TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -34,55 +35,276 @@ pub fn editor_copy_published(ctx: &egui::Context) {
 /// or could not be: a later copy in another app changes it.
 type Held = Option<Vec<u8>>;
 
-/// The fingerprints of the formats the latest Copy or Cut wrote to the system clipboard.
-type WrittenFormats = Arc<[WrittenFormat]>;
+/// VectorCraft's private flavour ([`PRIVATE`]) under each platform's name: a copy another
+/// VectorCraft process pastes exactly.
+pub static VECTORCRAFT_CLIP: ClipFormat = ClipFormat { mime: PRIVATE, macos: "com.storytold.vectorcraft.clip.v1", windows: "VectorCraft Clip v1" };
 
-/// One written format: its type, the length of its bytes and a hash of them ([`format_hash`]).
-struct WrittenFormat {
-    mime: String,
-    len: usize,
-    hash: u64,
+/// Registers the app's own clipboard formats, so every system clipboard of the process writes and
+/// reads them under their platform names. Called once at startup.
+pub fn register_formats() {
+    VECTORCRAFT_CLIP.register();
 }
 
-/// The [`WrittenFormats`] of a Copy or Cut, with the internal clipboard they were made from.
-type WrittenCopy = (WrittenFormats, Box<InternalClipboard>);
+/// The system clipboard's size limits: craft-libs' defaults, which the other Craft apps copy and
+/// paste under too. The clipboard leaves VectorCraft's copy or the objects out of a Copy when
+/// larger than `app_bytes`, and a paste reads either up to the same size, on Windows too.
+pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 
-/// Whether the internal clipboard is still `source`, the one a Copy or Cut wrote formats from: the
-/// source document, node count and first and last node ids are compared first, then the whole clipboard.
-fn same_clipboard(source: &InternalClipboard, current: &InternalClipboard) -> bool {
-    let signature = |clip: &InternalClipboard| (clip.source_doc, clip.nodes.len(), clip.nodes.first().map(|n| n.id), clip.nodes.last().map(|n| n.id));
-    // Engine Copy and Cut can replace the clipboard without publishing, even with the same node IDs.
-    signature(source) == signature(current) && source == current
+/// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
+/// Craft apps' objects ([`CRAFT_OBJECTS`]), then SVG, PDF, PNG and EMF as Include SVG Code (`svg`),
+/// On Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them
+/// ([`InternalClipboard::flavour_types`]), and text last: type's text, or the SVG markup. The
+/// encoders' notes go to `notes`, each once.
+pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<Vec<String>>>) -> Vec<CopyPart> {
+    let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
+    let mut parts = vec![
+        CopyPart::later(VECTORCRAFT_CLIP.mime, move || Some(private.to_private())),
+        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle()),
+    ];
+    let types = clip.flavour_types(svg, pdf, emf);
+    // The SVG markup is made once, for the SVG and the text.
+    let markup = Arc::new(OnceLock::new());
+    for mime in [SVG, PDF, PNG, EMF, TEXT].into_iter().filter(|m| types.contains(m)) {
+        if mime == TEXT
+            && let Some(text) = clip.text()
+        {
+            parts.push(Flavor::text(&text).into());
+            continue;
+        }
+        let (clip, markup, notes) = (Arc::clone(clip), Arc::clone(&markup), Arc::clone(notes));
+        parts.push(CopyPart::later(mime, move || {
+            let (data, made) = clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone());
+            let mut notes = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for note in made {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            data
+        }));
+    }
+    parts
 }
 
-/// A hash of a format's bytes, as [`WrittenFormats`] keeps it.
-fn format_hash(data: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// The vector formats Paste compares with what the app wrote ([`is_written`]).
-const FINGERPRINTED: [&str; 4] = [SVG, PDF, EPS, EMF];
-
-/// The [`WrittenFormats`] of `formats`' vector formats.
-fn written_formats(formats: &[Flavor]) -> WrittenFormats {
-    formats
-        .iter()
-        .filter(|f| FINGERPRINTED.contains(&&*f.mime))
-        .map(|f| WrittenFormat { mime: f.mime.to_string(), len: f.data.len(), hash: format_hash(&f.data) })
-        .collect()
-}
-
-/// Whether `f` matches a vector format the app wrote, allowing Windows clipboard allocation padding.
-fn is_written(written: Option<&WrittenFormats>, f: &Flavor) -> bool {
-    written.is_some_and(|written| {
-        written.iter().any(|format| {
-            format.mime == f.mime.as_ref()
-                && f.data.split_at_checked(format.len).is_some_and(|(data, pad)| pad.iter().all(|&b| b == 0) && format_hash(data) == format.hash)
+/// `parts` with each [`CopyPart::Later`] made now, on the calling thread (the copy's worker). One
+/// that makes nothing stays a part that makes nothing, so the clipboard still counts it: a copy
+/// whose parts all make nothing leaves the clipboard as it was ([`ClipboardError::NoFormat`]).
+pub(crate) fn rendered(parts: Vec<CopyPart>) -> (Vec<CopyPart>, CopyPrint) {
+    let parts: Vec<CopyPart> = parts
+        .into_iter()
+        .map(|part| match part {
+            CopyPart::Later { mime, render } => match render() {
+                Some(data) => CopyPart::Now(Flavor::new(mime, data)),
+                None => CopyPart::later(mime, || None),
+            },
+            now => now,
         })
-    })
+        .collect();
+    let formats = || parts.iter().filter_map(|part| if let CopyPart::Now(f) = part { Some(f) } else { None });
+    let print = CopyPrint {
+        text: formats().find(|f| f.mime == TEXT).map(|f| String::from_utf8_lossy(&f.data).into_owned()),
+        flavours: formats().map(|f| (f.mime.clone(), hash_of(&f.data))).collect(),
+    };
+    (parts, print)
+}
+
+/// What a copy's formats were, for the check after a write of them fails
+/// ([`VectorcraftApp::write_formats`]): their text, and each one's type and [`hash_of`] its bytes.
+pub(crate) struct CopyPrint {
+    text: Option<String>,
+    flavours: Vec<(Cow<'static, str>, u64)>,
+}
+
+fn hash_of(data: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    h.finish()
+}
+
+/// What a paste read from the system clipboard: a copy decoded from VectorCraft's private flavour
+/// or the Craft apps' objects ([`COPIES`]) with what the paste drops, or another flavour to import.
+pub(crate) enum SystemPaste {
+    Copy(Box<InternalClipboard>, Report),
+    Flavour(Flavour),
+}
+
+#[cfg(test)]
+impl SystemPaste {
+    /// The flavour to import; a test that offers no copy reads one.
+    pub(crate) fn into_flavour(self) -> Flavour {
+        match self {
+            SystemPaste::Flavour(f) => f,
+            SystemPaste::Copy(..) => panic!("a copy, not a flavour"),
+        }
+    }
+}
+
+/// What [`read_first`] read.
+enum Got {
+    Copy(Box<InternalClipboard>, Report),
+    Other(Option<Flavor>),
+    /// A copy that doesn't decode, and none of the types after it.
+    Undecodable,
+}
+
+/// The copy `f` holds when it is one of [`COPIES`] and decodes; `None` otherwise (a copy that
+/// doesn't decode is logged).
+fn decoded_copy(f: &Flavor) -> Option<(Box<InternalClipboard>, Report)> {
+    let mime = COPIES.iter().find(|m| **m == f.mime)?;
+    InternalClipboard::from_copy(mime, &f.data)
+        .inspect_err(|e| log::warn!("the clipboard's {mime} can't be pasted: {e}"))
+        .ok()
+        .map(|(clip, report)| (Box::new(clip), report))
+}
+
+/// The first of `order` that `read` gives, a copy ([`COPIES`]) decoded: one that doesn't decode
+/// gives way to the types after it.
+fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option<Flavor>, E>) -> Result<Got, E> {
+    let mut rest = order;
+    let mut undecodable = false;
+    loop {
+        match read(rest)? {
+            Some(f) if COPIES.contains(&&*f.mime) => {
+                if let Some((clip, report)) = decoded_copy(&f) {
+                    return Ok(Got::Copy(clip, report));
+                }
+                undecodable = true;
+                rest = rest.iter().position(|m| *m == f.mime).and_then(|i| rest.get(i + 1..)).unwrap_or_default();
+            }
+            None if undecodable => return Ok(Got::Undecodable),
+            other => return Ok(Got::Other(other)),
+        }
+    }
+}
+
+/// The status bar's line after a paste that dropped `n` features, the first of them `first`.
+pub(crate) fn pasted_with_losses(n: usize, first: &str) -> String {
+    crate::i18n::msg_n(n as u64, "Pasted without {n} feature: {first}", "Pasted without {n} features: {first}", &[("first", first)])
+}
+
+/// What an objects paste couldn't keep, as the status bar names it.
+pub(crate) fn feature_label(feature: &Feature) -> String {
+    let label = match feature {
+        Feature::BlendMode => tl!("Blend modes"),
+        Feature::Opacity => tl!("Opacity"),
+        Feature::Isolate => tl!("Isolated blending"),
+        Feature::Knockout => tl!("Knockout groups"),
+        Feature::ClipGroup => tl!("Clipping masks"),
+        Feature::MultipleFills => tl!("Multiple fills"),
+        Feature::MultipleStrokes => tl!("Multiple strokes"),
+        Feature::Gradient => tl!("Gradients"),
+        Feature::RadialGradient => tl!("Radial gradients"),
+        Feature::GradientMidpoint => tl!("Gradient midpoints"),
+        Feature::CmykColour => tl!("CMYK colors"),
+        Feature::LabColour => tl!("Lab colors"),
+        Feature::SpotColour => tl!("Spot colors"),
+        Feature::Profile => tl!("Color profiles"),
+        Feature::StrokeAlign => tl!("Stroke alignment"),
+        Feature::Dash => tl!("Dashed strokes"),
+        Feature::Arrowheads => tl!("Arrowheads"),
+        Feature::Image => tl!("Images"),
+        Feature::ImageClip => tl!("Image clipping"),
+        Feature::ImageLink => tl!("Linked images"),
+        Feature::Swatch => tl!("Swatches"),
+        Feature::Font => tl!("Fonts"),
+        Feature::Text => tl!("Type"),
+        Feature::TextOnPath => tl!("Type on a path"),
+        Feature::ThreadedText => tl!("Threaded type"),
+        Feature::TextColumns => tl!("Text columns"),
+        Feature::TextInsets => tl!("Text insets"),
+        Feature::VerticalAlign => tl!("Vertical alignment"),
+        Feature::FirstBaseline => tl!("First baseline"),
+        Feature::Tracking => tl!("Tracking"),
+        Feature::Kerning => tl!("Kerning"),
+        Feature::BaselineShift => tl!("Baseline shift"),
+        Feature::CharScale => tl!("Character scaling"),
+        Feature::TextStroke => tl!("Stroked type"),
+        Feature::TextDecoration => tl!("Underline and strikethrough"),
+        Feature::Caps => tl!("Capitals"),
+        Feature::CharPosition => tl!("Superscript and subscript"),
+        Feature::OpenTypeFeatures => tl!("OpenType features"),
+        Feature::VariationAxes => tl!("Variable font axes"),
+        Feature::TextAlign => tl!("Text alignment"),
+        Feature::ParagraphSpacing => tl!("Paragraph spacing"),
+        Feature::TabStops => tl!("Tab stops"),
+        Feature::TabLeaders => tl!("Tab leaders"),
+        Feature::RightToLeft => tl!("Right-to-left type"),
+        Feature::Hyphenation => tl!("Hyphenation"),
+        Feature::CharStyle => tl!("Character styles"),
+        Feature::ParaStyle => tl!("Paragraph styles"),
+        Feature::Table => tl!("Tables"),
+        Feature::InlineTable => tl!("Tables in text"),
+        Feature::MergedCells => tl!("Merged cells"),
+        Feature::RowHeightRule => tl!("Row height rules"),
+        Feature::UnknownNodeKind => tl!("Objects of an unknown kind"),
+        Feature::UnknownPaint => tl!("Paint of an unknown kind"),
+        Feature::UnknownTextFrame => tl!("Text frames of an unknown kind"),
+        Feature::GradientShape => tl!("Gradient shapes"),
+        Feature::ColourSpace => tl!("Color spaces"),
+        Feature::FillRule => tl!("Fill rules"),
+        Feature::StrokeCap => tl!("Stroke caps"),
+        Feature::StrokeJoin => tl!("Stroke joins"),
+        Feature::Leading => tl!("Leading"),
+        Feature::TextDirection => tl!("Text direction"),
+        Feature::ImageFormat => tl!("Image formats"),
+        Feature::Other(name) => match requirement(name) {
+            Some(Requirement::Effects) => tl!("Effects"),
+            Some(Requirement::OpacityMask) => tl!("Opacity masks"),
+            Some(Requirement::PaintBlend) => tl!("Paint blend modes"),
+            Some(Requirement::PaintOrder) => tl!("Paint order"),
+            Some(Requirement::ContainerPaint) => tl!("Paint on groups, images, or text"),
+            Some(Requirement::Pattern) => tl!("Patterns"),
+            Some(Requirement::FreeformGradient) => tl!("Freeform gradients"),
+            Some(Requirement::ContourGradient) => tl!("Contour gradients"),
+            Some(Requirement::ConicGradient) => tl!("Conic gradients"),
+            Some(Requirement::DiamondGradient) => tl!("Diamond gradients"),
+            Some(Requirement::GradientSpread) => tl!("Gradient spread"),
+            Some(Requirement::GradientMethod) => tl!("Gradient interpolation"),
+            Some(Requirement::StrokeGradient) => tl!("Gradients on strokes"),
+            Some(Requirement::Brush) => tl!("Brushes"),
+            Some(Requirement::WidthProfile) => tl!("Width profiles"),
+            Some(Requirement::DashCorners) => tl!("Dash corner alignment"),
+            Some(Requirement::ArrowheadShape) => tl!("Arrowhead shapes"),
+            Some(Requirement::ArrowheadTip) => tl!("Arrowhead tip alignment"),
+            Some(Requirement::LiveObject) => tl!("Live objects"),
+            Some(Requirement::Text) => tl!("Text"),
+            Some(Requirement::VerticalText) => tl!("Vertical text"),
+            Some(Requirement::CharRotation) => tl!("Character rotation"),
+            Some(Requirement::EastAsianType) => tl!("East Asian typography"),
+            Some(Requirement::MiddleEasternType) => tl!("Middle Eastern typography"),
+            Some(Requirement::Ruby) => tl!("Ruby annotations"),
+            Some(Requirement::TextLayout) => tl!("Text layout options"),
+            Some(Requirement::Lists) => tl!("Lists"),
+            Some(Requirement::InlineArt) => tl!("Inline artwork"),
+            Some(Requirement::GlyphAlternate) => tl!("Alternate glyphs"),
+            Some(Requirement::FontHeight) => tl!("Font height reference"),
+            Some(Requirement::FileFonts) => tl!("Document fonts"),
+            Some(Requirement::CharStrokeStyle) => tl!("Character stroke styles"),
+            Some(Requirement::AreaTypeOptions) => tl!("Area text options"),
+            Some(Requirement::PathTypeOptions) => tl!("Text on a path options"),
+            Some(Requirement::TextWrap) => tl!("Text wrap"),
+            Some(Requirement::TypePathPaint) => tl!("Paint on text paths"),
+            Some(Requirement::ImagePixels) => tl!("Image pixels"),
+            Some(Requirement::ImageColorize) => tl!("Image colorization"),
+            Some(Requirement::ImageColorMask) => tl!("Image color masks"),
+            Some(Requirement::ImageDistort) => tl!("Image distortion"),
+            Some(Requirement::ImagePixelated) => tl!("Pixelated image rendering"),
+            Some(Requirement::ClipPaint) => tl!("Paint on clipping paths"),
+            Some(Requirement::ClipOverlap) => tl!("Clipping by overlap"),
+            Some(Requirement::Perspective) => tl!("Perspective projection"),
+            None => return unknown_feature(name),
+        },
+        other => return unknown_feature(other.name()),
+    };
+    label.to_string()
+}
+
+/// A feature named only by the payload's wire name: a later version's feature or one the sending
+/// app named itself. The name shows with its control characters left out.
+fn unknown_feature(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    crate::i18n::fmt(tl!("Unknown feature: {name}"), &[("name", &name)])
 }
 
 /// Reads formats from the same clipboard snapshot on the paste worker.
@@ -133,29 +355,25 @@ impl From<&str> for ClipboardReadError {
 impl std::fmt::Display for ClipboardReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Read(ClipboardError::Busy) => f.write_str(BUSY),
             Self::Read(error) => std::fmt::Display::fmt(error, f),
             Self::OfferChanged => f.write_str(OFFER_CHANGED),
         }
     }
 }
 
-/// Takes a snapshot for `mimes`. The sequence of the app's last art copy is supplied when known.
-/// Returns `None` if the clipboard holds that copy or has none of the formats.
-pub type PrepareClipboardRead = Box<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead>>;
+/// Takes a snapshot for `mimes`. Returns `None` if the clipboard has none of the formats.
+pub type PrepareClipboardRead = Box<dyn Fn(&[&str]) -> Option<DeferredClipboardRead>>;
 
-#[cfg(windows)]
-type ShortcutOffer = std::sync::Arc<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync>;
+#[cfg(any(windows, test))]
+type ShortcutOffer = std::sync::Arc<dyn Fn(&[&str]) -> Option<DeferredClipboardRead> + Send + Sync>;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type ShortcutOffers = Vec<(u64, ShortcutOffer)>;
 
 /// Saves a shortcut's clipboard offer under the input time the runtime reports in `Fired::time`.
-#[cfg(windows)]
-pub fn remember_shortcut_offer(
-    ctx: &egui::Context,
-    time: f64,
-    offer: impl Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync + 'static,
-) {
+#[cfg(any(windows, test))]
+pub fn remember_shortcut_offer(ctx: &egui::Context, time: f64, offer: impl Fn(&[&str]) -> Option<DeferredClipboardRead> + Send + Sync + 'static) {
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"))
             .push((time.to_bits(), std::sync::Arc::new(offer)));
@@ -163,26 +381,56 @@ pub fn remember_shortcut_offer(
 }
 
 /// Clears offers after the app has dispatched the runtime's frame output.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn clear_shortcut_offers(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers")));
 }
 
 /// Returns the captured offer for a paste key.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn shortcut_offer(ctx: &egui::Context, time: f64) -> Option<PrepareClipboardRead> {
     let offer = ctx.data_mut(|data| {
         let offers = data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"));
         offers.iter().find(|(at, _)| *at == time.to_bits()).map(|(_, offer)| std::sync::Arc::clone(offer))
     })?;
-    Some(Box::new(move |mimes, ours| offer(mimes, ours)))
+    Some(Box::new(move |mimes| offer(mimes)))
 }
 
-/// Makes a flavor off the UI thread and reports whether the text saved after a failed write changed.
-pub(crate) type MakeFlavour = Box<dyn FnOnce() -> (Result<Option<Flavour>, String>, bool) + Send>;
+/// A Copy or Cut whose formats could not be written ([`VectorcraftApp::unwritten_copy_unchecked`]).
+pub(crate) struct UnwrittenCopy<'a> {
+    /// The copy's number ([`VectorcraftApp::forget_unwritten_copy`]).
+    pub(crate) copied: u64,
+    /// The clipboard's text when the write failed.
+    pub(crate) held: Option<&'a [u8]>,
+    /// The text of the copy's formats, if they have text.
+    pub(crate) text: Option<&'a str>,
+}
+
+/// Prepares a text-only read from the offer captured for a keyboard paste.
+#[cfg(any(windows, test))]
+pub(crate) fn shortcut_paste_text(ctx: &egui::Context, arrival: f64) -> Option<Option<DeferredClipboardRead>> {
+    shortcut_offer(ctx, arrival).map(|offer| offer(&[TEXT]))
+}
+
+/// Where a paste went as it came ([`VectorcraftApp::paste_origin`]), for a host that reads its file later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteOrigin {
+    /// The document shown then ([`vectorcraft_engine::DocState::uid`]); `None` with no document open or behind the Home
+    /// screen.
+    pub(crate) document: Option<u64>,
+    /// Whether a drawing tool's open value box had the keyboard.
+    pub(crate) value_box: bool,
+}
+
+/// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after
+/// a failed write changed.
+pub(crate) type MakeFlavour = Box<dyn FnOnce() -> (Result<Option<SystemPaste>, String>, bool) + Send>;
 
 // Portable backends carry this terminal error through the platform's string error.
 const OFFER_CHANGED: &str = "the system clipboard changed. Try pasting again.";
+
+/// Why a paste failed while another app held the clipboard open ([`ClipboardError::Busy`]).
+const BUSY: &str = "another app is using the clipboard. Try pasting again.";
 
 /// The message Paste shows when a clipboard read fails.
 pub(crate) const UNREADABLE: &str = "what was copied could not be read";
@@ -196,7 +444,7 @@ fn unreadable(why: impl std::fmt::Display) -> String {
 /// Preserve the busy and changed-offer messages. Other failures report [`UNREADABLE`].
 fn read_failed(e: ClipboardError) -> String {
     match e {
-        ClipboardError::Busy => e.to_string(),
+        ClipboardError::Busy => BUSY.to_string(),
         ClipboardError::Other(message) if message == OFFER_CHANGED => message,
         e => unreadable(e),
     }
@@ -236,11 +484,6 @@ impl CopyCheck {
     }
 }
 
-/// The platform clipboard's flavour for an engine one.
-fn platform_flavor(f: Flavour) -> Flavor {
-    Flavor::new(f.mime, f.data)
-}
-
 /// The engine's flavour for one the platform clipboard read. A raw bitmap ([`RGBA8`]) is encoded as
 /// PNG, which `clipboard.importImage` reads; a bitmap a backend already encoded keeps its own
 /// `image/*` type. A type the engine has no name for is dropped.
@@ -248,7 +491,7 @@ pub(crate) fn engine_flavour(f: Flavor) -> Option<Flavour> {
     if f.mime == RGBA8 {
         return rgba8_png(&f.data);
     }
-    let own = [TEXT, SVG, PDF, EPS, EMF, AI, DXF, DWG, HPGL, PNG].into_iter().find(|m| *m == f.mime);
+    let own = [PRIVATE, OBJECTS, TEXT, SVG, PDF, EPS, EMF, AI, DXF, DWG, HPGL, PNG].into_iter().find(|m| *m == f.mime);
     let mime = own.or(match f.mime {
         Cow::Borrowed(m) if m.starts_with("image/") => Some(m),
         _ => None,
@@ -341,10 +584,9 @@ fn deferred_picture(picture: Flavor) -> Option<Flavour> {
     deferred_flavour(picture).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data))
 }
 
-/// Checks saved text, reads art or text in paste order, and reads the bitmap if text stands in for it.
-/// When a vector format (SVG, PDF, EPS, or EMF) has the same bytes as in `written`, the paste uses
-/// the internal clipboard, preserving features such as variable-width strokes and brushes.
-fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, written: Option<WrittenFormats>) -> MakeFlavour {
+/// Checks saved text, reads a copy ([`COPIES`]), art or text in paste order, and reads the bitmap if
+/// text stands in for it.
+fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>) -> MakeFlavour {
     Box::new(move || {
         let mut forget = false;
         let flavour = (|| {
@@ -370,13 +612,15 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, wri
                 matches
             };
             let mut matched_saved_text = false;
+            let mut undecodable = false;
             let at_once = non_bitmap_paste_order();
-            match read(&at_once) {
-                Ok(Some(f)) if check_recovered_text(&f) => matched_saved_text = true,
-                Ok(Some(f)) if is_written(written.as_ref(), &f) => return Ok(None),
-                Ok(first) => {
+            match read_first(&at_once, &mut read) {
+                Ok(Got::Copy(clip, report)) => return Ok(Some(SystemPaste::Copy(clip, report))),
+                Ok(Got::Undecodable) => undecodable = true,
+                Ok(Got::Other(Some(f))) if check_recovered_text(&f) => matched_saved_text = true,
+                Ok(Got::Other(first)) => {
                     if let Some(f) = first.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)) {
-                        return Ok(Some(f));
+                        return Ok(Some(SystemPaste::Flavour(f)));
                     }
                 }
                 Err(error) if error.is_terminal() => return Err(error.to_string()),
@@ -384,12 +628,8 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, wri
                     first_error.get_or_insert(error);
                 }
             }
-            let mut ours = false;
-            let selected = read(&PASTE_ORDER).and_then(|first| {
-                if first.as_ref().is_some_and(|f| is_written(written.as_ref(), f)) {
-                    ours = true;
-                    Ok(None)
-                } else if first.as_ref().is_some_and(check_recovered_text) {
+            let selected = read(PUBLIC_ORDER).and_then(|first| {
+                if first.as_ref().is_some_and(check_recovered_text) {
                     matched_saved_text = true;
                     read(&[BITMAP]).map(|picture| picture.and_then(deferred_picture))
                 } else {
@@ -401,11 +641,13 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, wri
                 }
             });
             match selected {
-                Ok(Some(f)) => Ok(Some(f)),
+                Ok(Some(f)) => Ok(Some(SystemPaste::Flavour(f))),
                 Err(error) if error.is_terminal() => Err(error.to_string()),
-                _ if ours => Ok(None),
                 _ if matched_saved_text && !forget => Ok(None),
-                result => first_error.map_or_else(|| result.map_err(|error| error.to_string()), |error| Err(error.to_string())),
+                // A copy was on offer: the internal clipboard is not what the clipboard holds.
+                Ok(None) if undecodable && first_error.is_none() => Err(unreadable("no copy on offer decodes")),
+                result => first_error
+                    .map_or_else(|| result.map(|f| f.map(SystemPaste::Flavour)).map_err(|error| error.to_string()), |error| Err(error.to_string())),
             }
         })();
         (flavour, forget)
@@ -419,9 +661,15 @@ fn non_bitmap_paste_order() -> Vec<&'static str> {
 #[cfg(test)]
 mod deferred_tests {
     use super::{
-        BITMAP, ClipboardError, ClipboardReadError, Flavor, Flavour, PASTE_ORDER, PDF, PNG, SVG, TEXT, channel, defer_system_flavour,
-        non_bitmap_paste_order,
+        BITMAP, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, PNG, PUBLIC_ORDER, SystemPaste, TEXT, channel,
+        defer_system_flavour, non_bitmap_paste_order,
     };
+
+    /// `make`'s flavour; these tests offer no copy.
+    fn run(make: MakeFlavour) -> (Result<Option<Flavour>, String>, bool) {
+        let (read, forget) = make();
+        (read.map(|f| f.map(SystemPaste::into_flavour)), forget)
+    }
 
     fn saved_text_probe(held: Option<&str>, responses: Vec<Result<Option<Flavor>, ClipboardReadError>>) -> (Result<Option<Flavour>, String>, bool) {
         let expected_count = responses.len();
@@ -429,11 +677,11 @@ mod deferred_tests {
         let (called, calls) = channel();
         let read = Box::new(move |mimes: &[&str]| {
             let (call, response) = responses.next().expect("unexpected clipboard read");
-            assert_eq!(mimes, [&[TEXT][..], &non_bitmap_paste_order(), &PASTE_ORDER, &[BITMAP]][call]);
+            assert_eq!(mimes, [&[TEXT][..], &non_bitmap_paste_order(), PUBLIC_ORDER, &[BITMAP]][call]);
             called.send(()).unwrap();
             response
         });
-        let result = defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec())), None)();
+        let result = run(defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec()))));
         assert_eq!(calls.try_iter().count(), expected_count, "clipboard read count");
         result
     }
@@ -516,7 +764,7 @@ mod deferred_tests {
         for error in [unreadable, ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
             let failure = error.clone();
             let read = Box::new(move |mimes: &[&str]| {
-                if mimes == PASTE_ORDER {
+                if mimes == PUBLIC_ORDER {
                     Ok(Some(Flavor::text(address)))
                 } else if mimes == [BITMAP] {
                     Err(failure.clone())
@@ -525,7 +773,7 @@ mod deferred_tests {
                     Ok(None)
                 }
             });
-            let (result, forget) = defer_system_flavour(read, None, None)();
+            let (result, forget) = run(defer_system_flavour(read, None));
             if error.is_terminal() {
                 assert_eq!(result.unwrap_err(), error.to_string());
             } else {
@@ -588,51 +836,13 @@ mod deferred_tests {
             assert!(mimes.contains(&BITMAP));
             Ok(Some(Flavor { mime: PNG.into(), data: crate::tests::sysclip::blue_png() }))
         });
-        let (result, forget) = defer_system_flavour(read, None, None)();
+        let (result, forget) = run(defer_system_flavour(read, None));
         assert!(!forget);
         assert_eq!(result.unwrap().unwrap().mime, PNG);
     }
 
     /// Matching written vector formats use the internal clipboard on either read. Changed vector
     /// bytes and text use the system clipboard.
-    #[test]
-    fn the_apps_own_written_formats_use_the_internal_clipboard() {
-        let ours = br##"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L0 9" stroke="#000"/></svg>"##.to_vec();
-        let mut changed_svg = ours.clone();
-        let endpoint = ours.iter().position(|&byte| byte == b'9').unwrap();
-        changed_svg[endpoint] = b'8';
-        let pdf = b"%PDF-1.7\n%%EOF\n";
-        let padded = [pdf.as_slice(), &[0, 0]].concat();
-        let mut changed = padded.clone();
-        changed.push(1);
-        let caption = "a caption";
-        let written = super::written_formats(&[Flavor::new(SVG, ours.clone()), Flavor::new(PDF, pdf.to_vec()), Flavor::text(caption)]);
-        for (first_read_fails, on_clipboard, mime, expected) in [
-            (false, ours.clone(), SVG, None),
-            (true, ours.clone(), SVG, None),
-            (false, padded, PDF, None),
-            (false, changed, PDF, Some(PDF)),
-            (false, pdf[..pdf.len() - 1].to_vec(), PDF, Some(PDF)),
-            (false, changed_svg, SVG, Some(SVG)),
-            (false, b"<svg/>".to_vec(), SVG, Some(SVG)),
-            (true, b"<svg/>".to_vec(), SVG, Some(SVG)),
-            (false, ours, TEXT, Some(TEXT)),
-            (false, caption.as_bytes().to_vec(), TEXT, Some(TEXT)),
-        ] {
-            let mut calls = 0;
-            let read = Box::new(move |_: &[&str]| {
-                calls += 1;
-                if first_read_fails && calls == 1 {
-                    return Err("SVG read failed".into());
-                }
-                Ok(Some(Flavor::new(mime, on_clipboard.clone())))
-            });
-            let (result, forget) = defer_system_flavour(read, None, Some(written.clone()))();
-            assert!(!forget);
-            assert_eq!(result.unwrap().map(|f| f.mime), expected, "first read fails: {first_read_fails}, {mime}");
-        }
-    }
-
     #[test]
     fn preflight_failure_is_reported_when_no_format_reads() {
         use std::sync::Arc;
@@ -650,7 +860,7 @@ mod deferred_tests {
                     Ok(None)
                 }
             });
-            assert_eq!(defer_system_flavour(read, None, None)().0.unwrap_err(), "SVG read failed");
+            assert_eq!(run(defer_system_flavour(read, None)).0.unwrap_err(), "SVG read failed");
             assert!(calls.load(Ordering::Relaxed) > 1);
         }
     }
@@ -665,9 +875,20 @@ mod deferred_tests {
                 called = true;
                 Err(error.clone())
             });
-            assert_eq!(defer_system_flavour(read, None, None)().0.unwrap_err(), expected);
+            assert_eq!(run(defer_system_flavour(read, None)).0.unwrap_err(), expected);
         }
     }
+}
+
+/// What a failed write of a Copy's or Cut's formats left.
+struct Unwritten {
+    /// The system clipboard's text after the write failed.
+    held: Held,
+    /// The text of the formats, if they have text.
+    text: Option<String>,
+    /// The system clipboard's change counter after the write failed, on a host that has one
+    /// ([`crate::Services::clipboard_changes`]).
+    changes: Option<u64>,
 }
 
 /// The Copy or Cut whose formats go to the system clipboard ([`VectorcraftApp::publish_clipboard`]).
@@ -679,16 +900,8 @@ pub(crate) struct Publishing {
     latest: Arc<AtomicU64>,
     /// The latest one's formats wait to be written.
     pending: bool,
-    /// The clipboard sequence of the last art copy published by the app.
-    written_sequence: Option<u32>,
-    /// The formats of the last art copy published by the app, with the internal clipboard they were
-    /// made from. While the internal clipboard is still that one, a paste read off the UI thread
-    /// that finds one of the vector formats on the system clipboard takes the internal clipboard,
-    /// also when the clipboard's sequence has moved on since the write.
-    written_formats: Option<WrittenCopy>,
-    /// The latest one's formats could not be written: what the system clipboard's text was when the
-    /// write failed, and the text of those formats, if they have text.
-    unwritten: Option<(Held, Option<String>)>,
+    /// The latest one's formats could not be written.
+    unwritten: Option<Unwritten>,
     /// The status bar's message when the latest one ran, with [`crate::state::UiState::status_sets`]
     /// then. Its formats' notes replace the message only while the status bar still shows it and
     /// nothing has set the status since.
@@ -742,22 +955,18 @@ impl Publishing {
     /// copied since ([`VectorcraftApp::holds_unwritten_copy`])? Different text read from `cb` shows
     /// a later copy: the record of the failed write is then dropped, so the clipboard holding the
     /// older text again later does not bring it back. Text that could not be read keeps the record.
-    fn holds_unwritten(&mut self, cb: &mut Clipboard) -> bool {
-        let Some((held, _)) = &self.unwritten else { return false };
-        let now = held_text(cb);
-        if now == *held {
-            return true;
+    /// While another app holds the clipboard open, nothing shows what it holds: an error, and the
+    /// record stays.
+    fn holds_unwritten(&mut self, cb: &mut Clipboard) -> Result<bool, String> {
+        let Some(unwritten) = &self.unwritten else { return Ok(false) };
+        let now = unless_busy(cb.read(&[TEXT]))?.map(|f| f.data);
+        if now == unwritten.held {
+            return Ok(true);
         }
         if now.is_some() {
             self.unwritten = None;
         }
-        false
-    }
-
-    /// Drops the formats of the last art copy and the internal clipboard they were made from: a paste
-    /// from another app replaced the internal clipboard.
-    pub(crate) fn forget_written_formats(&mut self) {
-        self.written_formats = None;
+        Ok(false)
     }
 
     /// Clears a failed write if the paste that read changed text followed the latest copy.
@@ -796,7 +1005,7 @@ pub(crate) fn show_copy_notes(app: &mut VectorcraftApp, cut: bool, notes: Vec<St
 
 /// Does a flavour of type `mime` load with `clipboard.importImage` ([`import_command`])?
 pub(crate) fn imports_as_image(mime: &str) -> bool {
-    ![TEXT, SVG, PDF, AI, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
+    ![PRIVATE, OBJECTS, TEXT, SVG, PDF, AI, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
 }
 
 /// What a read of the system clipboard gave, for a read whose other failures read as nothing. A
@@ -804,7 +1013,7 @@ pub(crate) fn imports_as_image(mime: &str) -> bool {
 /// copied may be newer than the internal clipboard.
 fn unless_busy<T>(read: Result<Option<T>, ClipboardError>) -> Result<Option<T>, String> {
     match read {
-        Err(e @ ClipboardError::Busy) => Err(e.to_string()),
+        Err(ClipboardError::Busy) => Err(BUSY.to_string()),
         read => Ok(read.ok().flatten()),
     }
 }
@@ -841,34 +1050,64 @@ impl VectorcraftApp {
         self.clipboard_publishing.pending
             || self.unwritten_clipboard_text().is_some()
             || !self.clipboard.readable_any_time()
-            || self.clipboard.holds_ours()
+            || self.clipboard.own_copy::<InternalClipboard>().is_some()
     }
 
     /// Is the latest Copy or Cut one whose formats could not be written to the system clipboard,
     /// with nothing copied since? Paste then takes the internal clipboard, and a paste into type or
     /// a text field takes that copy's text (nothing when its formats have no text), until another
-    /// app copies something. A copy is noticed only when it changes the clipboard's text, so the
-    /// copy is kept only when the clipboard held text when the write failed. When it held only a
-    /// picture, or nothing that could be read, Paste takes what the clipboard holds.
-    fn holds_unwritten_copy(&mut self) -> bool {
-        self.clipboard_publishing.holds_unwritten(&mut self.clipboard)
+    /// app copies something. A copy is noticed when it moves the clipboard's change counter
+    /// ([`Self::drop_replaced_copy`]). A host without one notices it only when it changes the
+    /// clipboard's text, so the copy is kept only when the clipboard held text when the write
+    /// failed. When it held only a picture, or nothing that could be read, Paste takes what the
+    /// clipboard holds. An error while another app holds the clipboard open.
+    fn holds_unwritten_copy(&mut self) -> Result<bool, String> {
+        self.drop_replaced_copy();
+        let holds = self.clipboard_publishing.holds_unwritten(&mut self.clipboard)?;
+        // Another app can copy the same text after the check above and before the read.
+        self.drop_replaced_copy();
+        Ok(holds && self.clipboard_publishing.unwritten.is_some())
+    }
+
+    /// Drops the record of the failed write once the clipboard's change counter has moved since: another app copied,
+    /// also when it copied the same text.
+    pub(crate) fn drop_replaced_copy(&mut self) {
+        let Some(then) = self.clipboard_publishing.unwritten.as_ref().and_then(|u| u.changes) else { return };
+        if self.clipboard_change_count().is_some_and(|now| now != then) {
+            self.clipboard_publishing.unwritten = None;
+        }
     }
 
     /// The text of the latest Copy or Cut whose formats could not be written to the system
     /// clipboard, while nothing has been copied since that Copy or Cut
-    /// ([`Self::holds_unwritten_copy`]).
+    /// ([`Self::holds_unwritten_copy`]). `None` also while another app holds the clipboard open.
     pub(crate) fn unwritten_clipboard_text(&mut self) -> Option<String> {
-        self.clipboard_publishing.unwritten.as_ref()?.1.as_ref()?;
-        self.unwritten_copy().flatten()
+        self.clipboard_publishing.unwritten.as_ref()?.text.as_ref()?;
+        self.unwritten_copy().ok().flatten().flatten()
+    }
+
+    /// The latest Copy or Cut whose formats could not be written, without reading the clipboard: that copy's number
+    /// ([`Self::forget_unwritten_copy`]), the clipboard's text when the write failed and that copy's text. A paste whose
+    /// read ran on a worker compares the text it read with the clipboard's, as [`Self::holds_unwritten_copy`] does,
+    /// and takes the copy's text when they match.
+    pub(crate) fn unwritten_copy_unchecked(&self) -> Option<UnwrittenCopy<'_>> {
+        let Unwritten { held, text, .. } = self.clipboard_publishing.unwritten.as_ref()?;
+        Some(UnwrittenCopy { copied: self.clipboard_publishing.latest(), held: held.as_deref(), text: text.as_deref() })
+    }
+
+    /// Drops the failed Copy or Cut numbered `copied` ([`Self::unwritten_copy_unchecked`]) when a worker's read found
+    /// other text on the clipboard, unless a later Copy or Cut has replaced it.
+    pub(crate) fn forget_unwritten_copy(&mut self, copied: u64) {
+        self.clipboard_publishing.forget_unwritten(copied);
     }
 
     /// While [`Self::holds_unwritten_copy`]: the text of that copy's formats, `None` inside when
-    /// they have no text.
-    fn unwritten_copy(&mut self) -> Option<Option<String>> {
-        if !self.holds_unwritten_copy() {
-            return None;
+    /// they have no text. An error while another app holds the clipboard open.
+    fn unwritten_copy(&mut self) -> Result<Option<Option<String>>, String> {
+        if !self.holds_unwritten_copy()? {
+            return Ok(None);
         }
-        self.clipboard_publishing.unwritten.as_ref().map(|(_, text)| text.clone())
+        Ok(self.clipboard_publishing.unwritten.as_ref().map(|u| u.text.clone()))
     }
 
     /// After Copy or Cut: offer the copied objects to other apps. The background worker makes the
@@ -907,18 +1146,21 @@ impl VectorcraftApp {
             show_copy_notes(self, cut, vec![]);
             return;
         }
+        let snapshot = Arc::new(self.session.clipboard.clone());
         if !self.clipboard.readable_any_time() {
             if self.session.prefs.copy_as_svg
                 && !svg_refused
-                && let Some(svg) = self.session.clipboard.svg()
+                && let Some(svg) = snapshot.svg()
             {
                 // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
-                let _ = self.clipboard.write_text(&svg);
+                let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot));
             }
             return;
         }
         let svg = self.session.prefs.copy_as_svg && !svg_refused;
-        let (clip, pdf, emf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
+        let (pdf, emf) = (self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
+        let notes = Arc::new(Mutex::new(snapshot.copy_note().into_iter().collect::<Vec<_>>()));
+        let parts = copy_parts(&snapshot, svg, pdf, emf, &notes);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.clipboard_publishing.pending = true;
@@ -926,22 +1168,14 @@ impl VectorcraftApp {
         self.clipboard_publishing.ran_with_status(&self.ui);
         // What the clipboard holds at the Copy or Cut: a copy made elsewhere before the write is newer.
         let before = held_text(&mut self.clipboard);
-        // Only a paste read off the UI thread compares what it reads with the written formats.
-        let fingerprint = self.services.clipboard_read_later.is_some();
         let (tx, made) = channel();
         let work = move |_: Writer| {
             // These formats are not made when a later Copy or Cut, or a copy through egui, dropped them.
+            // The system clipboard renders no format later yet, so the copy's are all made here, off
+            // the UI thread.
             if latest.load(Ordering::SeqCst) == n {
-                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf, emf);
-                let formats = formats.into_iter().map(platform_flavor).collect::<Vec<_>>();
-                let written = if fingerprint {
-                    let fingerprints = written_formats(&formats);
-                    (!fingerprints.is_empty()).then(|| (fingerprints, Box::new(clip)))
-                } else {
-                    None
-                };
                 // The receiver is gone only when the job was dropped unapplied.
-                let _ = tx.send((formats, warnings, written));
+                let _ = tx.send(rendered(parts));
             }
             Ok(Value::Null)
         };
@@ -952,14 +1186,15 @@ impl VectorcraftApp {
             app.clipboard_publishing.pending = false;
             let written = r
                 .and_then(|_| made.try_recv().map_err(|e| e.to_string()))
-                .and_then(|(formats, warnings, written)| app.write_formats(&formats, &before, written).map(|w| (w, warnings)));
+                .and_then(|(parts, print)| app.write_formats(parts, print, snapshot, &before));
+            let warnings = std::mem::take(&mut *notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             match written {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
-                Ok((Written::Fenced, _)) => {}
+                Ok(Written::Fenced) => {}
                 // The PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
                 // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
-                Ok((Written::Written, warnings)) => {
+                Ok(Written::Written) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
                         show_copy_notes(app, cut, warnings);
                     }
@@ -976,28 +1211,25 @@ impl VectorcraftApp {
         }
     }
 
-    /// Writes `formats` to the system clipboard; `before` is the clipboard's text at the Copy or Cut.
-    /// When that fails, another app may hold the clipboard open: it keeps what it held (or what the
-    /// failed write left). Until something else is copied, Paste takes this copy, and a paste into
-    /// text takes its text ([`Self::holds_unwritten_copy`]). `fingerprints` are the formats' fingerprints
-    /// with the internal clipboard they were made from, kept once the formats are written.
-    fn write_formats(&mut self, formats: &[Flavor], before: &Held, fingerprints: Option<WrittenCopy>) -> Result<Written, String> {
+    /// Writes `parts` (`print` says what they were) to the system clipboard as one copy with
+    /// `snapshot`, the internal clipboard they were made from, by which a paste in this process
+    /// knows the copy as its own ([`Self::take_own_copy`]); `before` is the clipboard's text at the
+    /// Copy or Cut. When that fails, another app may hold the clipboard open: it keeps what it
+    /// held (or what the failed write left). A copy with nothing left to write (every part over the
+    /// clipboard's limit or made nothing) fails the same way and changes nothing. Until something else is copied, Paste takes this copy,
+    /// and a paste into text takes its text ([`Self::holds_unwritten_copy`]).
+    fn write_formats(&mut self, parts: Vec<CopyPart>, print: CopyPrint, snapshot: Arc<InternalClipboard>, before: &Held) -> Result<Written, String> {
         let cb = &mut self.clipboard;
         let before_write = held_text(cb);
         // Nothing copied elsewhere since the Copy or Cut.
         let current = *before == before_write;
-        let e = match cb.write(formats) {
-            Ok(written) => {
-                if written == Written::Written {
-                    self.clipboard_publishing.written_sequence = self.services.clipboard_written_sequence.and_then(|sequence| sequence());
-                    self.clipboard_publishing.written_formats = fingerprints;
-                }
-                return Ok(written);
-            }
+        let e = match cb.copy(ClipCopy::new(parts).local(snapshot)) {
+            Ok(written) => return Ok(written),
             Err(e) => e,
         };
+        let changes = self.services.clipboard_changes.as_ref().and_then(|count| count());
         let held = held_text(cb);
-        let text = formats.iter().find(|t| t.mime == TEXT).map(|t| String::from_utf8_lossy(&t.data).into_owned());
+        let CopyPrint { text, flavours } = print;
         // A change during the write is the failed write emptying the clipboard and writing some of
         // the formats, or another app's copy: the clipboard then holds nothing to paste, this copy's
         // text, or no text and one of this copy's formats only after the former.
@@ -1006,13 +1238,13 @@ impl VectorcraftApp {
                 Some(now) => text.as_deref().is_some_and(|ours| now.data == ours.as_bytes()),
                 None => {
                     !cb.has(&PASTE_ORDER)
-                        || formats.iter().any(|ours| cb.read(&[&*ours.mime]).ok().flatten().is_some_and(|now| now.data == ours.data))
+                        || flavours.iter().any(|(mime, hash)| cb.read(&[mime]).ok().flatten().is_some_and(|now| hash_of(&now.data) == *hash))
                 }
             };
         // A clipboard with no text can't show a later copy of a picture, or tell an empty clipboard
         // from one that couldn't be read: unless it held text the write emptied, and it reads.
         let trackable = held.is_some() || (before_write.is_some() && cb.read(&[TEXT]).is_ok());
-        self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some((held, text));
+        self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes });
         Err(e.to_string())
     }
 
@@ -1026,17 +1258,12 @@ impl VectorcraftApp {
         publishing.pending = false;
         publishing.unwritten = None;
         if self.clipboard.readable_any_time() {
-            match self.clipboard.write(&[]) {
-                Ok(Written::Written) => (publishing.written_sequence, publishing.written_formats) = (None, None),
-                Ok(_) => {}
-                Err(e) => self.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
+            if let Err(e) = self.clipboard.write(&[]) {
+                self.ui.status = format!("Couldn't copy to the system clipboard: {e}");
             }
-        } else {
-            (publishing.written_sequence, publishing.written_formats) = (None, None);
-            if self.session.prefs.copy_as_svg {
-                // As for a Copy of art: there is nothing to tell if this fails.
-                let _ = self.clipboard.write_text("");
-            }
+        } else if self.session.prefs.copy_as_svg {
+            // As for a Copy of art: there is nothing to tell if this fails.
+            let _ = self.clipboard.write_text("");
         }
     }
 
@@ -1052,8 +1279,6 @@ impl VectorcraftApp {
             if let Ok(Written::Written) = self.clipboard.write_text(&text) {
                 // Text copied here is not the art in the internal clipboard: a paste takes it as another app's copy.
                 self.clipboard.forget_ours();
-                self.clipboard_publishing.written_sequence = None;
-                self.clipboard_publishing.written_formats = None;
             }
         }
         // Without a host clipboard, what was copied goes out through egui.
@@ -1096,7 +1321,7 @@ impl VectorcraftApp {
 
     /// Start of a frame, before the background results that arrived are applied: while a text
     /// field or type has the keyboard (egui's or the Type tool's), the formats a Copy or Cut is making
-    /// are written first ([`Self::written_clipboard_text`]). A paste whose text the host read before
+    /// are written first ([`Self::field_paste_text`]). A paste whose text the host read before
     /// that pastes their text instead, or nothing when they have none. A paste the host found no
     /// text for pastes their text, while the system clipboard still holds them. On the canvas the app does not wait
     /// for them: Paste takes the internal clipboard ([`Self::adopt_system_clipboard`]).
@@ -1115,7 +1340,29 @@ impl VectorcraftApp {
             // A copy whose formats could not be written: a paste takes its text, or nothing when
             // they have none, not the text the clipboard kept ([`Self::unwritten_copy`]).
             let pasting = textless || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-            if pasting && let Some(text) = self.unwritten_copy() {
+            let copy = if pasting { self.unwritten_copy() } else { Ok(None) };
+            if let Err(e) = copy {
+                // Another app holds the clipboard open. Other text than the clipboard held when the write failed is
+                // a later copy the host read before that, and goes in; the rest can't be told from what is copied now.
+                let held = self.clipboard_publishing.unwritten.as_ref().and_then(|u| u.held.clone());
+                let (mut refused, mut newer) = (textless, false);
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| {
+                        let egui::Event::Paste(t) = e else { return true };
+                        let other = Some(t.as_bytes()) != held.as_deref();
+                        (refused, newer) = (refused || !other, newer || other);
+                        other
+                    });
+                });
+                if newer {
+                    self.clipboard_publishing.unwritten = None;
+                }
+                if refused {
+                    self.status(format!("Couldn't paste from the clipboard: {e}"));
+                }
+                return;
+            }
+            if let Ok(Some(text)) = copy {
                 ctx.input_mut(|i| {
                     i.events.retain_mut(|e| match (e, &text) {
                         (egui::Event::Paste(t), Some(text)) => {
@@ -1132,15 +1379,18 @@ impl VectorcraftApp {
                 return;
             }
             // The formats the clipboard still holds were written after the chord's key went down.
-            if textless
-                && self.clipboard.holds_ours()
-                && let Some(text) = self.system_clipboard_text()
-            {
-                ctx.input_mut(|i| i.events.insert(0, egui::Event::Paste(text)));
+            if textless && self.clipboard.own_copy::<InternalClipboard>().is_some() {
+                let text = self.clipboard_text();
+                if let Some(text) = self.text_or_paste_error(text) {
+                    ctx.input_mut(|i| i.events.insert(0, egui::Event::Paste(text)));
+                }
             }
             return;
         }
-        let text = self.written_clipboard_text();
+        let pasting = textless || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        let text = self.field_paste_text();
+        // A read that failed is an error only for a paste.
+        let text = if pasting { self.text_or_paste_error(text) } else { None }.filter(|text| !text.is_empty());
         ctx.input_mut(|i| {
             i.events.retain_mut(|e| match (e, &text) {
                 (egui::Event::Paste(t), Some(text)) => {
@@ -1164,11 +1414,32 @@ impl VectorcraftApp {
                 && craft::ui::runtime::focus::focused_rec(ctx).is_none_or(|rec| rec.stop.keys.edits.contains(craft::behavior::EditCommand::Paste)))
     }
 
+    /// After the window's pass: saves where a paste that comes before the next pass goes ([`Self::paste_origin`]).
+    pub(crate) fn note_paste_origin(&mut self, ctx: &egui::Context) {
+        crate::canvas::value_box::note_has_keys(self, ctx);
+        let document = crate::menus::shown_document(self);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.shown-document"), document));
+    }
+
+    /// Where a paste that comes now goes, as the window's last pass left it, for a host that takes a paste between passes
+    /// and reads its file later ([`Self::paste_from_host`]).
+    pub fn paste_origin(ctx: &egui::Context) -> PasteOrigin {
+        PasteOrigin {
+            document: ctx.data(|data| data.get_temp::<Option<u64>>(egui::Id::unique("clipboard.shown-document"))).flatten(),
+            value_box: crate::canvas::value_box::had_keys(ctx),
+        }
+    }
+
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys. While the Home screen covers the
-    /// document, nothing is pasted, as with the paste keys ([`crate::menus::hidden_by_home`]).
-    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers) {
+    /// unless a field or the Type tool has the keyboard, as with the paste keys. `origin` is [`Self::paste_origin`] as
+    /// the paste came. While the Home screen covers the document, nothing is pasted, as with the paste keys
+    /// ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
+    /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
+    /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
+    /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
+    /// When the command is refused, while a plug-in run holds the documents for example, `f` is dropped.
+    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, origin: PasteOrigin) {
         if self.pastes_into_text(ctx) {
             return;
         }
@@ -1181,8 +1452,22 @@ impl VectorcraftApp {
         if crate::menus::hidden_by_home(self, &command) {
             return;
         }
+        if origin.document != crate::menus::shown_document(self) {
+            // A paste on the Home screen is not for a document that shows since, so there is nothing to say.
+            if origin.document.is_some() {
+                self.status("Couldn't paste: the document it was pasted in is no longer shown");
+            }
+            return;
+        }
+        // The box may also have taken the keys since the paste came, from input before it.
+        if crate::canvas::value_box::takes_paste(&command) && (origin.value_box || crate::canvas::value_box::has_keys(self, ctx)) {
+            self.status(crate::canvas::value_box::NO_TEXT);
+            return;
+        }
         self.clipboard_in = Some(f);
         crate::menus::invoke(self, &command, json!({}));
+        // A command refused before it read `f` leaves nothing for a later Paste.
+        self.clipboard_in = None;
     }
 
     /// Before a paste: what another app put on the system clipboard replaces the internal
@@ -1200,45 +1485,50 @@ impl VectorcraftApp {
         let pasted = self.clipboard_in.take();
         let center = self.view().map(|v| [v.center.x, v.center.y]);
         let (cmd, params) = match pasted {
-            Some(f) if defer && imports_as_image(f.mime) => return Ok(Some(Box::new(move || (Ok(Some(f)), false)))),
+            Some(f) if defer && imports_as_image(f.mime) => return Ok(Some(Box::new(move || (Ok(Some(SystemPaste::Flavour(f))), false)))),
             // A picture or file the host read from the paste.
             Some(f) if f.mime != TEXT => import_command(&f, center),
             _ if self.clipboard.readable_any_time() => {
+                if self.clipboard_publishing.pending {
+                    return Ok(None);
+                }
+                self.drop_replaced_copy();
+                let publishing = &self.clipboard_publishing;
                 // After a Copy or Cut whose formats could not be written, with nothing copied
                 // since, what the clipboard still holds is older than the internal clipboard.
-                let publishing = &mut self.clipboard_publishing;
-                if publishing.pending {
+                if publishing.unwritten.is_none() && self.take_own_copy() {
                     return Ok(None);
                 }
                 if defer && let Some(prepare) = &self.services.clipboard_read_later {
-                    let Some(read) = prepare(&PASTE_ORDER, publishing.written_sequence) else { return Ok(None) };
-                    let held = publishing.unwritten.as_ref().map(|(held, _)| held.clone());
-                    if publishing.written_formats.as_ref().is_some_and(|(_, source)| !same_clipboard(source, &self.session.clipboard)) {
-                        publishing.forget_written_formats();
-                    }
-                    let written = publishing.written_formats.as_ref().map(|(formats, _)| formats.clone());
-                    return Ok(Some(defer_system_flavour(read, held, written)));
+                    let Some(read) = prepare(&PASTE_ORDER) else { return Ok(None) };
+                    let held = self.clipboard_publishing.unwritten.as_ref().map(|u| u.held.clone());
+                    return Ok(Some(defer_system_flavour(read, held)));
                 }
-                if publishing.holds_unwritten(&mut self.clipboard) || self.clipboard.holds_ours() {
+                if self.holds_unwritten_copy().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
                     return Ok(None);
                 }
-                // Art and text load at once, so a paste that waits behind another takes them as it was given; only a
-                // picture is read off the UI thread.
                 let read = if defer {
-                    let at_once = non_bitmap_paste_order();
+                    let copy = self.read_copy_later().map_err(ClipboardReadError::from);
+                    if let Some(make) = copy.map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
+                        return Ok(Some(make));
+                    }
+                    // Art and text load at once, so a paste that waits behind another takes them as it was given; only a
+                    // picture is read off the UI thread.
+                    let at_once: Vec<&str> = non_bitmap_paste_order().into_iter().filter(|m| !COPIES.contains(m)).collect();
                     let now = unless_busy(self.clipboard.read(&at_once)).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
-                    now.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f))
+                    now.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)).map(SystemPaste::Flavour)
                 } else {
                     self.read_system_flavour().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?
                 };
-                let Some(f) = read else {
-                    return if defer {
-                        self.read_system_flavour_later().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))
-                    } else {
-                        Ok(None)
-                    };
-                };
-                import_command(&f, center)
+                match read {
+                    Some(SystemPaste::Copy(clip, report)) => {
+                        self.adopt_copy(*clip, &report);
+                        return Ok(None);
+                    }
+                    Some(SystemPaste::Flavour(f)) => import_command(&f, center),
+                    None if defer => return self.read_system_flavour_later().map_err(|e| format!("Couldn't paste from the clipboard: {e}")),
+                    None => return Ok(None),
+                }
             }
             // The host's text only: SVG markup is art, other text is left alone.
             pasted => {
@@ -1248,29 +1538,96 @@ impl VectorcraftApp {
                 };
                 let Some(text) = text.filter(|t| looks_like_svg(t)) else { return Ok(None) };
                 // Our own copy comes back as the lossless internal clipboard.
-                if self.clipboard.holds_ours() {
+                if self.take_own_copy() {
                     return Ok(None);
                 }
                 ("clipboard.importSvg", json!({ "svg": text, "center": center }))
             }
         };
         self.session.execute(cmd, &params).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
-        self.clipboard_publishing.forget_written_formats();
         Ok(None)
     }
 
-    /// Reads the first paste format, using a picture in place of text that only names it.
-    fn read_system_flavour(&mut self) -> Result<Option<Flavour>, String> {
+    /// While the system clipboard holds this process's last copy → `true`, with no read of the
+    /// clipboard's formats: Paste takes the internal clipboard. The copy was made from it, and
+    /// whatever has replaced it since (a Copy or Cut that published nothing, an import, the Type
+    /// tool's copy, a paste) is newer than the copy.
+    fn take_own_copy(&mut self) -> bool {
+        self.clipboard.own_copy::<InternalClipboard>().is_some()
+    }
+
+    /// A copy decoded from the system clipboard ([`COPIES`]) becomes the internal clipboard as it
+    /// is, as a copy made here would paste; what the paste drops (`report`) shows in the status
+    /// bar, the first feature and how many, all of them in its hover.
+    pub(crate) fn adopt_copy(&mut self, clip: InternalClipboard, report: &Report) {
+        self.session.adopt_copy(clip);
+        let notes: Vec<String> = report.dropped().iter().map(feature_label).collect();
+        if let Some(first) = notes.first() {
+            let status = pasted_with_losses(notes.len(), first);
+            crate::io::show_with_notes(self, status, notes);
+        }
+    }
+
+    /// Work that reads VectorCraft's copy from another process or the Craft apps' objects
+    /// ([`COPIES`]) off the UI thread and decodes it there; when neither decodes, the work reads
+    /// the other formats ([`Self::read_system_flavour_later`]), and with none of those either it
+    /// fails ([`UNREADABLE`]): the internal clipboard is not what the clipboard holds. `None` when no
+    /// copy is on offer.
+    fn read_copy_later(&mut self) -> Result<Option<MakeFlavour>, ClipboardError> {
+        let mut copies = vec![];
+        for mime in COPIES {
+            match self.clipboard.try_read_later(&[mime]) {
+                Ok(Some(read)) => copies.push(read),
+                Ok(None) => {}
+                Err(ClipboardError::Busy) => return Err(ClipboardError::Busy),
+                Err(e) => log::debug!("the clipboard's {mime} can't be read: {e}"),
+            }
+        }
+        if copies.is_empty() {
+            return Ok(None);
+        }
+        let rest = self.read_system_flavour_later().map_err(ClipboardError::Other)?;
+        Ok(Some(Box::new(move || {
+            for read in copies {
+                match read() {
+                    Ok(Some(f)) => {
+                        if let Some((clip, report)) = decoded_copy(&f) {
+                            return (Ok(Some(SystemPaste::Copy(clip, report))), false);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::debug!("the clipboard's copy can't be read: {e}"),
+                }
+            }
+            match rest.map(|rest| rest()) {
+                Some((Ok(None), forget)) => (Err(unreadable("no copy on offer decodes")), forget),
+                Some(read) => read,
+                None => (Err(unreadable("no copy on offer decodes")), false),
+            }
+        })))
+    }
+
+    /// Reads the first paste format: a copy decoded ([`read_first`]), or a picture in place of text
+    /// that only names it.
+    fn read_system_flavour(&mut self) -> Result<Option<SystemPaste>, String> {
         let before = self.clipboard_change_count();
-        let Some(f) = self.clipboard.read(&PASTE_ORDER).map_err(read_failed)? else { return Ok(None) };
+        let first = read_first(&PASTE_ORDER, &mut |mimes: &[&str]| self.clipboard.read(mimes)).map_err(read_failed)?;
+        let f = match first {
+            Got::Copy(clip, report) => return Ok(Some(SystemPaste::Copy(clip, report))),
+            Got::Undecodable => return Err(unreadable("no copy on offer decodes")),
+            Got::Other(None) => return Ok(None),
+            Got::Other(Some(f)) => f,
+        };
         let Some(f) = pasted_flavour(f)? else { return Ok(None) };
         if !is_picture_stand_in(&f) {
-            return Ok(Some(f));
+            return Ok(Some(SystemPaste::Flavour(f)));
         }
         let asking = self.clipboard_change_count();
-        let Some(picture) = unless_busy(self.clipboard.read(&[BITMAP]))?.and_then(engine_flavour) else { return Ok(Some(f)) };
+        let Some(picture) = unless_busy(self.clipboard.read(&[BITMAP]))?.and_then(engine_flavour) else {
+            return Ok(Some(SystemPaste::Flavour(f)));
+        };
         self.copy_check(before, asking).verify(&f.data)?;
-        Ok(Some(picture))
+        Ok(Some(SystemPaste::Flavour(picture)))
     }
 
     fn clipboard_change_count(&self) -> Option<u64> {
@@ -1296,10 +1653,11 @@ impl VectorcraftApp {
         }
     }
 
-    /// Prepares a paste on the UI thread and waits for its remaining reads on the paste worker.
+    /// Prepares a paste of the other apps' formats ([`PUBLIC_ORDER`]) on the UI thread and waits for
+    /// its remaining reads on the paste worker.
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
         let before = self.clipboard_change_count();
-        let Some(first) = self.clipboard.try_read_later(&PASTE_ORDER).map_err(read_failed)? else { return Ok(None) };
+        let Some(first) = self.clipboard.try_read_later(PUBLIC_ORDER).map_err(read_failed)? else { return Ok(None) };
 
         // A busy text read may still finish with text that names a picture.
         let text = self.clipboard.read(&[TEXT]);
@@ -1327,7 +1685,7 @@ impl VectorcraftApp {
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
                 if first.is_none() && matches!(picture, Err(ClipboardError::Busy)) {
-                    return Err(ClipboardError::Busy.to_string());
+                    return Err(BUSY.to_string());
                 }
                 choose_paste_flavour(first, |text| {
                     let Some(read) = unless_busy(picture)? else { return Ok(None) };
@@ -1346,7 +1704,7 @@ impl VectorcraftApp {
                     Ok(Some(flavour))
                 })
             });
-            (result, false)
+            (result.map(|f| f.map(SystemPaste::Flavour)), false)
         })))
     }
 
@@ -1366,30 +1724,73 @@ impl VectorcraftApp {
             .map_err(|e| format!("Couldn't paste from the clipboard: {e}"))
     }
 
-    /// The text on the system clipboard once the formats a Copy or Cut is making are written, for a
-    /// paste into a text field or type. When they could not be written, their text, or `None` when
-    /// they have none ([`Self::unwritten_copy`]).
+    /// The text on the system clipboard once the formats a Copy or Cut is making are written. When they could not be
+    /// written, their text, or `None` when they have none ([`Self::unwritten_copy`]).
+    #[cfg(test)]
     pub(crate) fn written_clipboard_text(&mut self) -> Option<String> {
-        // Only other copies' formats are ahead of them on the worker ([`Self::publish_clipboard`]).
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
-        self.unwritten_copy().unwrap_or_else(|| self.system_clipboard_text())
+        self.unwritten_copy().ok().flatten().unwrap_or_else(|| self.system_clipboard_text())
     }
 
-    /// The text a paste from the Edit menu gives a focused text field ([`Self::written_clipboard_text`]):
-    /// empty when the formats of a Copy or Cut could not be written and have no text, so the field
-    /// takes nothing and the art is not pasted onto the canvas. `None` when the system clipboard
-    /// holds no text.
-    pub(crate) fn field_paste_text(&mut self) -> Option<String> {
+    /// The text a paste gives a focused text field or type: the text on the system clipboard once the
+    /// formats a Copy or Cut is making are written. When they could not be written, their text
+    /// ([`Self::unwritten_copy`]), empty when they have none, so the field takes nothing and the art
+    /// is not pasted onto the canvas. `None` when the system clipboard holds no text, an error while
+    /// another app holds it open.
+    pub(crate) fn field_paste_text(&mut self) -> Result<Option<String>, String> {
+        // Only other copies' formats are ahead of them on the worker ([`Self::publish_clipboard`]).
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
-        match self.unwritten_copy() {
-            Some(text) => Some(text.unwrap_or_default()),
-            None => self.system_clipboard_text(),
+        match self.unwritten_copy()? {
+            Some(text) => Ok(Some(text.unwrap_or_default())),
+            None => self.clipboard_text(),
         }
+    }
+
+    /// The text of `read` ([`Self::field_paste_text`]); an error shows in the status bar and gives no text.
+    pub(crate) fn text_or_paste_error(&mut self, read: Result<Option<String>, String>) -> Option<String> {
+        read.unwrap_or_else(|e| {
+            self.status(format!("Couldn't paste from the clipboard: {e}"));
+            None
+        })
+    }
+
+    /// `delivered`, the text a paste event brought for a drawing tool's open value box, once it is checked as
+    /// [`Self::write_formats_before_text_input`] checks a text field's. After a Copy or Cut whose formats could not be
+    /// written, an error while another app holds the clipboard open, unless the event brought other text than the
+    /// clipboard held when the write failed: whether something was copied since can't be told. That copy is kept.
+    pub(crate) fn event_paste_text(&mut self, delivered: Option<String>) -> Result<Option<String>, String> {
+        self.drop_replaced_copy();
+        let unwritten = self.clipboard_publishing.unwritten.as_ref();
+        if unwritten.is_some_and(|copy| delivered.is_none() || delivered.as_deref().map(str::as_bytes) == copy.held.as_deref()) {
+            unless_busy(self.clipboard.read(&[TEXT]))?;
+        }
+        Ok(delivered)
+    }
+
+    /// The text on the system clipboard: `None` when it holds none or can't be read, an error while another app holds it
+    /// open.
+    fn clipboard_text(&mut self) -> Result<Option<String>, String> {
+        let text = unless_busy(self.clipboard.read(&[TEXT]))?;
+        Ok(text.map(|f| String::from_utf8_lossy(&f.data).into_owned()))
+    }
+
+    /// A read of the text now on the system clipboard, for a worker to run: from the host's snapshot
+    /// ([`crate::Services::clipboard_read_later`]), else as [`Clipboard::try_read_later`] prepares it.
+    pub(crate) fn read_text_later(&mut self) -> DeferredClipboardRead {
+        if let Some(prepare) = &self.services.clipboard_read_later {
+            return prepare(&[TEXT]).unwrap_or_else(|| Box::new(|_| Ok(None)));
+        }
+        let mut read = Some(self.clipboard.try_read_later(&[TEXT]));
+        Box::new(move |_| match read.take() {
+            Some(Ok(Some(read))) => Ok(read()?),
+            Some(Err(error)) => Err(error.into()),
+            Some(Ok(None)) | None => Ok(None),
+        })
     }
 
     /// The text on the system clipboard, if any.
     pub(crate) fn system_clipboard_text(&mut self) -> Option<String> {
-        self.clipboard.read(&[TEXT]).ok().flatten().map(|f| String::from_utf8_lossy(&f.data).into_owned())
+        self.clipboard_text().ok().flatten()
     }
 
     /// Does the system clipboard hold something Paste can take (with nothing copied in the app)?
