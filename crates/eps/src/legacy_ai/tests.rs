@@ -526,11 +526,7 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
     // Both the program and the expected artwork keep full black-and-white mask pixels hard.
-    let opts = vectorcraft_render::RenderOptions {
-        background: Some([255, 255, 255, 255]),
-        skip_templates: true,
-        ..Default::default()
-    };
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, ..Default::default() };
     let render = |d: &Document, r: Rect| vectorcraft_render::Renderer::new().render_region_with(d, r, scale, &opts);
     let mut printed = as_printed(doc, o);
     let drew = match crate::import_with(bytes, false) {
@@ -3464,10 +3460,7 @@ fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
         let mut found = vec![];
         read.document.walk(|n| {
             if let NodeKind::Image(im) = &n.kind {
-                found.push((
-                    read.document.image_blob(im).and_then(ImageBlob::gray_source).is_some(),
-                    n.extras().colorize.as_deref().cloned(),
-                ));
+                found.push((read.document.image_blob(im).and_then(ImageBlob::gray_source).is_some(), n.extras().colorize.as_deref().cloned()));
             }
         });
         if paint == spot {
