@@ -710,8 +710,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     })?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
-        st.last_transform = Some(crate::LastTransform::Each(p.clone()));
-        st.last_perspective = None;
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(p.clone())), None);
     }
     Ok(ids_json(&ids))
 }

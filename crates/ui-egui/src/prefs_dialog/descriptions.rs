@@ -54,6 +54,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "trimInnerStrokeLobes",
         "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
     ),
+    (
+        "transformAgainFollowsHistory",
+        "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
+    ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
     (

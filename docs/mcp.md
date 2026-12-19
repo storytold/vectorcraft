@@ -560,8 +560,23 @@ When calling `document.setFontSettings`, include the existing
 Omitting `features` clears both. Omitting only `glyphMetrics` clears the
 custom metrics.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
-one script and direction. Use the NFC spelling when the font maps all
-characters in the normalized sequence. Map each source and
+one script and direction. Enter ligature and contextual inputs in the
+characters the shaper keeps for that script with the mapped glyphs: it
+joins a mark into a mapped precomposed character, splits a character into
+mapped parts when a mark follows it, sorts marks into an order that depends on
+the script and joins Hangul jamo into a mapped syllable. In Indic, Khmer,
+Myanmar and other complex scripts it also splits most characters that no mark
+follows: `U+0958 U+0917` becomes `U+0915 U+093C U+0917` when those parts are
+mapped. Thai and Lao sara am always splits into nikhahit and sara aa. In other
+scripts a mapped character that Unicode never composes, such as `U+FB1D`, stays
+as entered when no mark follows it. A character is not split into mapped parts
+when the marks after it include a variation selector, but the marks are still
+sorted. A rule the shaper would change is rejected, with the characters to use
+when they form a valid input. The check ignores the `U+17C1` that the shaper adds
+for a Khmer split vowel (`U+17BE`, `U+17BF`, `U+17C0`, `U+17C4` or `U+17C5`).
+Enter the vowel itself, as in `U+1780 U+17BE`. The rest of the rule is still
+checked, including the order of its marks.
+Map each source and
 replacement character to a separate artboard. You can
 name helper artboards with private-use values such as `U+E000` and enter the
 corresponding character in a rule. Helper characters remain mapped in the font.
@@ -10339,7 +10354,10 @@ the group holds only the art inside the clipping layer, drawn over the fill and 
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. With `preserveOverprints`, a grayscale or 1-bit image colorized with a
+override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
+art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
+the projection. Type on a plane that is the clipping path of a group or layer still clips by its flat glyph outlines, as
+it does on the canvas. With `preserveOverprints`, a grayscale or 1-bit image colorized with a
 solid color that overprints (not a white that Discard White Overprint knocks out), that is visible, that is not
 inside a knockout group, clip group or clipping layer, that no other transparency reaches or draws over as a
 backdrop, and that no other art outside template layers reaches with a paint that can print on one of its plates (its spot
@@ -13584,7 +13602,23 @@ measured by its evaluated art, with those objects measured after their effects. 
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
-members' projected art. Raster effects such as shadows and glows are not measured. In one object, the art of at
+members' projected art. Raster effects are measured too, on the object, on each fill and stroke around what that
+fill or stroke paints, on the members of its groups that do not clip, and on a clipping path's strokes: a Drop
+Shadow adds a copy of the art moved by its X and Y Offset and grown by its Blur, an Outer Glow grows the art by its
+Blur and a Gaussian Blur by its Radius, a pixel filter by how far it paints, and Effect › Rasterize adds its image
+with Add Around Object. Create Clipping Mask clips the image and any earlier effects it contains to the art's
+outline, or after an earlier Rasterize with a white background, to that image. When the outline fills nothing, as a
+straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG filter add no reach. A later Transform effect that moves the image also moves that outline. Each Transform copy is measured
+with the effects it carries. A clipping group or layer clips the effects of its own fills and strokes as well as
+those of its members. Objects at 0% opacity retain their editing bounds, and a fill at 0% opacity adds no reach
+unless it has an SVG filter or a Rasterize with a white background. Inner Glow and Feather paint inside the
+object, and shadows and glows at 0% opacity add no reach. Raster effects in a symbol's art and in a repeat's source
+art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
+and glows before them. Blurs and filters change the art separately. A 100 pt square with
+a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
+[Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
+the distance from the shadow's edge where blurring occurs. In one object, the art of at
 most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
 without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
@@ -13803,6 +13837,20 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   move with the art. `object.nudge` (the arrow keys) and `path.moveAnchors` (a Direct Selection drag of selected
   anchors, and a Direct Selection or Group Selection drag from an object while anchors are selected) take the same
   param, with the same default, for the objects they move whole.
+- `transformAgainFollowsHistory` (General › Transform Again Follows Undo History, off by default): on, `edit.undo` and
+  `edit.redo` also put back what `object.transformAgain` repeats (a transformation or a perspective move) as it was on
+  the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
+  past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
+  transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
+  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
+  keeps the one before the run. `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts
+  back what Transform Again repeated before the group, as a played-back journal has it. An Undo or Redo in the group
+  of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
+  the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
+  Off, Undo and Redo do not change what Transform Again repeats: the last transformation made, or what an earlier Undo
+  or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
+  the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
+  Params must be an object or null, and a supplied flag must be true or false. Invalid params leave history unchanged.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
   of a global or spot swatch; on, only the same tint.
 
@@ -21780,6 +21828,22 @@ Envelope Options.
 
 ## Picking several mesh points
 
+Hold Shift before pressing a single gradient mesh point with the Mesh tool to slide it along a mesh line.
+The first drag chooses the nearer row or column and keeps that choice until release. A Shift-click still adds
+or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
+point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
+
+`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt}` exposes the same operation.
+It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
+`tolerance` in both directions (default 0.1 pt, range 0.001–1 pt). This is an approximation for general curves,
+not exact reconstruction. The crossing line changes as its intersection moves. Point colors and opacity stay
+the same. Line endpoints, fits outside the bound and verification past its work limit are refused without
+changing the mesh. Preview uses the original gesture snapshot; release makes one undo step and Escape cancels.
+The nearer line is chosen before endpoints are checked, so a drag nearer a line the point ends is refused. A
+command run during the slide is its own undo step and the slide goes on from the document it leaves; a command
+that adds or removes rows or columns of that mesh ends the slide without an edit of its own. The same holds for a
+drag of mesh points or handles. `command.batch` keeps a drag in progress as its own undo step before it runs.
+
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
@@ -22956,7 +23020,8 @@ The current and resulting SVG projections must each fit within 1 MiB during repl
 the draft does not count toward that limit. Replay reapplies the submitted path geometry even if pixel alignment
 restored the original outline of the edited object while Global Edit moved a matching object. Replay returns an
 error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs
-from the recorded result at SVG Source's seven-decimal precision.
+from the recorded result at SVG Source's seven-decimal precision, or if Global Edit was on in the recording
+and changes or removes a path that it left unchanged there, such as the route of a connector bound to a matching object.
 During Global Edit, path changes can propagate to matching objects before pixel alignment.
 The command refuses a draft or Action if propagation would overwrite an explicit path edit. It allows coordinate
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.

@@ -146,6 +146,13 @@ fn point(text: &str) -> Option<Coordinate> {
     Some([bound(x)?, bound(y)?])
 }
 
+/// Whether the anchors entered as `bases` and `marks` make the exported font position marks. Anchors
+/// that do not parse count as positioning nothing; `apply` reports their error.
+pub(crate) fn anchors_position_marks(letters: &Letters, bases: &str, marks: &str) -> bool {
+    let glyph = |text: &str| glyph_character(text).filter(|ch| letters.contains_key(ch)).ok_or_else(String::new);
+    read_anchors(bases, marks, &glyph).is_ok_and(|anchors| anchors.positions_marks())
+}
+
 fn read_anchors(bases: &str, marks: &str, glyph: &impl Fn(&str) -> Result<char, String>) -> Result<Anchors, String> {
     let mut anchors = Anchors::default();
     let parse = |value: &str| {

@@ -414,7 +414,7 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         }
     });
     for t in texts {
-        let Some(o) = crate::cmd::flatten::outlined_text(&t) else { continue };
+        let Some(o) = crate::cmd::flatten::outlined_text_in_place(&doc, &t) else { continue };
         let o = Node { visible: t.visible, locked: t.locked, ..doc.reid(&o) };
         if let Some(slot) = doc.node_mut(t.id) {
             *slot = o;
