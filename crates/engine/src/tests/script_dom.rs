@@ -1873,9 +1873,9 @@ fn a_startup_preset_alone_gives_its_first_size() {
 fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
     let mut s = Session::new();
     log(&mut s, "app.documents.addDocument('Film & Video');");
-    assert!(s.doc().unwrap().transparency_grid);
+    assert_eq!(s.doc().unwrap().transparency_grid, Some(true));
     log(&mut s, "app.documents.addDocument('Print');");
-    assert!(!s.doc().unwrap().transparency_grid);
+    assert_eq!(s.doc().unwrap().transparency_grid, None);
 }
 
 #[test]

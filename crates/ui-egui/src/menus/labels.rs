@@ -38,7 +38,10 @@ const FLIPS: &[Flip] = &[
         app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global)
     }),
     ("view.boundingBox", "Hide Bounding Box", "Show Bounding Box", |app| app.ui.view.bounding_box),
-    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| app.session.active().is_some_and(|d| d.transparency_grid)),
+    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| {
+        let session = &app.session;
+        session.active().is_some_and(|d| d.transparency_grid_enabled(session.prefs.transparency_grid_by_default))
+    }),
     ("view.showMissingLinks", "Hide Missing Links", "Show Missing Links", |app| app.session.active().is_some_and(|d| d.show_missing_links)),
     ("view.guides", "Hide Guides", "Show Guides", |app| app.ui.view.guides),
     ("view.grid", "Hide Grid", "Show Grid", |app| app.ui.view.grid),

@@ -199,7 +199,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         borrowed(ctx, "layer-rows", &st.layer_rows),
                         st.active_layer,
                         st.isolation,
-                        crate::canvas::shows_transparency_grid(st),
+                        crate::canvas::shows_transparency_grid(app, st),
                         ui.layers_ui.art_anchors.get(&st.uid).copied(),
                     )
                 }),

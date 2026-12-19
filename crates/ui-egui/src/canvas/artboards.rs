@@ -49,7 +49,7 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
     }
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
-    let grid = shows_transparency_grid(st);
+    let grid = shows_transparency_grid(app, st);
     let checker = (!outline && grid).then(|| {
         let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
         checker_of(size, colors.map(|c| crate::panels::c32(&c)))
@@ -201,8 +201,9 @@ pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> 
 
 /// The transparency grid covers the artboards of document `st`: it is shown, and the Background
 /// Contents are transparent.
-pub(crate) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
-    st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent
+pub(crate) fn shows_transparency_grid(app: &VectorcraftApp, st: &vectorcraft_engine::DocState) -> bool {
+    st.transparency_grid_enabled(app.session.prefs.transparency_grid_by_default)
+        && st.doc.setup.background == vectorcraft_doc::Background::Transparent
 }
 
 /// Does the area outside the artboards draw darker? Artboard Options › Fade Region Outside Artboard

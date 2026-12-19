@@ -590,11 +590,11 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
 }
 
 /// A document of the shipped Film & Video profile starts with the transparency grid shown; the
-/// other shipped profiles and the defaults start with it hidden. An edited profile's own setting
+/// other shipped profiles and the defaults inherit the preference. An edited profile's own setting
 /// wins, either way, and a profile file that can't be read leaves the shipped setting.
 #[test]
 fn film_and_video_documents_start_with_the_transparency_grid_shown() {
-    let grid = |s: &Session| s.doc().unwrap().transparency_grid;
+    let grid = |s: &Session| s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default);
     let mut s = Session::new();
     s.execute("file.new", &json!({"preset": "HDTV 1080p"})).unwrap();
     assert!(grid(&s));
@@ -614,6 +614,11 @@ fn film_and_video_documents_start_with_the_transparency_grid_shown() {
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     assert!(!grid(&s));
 
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert_eq!(s.doc().unwrap().transparency_grid, None);
+    assert!(grid(&s));
+
     // The shipped profile file has it on; hiding it there and saving starts its documents without it,
     // and Reset brings it back.
     let (mut s, dir, _root) = with_profiles("video-grid");
@@ -621,8 +626,11 @@ fn film_and_video_documents_start_with_the_transparency_grid_shown() {
     assert!(grid(&s));
     s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
     s.execute("document.save", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
     s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert_eq!(s.doc().unwrap().transparency_grid, Some(false));
     assert!(!grid(&s));
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
     s.execute("file.newProfiles.reset", &json!({"name": "Film & Video"})).unwrap();
     s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
     assert!(grid(&s));

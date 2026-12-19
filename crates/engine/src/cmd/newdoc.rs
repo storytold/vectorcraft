@@ -452,7 +452,7 @@ impl DocSettings {
     }
 
     /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
-    /// document of the Film & Video profile and hidden in the others.
+    /// document of the Film & Video profile. Other documents inherit the preference.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         d.units = self.units;
@@ -460,7 +460,7 @@ impl DocSettings {
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
-        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
+        d.transparency_grid = (self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE)).then_some(true);
         d.artboards = self
             .boards()
             .into_iter()

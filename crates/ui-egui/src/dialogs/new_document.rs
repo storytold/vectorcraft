@@ -1498,7 +1498,8 @@ mod tests {
             assert_eq!(fields(&app)["profile"], profile);
             create(&mut app);
             assert!(app.dialogs().unwrap().with(|h| !h.is_open::<Hosted>()), "{:?}", app.ui.status);
-            assert_eq!(app.session.active().unwrap().transparency_grid, shown, "{profile}");
+            let session = &app.session;
+            assert_eq!(session.active().unwrap().transparency_grid_enabled(session.prefs.transparency_grid_by_default), shown, "{profile}");
         }
     }
 
