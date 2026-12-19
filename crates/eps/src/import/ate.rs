@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
-use kurbo::{BezPath, CubicBez, Line, ParamCurve, PathEl, PathSeg, QuadBez};
+use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
@@ -1508,24 +1508,35 @@ const ARC_ACCURACY: f64 = 1e-4;
 #[derive(Default)]
 struct Outline {
     points: Vec<Point>,
+    /// The chord into each point, computed from the source curve's derivative rather
+    /// than by subtracting two interpolated coordinates far from the origin.
+    directions: Vec<kurbo::Vec2>,
     along: Vec<f64>,
     /// Indices of the first retained point in each subpath, with no step across the move.
     breaks: Vec<usize>,
+    /// Curves retained in the detailed outline, for tangents at brackets inside a curve.
+    curves: Vec<CurveMeasure>,
     closed: bool,
 }
 
+struct CurveMeasure {
+    segment: PathSeg,
+    start: f64,
+    length: f64,
+    first: usize,
+    end: usize,
+}
+
 impl Outline {
-    /// Gives the points from `first` on, made along a segment from `from` that is `length` long and
+    /// Gives the points from `first` on, made along a segment that is `length` long and
     /// starts `start` along the path, their distances: the segment's length shared out by the
     /// lengths of the steps between them, so the last is at its end.
-    fn spread(&mut self, first: usize, from: Point, start: f64, length: f64) {
-        let made = self.points.get(first..).unwrap_or_default();
+    fn spread(&mut self, first: usize, start: f64, length: f64) {
+        let made = self.directions.get(first..).unwrap_or_default();
         let mut walked = Vec::with_capacity(made.len());
-        let mut prev = from;
         let mut sum = 0.0;
-        for p in made {
-            sum += (*p - prev).hypot();
-            prev = *p;
+        for d in made {
+            sum += d.hypot();
             walked.push(sum);
         }
         let n = walked.len() as f64;
@@ -1583,6 +1594,7 @@ fn turn_outline(path: &BezPath) -> Outline {
             subpath_start = p;
             out.breaks.push(out.points.len());
             out.points.push(p);
+            out.directions.push(kurbo::Vec2::ZERO);
             out.along.push(start);
             continue;
         }
@@ -1595,19 +1607,44 @@ fn turn_outline(path: &BezPath) -> Outline {
         let first = out.points.len();
         let at = |i: usize| i as f64 / steps as f64;
         match el {
-            PathEl::LineTo(p) => out.points.push(p),
+            PathEl::LineTo(p) => {
+                out.points.push(p);
+                out.directions.push(p - from);
+            }
             PathEl::QuadTo(c, p) => {
                 let q = QuadBez::new(from, c, p);
                 out.points.extend((1..=steps).map(|i| q.eval(at(i))));
+                let d = q.deriv();
+                out.directions.extend((1..=steps).map(|i| {
+                    let (a, b) = (at(i - 1), at(i));
+                    d.eval((a + b) * 0.5).to_vec2() * (b - a)
+                }));
             }
             PathEl::CurveTo(a, b, p) => {
                 let c = CubicBez::new(from, a, b, p);
                 out.points.extend((1..=steps).map(|i| c.eval(at(i))));
+                let d = c.deriv();
+                // The cubic's quadratic derivative integrates exactly with Simpson's rule.
+                out.directions.extend((1..=steps).map(|i| {
+                    let (a, b) = (at(i - 1), at(i));
+                    (d.eval(a).to_vec2() + 4.0 * d.eval((a + b) * 0.5).to_vec2() + d.eval(b).to_vec2()) * ((b - a) / 6.0)
+                }));
             }
             PathEl::MoveTo(_) | PathEl::ClosePath => {}
         }
         let length = segment_length(from, &el);
-        out.spread(first, from, start, length);
+        out.spread(first, start, length);
+        let segment = match el {
+            PathEl::QuadTo(c, p) => Some(PathSeg::Quad(QuadBez::new(from, c, p))),
+            PathEl::CurveTo(a, b, p) => Some(PathSeg::Cubic(CubicBez::new(from, a, b, p))),
+            _ => None,
+        };
+        if let Some(segment) = segment
+            && length.is_finite()
+            && length > 0.0
+        {
+            out.curves.push(CurveMeasure { segment, start, length, first: first - 1, end: out.points.len() - 1 });
+        }
         start += length;
     }
     out
@@ -1623,11 +1660,11 @@ fn curve_steps(from: Point, el: &PathEl, room: usize) -> Option<usize> {
         PathEl::LineTo(_) => return Some(1),
         PathEl::MoveTo(_) | PathEl::ClosePath => return Some(0),
         // The second derivative is 2 (p0 - 2 p1 + p2) throughout.
-        PathEl::QuadTo(c, p) => 2.0 * (from.to_vec2() - 2.0 * c.to_vec2() + p.to_vec2()).hypot(),
+        PathEl::QuadTo(c, p) => 2.0 * ((p - c) - (c - from)).hypot(),
         // It runs straight from 6 (p0 - 2 p1 + p2) to 6 (p1 - 2 p2 + p3).
         PathEl::CurveTo(a, b, p) => {
-            let (f, a, b, p) = (from.to_vec2(), a.to_vec2(), b.to_vec2(), p.to_vec2());
-            6.0 * (f - 2.0 * a + b).hypot().max((a - 2.0 * b + p).hypot())
+            let middle = b - a;
+            6.0 * (middle - (a - from)).hypot().max(((p - b) - middle).hypot())
         }
     };
     // `f64::max` passes over a NaN, so a point that isn't a number is checked here. A curve so
@@ -1680,12 +1717,14 @@ fn control_polygon(elements: &[PathEl]) -> Outline {
             walked += (p - prev).hypot();
             prev = p;
             if index % every == 0 || index + 1 == count {
+                let direction = if at_break { kurbo::Vec2::ZERO } else { out.points.last().map_or(kurbo::Vec2::ZERO, |q| p - *q) };
                 if at_break {
                     out.breaks.push(out.points.len());
                     at_break = false;
                 }
                 let share = if polygon > 0.0 && polygon.is_finite() { walked / polygon } else { 1.0 };
                 out.points.push(p);
+                out.directions.push(direction);
                 out.along.push(start + length * share);
             }
             index += 1;
@@ -1702,18 +1741,19 @@ fn control_polygon(elements: &[PathEl]) -> Outline {
 /// has the same distance order as `ArcPath`, and successive real segments supply the directions
 /// across a compound path's seam.
 fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
-    let Outline { points, along, breaks, mut closed } = turn_outline(path);
+    let outline = turn_outline(path);
+    let Outline { points, directions, along, breaks, .. } = &outline;
+    let mut closed = outline.closed;
     let real_steps =
-        || points.windows(2).zip(&along).enumerate().filter(|(i, _)| breaks.binary_search(&(i + 1)).is_err()).map(|(_, (w, at))| (w[1] - w[0], *at));
+        || directions.iter().skip(1).zip(along).enumerate().filter(|(i, _)| breaks.binary_search(&(i + 1)).is_err()).map(|(_, (d, at))| (*d, *at));
     let span: f64 = real_steps().map(|(d, _)| d.hypot()).sum();
     // A single subpath that ends where it starts runs round as a closed one does.
     if let (Some(first), Some(last)) = (points.first(), points.last()) {
         closed |= breaks.len() == 1 && points.len() > 2 && (*last - *first).hypot() <= span * 1e-7;
     }
-    // A long subpath must not hide the smaller steps of a different subpath.
-    let min_step = if breaks.len() > 1 { 1e-9 } else { 1e-9_f64.max(span * 1e-7) };
-    // Moves between subpaths have no length or direction, and very short steps have no direction.
-    let steps: Vec<(kurbo::Vec2, f64)> = real_steps().filter(|(d, _)| d.hypot() > min_step).collect();
+    // These curve chords are computed without subtracting far-away coordinates. A long
+    // lead-in or a translation must preserve the small real steps of a later bend.
+    let steps: Vec<(kurbo::Vec2, f64)> = real_steps().filter(|(d, _)| has_turn_direction(*d)).collect();
     let length = along.last().copied().unwrap_or(0.0);
     if !(length.is_finite() && length > 1e-9) {
         return 0.0;
@@ -1747,7 +1787,56 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
             }
         }
     }
+    if !whole {
+        // Chord joins wholly inside the span approximate the turn, but its two clipped
+        // ends can lie inside a curve, even in a single chord. Correct the direction at
+        // each such bracket with that curve's actual tangent. The chord on the inside of
+        // the bracket is the one used by the sum above, including its corner tolerance.
+        let inside_start = (from + near).min((from + to) * 0.5);
+        let inside_end = (to - near).max((from + to) * 0.5);
+        let on_path = |at: f64| if closed { at.rem_euclid(length) } else { at };
+        let start_at = on_path(from);
+        let start_at = if closed && start_at >= length - near { 0.0 } else { start_at };
+        let end_at = on_path(to);
+        let end_at = if closed && end_at <= near { length } else { end_at };
+        if let Some((tangent, chord)) = boundary_directions(&outline, start_at, on_path(inside_start), true, true, near) {
+            total += tangent.cross(chord).atan2(tangent.dot(chord));
+        }
+        if let Some((tangent, chord)) = boundary_directions(&outline, end_at, on_path(inside_end), false, inside_start == inside_end, near) {
+            total += chord.cross(tangent).atan2(chord.dot(tangent));
+        }
+    }
     if total.is_finite() { total } else { 0.0 }
+}
+
+/// Stationary steps cannot supply a direction. The cutoff is independent of path extent.
+fn has_turn_direction(d: kurbo::Vec2) -> bool {
+    let length = d.hypot();
+    length > 1e-9 && length.is_finite()
+}
+
+/// The real tangent at a bracket clipped inside a curve, and the sampled chord just inside it.
+/// At a segment boundary, use the curve tangent on the inside of the span. This excludes
+/// the corner across the boundary while retaining the turn of the curve itself.
+fn boundary_directions(outline: &Outline, at: f64, inside: f64, start: bool, after: bool, near: f64) -> Option<(kurbo::Vec2, kurbo::Vec2)> {
+    let curve = outline.curves.iter().find(|c| {
+        let end = c.start + c.length;
+        if start { at >= c.start - near && at < end - near } else { at > c.start + near && at <= end + near }
+    })?;
+    let distances = &outline.along[curve.first..=curve.end];
+    let offset = distances.partition_point(|&d| if after { d <= inside } else { d < inside }).saturating_sub(1).min(distances.len() - 2);
+    let index = curve.first + offset;
+    let chord = outline.directions[index + 1];
+    if !has_turn_direction(chord) {
+        return None;
+    }
+    let t = curve.segment.inv_arclen((at - curve.start).clamp(0.0, curve.length), ARC_ACCURACY.max(curve.length * 1e-9));
+    let tangent = match curve.segment {
+        PathSeg::Quad(q) => q.deriv().eval(t).to_vec2(),
+        PathSeg::Cubic(c) => c.deriv().eval(t).to_vec2(),
+        PathSeg::Line(_) => return None,
+    };
+    (tangent.hypot().is_finite() && tangent.hypot() > 1e-9).then_some((tangent, chord))
 }
 
 /// [`path_spacing`]'s sums for one line of Stair Step type, from its glyphs' origins `xs`, `ys` and
@@ -3406,6 +3495,77 @@ mod tests {
             crowded.line_to((4.0 + i as f64, 0.3));
         }
         assert!(turn_outline(&crowded).points.len() <= MAX_TURN_POINTS);
+    }
+
+    #[test]
+    fn partial_curve_brackets_measure_turn_between_samples() {
+        let curve = CubicBez::new((0.0, 0.0), (20.0, 0.0), (40.0, 0.1), (60.0, 0.3));
+        let mut path = BezPath::new();
+        path.move_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        assert_eq!(turn_outline(&path).points.len(), 3);
+        let length = arc_length(PathSeg::Cubic(curve));
+        let fraction = |t| arc_length(PathSeg::Cubic(curve.subsegment(0.0..t))) / length;
+        let (from, to) = (fraction(0.1), fraction(0.4));
+        let expected = 0.004_f64.atan() - 0.001_f64.atan();
+        assert!((turn_under(&path, 0.0, from) - 0.001_f64.atan()).abs() < 1e-5);
+        assert!((turn_under(&path, to, 1.0) - (0.01_f64.atan() - 0.004_f64.atan())).abs() < 1e-5);
+        let mut joined = BezPath::new();
+        joined.move_to((0.0, -3.0));
+        joined.line_to(curve.p0);
+        joined.curve_to(curve.p1, curve.p2, curve.p3);
+        joined.line_to((60.0, 3.3));
+        let joined_fraction = |t| (3.0 + fraction(t) * length) / (6.0 + length);
+        assert!((turn_under(&joined, joined_fraction(0.0), joined_fraction(0.1)) - 0.001_f64.atan()).abs() < 1e-5);
+        assert!((turn_under(&joined, joined_fraction(0.4), joined_fraction(1.0)) - (0.01_f64.atan() - 0.004_f64.atan())).abs() < 1e-5);
+        assert!((turn_under(&path, from, to) - expected).abs() < 1e-5);
+        assert!((turn_under(&path.reverse_subpaths(), 1.0 - to, 1.0 - from) + expected).abs() < 1e-5);
+        let mut closed = BezPath::new();
+        closed.move_to(curve.p0);
+        closed.line_to(curve.p3);
+        closed.curve_to(curve.p2, curve.p1, curve.p0);
+        closed.close_path();
+        let closed_length = (curve.p3 - curve.p0).hypot() + length;
+        assert!((turn_under(&closed, 1.0 - from * length / closed_length, 1.0) + 0.001_f64.atan()).abs() < 1e-5);
+        let mut crowded = path;
+        for i in 0..MAX_TURN_POINTS - 2 {
+            crowded.line_to((61.0 + i as f64, 0.3));
+        }
+        let outline = turn_outline(&crowded);
+        assert!(outline.points.len() <= MAX_TURN_POINTS);
+        assert_eq!(outline.curves[0].end - outline.curves[0].first, 1);
+        let total = *outline.along.last().unwrap();
+        assert!((turn_under(&crowded, from * length / total, to * length / total) - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_long_single_subpath_preserves_the_turn_of_a_small_later_curve() {
+        let lead = 5e7;
+        let curve = CubicBez::new((lead, 0.0), (lead + 0.1, 0.0), (lead + 0.2, 0.02), (lead + 0.3, 0.06));
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        let bracket = lead / (lead + arc_length(PathSeg::Cubic(curve)));
+        assert!(turn_under(&path, bracket, 1.0) > 1e-3);
+        let mut straight = BezPath::new();
+        straight.move_to(Point::ZERO);
+        straight.line_to(curve.p0);
+        straight.curve_to((lead + 0.1, 0.0), (lead + 0.2, 0.0), (lead + 0.3, 0.0));
+        assert_eq!(turn_under(&straight, 0.0, 1.0), 0.0);
+
+        // Local rounding tolerances must keep representable corners under translation.
+        let corner = |x: f64, size: f64| {
+            let mut path = BezPath::new();
+            path.move_to((x, 0.0));
+            path.line_to((x + size, 0.0));
+            path.line_to((x + size, size));
+            turn_under(&path, 0.0, 1.0)
+        };
+        for size in [0.5, 0.005] {
+            assert_eq!(corner(0.0, size), std::f64::consts::FRAC_PI_2);
+            assert_eq!(corner(9e8, size), corner(0.0, size));
+        }
     }
 
     #[test]
