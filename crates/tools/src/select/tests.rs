@@ -392,10 +392,13 @@ fn a_turned_blend_key_is_grabbed_by_its_drawn_anchor() {
     let bar = craft_geom::shapes::rectangle(Rect::new(70.0, 90.0, 130.0, 110.0));
     let m = add_turned_blend_key(&mut d, Node::path(id, bar, vectorcraft_doc::Appearance::default_art()));
     let (none, p) = (Selection::default(), paint());
-    let c = ToolContext { smart_guides: true, ..cx(&d, &none, &p) };
     let corner = m * Point::new(130.0, 110.0);
-    let (at, label) = SelectionTool::hover_point(&c, corner + Vec2::new(0.5, -0.5)).unwrap();
-    assert!(label == "anchor" && at.distance(corner) < 1e-6, "{label} at {at:?}, not {corner:?}");
+    // With the blend isolated, the key itself is grabbed.
+    for isolation in [None, d.parent_of(id)] {
+        let c = ToolContext { smart_guides: true, isolation, ..cx(&d, &none, &p) };
+        let (at, label) = SelectionTool::hover_point(&c, corner + Vec2::new(0.5, -0.5)).unwrap();
+        assert!(label == "anchor" && at.distance(corner) < 1e-6, "{label} at {at:?}, not {corner:?}, isolating {isolation:?}");
+    }
 }
 
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands

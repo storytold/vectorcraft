@@ -1616,11 +1616,11 @@ impl SelectionTool {
             let mut budget = ANCHOR_BUDGET;
             let leaf = hit.as_ref().filter(|h| h.leaf != id && h.ancestry.contains(&id)).and_then(|h| cx.doc.node(h.leaf));
             // A key its blend moves is measured as stored, and its anchor is where it is drawn.
-            let in_leaf = leaf.and_then(|l| {
-                let at = crate::direct::to_stored(cx, l.id) * p;
-                anchor_near(l, at, reach, &mut budget, None).map(|q| drawn_transform(cx.doc, l.id) * q)
-            });
-            in_leaf.or_else(|| anchor_near(n, p, reach, &mut budget, leaf.map(|l| l.id)))
+            let mut drawn_near = |n: &vectorcraft_doc::Node, skip| {
+                let at = crate::direct::to_stored(cx, n.id) * p;
+                anchor_near(n, at, reach, &mut budget, skip).map(|q| drawn_transform(cx.doc, n.id) * q)
+            };
+            leaf.and_then(|l| drawn_near(l, None)).or_else(|| drawn_near(n, leaf.map(|l| l.id)))
         };
         // A press on an unselected object selects it alone: the selected ones stay behind. A press
         // on selected art inside it keeps the selection, and that art is the object grabbed.
