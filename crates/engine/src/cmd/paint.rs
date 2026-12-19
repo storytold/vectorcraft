@@ -1308,7 +1308,8 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             })
             .map(|(id, _, _)| *id)
             .collect();
-        super::overprint::edit_counted(s, if fill { "Fill Color" } else { "Stroke Color" }, |d| {
+        let outer_suppression = std::mem::replace(&mut s.suppress_step_subject, true);
+        let edited = super::overprint::edit_counted(s, if fill { "Fill Color" } else { "Stroke Color" }, |d| {
             for &(id, a, b) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (xf, lb) = (t.xf, t.local_bounds());
@@ -1335,7 +1336,9 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
                 }
             });
             Ok(super::appearance::count_changed(d, &before, &ids) + usize::from(labels))
-        })?;
+        });
+        s.suppress_step_subject = outer_suppression;
+        edited?;
         if focus {
             s.fill_active = fill;
         }
@@ -1584,8 +1587,11 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             opacity_written.borrow_mut().extend(at.map(|at| (n.id, at)));
         }
     };
+    // Picked mesh points can take the paint without changing the whole mesh.
+    let outer_suppression = s.suppress_step_subject;
+    s.suppress_step_subject |= !mesh_points.is_empty();
     // The objects counted: with a design's art, those with a row equal to the art's.
-    let ids = edit_items_then(
+    let edited = edit_items_then(
         s,
         &ids,
         item,
@@ -1636,7 +1642,9 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             });
             Ok(series || lines || labels || kept)
         },
-    )?;
+    );
+    s.suppress_step_subject = outer_suppression;
+    let ids = edited?;
     if focus {
         s.fill_active = fill;
     }

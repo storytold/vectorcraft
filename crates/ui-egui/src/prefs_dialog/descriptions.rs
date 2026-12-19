@@ -24,7 +24,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
     ("showContourGradient", "Offers a gradient type that follows the outline of the painted shape."),
-    ("radialRepeatCenterHandle", "Shows a handle at the center of a selected radial repeat; drag it to move the circle the instances sit on."),
+    (
+        "radialRepeatCenterHandle",
+        "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
+    ),
     (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
@@ -48,8 +51,16 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("scaleCorners", "Live corner radii scale with the art, unless the scale chooses otherwise."),
     ("scaleStrokes", "Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise."),
     (
+        "scaleSymbolArtStrokes",
+        "With Scale Strokes & Effects on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance only. When off, they keep their weight.",
+    ),
+    (
         "trimInnerStrokeLobes",
         "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
+    ),
+    (
+        "transformAgainFollowsHistory",
+        "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
@@ -131,6 +142,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "showEastAsianOptions",
         "Shows the options for Japanese and other East Asian type in the Character, Paragraph, OpenType and Glyphs panels, and Type › Composite Fonts.",
+    ),
+    (
+        "warichuPreview",
+        "Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.",
     ),
     (
         "showIndicOptions",

@@ -238,9 +238,11 @@ pub(crate) fn text_geom(t: &TextObject) -> TextGeom {
 /// Glyph geometry of `t`; `snap` (text space → device pixels) puts the glyphs on whole pixels.
 pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeom {
     let db = vectorcraft_text::FontDb::global();
-    let mut layout = vectorcraft_text::take_kept_layout(t).unwrap_or_else(|| vectorcraft_text::layout(db, t));
+    let mut layout = vectorcraft_text::shared_layout(t)
+        .unwrap_or_else(|| Arc::new(vectorcraft_text::take_kept_layout(t).unwrap_or_else(|| vectorcraft_text::layout(db, t))));
     if let Some(xf) = snap {
-        layout.snap_to_pixels(xf);
+        // A shared layout is copied first: the Type tool reads it unsnapped.
+        Arc::make_mut(&mut layout).snap_to_pixels(xf);
     }
     let mut all = BezPath::new();
     let mut spans: Vec<(usize, usize, usize)> = vec![];
@@ -337,7 +339,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         substituted_glyphs,
         alternate_candidates,
         alternate_glyphs: std::sync::OnceLock::new(),
-        inlines: layout.inlines,
+        inlines: layout.inlines.clone(),
         images,
         colours,
     }

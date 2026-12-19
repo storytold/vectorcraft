@@ -379,7 +379,11 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    out.warnings.extend(crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !out.warnings.iter().any(|note| note == w)
+    {
+        out.warnings.push(w.into());
+    }
     Ok(out)
 }
 
@@ -416,7 +420,19 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
-    let (flat, gradients) = flatten_expanded_noting_in(source, &set.flatten, &regions)?;
+    // The flattener prepares the raster effects of all the art; the band warning covers the art
+    // over the pages.
+    let (flat, band) = super::export::with_band_warning_over(
+        source,
+        source,
+        &regions,
+        || flatten_expanded_noting_in(source, &set.flatten, &regions),
+        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |art| {
+            let _ = flatten_expanded_noting_in(art, &set.flatten, &regions);
+        },
+    );
+    let (flat, gradients) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn =
         super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
@@ -470,7 +486,12 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
+    enc.warnings.extend(band.map(str::to_owned));
     Ok(enc)
 }
 

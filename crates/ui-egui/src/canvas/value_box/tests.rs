@@ -605,10 +605,29 @@ fn a_keyboard_paste_after_a_failed_copy_types_that_copy_s_text() {
 #[test]
 fn a_failed_copy_after_the_paste_was_pressed_leaves_its_read_alone() {
     let (mut app, _ctx) = after_a_failed_copy();
-    let copied = app.unwritten_copy_unchecked().expect("the copy's formats were not written").copied;
+    let failed = FailedCopy::latest(&app);
+    assert!(failed.is_some(), "the copy's formats were not written");
     assert_eq!(read_text(&mut app, Some(b"99".to_vec()), None).as_deref(), Some("99"));
     assert_eq!(read_text(&mut app, Some(b"77".to_vec()), None).as_deref(), Some("77"));
-    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), Some(copied)).as_deref(), Some("25"));
+    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), failed).as_deref(), Some("25"));
+}
+
+/// A paste queued behind a running read still types the text of the failed Copy it was pressed after, when another Copy
+/// comes before its turn.
+#[test]
+fn a_queued_paste_keeps_the_failed_copy_it_was_pressed_after() {
+    let (mut app, ctx) = after_a_failed_copy();
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    press_paste(&mut app, &ctx, 10.0, "99", vec![]);
+    step(&mut app, &ctx, vec![Event::Paste("99".into())]);
+    let failed = app.clipboard_publishing.latest();
+    app.publish_clipboard(false);
+    assert_ne!(app.clipboard_publishing.latest(), failed, "another Copy replaced the failed one");
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "12525");
 }
 
 /// The Circle tool with its first point and `1` typed, while a Copy of the text `25` waits to write its formats to a
@@ -641,10 +660,10 @@ fn while_a_copy_is_writing() -> (VectorcraftApp, egui::Context, std::sync::mpsc:
 }
 
 /// A paste event that brings the clipboard's text, as the paste keys do on macOS and Linux, types the text of a Copy
-/// whose formats could not be written when it brings the text the clipboard kept, and waits for a Copy still writing
-/// its formats, as a paste into a text field does. Other text it brings drops that copy.
+/// whose formats could not be written when it brings the text the clipboard kept, as a paste into a text field does.
+/// Other text it brings drops that copy.
 #[test]
-fn a_paste_event_takes_a_failed_or_writing_copy_s_text() {
+fn a_paste_event_takes_a_failed_copy_s_text() {
     let (mut app, ctx) = after_a_failed_copy();
     place_first_point(&mut app, &ctx);
     step(&mut app, &ctx, key(Key::Num1, "1"));
@@ -657,34 +676,295 @@ fn a_paste_event_takes_a_failed_or_writing_copy_s_text() {
     step(&mut app, &ctx, vec![Event::Paste("99".into())]);
     assert_eq!(shown(&mut app).unwrap()[0].text, "1254299", "the failed Copy was dropped");
     assert_eq!(objects(&app), before);
-
-    let (mut app, ctx, hold) = while_a_copy_is_writing();
-    crate::background::ON_WAIT.set(Some(Box::new(move || drop(hold))));
-    step(&mut app, &ctx, vec![Event::Paste("99".into())]);
-    crate::background::ON_WAIT.set(None);
-    assert!(!app.clipboard_publishing.is_pending(), "the paste waited for the write");
-    assert_eq!(shown(&mut app).unwrap()[0].text, "125", "while a Copy is writing");
 }
 
-/// A keyboard paste pressed while a Copy is still writing its formats waits for the write, as a paste into a text field
-/// does: when the write then fails with the clipboard unchanged, the paste types that copy's text, not the text the
-/// clipboard kept.
 #[test]
-fn a_keyboard_paste_while_a_copy_is_writing_waits_for_the_write() {
+fn a_paste_event_while_a_copy_is_writing_does_not_hold_the_frame() {
+    paste_while_a_copy_is_writing(|app, ctx| drop(step(app, ctx, vec![Event::Paste("99".into())])));
+}
+
+#[test]
+fn a_paste_key_while_a_copy_is_writing_does_not_hold_the_frame() {
+    paste_while_a_copy_is_writing(|app, ctx| press_paste(app, ctx, 10.0, "99", vec![]));
+}
+
+#[test]
+fn a_menu_paste_while_a_copy_is_writing_does_not_hold_the_frame() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    let menu = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+    paste_while_a_copy_is_writing(|app, ctx| crate::shortcuts::run_fired(app, ctx, &menu));
+}
+
+/// Runs `paste` while a Copy of `25` is still writing its formats. The frame does not wait for the write, and the
+/// clipboard is read by a job once the write has ended: it failed with the clipboard unchanged, so the paste types that
+/// copy's text, not the text the clipboard kept.
+fn paste_while_a_copy_is_writing(paste: impl FnOnce(&mut VectorcraftApp, &egui::Context)) {
     let (mut app, ctx, hold) = while_a_copy_is_writing();
-    crate::background::ON_WAIT.set(Some(Box::new(move || drop(hold))));
+    app.services.clipboard_read_later = Some(Box::new(|_| Some(Box::new(|_| Ok(Some(Flavor::text("99")))))));
+    let jobs = manual_jobs(&ctx);
+    let hold = std::rc::Rc::new(std::cell::Cell::new(Some(hold)));
+    let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook = (hold.clone(), waited.clone());
+    crate::background::ON_WAIT.set(Some(Box::new(move || {
+        hook.1.set(true);
+        drop(hook.0.take());
+    })));
+    paste(&mut app, &ctx);
+    crate::background::ON_WAIT.set(None);
+    assert!(!waited.get(), "the frame did not wait for the Copy");
+    assert!(app.clipboard_publishing.is_pending(), "the Copy is still writing");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1");
+
+    drop(hold.take());
+    crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1", "a job reads the clipboard");
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "125");
+}
+
+/// Jobs that run when the test says so.
+fn manual_jobs(ctx: &egui::Context) -> std::sync::Arc<craft::host::ManualJobs> {
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
+        .jobs(jobs.clone())
+        .install(ctx);
+    jobs
+}
+
+/// One frame at `time` with the paste chord, whose captured offer holds `text`, and then `events`.
+fn press_paste(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, text: &'static str, events: Vec<Event>) {
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
-        time: Some(10.0),
-        events: chord(Key::V),
+        time: Some(time),
+        events: [chord(Key::V), events].concat(),
         ..Default::default()
     };
-    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
-    crate::testing::app_frame(&mut app, &ctx, raw);
-    crate::sysclip::clear_shortcut_offers(&ctx);
-    crate::background::ON_WAIT.set(None);
-    assert!(!app.clipboard_publishing.is_pending(), "the paste waited for the write");
-    assert_eq!(shown(&mut app).unwrap()[0].text, "125");
+    crate::sysclip::remember_shortcut_offer(ctx, time, move |_| Some(Box::new(move |_| Ok(Some(Flavor::text(text))))));
+    crate::testing::app_frame(app, ctx, raw);
+    crate::sysclip::clear_shortcut_offers(ctx);
+}
+
+/// The box after a failed Copy of `25` over `99`, `1` typed, and a paste of another app's `77` that `cancel` canceled
+/// before its read ran. The read still shows that other app's copy, so the failed Copy's text is not pasted again when
+/// the clipboard later holds `99`.
+fn a_read_canceled_by(cancel: &[Vec<Event>]) -> (VectorcraftApp, egui::Context, std::sync::Arc<craft::host::ManualJobs>) {
+    let (mut app, ctx) = after_a_failed_copy();
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    press_paste(&mut app, &ctx, 10.0, "77", vec![]);
+    for events in cancel {
+        step(&mut app, &ctx, events.clone());
+    }
+    assert_eq!(app.ui.status, CANCELED);
+    assert!(app.unwritten_copy_unchecked().is_some(), "the read has not run");
+    assert!(jobs.run_all() > 0, "the canceled read still runs");
+    step(&mut app, &ctx, vec![]);
+    (app, ctx, jobs)
+}
+
+/// [`a_read_canceled_by`] an edit: the next paste types the clipboard's text.
+#[test]
+fn a_read_an_edit_canceled_still_drops_a_failed_copy() {
+    let (mut app, ctx, jobs) = a_read_canceled_by(&[key(Key::Num2, "2")]);
+    press_paste(&mut app, &ctx, 11.0, "99", vec![]);
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1299");
+}
+
+/// [`a_read_canceled_by`] two Escapes, which clear the typed value and close the box: the failed Copy is dropped with no
+/// box open.
+#[test]
+fn a_read_the_closed_box_canceled_still_drops_a_failed_copy() {
+    let (mut app, ..) = a_read_canceled_by(&[key(Key::Escape, ""), key(Key::Escape, "")]);
+    assert!(!app.session.tool_value_box_open());
+    assert!(app.unwritten_copy_unchecked().is_none(), "the read found another app's copy");
+}
+
+/// An edit key after the paste key in one frame cancels the paste as it does in a later frame, so the read does not
+/// type after the edit.
+#[test]
+fn an_edit_in_the_paste_s_frame_cancels_it() {
+    for (edit, expected) in [(key(Key::Num5, "5"), "35"), (key(Key::Backspace, ""), "")] {
+        let (mut app, ctx) = with_clipboard("99");
+        place_first_point(&mut app, &ctx);
+        let jobs = manual_jobs(&ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        let typed = |app: &mut VectorcraftApp| shown(app).unwrap().iter().find(|c| c.typed).map(|c| c.text.clone()).unwrap_or_default();
+        press_paste(&mut app, &ctx, 10.0, "25", edit);
+        assert_eq!(app.ui.status, CANCELED, "{expected:?}");
+        assert!(jobs.run_all() > 0, "{expected:?}: the clipboard read was queued");
+        step(&mut app, &ctx, vec![]);
+        assert_eq!(typed(&mut app), expected);
+    }
+}
+
+/// Pastes `25`, calls `meanwhile` while its read is running, and expects the text in the box, which is still open.
+fn a_pending_paste_outlives(meanwhile: impl FnOnce(&mut VectorcraftApp, &egui::Context)) {
+    let (mut app, ctx) = with_clipboard("99");
+    craft::ui::testing::windows::set_os(&ctx, craft::host::target::Os::Windows);
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    press_paste(&mut app, &ctx, 10.0, "25", vec![]);
+    meanwhile(&mut app, &ctx);
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "25");
+    assert_ne!(app.ui.status, CANCELED);
+}
+
+/// A paste pressed while a Copy is writing does not take the text of a later Copy that replaced it before its formats were
+/// written: the paste is canceled, and the status bar says so.
+#[test]
+fn a_later_copy_cancels_a_paste_waiting_for_the_one_it_replaced() {
+    let (mut app, ctx, hold) = while_a_copy_is_writing();
+    app.services.clipboard_read_later = Some(Box::new(|_| Some(Box::new(|_| Ok(Some(Flavor::text("77")))))));
+    let jobs = manual_jobs(&ctx);
+    press_paste(&mut app, &ctx, 10.0, "99", vec![]);
+    let first = app.clipboard_publishing.latest();
+    app.publish_clipboard(false);
+    assert_ne!(app.clipboard_publishing.latest(), first, "another Copy replaced the first");
+    drop(hold);
+    crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+    step(&mut app, &ctx, vec![]);
+    jobs.run_all();
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(app.ui.status, CANCELED);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1");
+}
+
+/// Alt+E opening the Edit menu keeps a paste whose read is running, and the text is typed while the menu is open.
+#[test]
+fn a_pending_paste_outlives_a_menu_opened_from_the_keyboard() {
+    a_pending_paste_outlives(|app, ctx| {
+        app.run("prefs.set", json!({"key": "altSelectsMenuBar", "value": true})).unwrap();
+        let press = |pressed| Event::Key { key: Key::E, physical_key: None, pressed, repeat: false, modifiers: Modifiers::ALT };
+        step(app, ctx, vec![Event::ModifiersChanged(Modifiers::ALT)]);
+        step(app, ctx, vec![press(true), press(false)]);
+        step(app, ctx, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert!(craft::ui::menu::bar::is_open(ctx), "Alt+E opens the Edit menu");
+    });
+}
+
+/// Clicks the Edit menu's title, which opens or closes the menu.
+fn click_edit_menu(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let out = step(app, ctx, vec![]);
+    let nodes = out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+    let title = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some("Edit"));
+    let at = title.and_then(|(_, n)| n.bounds()).map(|r| pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32)).unwrap();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
+        step(app, ctx, events);
+    }
+}
+
+/// A click on the Edit menu's title, which the tool does not take, keeps a paste whose read is running.
+#[test]
+fn a_pending_paste_outlives_a_click_on_a_menu() {
+    a_pending_paste_outlives(|app, ctx| {
+        click_edit_menu(app, ctx);
+        assert!(craft::ui::menu::bar::is_open(ctx), "the click opens the Edit menu");
+    });
+}
+
+/// A menu that opens and closes keeps a paste whose read is running.
+#[test]
+fn a_pending_paste_outlives_a_menu_that_closes_again() {
+    a_pending_paste_outlives(|app, ctx| {
+        click_edit_menu(app, ctx);
+        assert!(craft::ui::menu::bar::is_open(ctx), "the first click opens the Edit menu");
+        click_edit_menu(app, ctx);
+        assert!(!craft::ui::menu::bar::is_open(ctx), "the second closes it");
+    });
+}
+
+/// A frame of another window keeps a paste whose read is running.
+#[test]
+fn a_pending_paste_outlives_another_window_s_frame() {
+    a_pending_paste_outlives(|app, ctx| {
+        let raw = egui::RawInput { viewport_id: egui::ViewportId::from_hash_of("another window"), ..Default::default() };
+        note_keys(app, ctx, &raw, Modifiers::NONE);
+    });
+}
+
+/// Leaving the window keeps a paste whose read is running.
+#[test]
+fn a_pending_paste_outlives_the_window_s_focus() {
+    a_pending_paste_outlives(|app, ctx| {
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0)));
+        crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect, focused: false, ..Default::default() });
+    });
+}
+
+/// The focus a main window's control keeps does not cancel a paste into the box of a document in an OS window of its own.
+/// A control that takes the focus in that window does.
+#[test]
+fn a_floating_document_s_paste_follows_the_focus_of_its_own_window() {
+    for control_in_its_window in [false, true] {
+        let mut h = crate::panel_docking::native_tests::Harness::new();
+        let ctx = h.ctx();
+        if !WindowHost::of(&ctx).viewports_available() {
+            // Wayland: the windows are inside the main window.
+            return;
+        }
+        h.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let window = h.float_document();
+        h.app.select_tool("circle");
+        h.events_in(window, vec![]);
+        let at = h.app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![Event::PointerMoved(at + vec2(40.0, 0.0))]] {
+            h.events_in(window, events);
+        }
+        assert!(h.app.session.tool_value_box_open(), "the click opens the box");
+        let jobs = manual_jobs(&ctx);
+        let view = h.app.view_info();
+        paste(&mut h.app, &ctx, PasteInput::Read(Box::new(|_| Ok(Some(Flavor::text("25"))))), '.', view);
+        let focused = if control_in_its_window { window } else { egui::ViewportId::ROOT };
+        for _ in 0..2 {
+            h.focus_in(focused, egui::Id::unique("a control"));
+        }
+        assert!(jobs.run_all() > 0, "the clipboard read was queued");
+        h.events_in(window, vec![]);
+        let canceled = h.app.ui.status == CANCELED;
+        assert_eq!((canceled, shown(&mut h.app).unwrap()[0].text == "25"), (control_in_its_window, !control_in_its_window));
+    }
+}
+
+/// A panel control that takes the keys for one frame cancels a paste whose read ends before the canvas has them again, and
+/// the status bar says so.
+#[test]
+fn losing_the_keys_to_a_panel_cancels_a_pending_paste_and_says_so() {
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    press_paste(&mut app, &ctx, 10.0, "25", vec![]);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::unique("a panel's button")));
+    step(&mut app, &ctx, vec![]);
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("a panel's button")));
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(app.ui.status, CANCELED);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+}
+
+/// A paste that brings its text while an earlier paste's read is running waits for it, so both are typed, in the order
+/// they were pressed.
+#[test]
+fn a_paste_with_its_text_follows_an_earlier_paste_still_being_read() {
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    press_paste(&mut app, &ctx, 10.0, "25", vec![]);
+    step(&mut app, &ctx, vec![Event::Paste("7".into())]);
+    assert!(shown(&mut app).unwrap().iter().all(|c| !c.typed), "neither is typed before the first is read");
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "257");
 }
 
 /// A system clipboard that keeps the text of what the app writes to it.
@@ -756,6 +1036,7 @@ fn a_keyboard_paste_takes_a_copy_written_in_its_frame_s_tick() {
     drop(hold);
     done.recv().expect("the formats were made");
     assert!(app.clipboard_publishing.is_pending(), "the next tick writes them");
+    let jobs = manual_jobs(&ctx);
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
         time: Some(10.0),
@@ -766,6 +1047,8 @@ fn a_keyboard_paste_takes_a_copy_written_in_its_frame_s_tick() {
     crate::testing::app_frame(&mut app, &ctx, raw);
     crate::sysclip::clear_shortcut_offers(&ctx);
     assert_eq!(*board.lock().unwrap(), "25", "the tick wrote the Copy's formats");
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
     assert_eq!(shown(&mut app).unwrap()[0].text, "125");
 }
 
@@ -987,26 +1270,29 @@ fn a_host_paste_of_art_pastes_nothing_while_the_box_is_open() {
         mime: vectorcraft_engine::cmd::clipboard::SVG,
         data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
     };
-    assert!(!VectorcraftApp::value_box_has_keys(&ctx));
+    let closed = VectorcraftApp::paste_origin(&ctx);
+    assert!(!closed.value_box);
     place_first_point(&mut app, &ctx);
-    assert!(VectorcraftApp::value_box_has_keys(&ctx));
+    let open = VectorcraftApp::paste_origin(&ctx);
+    assert!(open.value_box);
     let before = objects(&app);
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, true);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, open);
     assert_eq!(objects(&app), before);
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
     // A paste that came before the pass that opened the box, read once the box has the keys, pastes no art either.
     app.status("");
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, false);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, closed);
     assert_eq!(objects(&app), before);
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
     // Paste in Place is not a text paste: it pastes the art with the box open, as its key does.
-    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND }, true);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND }, open);
     assert!(objects(&app) > before, "Paste in Place pastes the art");
     let before = objects(&app);
     step(&mut app, &ctx, key(Key::Escape, ""));
     step(&mut app, &ctx, key(Key::Escape, ""));
-    assert!(!VectorcraftApp::value_box_has_keys(&ctx));
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, false);
+    let closed = VectorcraftApp::paste_origin(&ctx);
+    assert!(!closed.value_box);
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, closed);
     assert!(objects(&app) > before, "the box closed, the art is pasted");
 }
 
@@ -1021,13 +1307,76 @@ fn a_host_paste_read_after_the_box_closed_still_pastes_no_art() {
     place_first_point(&mut app, &ctx);
     step(&mut app, &ctx, key(Key::Num3, "3"));
     // The page's paste event comes while the box has the keys, and its file is read after Enter.
-    let value_box = VectorcraftApp::value_box_has_keys(&ctx);
+    let origin = VectorcraftApp::paste_origin(&ctx);
     step(&mut app, &ctx, key(Key::Enter, ""));
     assert!(circle(&app).is_some(), "Enter draws the circle");
     let before = objects(&app);
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, value_box);
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, origin);
     assert_eq!(objects(&app), before, "the late read pastes no art");
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
+}
+
+/// While the Home screen covers the document, the open box does not have the keys: Paste from its key or the Edit menu and
+/// typed digits leave its value alone, also once the document shows again, and an automation client's menu Paste pastes
+/// objects instead.
+#[test]
+fn the_home_screen_keeps_pastes_and_keys_out_of_the_open_box() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    for source in ["key", "menu", "automation", "digit"] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        let before = objects(&app);
+        app.run("app.home", json!({})).unwrap();
+        step(&mut app, &ctx, vec![]);
+        assert!(crate::menus::home_covers_document(&app));
+        match source {
+            "automation" => {
+                // A client's command acts on the covered document, and its edit shows the document again.
+                let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+                assert!(r["result"]["handledBy"].is_null(), "{r}");
+                assert!(objects(&app) > before && app.ui.home.is_none(), "{r}");
+                continue;
+            }
+            "digit" => drop(step(&mut app, &ctx, key(Key::Num7, "7"))),
+            _ => {
+                let from = if source == "key" { FireSource::Key } else { FireSource::Menu };
+                let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), from, FirePhase::Press, 0.0);
+                crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+            }
+        }
+        assert!(app.session.tool_value_box_open(), "{source}: the Home screen leaves the box open");
+        assert!(!VectorcraftApp::paste_origin(&ctx).value_box, "{source}");
+        assert_eq!(objects(&app), before, "{source}");
+        app.ui.home = None;
+        step(&mut app, &ctx, vec![]);
+        step(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&mut app).unwrap()[0].text, "3", "{source}");
+    }
+}
+
+/// A digit that comes in the same frame as the click that closes the Home screen stays out of the open box under it.
+#[test]
+fn a_digit_in_the_frame_that_closes_the_home_screen_stays_out_of_the_box() {
+    let (mut app, ctx) = first_point();
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    app.run("app.home", json!({})).unwrap();
+    let out = step(&mut app, &ctx, vec![]);
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    let home = nodes.iter().find_map(|(_, n)| n.bounds().filter(|_| n.label() == Some("Home"))).expect("the title bar's Home");
+    let at = pos2(((home.x0 + home.x1) / 2.0) as f32, ((home.y0 + home.y1) / 2.0) as f32);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    step(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+    step(&mut app, &ctx, vec![button(true)]);
+    assert!(crate::menus::home_covers_document(&app), "the press leaves the Home screen up");
+    let mut events = key(Key::Num7, "7");
+    events.push(button(false));
+    step(&mut app, &ctx, events);
+    assert!(app.ui.home.is_none(), "the click shows the document");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+    step(&mut app, &ctx, key(Key::Num5, "5"));
+    assert_eq!(shown(&mut app).unwrap()[0].text, "35", "the box has the keys again");
 }
 
 /// The access tree has the box as a group named with its values, and a typed change is announced; a move of the

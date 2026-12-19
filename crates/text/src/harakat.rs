@@ -67,6 +67,8 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         // Export diagnostics do not change shaping or cluster boundaries.
         fill_source_inks: _,
         stroke_source_inks: _,
+        fill_plate_source: _,
+        stroke_plate_source: _,
         font_family,
         font_style,
         file_font_id,

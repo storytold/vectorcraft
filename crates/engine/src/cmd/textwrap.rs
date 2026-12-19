@@ -232,7 +232,7 @@ pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static s
         }
     }
     if let Some(before) = before {
-        super::threads::reflow(&before, doc);
+        super::fileio::reflow_threads_keeping_file_fonts(&before, doc);
     }
     None
 }

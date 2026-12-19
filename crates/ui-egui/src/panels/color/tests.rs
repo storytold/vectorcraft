@@ -353,6 +353,100 @@ fn a_spectrum_pick_keeps_the_shown_cmyk_sliders() {
     assert_eq!(picked_in(&app, Some(ColorPanelMode::GrayscaleSlider), &spectrum), picked_color(&spectrum), "a Grayscale pick keeps its colour");
 }
 
+/// A CMYK document's RGB and HSB sliders still reach colours outside the CMYK gamut; the document
+/// keeps their RGB values, only the colour indicators show the nearest printable colour.
+#[test]
+fn rgb_and_hsb_sliders_keep_out_of_gamut_values_in_a_cmyk_document() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (mode, start, slider, channel) in [("rgb", "#000000", "Red", 0usize), ("hsb", "#ffffff", "Saturation", 0usize)] {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+        app.run("paint.setFill", json!({"color": start, "keepModel": true})).unwrap();
+        app.run("ui.colorPanel", json!({"mode": mode, "rgbPercent": false})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.drag_hold_role(slider, Role::SLIDER, egui::vec2(400.0, 0.0));
+        panel.release();
+        let color = crate::panels::current_paints(&panel.app()).0.color().expect("a solid fill");
+        assert!(matches!(color, Color::Rgb { .. }), "{mode}: the slider keeps the RGB model");
+        assert!(gamut(&panel.app()).nearest(srgba(&color)).is_some(), "{mode}: the slider reaches an out-of-gamut colour");
+        let raw = fill_rgb(&panel.app());
+        assert!(raw[channel] > 0.99, "{mode}: the slider reaches the top of its range: {raw:?}");
+        let shown = if mode == "rgb" { ColorPanelMode::RgbSliders } else { ColorPanelMode::HsbSliders };
+        assert_eq!(shown_mode(&panel.app()), Some(shown), "{mode}: the sliders stay");
+    }
+}
+
+/// A CMYK document's colour indicators show the nearest CMYK reproduction of an out-of-gamut RGB
+/// fill, in the Color panel and the Tools proxy, while the fill itself stays RGB.
+#[test]
+fn color_indicators_show_the_nearest_cmyk_color_in_a_cmyk_document() {
+    use crate::tests::panel_harness::Panel;
+
+    let painted = || {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+        app
+    };
+    let app = painted();
+    let blue = crate::panels::current_paints(&app).0.color().expect("a solid fill");
+    let shown = indicator_color(&app, blue);
+    assert_ne!(shown, blue, "the indicator shows a different colour from the stored blue");
+    let [r, g, b, _] = shown.to_rgba8(1.0);
+    let want = egui::Color32::from_rgb(r, g, b);
+    assert!(gamut(&app).nearest(srgba(&blue)).is_some(), "the stored blue is outside the CMYK gamut");
+    assert!(gamut(&app).nearest(srgba(&shown)).is_none(), "the indicator's colour is inside the CMYK gamut");
+    for (name, draw) in [("Color panel", show as fn(&mut VectorcraftApp, &mut Ui)), ("Tools proxy", crate::panels::proxy)] {
+        let mut panel = Panel::new(painted(), draw);
+        let (shapes, _) = panel.paint_at(1.0);
+        let filled = shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(rect) => rect.fill == want,
+            _ => false,
+        });
+        assert!(filled, "{name} paints the fill well in the nearest CMYK colour");
+        assert_eq!(crate::panels::current_paints(&panel.app()).0.color(), Some(blue), "{name}: the fill keeps its RGB value");
+    }
+}
+
+/// A CMYK document's gradient indicators show the nearest printable colour for each RGB or Lab
+/// stop while the stored gradient keeps its own colours.
+#[test]
+fn gradient_stops_show_the_nearest_cmyk_color_in_a_cmyk_document() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    let blue_lab = cms::lab::srgb_to_lab([0.0, 0.0, 1.0]);
+    let stops = json!([{"offset": 0.0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1.0, "color": {"c": 1, "m": 1, "y": 0, "k": 0}}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, Color::rgb8(0, 0, 255), Live::Released, false);
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, Color::lab(blue_lab.l, blue_lab.a, blue_lab.b), Live::Released, false);
+    let stored = crate::panels::current_paints(&app).0;
+    let Paint::Gradient(gradient) = &stored else { panic!("a gradient fill") };
+    assert!(matches!(gradient.gradient.stops[0].color, Color::Rgb { .. }), "the first stop keeps its RGB model");
+    assert!(matches!(gradient.gradient.stops[1].color, Color::Lab { .. }), "the second stop keeps its Lab model");
+    for stop in &gradient.gradient.stops {
+        assert!(gamut(&app).nearest(srgba(&stop.color)).is_some(), "the stop colour {:?} is outside the CMYK gamut", stop.color);
+    }
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert_eq!(shown.gradient.stops.len(), gradient.gradient.stops.len(), "every stop stays in the indicator");
+    for (shown_stop, stored_stop) in shown.gradient.stops.iter().zip(&gradient.gradient.stops) {
+        assert_ne!(shown_stop.color, stored_stop.color, "the indicator maps the stop colour");
+        assert!(gamut(&app).nearest(srgba(&shown_stop.color)).is_none(), "the mapped stop is inside the CMYK gamut");
+    }
+    let lab = gradient.gradient.stops[1].color;
+    let shown_lab = indicator_color(&app, lab);
+    assert_ne!(shown_lab, lab, "a Lab color is mapped too");
+    assert!(gamut(&app).nearest(srgba(&shown_lab)).is_none(), "the mapped Lab colour is inside the CMYK gamut");
+    assert_eq!(crate::panels::current_paints(&app).0, stored, "the stored gradient is unchanged");
+}
+
 /// #1675: the mode picked last is kept with the UI state, which the app saves with its
 /// preferences. The old four-key `ui` table still reads, and a saved value that isn't a menu mode
 /// reads as none, with the rest of the state still loading.

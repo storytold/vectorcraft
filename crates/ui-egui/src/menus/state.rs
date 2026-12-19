@@ -82,7 +82,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .get("group")
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
-        "window.toolbar" => crate::toolbar::shown(&app.ui),
+        "window.toolbar" => crate::toolbar::shown(&app.ui) && !crate::panel_docking::home_hides_floating_tools(app),
         // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
         // is checked while the Tools panel has it; omitted or null, it turns Advanced on and off. Any other `advanced`,
         // which the command rejects, is never checked.
@@ -279,7 +279,12 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some() && app.ui.home.is_none()
+    shown_document(app).is_some()
+}
+
+/// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
+pub(crate) fn shown_document(app: &VectorcraftApp) -> Option<u64> {
+    app.session.active().filter(|_| app.ui.home.is_none()).map(|d| d.uid)
 }
 
 /// Whether command `id` requires the active document to be shown, so that the Home screen holds it back while it
