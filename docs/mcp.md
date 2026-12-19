@@ -539,8 +539,13 @@ Myanmar and other complex scripts it also splits most characters that no mark
 follows: `U+0958 U+0917` becomes `U+0915 U+093C U+0917` when those parts are
 mapped. Thai and Lao sara am always splits into nikhahit and sara aa. In other
 scripts a mapped character that Unicode never composes, such as `U+FB1D`, stays
-as entered when no mark follows it. A rule the shaper would change is rejected,
-with the characters to use when they form a valid input.
+as entered when no mark follows it. A character is not split into mapped parts
+when the marks after it include a variation selector, but the marks are still
+sorted. A rule the shaper would change is rejected, with the characters to use
+when they form a valid input. The check ignores the `U+17C1` that the shaper adds
+for a Khmer split vowel (`U+17BE`, `U+17BF`, `U+17C0`, `U+17C4` or `U+17C5`).
+Enter the vowel itself, as in `U+1780 U+17BE`. The rest of the rule is still
+checked, including the order of its marks.
 Map each source and
 replacement character to a separate artboard. You can
 name helper artboards with private-use values such as `U+E000` and enter the
