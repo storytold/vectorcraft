@@ -1514,8 +1514,17 @@ pub(crate) fn restore_font_reflow_selection(s: &mut Session, before: Option<(Nod
         Ok(false) => {}
         Err(error) => log::warn!("restoring the Type selection after a font change: {error}"),
     }
+    // End the Type edit now, including within a batch whose next command could read its range.
+    // The Eyedropper holds a transferred Type range and drops it when the object is deselected.
+    let eyedropper = s.tool_id() == "eyedropper";
+    if !eyedropper {
+        s.set_tool_option("stopEditing", &Value::Null);
+    }
     if let Err(error) = s.select(|_, selection| selection.clear()) {
         log::warn!("clearing an unavailable Type selection after a font change: {error}");
+    }
+    if eyedropper {
+        s.after_command(None);
     }
     true
 }
@@ -1584,7 +1593,7 @@ fn select_story_range_impl(s: &mut Session, id: NodeId, anchor: usize, caret: us
     let local = |at: usize| at.saturating_sub(start).min(len);
     let selected =
         |s: &Session| s.active().is_some_and(|st| std::iter::successors(Some(frame), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)));
-    if frame == id {
+    if frame == id && (!complete || s.tool_id() != "eyedropper") {
         s.set_tool_option("select", &json!({"start": local(anchor), "end": local(caret)}));
         return Ok(!complete || selected(s));
     }

@@ -26,14 +26,18 @@ fn missing_font_story(family: &str) -> (Session, [u64; 3], String) {
     (session, [a, b, c], story)
 }
 
+fn supply_font(family: &str) {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let font = named_copy(true, (family, "Regular", "Version 1.000", &postscript)).unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+}
+
 fn refresh(session: &mut Session, family: &str) -> Value {
     let history = session.active().is_some().then(|| {
         session.doc_mut().unwrap().mark_saved();
         session.execute("document.inspect", &json!({})).unwrap()["history"].clone()
     });
-    let postscript = format!("{}-Regular", family.replace(' ', ""));
-    let font = named_copy(true, (family, "Regular", "Version 1.000", &postscript)).unwrap();
-    assert_eq!(FontDb::global().add_font(font), 1);
+    supply_font(family);
     let result = session.execute("text.rescanFonts", &json!({})).unwrap();
     if let Some(history) = history {
         assert!(!session.doc().unwrap().is_dirty(), "font refresh is not an edit");
@@ -130,5 +134,50 @@ fn refreshing_fonts_keeps_the_caret_at_the_same_character_in_the_story() {
     let options = session.tool_options();
     assert_eq!(options["editing"], c);
     assert_eq!((&options["anchor"], &options["caret"]), (&json!(after), &json!(after)));
+    assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
+}
+
+#[test]
+fn refreshing_fonts_keeps_the_type_range_held_by_the_eyedropper() {
+    let family = "Refresh Selection Eyedropper Sans";
+    let (mut session, [a, b, c], story) = missing_font_story(family);
+    let middle = text(&mut session, b);
+    let word = middle.split_whitespace().next().unwrap();
+    let before = middle.find(word).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": b, "anchor": before + word.len(), "caret": before}));
+    session.select_tool("eyedropper", Default::default()).unwrap();
+    assert_eq!(session.tool_options()["editing"], b, "the Eyedropper holds the Type range");
+    let result = refresh(&mut session, family);
+    assert!(result["warning"].is_null());
+    let after = text(&mut session, b).find(word).expect("the word still fits in the middle frame");
+    assert_ne!(before, after);
+    let options = session.tool_options();
+    assert_eq!(options["editing"], b);
+    assert_eq!((&options["anchor"], &options["caret"]), (&json!(after + word.len()), &json!(after)));
+    assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
+}
+
+#[test]
+fn a_lost_font_reflow_range_is_cleared_before_the_next_batch_step() {
+    let family = "Refresh Selection Batch Sans";
+    let (mut session, [a, b, c], story) = missing_font_story(family);
+    let middle = text(&mut session, b);
+    let word = middle.split_whitespace().last().unwrap();
+    let start = middle.find(word).unwrap();
+    session.execute("object.lock", &json!({"ids": [c]})).unwrap();
+    session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": start + word.len()}));
+    supply_font(family);
+    let result = session
+        .execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "text.rescanFonts", "params": {}},
+                {"command": "tool.setOption", "params": {"tool": "type"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(result["results"][0]["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
+    assert!(result["results"][1]["editing"].is_null(), "the next step cannot act on the old range");
     assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
 }
