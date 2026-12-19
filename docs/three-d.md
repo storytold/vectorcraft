@@ -681,6 +681,16 @@ textures and the solid's UV coordinates preserve the applied material, including
 Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
 Wireframe retains the editable effect and shows its edges.
 
+## AmbientCG material source
+
+The desktop Materials panel can search the public [ambientCG catalog](https://ambientcg.com/) after you connect
+explicitly. It sends search terms and asset requests only to the material provider. The results offer a preview and
+available JPG/PNG texture archive resolutions within the import size limit. Search, preview and archive decoding
+run in the background. Cancel stops an outstanding request, and an archive is applied only to the drawing that
+started the download. Choose Download and Add to keep an editable document material, and optionally save it to the
+User Library. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
+when saved or exported. No provider account is needed. Disconnect stops further requests.
+
 ## Graphics
 
 The public [Map artworks on 3D object](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/map-artwork-on-3d-objects.html)

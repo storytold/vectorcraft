@@ -263,6 +263,9 @@ pub struct Session {
     pub swatch_libraries: cmd::swatchlib::Libraries,
     /// The local folder of material packages, set by the desktop app without loading their images.
     pub material_library_dir: Option<String>,
+    /// A desktop worker may parse an ambientCG archive before its matching install command.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,

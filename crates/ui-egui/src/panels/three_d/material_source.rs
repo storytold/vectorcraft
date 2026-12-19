@@ -1,0 +1,276 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use craft::behavior::{Selection, keyed};
+use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Row;
+use craft::ui::list::ThumbAspect;
+use craft::ui::menu::Menu;
+use craft::ui::text::TextField;
+use craft::ui::tile_grid::{Tile, TileGrid};
+use egui::Ui;
+use serde_json::json;
+use vectorcraft_engine::cmd::materials::ambientcg::{Client, Download, Https, Material, Page, PreparedDownload, prepare_download, variant};
+
+use crate::VectorcraftApp;
+
+#[derive(Default)]
+pub(super) struct Model {
+    consent: bool,
+    query: String,
+    submitted: String,
+    searched: bool,
+    keep: bool,
+    next: Option<usize>,
+    materials: Vec<Material>,
+    selected: Option<String>,
+    preview: Option<(String, Arc<Vec<u8>>)>,
+    job: Option<Job>,
+}
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    result: Receiver<Result<Finished, String>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Drawing(u64, u64);
+
+impl Drawing {
+    fn active(app: &VectorcraftApp) -> Option<Self> {
+        app.session.active().map(|st| Self(st.uid, st.reverts))
+    }
+
+    fn matches(self, app: &VectorcraftApp) -> bool {
+        Self::active(app).is_some_and(|other| self.0 == other.0 && self.1 == other.1)
+    }
+}
+
+enum Finished {
+    Search { query: String, page: Page },
+    Preview { id: String, image: Option<Vec<u8>> },
+    Download { drawing: Drawing, id: String, variant: &'static str, prepared: PreparedDownload, keep: bool },
+}
+
+impl Model {
+    fn launch(&mut self, ui: &Ui, work: impl FnOnce(&AtomicBool) -> Result<Finished, String> + Send + 'static) -> Result<(), String> {
+        if self.job.is_some() || !self.consent {
+            return Err(tl!("Material search is unavailable while another request is running.").into());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, result) = channel();
+        let ctx = ui.ctx().clone();
+        std::thread::Builder::new()
+            .name("vectorcraft-material-source".into())
+            .spawn(move || {
+                let value = work(&worker_cancel);
+                let _ = tx.send(value);
+                ctx.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.job = Some(Job { cancel, result });
+        Ok(())
+    }
+
+    fn search(&mut self, ui: &Ui, query: String, offset: usize) -> Result<(), String> {
+        self.launch(ui, move |cancel| {
+            let page = Client::new(Https::default()).search(&query, offset, cancel).map_err(|e| e.to_string())?;
+            Ok(Finished::Search { query, page })
+        })
+    }
+
+    fn request_preview(&mut self, ui: &Ui, material: Material) -> Result<(), String> {
+        self.launch(ui, move |cancel| {
+            let image = Client::new(Https::default()).preview(&material, cancel).map_err(|e| e.to_string())?;
+            Ok(Finished::Preview { id: material.id().into(), image })
+        })
+    }
+
+    fn download(&mut self, ui: &Ui, material: Material, download: Download, drawing: Drawing) -> Result<(), String> {
+        let keep = self.keep;
+        self.launch(ui, move |cancel| {
+            let prepared = prepare_download(&material, &download, cancel)?;
+            Ok(Finished::Download { drawing, id: material.id().into(), variant: variant(&download), prepared, keep })
+        })
+    }
+
+    fn poll(&mut self, app: &mut VectorcraftApp) {
+        let Some(job) = &self.job else { return };
+        let cancelled = job.cancel.load(Ordering::Relaxed);
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(tl!("The material request ended unexpectedly.").into()),
+        };
+        self.job = None;
+        if cancelled || !self.consent {
+            return;
+        }
+        match result {
+            Ok(Finished::Search { query, page }) => {
+                self.submitted = query;
+                self.searched = true;
+                self.next = page.next_offset;
+                self.materials = page.materials;
+                self.selected = None;
+                self.preview = None;
+            }
+            Ok(Finished::Preview { id, image }) => {
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.preview = image.map(|image| (id, Arc::new(image)));
+                }
+            }
+            Ok(Finished::Download { drawing, id, variant, prepared, keep }) => {
+                if !drawing.matches(app) {
+                    app.status(tl!("The drawing changed while downloading the material. Please add it again to the current drawing."));
+                    return;
+                }
+                super::finish(app);
+                app.session.prepared_material_source = Some(prepared);
+                let result = app.run("material.source.install", json!({"assetId":id,"variant":variant,"consent":true}));
+                app.session.prepared_material_source = None;
+                match result {
+                    Ok(result) => {
+                        if let Some(name) = result["name"].as_str() {
+                            super::material_library::select_imported(app, name);
+                            if keep {
+                                match app.run("material.library.save", json!({"name":name})) {
+                                    Ok(_) => {
+                                        super::material_library::refresh(app);
+                                        app.status(tl!("Material added to the drawing and User Library."));
+                                    }
+                                    Err(error) => app
+                                        .status(format!("{} {error}", tl!("Material added to the drawing. Could not save it to the User Library."))),
+                                }
+                            } else {
+                                app.status(tl!("Material added to the drawing. Use Add to Library to keep it for other drawings."));
+                            }
+                        }
+                        if let Some(warnings) = result["warnings"].as_array().filter(|warnings| !warnings.is_empty()) {
+                            app.status(warnings.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join("; "));
+                        }
+                    }
+                    Err(error) => app.status(error),
+                }
+            }
+            Err(error) => app.status(error),
+        }
+    }
+}
+
+fn status(app: &mut VectorcraftApp, result: Result<(), String>) {
+    if let Err(error) = result {
+        app.status(error);
+    }
+}
+
+pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // Keep one in-flight job even while cancellation is pending. Repeated cancel/retry clicks
+    // cannot leave unbounded network workers running.
+    let mut model = std::mem::take(&mut app.three_d.library.source);
+    model.poll(app);
+    panel(app, ui, &mut model);
+    app.three_d.library.source = model;
+}
+
+fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
+    Text::new(tl!("AmbientCG Materials")).show(ui);
+    if !model.consent {
+        Text::new(tl!("Search and download CC0 materials from ambientCG. Your search terms and network requests go to this external service."))
+            .shade(Shade::Faint)
+            .show(ui);
+        if clicked(&Button::new(tl!("Connect to AmbientCG")).enabled(model.job.is_none()).show(ui)) {
+            model.consent = true;
+        }
+        return;
+    }
+    if clicked(&Button::new(tl!("Disconnect")).show(ui)) {
+        model.consent = false;
+        model.materials.clear();
+        model.selected = None;
+        model.preview = None;
+        model.next = None;
+        model.searched = false;
+        if let Some(job) = &model.job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
+    let busy = model.job.is_some();
+    TextField::new(tl!("Search materials"), Bind::bound(&mut model.query)).show(ui);
+    Row::new().show(ui, |ui, _| {
+        if clicked(&Button::new(tl!("Search")).enabled(!busy).show(ui)) {
+            status(app, model.search(ui, model.query.clone(), 0));
+        }
+        if let Some(offset) = model.next
+            && clicked(&Button::new(tl!("Next Page")).enabled(!busy).show(ui))
+        {
+            status(app, model.search(ui, model.submitted.clone(), offset));
+        }
+        if let Some(job) = &model.job {
+            let cancelling = job.cancel.load(Ordering::Relaxed);
+            if clicked(&Button::new(if cancelling { tl!("Cancelling…") } else { tl!("Cancel") }).enabled(!cancelling).show(ui)) {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    if model.materials.is_empty() && !busy {
+        Text::new(if model.searched { tl!("No downloadable materials found.") } else { tl!("Search to find available material texture sets.") })
+            .shade(Shade::Faint)
+            .show(ui);
+    }
+    let source = keyed(&model.materials[..], |material: &Material| material.id().to_owned()).with_text(|material| Cow::Borrowed(material.title()));
+    let mut selection = model.selected.clone().map_or_else(Selection::default, Selection::single);
+    TileGrid::new(tl!("AmbientCG results")).select(SelectMode::Single).activate(ActivateOn::Click).selection(Bind::bound(&mut selection)).show_items(
+        ui,
+        &source,
+        &mut |key, _| {
+            let Some(material) = model.materials.iter().find(|material| material.id() == key) else { return Tile::new(key.clone()) };
+            let tile = Tile::new(material.title().to_owned());
+            if let Some((id, bytes)) = &model.preview
+                && id == key
+            {
+                let (id, bytes) = (id.clone(), bytes.clone());
+                tile.thumb(ThumbAspect::new(1, 1), move |cx, bounds| super::material_library::paint_source_preview(cx, bounds, &id, &bytes))
+            } else {
+                tile
+            }
+        },
+    );
+    if model.selected != selection.lead {
+        model.preview = None;
+    }
+    model.selected = selection.lead;
+    let Some(material) = model.selected.as_deref().and_then(|id| model.materials.iter().find(|material| material.id() == id)).cloned() else {
+        return;
+    };
+    Text::new(format!("{} · CC0", material.title())).show(ui);
+    if clicked(&Button::new(tl!("Preview")).enabled(!busy && material.has_preview()).show(ui)) {
+        status(app, model.request_preview(ui, material.clone()));
+    }
+    let opener = Button::new(tl!("Download and Add…")).enabled(!busy).show(ui);
+    let entries: Vec<_> = material
+        .downloads()
+        .iter()
+        .enumerate()
+        .map(|(index, download)| Entry::new(index, format!("{} · {:.1} MB", variant(download), download.size() as f64 / 1_000_000.0)))
+        .collect();
+    if let Some(index) = Menu::new(tl!("Texture resolution")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked
+        && let Some(download) = material.downloads().get(index).cloned()
+        && let Some(drawing) = Drawing::active(app)
+    {
+        status(app, model.download(ui, material, download, drawing));
+    }
+}

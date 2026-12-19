@@ -16,7 +16,7 @@ fn png() -> Vec<u8> {
     bytes.into_inner()
 }
 
-fn texture_zip() -> Vec<u8> {
+pub(super) fn texture_zip() -> Vec<u8> {
     let mut zip = craft_zip::Writer::new();
     zip.add("Sample_BaseColor.png", &png(), craft_zip::Compression::Stored).unwrap();
     zip.finish().unwrap()

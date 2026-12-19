@@ -34,6 +34,8 @@ use crate::dialogs::three_d_materials as materials;
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
 mod material_library;
+#[cfg(not(target_arch = "wasm32"))]
+mod material_source;
 pub(crate) mod raster;
 
 /// The panel's id (`window.panel`).
