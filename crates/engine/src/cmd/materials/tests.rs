@@ -245,6 +245,49 @@ fn standalone_materialx_reopens_with_editable_texture_factors() {
     assert_eq!(image.to_luma16().get_pixel(0, 0).0[0], 32768);
 }
 
+/// A standalone MaterialX color3 input cannot carry base-color image alpha. Export it as
+/// a separate opacity map, multiplying it by any explicit opacity image exactly once.
+#[test]
+fn standalone_materialx_preserves_base_color_alpha_and_opacity() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let encode = |pixels: [[u8; 4]; 2]| {
+        let image = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(pixels[x as usize]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let base = encode([[255, 20, 20, 128], [20, 20, 255, 255]]);
+    let opacity = encode([[128, 128, 128, 255], [64, 64, 64, 255]]);
+    for (role, bytes) in [("baseColor", base), ("opacity", opacity)] {
+        command(&mut s, "material.setMap", json!({"name":name,"role":role,"dataBase64":vectorcraft_format::base64_encode(&bytes)}));
+    }
+    let mut surface = s.doc().unwrap().doc.material(&name).unwrap().surface.clone();
+    surface.base_color = Some([1.0, 1.0, 1.0, 0.5]);
+    command(&mut s, "material.set", json!({"name":name,"surface":surface}));
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let package = super::formats::import("Material.zip", bytes.clone(), |_| Err("Unexpected external map".into())).unwrap();
+    assert_eq!(package.preset.surface, surface, "retain original alpha and opacity maps in the package");
+    let mut archive = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let xml = archive.read("material.mtlx", 1 << 20).unwrap().unwrap();
+    let standalone = super::formats::import("material.mtlx", xml, |path| {
+        archive.read(path, 1 << 20).map_err(|e| e.to_string())?.ok_or_else(|| format!("Missing map {path}"))
+    })
+    .unwrap();
+    assert_eq!(standalone.preset.surface.base_color, surface.base_color);
+    let map = |role| {
+        let blob = &standalone.images[&standalone.preset.surface.maps[&role].key];
+        vectorcraft_doc::decode::decode_within(&blob.bytes, 1 << 20).unwrap().unwrap().0
+    };
+    let base = map(Role::BaseColor).to_rgba8();
+    assert_eq!(base.get_pixel(0, 0).0, [255, 20, 20, 255]);
+    assert_eq!(base.get_pixel(1, 0).0, [20, 20, 255, 255]);
+    let opacity = map(Role::Opacity).to_luma16();
+    assert_eq!(opacity.get_pixel(0, 0).0[0], 16513);
+    assert_eq!(opacity.get_pixel(1, 0).0[0], 16448);
+}
+
 /// A color3 tint times a float image samples just the first channel as linear data.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
