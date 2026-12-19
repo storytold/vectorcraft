@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, 
 
 use super::super::brushsym::{natural_size, place_xf};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, id_param, str_param};
-use super::{repeaters, validate_template_sources};
+use super::{repeaters, validate_containing, validate_template_sources};
 
 const LIST: &str = "object.repeater.sources";
 const EDIT: &str = "object.repeater.editSources";
@@ -140,6 +140,11 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     if !proposal.repeater_fit_valid_with_doc(doc) {
         return Err(bad(EDIT, "the source list exceeds the Repeater layout limits"));
     }
+    let mut staged = (**doc).clone();
+    if let Some(node) = staged.node_mut(id) {
+        node.kind = NodeKind::Repeat(proposal.clone());
+    }
+    validate_containing(doc, &staged, &[id], EDIT)?;
     s.edit("Edit Repeater Sources", |doc, _| {
         if let Some(index) = added {
             Arc::make_mut(&mut proposal.source[index]).id = doc.alloc_id();

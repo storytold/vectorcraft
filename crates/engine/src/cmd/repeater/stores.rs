@@ -8,7 +8,7 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param};
 use super::sources::{read, target};
-use super::{boundary_distortion, sample_backdrop, validate_template_sources};
+use super::{boundary_distortion, sample_backdrop, validate_containing, validate_template_sources};
 
 const COPY: &str = "object.repeater.geometry.copy";
 const PASTE: &str = "object.repeater.geometry.paste";
@@ -183,7 +183,8 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     let RepeatKind::Repeater(target) = &spec.kind else { return Err(bad(command, "the Repeater no longer exists")) };
     // Geometry replacement leaves the target's source artwork in its current orientation.
     geometry.guide_art_angle = target.guide_art_angle;
-    geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary));
+    // A boundary without live effects keeps the distortion the target stored, as a refresh does.
+    geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary)).or_else(|| target.boundary_distortion.clone());
     geometry.backdrop.sample =
         if geometry.needs_backdrop() { spec.boundary().and_then(|boundary| sample_backdrop(doc, boundary)).map(std::sync::Arc::new) } else { None };
     validate_template_sources(&spec, &geometry, doc, command)?;
@@ -195,6 +196,11 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     if !spec.repeater_fit_valid_with_doc(doc) {
         return Err(bad(command, "the geometry exceeds the Repeater layout limits"));
     }
+    let mut staged = (**doc).clone();
+    if let Some(node) = staged.node_mut(id) {
+        node.kind = NodeKind::Repeat(spec.clone());
+    }
+    validate_containing(doc, &staged, &[id], command)?;
     s.edit("Set Repeater Geometry", |doc, _| {
         let node = doc.node_mut(id).ok_or_else(|| bad(command, "the Repeater no longer exists"))?;
         node.kind = NodeKind::Repeat(spec);

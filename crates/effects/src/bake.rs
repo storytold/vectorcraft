@@ -331,7 +331,7 @@ fn placed_symbol_in(n: &Node, own_mask: bool) -> bool {
                 || (own_mask && !n.is_ruler_guide() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && walk(&m.art, symbols, true)))
                 || n.children().is_some_and(|ch| ch.iter().any(|c| walk(c, symbols, true))))
     }
-    !UNWRITTEN.with(|c| c.get()) && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| walk(n, &p.symbols, own_mask)))
+    !UNWRITTEN.with(|c| c.get()) && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty() && walk(n, &p.symbols, own_mask)))
 }
 
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
@@ -1314,16 +1314,12 @@ impl Drop for Restore {
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
     let placed = doc.with_placed_art();
-    let placing = placing
-        .map(|(clip_slices, most_nodes, layers)| (drawn_symbols(&placed), clip_slices, most_nodes, layers))
-        .filter(|p| !p.0.is_empty())
-        .map(|(symbols, clip_slices, most_nodes, layers)| Placing {
-            symbols,
-            clip_slices,
-            most_nodes,
-            heights: vectorcraft_doc::depth::DrawnHeights::of(&placed),
-            layers,
-        });
+    let placing = placing.map(|(clip_slices, most_nodes, layers)| {
+        let symbols = drawn_symbols(&placed);
+        // Only placed art is measured.
+        let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
+        Placing { symbols, clip_slices, most_nodes, heights, layers }
+    });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
         PLACING.with(|p| p.replace(placing.map(Rc::new))),

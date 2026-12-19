@@ -1355,6 +1355,39 @@ fn flattened_clipping_paint_keeps_the_rendered_gradient_colors() {
 }
 
 #[test]
+fn a_distorted_repeater_with_effects_of_its_own_keeps_its_boundary_effects() {
+    let _settings = settings_lock();
+    for own in [("distort.transform", json!({"moveV": 90})), ("stylize.dropShadow", json!({}))] {
+        for clipped in [false, true] {
+            let what = format!("{}, clipped {clipped}", own.0);
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            // The same effect on the group Expand makes of the Repeater, which carries the boundary's.
+            run(&mut s, "object.repeat.expand", json!({"ids": [id]}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            let expanded = picture(&s);
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            assert!(matches!(node(&s, id).kind, NodeKind::Repeat(_)), "{what}: the Repeater is live again");
+            let live = picture(&s);
+            assert!(changed(&live, &expanded) < 0.005, "{what}: the canvas leaves out the boundary's effect ({})", changed(&live, &expanded));
+            let past_boundary =
+                (0..200u32).flat_map(|y| (120..200u32).map(move |x| (x, y))).filter(|&(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the boundary's effect moves the copies on the canvas");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let baked = Renderer::new().render_region(&baked, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert!(changed(&live, &baked) < 0.005, "{what}: the baked copies moved ({})", changed(&live, &baked));
+        }
+    }
+}
+
+#[test]
 fn a_distorted_repeater_flattens_and_exports_where_its_boundary_effects_draw_the_copies() {
     let _settings = settings_lock();
     let render = |d: &vectorcraft_doc::Document| Renderer::new().render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
