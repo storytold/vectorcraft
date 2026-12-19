@@ -103,15 +103,20 @@ pub(crate) struct FlattenerPreviewModel {
     drawn: crate::graphics::TexCache<Drawn>,
 }
 
+/// Inputs to the preview that can change between document edits.
+pub(crate) fn memo_inputs(app: &VectorcraftApp) -> (Settings, u64, PreviewView, bool) {
+    let model = &app.flattener_preview;
+    (app.ui.flattener_preview.clone(), model.generation, model.view.clone(), trims_inner_lobes())
+}
+
 impl Default for FlattenerPreviewModel {
     fn default() -> Self {
         Self { shot: None, generation: 0, renderer: None, view: fitting_view(), drawn: Default::default() }
     }
 }
 
-/// What the preview texture shows: (generation, highlight, simulated overprints, its pixel size). The
-/// whole `fit` rect is rendered, so the view is not part of the key.
-type Key = (u64, Highlight, bool, u32);
+/// The snapshot and render inputs of the preview texture. The texture covers the whole `fit` rect.
+type Key = (u64, Highlight, bool, u32, egui::Color32, u64, u64);
 
 /// The preview as drawn: for what, and its texture.
 #[derive(Default)]
@@ -298,7 +303,7 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let px = ((w * ui.ctx().pixels_per_point() * 4.0).ceil().max(1.0) as u32).next_power_of_two().min(most);
     let mut drawn = drawn.borrow_mut();
     let Drawn { key, tex } = &mut *drawn;
-    let k = (shot.generation, h, overprints == Overprints::Simulate, px);
+    let k = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
     if *key != Some(k) || tex.is_none() {
         let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
         let img = render(r, shot, shot.fit, [px, px], h, overprints, highlight);

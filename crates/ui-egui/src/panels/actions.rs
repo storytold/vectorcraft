@@ -5,10 +5,13 @@
 //! The panel is the framework's [`ActionsPanel`]. It reports events; this module runs the app's
 //! commands for them and keeps the current set in step with the selection.
 
+use std::collections::BTreeSet;
+
 use craft::automation::actions::{Action, ActionStep};
 use craft::automation::ui::actions::{
     ActionMove, ActionPlace, ActionSelection, ActionsEvent, ActionsHost, ActionsPanel, ActionsPanelCommands, ShortcutChoice, StepCells,
 };
+use craft::behavior::Buttons;
 use craft::keymap::CommandRef;
 use craft::ui::contract::SweepStep;
 use serde_json::{Value, json};
@@ -65,6 +68,14 @@ pub(crate) use recording::{WriteSnapshot, WrittenStep, after_journaled_edit, aft
 /// The error a canceled file dialog reports; it is not worth a status line.
 const CANCELLED: &str = "cancelled";
 
+/// Inclusion flags changed by the current Alt press, addressed in action-list order.
+#[derive(Clone, Debug)]
+pub(crate) struct IncludePreview {
+    cell: ActionSelection,
+    revision: u64,
+    disabled: Vec<(usize, BTreeSet<usize>)>,
+}
+
 /// What the framework panel asks of the app while it draws. It holds copies, never `app.ui`, so the
 /// panel can borrow the list and its state for the same pass.
 struct ActionHost {
@@ -118,6 +129,10 @@ impl ActionsHost for ActionHost {
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let host = ActionHost::of(app);
     let enabled = !app.file_dialog_open();
+    let press = craft::ui::runtime::pointer::press_state(ui.ctx());
+    if press.press.is_some() {
+        app.ui.action_include_preview = None;
+    }
     let UiState { actions_panel, actions, .. } = &mut app.ui;
     let output = ActionsPanel::new(actions_panel, actions).host(&host).step_cells(StepCells::Include).enabled(enabled).show(ui);
     // The current set is where a recording goes and what Set Options renames: the set of the
@@ -132,6 +147,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     for event in output.events {
         apply(app, event);
+    }
+    // The panel reports cancellation through UndoShowOnly but consumes commits itself.
+    if !press.buttons.contains(Buttons::PRIMARY)
+        || !enabled
+        || host.playing
+        || (app.ui.actions_panel.settings.button_mode && host.recording.is_none())
+        || app.ui.action_include_preview.as_ref().is_some_and(|preview| preview.revision != app.ui.actions.revision())
+    {
+        app.ui.action_include_preview = None;
     }
 }
 
@@ -346,11 +370,10 @@ fn reorder(app: &mut VectorcraftApp, mv: ActionMove) -> Result<(), String> {
 
 /// Applies one step of an include-cell press or sweep.
 fn toggle(app: &mut VectorcraftApp, step: SweepStep<ActionSelection>) -> Result<(), String> {
-    // PLAN: an `UndoShowOnly` of a canceled Alt sweep cannot restore the other cells exactly: the
-    // list keeps no snapshot of them, so it reapplies the cell's value to them.
-    let (edit, others) = match step {
+    let (edit, show_only) = match step {
         SweepStep::Flip(edit) | SweepStep::Restore(edit) => (edit, false),
-        SweepStep::ShowOnly(edit) | SweepStep::UndoShowOnly(edit) => (edit, true),
+        SweepStep::ShowOnly(edit) => (edit, true),
+        SweepStep::UndoShowOnly(edit) => return undo_show_only(app, edit.key),
         _ => return Ok(()),
     };
     let list = &app.ui.actions;
@@ -365,20 +388,156 @@ fn toggle(app: &mut VectorcraftApp, step: SweepStep<ActionSelection>) -> Result<
         }
         ActionSelection::Step(action, step) => {
             let (set, at) = located(list, *action)?;
-            json!({ "set": set, "action": at, "step": step, "included": edit.on, "others": others })
+            json!({ "set": set, "action": at, "step": step, "included": edit.on, "others": show_only })
         }
         _ => return Ok(()),
     };
-    run(app, INCLUDE_STEPS, params)
+    if !show_only {
+        return run(app, INCLUDE_STEPS, params);
+    }
+
+    let targets = match &edit.key {
+        ActionSelection::Set(name) => model::members(list, name),
+        ActionSelection::Action(action) | ActionSelection::Step(action, _) => vec![*action],
+        _ => return Ok(()),
+    };
+    let disabled = targets.into_iter().filter_map(|i| list.action(i).map(|action| (i, action.disabled.clone()))).collect();
+    let revision = list.revision();
+    run(app, INCLUDE_STEPS, params)?;
+    let applied_revision = app.ui.actions.revision();
+    app.ui.action_include_preview = (revision != applied_revision).then_some(IncludePreview { cell: edit.key, revision: applied_revision, disabled });
+    Ok(())
+}
+
+fn undo_show_only(app: &mut VectorcraftApp, cell: ActionSelection) -> Result<(), String> {
+    let Some(preview) = app.ui.action_include_preview.take() else { return Ok(()) };
+    let list = &mut app.ui.actions;
+    // A later edit can move or replace the indexed rows. Leave that edit intact.
+    if preview.cell != cell || preview.revision != list.revision() {
+        return Ok(());
+    }
+    // The recording's measured file size counts the preview's flags; measure the restored set again.
+    app.ui.recording_base = None;
+    // Restore the previously accepted flags directly as one cancellation.
+    for (action, disabled) in preview.disabled {
+        for step in 0..list.step_count(action) {
+            // A step's Alt press edits only its siblings.
+            if cell != ActionSelection::Step(action, step) {
+                list.set_step(action, step, !disabled.contains(&step)).map_err(|err| err.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use craft::automation::actions::ActionList;
+    use craft::ui::testing::Fixture;
+    use egui::{Key, Modifiers, Pos2};
     use serde_json::json;
     use vectorcraft_engine::Session;
 
-    use super::{BUTTON_MODE, START_RECORDING, STOP_RECORDING};
+    use super::{BUTTON_MODE, START_RECORDING, STOP_RECORDING, show, tests_support};
     use crate::{UiState, VectorcraftApp};
+
+    const ORIGINAL: [[bool; 3]; 3] = [[true, false, true], [false, true, true], [true, false, false]];
+
+    fn includes(app: &RefCell<VectorcraftApp>) -> [[bool; 3]; 3] {
+        let app = app.borrow();
+        std::array::from_fn(|action| {
+            let action = app.ui.actions.action(action).unwrap();
+            std::array::from_fn(|step| action.step_enabled(step))
+        })
+    }
+
+    fn include_panel() -> (Fixture, Rc<RefCell<VectorcraftApp>>) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui.actions = ActionList::new();
+        let action = |name| tests_support::action(name, &[("First step", json!({})), ("Second step", json!({})), ("Third step", json!({}))]);
+        tests_support::push_set(&mut app, "Working set", vec![action("Primary"), action("Sibling")]);
+        tests_support::push_set(&mut app, "Separate set", vec![action("Separate action")]);
+        for (action, steps) in ORIGINAL.into_iter().enumerate() {
+            for (step, on) in steps.into_iter().enumerate() {
+                app.ui.actions.set_step(action, step, on).unwrap();
+            }
+        }
+        app.ui.actions_panel.expanded.insert("Primary".into());
+        let app = Rc::new(RefCell::new(app));
+        let drawn = Rc::clone(&app);
+        let mut fixture = Fixture::new(move |ui| show(&mut drawn.borrow_mut(), ui));
+        fixture.room(egui::vec2(520.0, 520.0));
+        app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
+        fixture.settle();
+        (fixture, app)
+    }
+
+    fn include_center(fixture: &Fixture, row: &str) -> Pos2 {
+        fixture.by_label(&format!("Include in playback: {row}")).unwrap_or_else(|| panic!("missing include cell for {row}")).center()
+    }
+
+    #[test]
+    fn alt_step_drag_escape_restores_the_exact_mix_and_release_keeps_the_preview() {
+        let (mut fixture, app) = include_panel();
+        let from = include_center(&fixture, "First step");
+        let to = include_center(&fixture, "Third step");
+        let preview = [[true, false, false], ORIGINAL[1], ORIGINAL[2]];
+
+        fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from);
+        assert_eq!(includes(&app), preview, "Alt leaves the pressed step included and excludes its siblings during the drag");
+        fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+        assert_eq!(includes(&app), ORIGINAL, "Escape restores the original mix before pointer release");
+        fixture.release_at(to);
+
+        fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from).release_at(to);
+        fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+        assert_eq!(includes(&app), preview, "releasing the pointer commits the Alt edit");
+    }
+
+    #[test]
+    fn ordinary_include_sweep_escape_restores_each_crossed_step() {
+        let (mut fixture, app) = include_panel();
+        let from = include_center(&fixture, "First step");
+        let to = include_center(&fixture, "Third step");
+        fixture.drag_hold_at(from, to - from);
+        assert_eq!(includes(&app), [[false; 3], ORIGINAL[1], ORIGINAL[2]]);
+        fixture.key(Key::Escape, Modifiers::NONE).idle(2);
+        assert_eq!(includes(&app), ORIGINAL);
+        fixture.release_at(to);
+    }
+
+    #[test]
+    fn alt_include_escape_restores_the_action_or_set_that_was_pressed() {
+        let (mut fixture, app) = include_panel();
+        for (row, expected) in [("Primary", [[true; 3], ORIGINAL[1], ORIGINAL[2]]), ("Working set", [[true; 3], [true; 3], ORIGINAL[2]])] {
+            let from = include_center(&fixture, row);
+            let to = include_center(&fixture, "Sibling");
+            fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from);
+            assert_eq!(includes(&app), expected, "only steps in the pressed {row} are included");
+            fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+            assert_eq!(includes(&app), ORIGINAL, "Escape restores the mixed steps in {row}");
+            fixture.release_at(to);
+        }
+    }
+
+    #[test]
+    fn alt_include_escape_does_not_apply_old_step_indexes_after_a_reorder() {
+        let (mut fixture, app) = include_panel();
+        let from = include_center(&fixture, "First step");
+        let to = include_center(&fixture, "Third step");
+        fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from);
+        assert_eq!(includes(&app)[0], [true, false, false]);
+        app.borrow_mut().ui.actions.move_step(0, 0, 0, 2).unwrap();
+        let moved = includes(&app);
+        assert_ne!(moved[0], [true, false, false], "the included step moved during the gesture");
+        fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+        assert_eq!(includes(&app), moved, "Escape leaves the reordered steps and their flags intact");
+        assert_eq!(app.borrow().ui.actions.action(0).unwrap().steps[2].command, "First step");
+        fixture.release_at(to);
+    }
 
     #[test]
     fn button_mode_switches_the_view_and_is_kept_with_the_preferences() {

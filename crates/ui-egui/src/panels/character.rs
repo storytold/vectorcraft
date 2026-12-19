@@ -282,7 +282,7 @@ fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObje
 /// pieces within bytes `a..b`, or with no range every run's, empty ones included. With no range, a
 /// final empty paragraph (the text ends in a line break) counts too, with the style of the run
 /// before it, as the caret there types.
-fn each_paragraph_run<'a>(
+pub(crate) fn each_paragraph_run<'a>(
     t: &'a vectorcraft_doc::TextObject,
     range: Option<(usize, usize)>,
     mut f: impl FnMut(&'a vectorcraft_doc::ParaStyle, &'a CharStyle, bool),
@@ -400,7 +400,7 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
 /// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
 /// where the new text has the same value.
-fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
+pub(crate) fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
     // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
     // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
@@ -498,10 +498,17 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
     run_on_text(app, "text.setRangeStyle", params).ok();
 }
 
+/// [`caret_kerning_with`], with the kerning the layout gives a pair that Metrics or Optical kerns.
+#[cfg(test)]
+fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
+    caret_kerning_with(app, true)
+}
+
 /// The kerning at the caret, in 1/1000 em, using the layout the canvas draws: the pair before it,
 /// or at the start of a line the space before the character after it. While a field's gesture previews, the pair is the
-/// one [`set_kerning`] sets, in the frame the preview moved it to.
-fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
+/// one [`set_kerning`] sets, in the frame the preview moved it to. Without `auto`, a pair that Metrics or Optical kerns
+/// gives 0 in place of the kerning the layout gives it, and the text is not laid out.
+fn caret_kerning_with(app: &mut VectorcraftApp, auto: bool) -> Option<(f64, bool)> {
     let state = app.session.active()?;
     let range_doc = field_range_doc(app, state);
     let (id, a, b) = editing_in(app, range_doc)?;
@@ -518,6 +525,9 @@ fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
     }
     if let Some(v) = style.kerning {
         return Some((v, false));
+    }
+    if !auto {
+        return Some((0.0, true));
     }
     let key = (state.uid, state.revision, id, a);
     // PLAN: assumed app.canvas.caret_kerning: Option<((u64, u64, NodeId, usize), f64)> (ty.S18).
@@ -968,7 +978,9 @@ pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId
 }
 
 /// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
-/// steps. A font hover is dismissed. A failure appears in the status bar and stops the edit.
+/// steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
+/// the edit's command would before it runs, with the selected characters kept ([`lay_out_in_fonts_now`]).
+/// A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     try_end_typing(app)?;
     if app.text_preview {
@@ -988,7 +1000,32 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
             }
         }
     }
+    if let Err(e) = lay_out_in_fonts_now(app) {
+        app.status(e);
+        return Err(e.into());
+    }
     Ok(text_editing(app))
+}
+
+/// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
+/// threaded story it can flow into other frames, so the characters the Type tool selects are found
+/// again from their place in the story, and the tool edits the frame that holds them now. An error
+/// when it cannot select them all there: they are in more than one frame, or in a frame it cannot
+/// enter. A caret, and the whole story selected by Select All, stay as the tool keeps them.
+fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
+    let range = text_editing(app).filter(|(_, a, b)| a != b && text_story(app).is_none());
+    let Some(((text, start, end), before)) = range.zip(app.session.active().map(|st| st.doc.clone())) else {
+        app.session.poll_fonts();
+        return Ok(());
+    };
+    let o = app.session.tool_options();
+    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
+    app.session.poll_fonts();
+    let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
+    let at_story = crate::menus::story_start(&before, text) + start;
+    crate::menus::select_in_story(app, text, at_story, end - start, backward);
+    let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
+    if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
 }
 
 /// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.
@@ -1416,9 +1453,20 @@ fn axis_values(app: &VectorcraftApp) -> (Option<Vec<AxisSetting>>, Vec<[u8; 4]>)
 
 /// The character attributes the controls show, `None` where the selection differs.
 pub(crate) fn values(app: &mut VectorcraftApp) -> CharacterValues {
+    values_with(app, true)
+}
+
+/// [`values`] without the kerning Metrics or Optical gives the pair at the caret (`auto_kerning`, which no control
+/// shows): reading them does not lay out the text.
+pub(crate) fn shown_values(app: &mut VectorcraftApp) -> CharacterValues {
+    values_with(app, false)
+}
+
+/// [`values`], with `auto_kerning` read from the text's layout when `auto` is set.
+fn values_with(app: &mut VectorcraftApp, auto: bool) -> CharacterValues {
     let single = |v: Option<f64>| v.map(|v| v as f32);
     let mode = shared(app, |s| (s.optical_kerning, s.kerning));
-    let at_caret = caret_kerning(app);
+    let at_caret = caret_kerning_with(app, auto);
     let optical = mode.is_some_and(|(optical, _)| optical);
     let (kerning, auto_kerning) = match at_caret {
         Some((v, true)) => (Some(if optical { Kerning::Optical } else { Kerning::Metrics }), Some(v as f32)),
@@ -1584,8 +1632,13 @@ fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterCha
 /// The controls over the selected type, with the row groups `rows`: the Character panel shows
 /// [`rows`], Properties a shorter set. Nothing shows without type.
 pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows) {
-    let Some((current, _)) = text_style(app) else { return };
     let values = values(app);
+    controls_showing(app, ui, rows, values);
+}
+
+/// [`controls`] showing `values`, which the caller read with [`values`] or [`shown_values`] from `app` as it is.
+pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows, values: CharacterValues) {
+    let Some((current, _)) = text_style(app) else { return };
     let styles = vectorcraft_text::FontDb::global().styles(&current.font_family);
     let face = face_axes(app);
     let languages: Option<Vec<(String, String)>> =

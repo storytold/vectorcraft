@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use vectorcraft_text::retype::is_nonspacing_mark;
 use write_fonts::{
     tables::{
-        gdef::Gdef,
         gpos::{AnchorTable, BaseArray, BaseRecord, MarkArray, MarkBasePosFormat1, MarkRecord, PositionLookup},
         layout::{ClassDef, Lookup, LookupFlag},
     },
@@ -109,7 +108,7 @@ impl Anchors {
         Some((*self.bases.get(&base)?.get(&class)?, mark))
     }
 
-    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, Gdef)> {
+    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, ClassDef)> {
         let active = self.active_classes();
         if active.is_empty() {
             return None;
@@ -137,7 +136,7 @@ impl Anchors {
         let marks = ids.keys().filter(|&&ch| self.is_mark(ch)).map(|ch| (glyph_id(ch), 3));
         let classes: ClassDef = bases.chain(marks).collect();
         let lookup = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
-        Some((lookup, Gdef::new(Some(classes), None, None, None)))
+        Some((lookup, classes))
     }
 }
 
@@ -371,6 +370,11 @@ pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<cha
 /// Maps each glyph to the glyph whose placement moves its outline and anchors: the first component, followed through
 /// nested recipes. Glyphs without a recipe map to themselves.
 pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, String> {
+    first_sources_until(components, |_| false)
+}
+
+/// Follows up to eight first-component links, stopping at the first glyph that satisfies `stop`.
+pub(crate) fn first_sources_until(components: &str, stop: impl Fn(char) -> bool) -> Result<impl Fn(char) -> char, String> {
     let mut origins = BTreeMap::new();
     for (target, recipe) in rules(components)? {
         let first = recipe.split('+').next().unwrap_or_default();
@@ -380,6 +384,9 @@ pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, S
     }
     Ok(move |mut ch| {
         for _ in 0..8 {
+            if stop(ch) {
+                break;
+            }
             let Some(&first) = origins.get(&ch) else { break };
             ch = first;
         }

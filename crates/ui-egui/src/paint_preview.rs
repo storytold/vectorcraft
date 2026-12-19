@@ -24,7 +24,9 @@ pub fn paint_face(gradient: &GradientPaint) -> FacePaint {
     FacePaint::new(hasher.finish(), move |cx, rect| gradient_mesh(cx, rect, &gradient))
 }
 
-fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientPaint) {
+/// Paints `gradient` into `rect` as [`paint_face`]'s face does, without building a keyed face
+/// (for a painter that draws it once and never caches it).
+pub fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientPaint) {
     let rect = rect.round_to_pixels(cx.painter.pixels_per_point());
     if !(rect.width() > 0.0 && rect.height() > 0.0) {
         return;
@@ -176,10 +178,11 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
     if gp.gradient.kind == GradientKind::Conic && gp.geom.is_some_and(|g| g.is_mirrored()) {
         geom.aspect = -1.0;
     }
+    let sample = gp.gradient.sampler();
     (0..n)
         .map(|k| {
             let t = gp.gradient.spread_param(geom.param_at(gp.gradient.kind, at(k))).clamp(0.0, 1.0) as f32;
-            rgba(gp.gradient.sample(t))
+            rgba(sample(t))
         })
         .collect()
 }

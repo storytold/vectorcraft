@@ -29,7 +29,7 @@ pub(super) fn number(key: &str) -> (u8, Option<f64>) {
 /// What the integer row `key` counts, shown after its field.
 pub(super) fn int_unit(key: &str) -> Option<UnitKind> {
     match key {
-        "autosaveInterval" => Some(UnitKind::Minutes),
+        "autosaveInterval" | "saveToFileInterval" => Some(UnitKind::Minutes),
         _ => None,
     }
 }
@@ -95,7 +95,7 @@ pub(super) const AUTO_THREADS_LABEL: &str = "Automatic Render Threads";
 pub(super) const AUTO_THREADS: i64 = -1;
 
 /// The most worker threads Render Threads takes.
-pub(super) const MAX_THREADS: i64 = 64;
+pub(super) const MAX_THREADS: i64 = vectorcraft_render::MAX_THREADS as i64;
 
 /// Reads the renderer's current automatic thread count.
 pub(super) fn automatic_threads() -> i64 {

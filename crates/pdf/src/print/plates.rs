@@ -33,6 +33,17 @@ fn ink_options(set: &PrintSettings) -> HashMap<&str, &InkSettings> {
     options
 }
 
+/// The spot inks of `doc` that separations of `set` print on the process plates: all of them
+/// with Convert All Spot Colors to Process, else those set to convert to process.
+pub(super) fn converted_spots(doc: &Document, set: &PrintSettings) -> BTreeSet<String> {
+    let spots = doc.spot_ink_names();
+    if set.output.spots_to_process {
+        return spots;
+    }
+    let options = ink_options(set);
+    spots.into_iter().filter(|name| options.get(name.as_str()).is_some_and(|o| o.convert_to_process)).collect()
+}
+
 /// The inks of a separation of `doc`: the process inks, then one per spot swatch (none for a spot
 /// ink that prints as process, [`document_inks`]), with the options of
 /// [`super::PrintOutput::inks`]; and the notes of [`document_inks`].
@@ -477,6 +488,10 @@ fn keep_brush_paints(node: &mut Node, blend_key: bool) {
         }
         if vectorcraft_doc::symbol_overrides::stain(node).is_some() {
             node.extras_mut().plate_stain = Some(Box::new(node.appearance.fill_paint()));
+        }
+        // A sampled symbol left in place keeps its Repeater color for the brushed strokes of its art.
+        if let Some(color) = node.extras().repeater_color.clone() {
+            node.extras_mut().plate_repeater_color = Some(color);
         }
     }
     let blend_key = blend_key || matches!(node.kind, NodeKind::Blend { .. });
@@ -2891,5 +2906,27 @@ mod mask_tests {
             let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
             assert_eq!(image::load_from_memory(&plate.images[&im.key].bytes).unwrap().into_luma8().into_raw(), [0, 128]);
         }
+    }
+
+    /// A sampled symbol that stays an instance on a plate keeps its source Repeater color for the
+    /// brushed strokes of its art, while the color it draws with becomes the plate's coverage.
+    #[test]
+    fn a_plate_keeps_a_sampled_symbols_source_repeater_color() {
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let art = Arc::new(Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)));
+        doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(cyan.clone()));
+        let id = instance.id;
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Cyan");
+        let extras = plate.node(id).unwrap().extras();
+        assert_eq!(extras.plate_repeater_color.as_deref(), Some(&cyan));
+        assert_ne!(extras.repeater_color.as_deref(), Some(&cyan), "the drawn color is the plate's coverage");
     }
 }

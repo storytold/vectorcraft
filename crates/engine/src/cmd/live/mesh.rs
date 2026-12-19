@@ -238,6 +238,7 @@ pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<(u64, Affi
             e.colorize = None;
             e.colorize_overprint = false;
             e.colorize_opaque = false;
+            e.colorize_clear_on_screen = false;
         }
     }
     n.drop_marks_of_other_kinds();
@@ -325,7 +326,7 @@ impl DotLook {
     /// Check whether a round or projecting cap paints at this closed one-anchor subpath.
     /// Invalid or too-fine dash patterns draw solid. A solid stroke with a width profile draws no dot.
     fn shows_dot(&mut self, i: usize, st: &StrokeLayer, at: Point, path: &PathData) -> std::result::Result<bool, DotCheckError> {
-        let solid_dot = Dot { at: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), t: 0.0 };
+        let solid_dot = Dot { at: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), t: 0.0, closed: self.closed };
         let pattern = if st.dash.is_some() {
             self.patterns.resize_with(self.patterns.len().max(i + 1), || None);
             self.patterns[i].get_or_insert_with(|| dot_pattern(&self.bp, st))
@@ -341,7 +342,7 @@ impl DotLook {
         // Use document stroke width so conversion is independent of the canvas zoom.
         let width = aligned_width(st, self.closed);
         for dot in dots {
-            let (left, right) = st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(dot.t));
+            let (left, right) = st.profile.as_ref().map_or((1.0, 1.0), |p| st.profile_width_at(p, dot.t, dot.closed));
             let (left, right) = (left.max(0.0), right.max(0.0));
             let half = width * (left + right) / 4.0;
             let at = at + dot.at.to_vec2() + Vec2::new(dot.dir.y, -dot.dir.x) * (width * (left - right) / 4.0);

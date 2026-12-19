@@ -257,6 +257,28 @@ fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
     }
 }
 
+/// In a translated interface Define Grid's Units menu shows the units in that language.
+#[test]
+fn define_grid_shows_its_units_in_the_interface_language() {
+    use crate::i18n::LangExt as _;
+    let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+    let millimeters = crate::i18n::tr(pt, "Millimeters");
+    assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+    crate::i18n::set_current(pt);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "units", json!("millimeters")).unwrap();
+    panel.frame();
+    panel.frame();
+    let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, (true, false), "{:?}", panel.values());
+}
+
 /// Leaving a Define Grid number field on text that is not a number cancels the typing, and the field goes back to the
 /// value it had before it.
 #[test]
@@ -1388,11 +1410,18 @@ fn digit_keys_switch_planes_and_the_widget_follows_the_window() {
     assert_eq!(grid(&app).plane.id(), "right");
     key(&mut app, egui::Key::Num2);
     assert_eq!(grid(&app).plane.id(), "ground");
-    // The window the widget stays in: none before the canvas is laid out.
+    // The window the widget stays in, with the scroll bars' strips: none before the canvas is laid out.
+    let (bar_x, bar_y) = app.canvas.scroll_bar_strips;
+    assert!(bar_x > 0.0 && bar_y > 0.0, "the canvas pass measures the scroll bars: {bar_x} {bar_y}");
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
     let f = app.screen_frame().unwrap();
     assert_eq!(f.size, (800.0, 600.0));
+    assert_eq!(f.bars, (f64::from(bar_x), f64::from(bar_y)));
     let z = app.view().unwrap().zoom;
     assert!((f.right.x - 1.0 / z).abs() < 1e-9 && f.right.y.abs() < 1e-9);
     assert_eq!(app.view_info().screen, Some(f));
+    // Full Screen Mode shows no scroll bars: the window is the whole canvas.
+    app.ui.screen_mode = 2;
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.canvas.scroll_bar_strips, (0.0, 0.0));
 }

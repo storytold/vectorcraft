@@ -233,6 +233,12 @@ impl PointSnap {
         (q, guides)
     }
 
+    /// [`Self::snap`], with whether the point landed on a target, pixel or gridline, including one
+    /// it already lay on.
+    pub(crate) fn snap_hit(&self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>, bool) {
+        self.drawing_hit(cx, p, None)
+    }
+
     /// The point, guides and target status from the same operation. A construction line alone
     /// supplies a direction; a slide along it onto artwork also supplies a target.
     fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, bool) {

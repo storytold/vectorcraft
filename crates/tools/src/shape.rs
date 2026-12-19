@@ -40,8 +40,9 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
 
-use crate::bbox::{Handle, move_delta, rotate_for_drag, scale_for_drag};
+use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
+use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, TangentLine, square};
 use crate::pie::{self, PieDrag};
 use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
@@ -403,8 +404,9 @@ impl ShapeTool {
             }
             (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
                 *last = Some((ev.pos, ev.mods.alt));
-                let (a, deg) = rotate_for_drag(*center, *start, ev.pos, ev.mods.shift);
+                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
+                self.guides = rotation_ticks(cx, *center, *start, ev.pos);
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
                 let mut params = json!({"matrix": matrix_json(a), "copy": ev.mods.alt});
                 if ev.mods.alt {

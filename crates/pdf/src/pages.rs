@@ -297,6 +297,11 @@ impl Opened {
         has_private_data_keys(&self.pdf)
     }
 
+    /// Does the first page carry the `.ai` form of the editing data (`AIPrivateData` keys)?
+    pub fn has_ai_private_data(&self) -> bool {
+        self.pdf.pages().first().is_some_and(has_private_data)
+    }
+
     /// The File Info, as [`crate::file_info`] reads it.
     pub fn file_info(&self) -> crate::FileInfo {
         crate::file_info::file_info_in(&self.pdf)

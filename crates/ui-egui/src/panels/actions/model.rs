@@ -273,7 +273,11 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
     let Some(start) = recording_start(app) else { return Err("no such action".into()) };
     let Some((holder, _)) = recording_target(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    if stored + app.session.journal.since(start).len() + proposed.len() > files::MAX_ACTION_STEPS {
+    // The journal can hold entries the action leaves out ([`vectorcraft_engine::Session::journal_for_action`]), so
+    // only those it keeps are counted when the journal alone is past the limit.
+    if stored + app.session.journal.since(start).len() + proposed.len() > files::MAX_ACTION_STEPS
+        && stored + app.session.journal_for_action(start).len() + proposed.len() > files::MAX_ACTION_STEPS
+    {
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };

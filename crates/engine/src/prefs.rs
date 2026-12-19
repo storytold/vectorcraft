@@ -72,6 +72,10 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
+    /// the click draws nothing.
+    pub paintbrush_click_draws_dot: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -118,6 +122,11 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
+    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
+    /// clipping paths, whole and selected;
+    /// Object › Clipping Mask › Release still removes the mask.
+    pub ungroup_keeps_clipping_masks: bool,
     pub transform_pattern_tiles: bool,
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
@@ -138,6 +147,11 @@ pub struct Prefs {
     pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
+    /// General › Show CMYK and Gray Percents as Whole Numbers (off by default; #12438). On, the CMYK and Gray percent
+    /// fields show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK (such as a
+    /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
+    /// in the document keep their values.
+    pub whole_ink_percents: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -160,6 +174,11 @@ pub struct Prefs {
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
     /// move with Real-time Drawing off still moves the box.
     pub bounding_box_while_moving_and_drawing: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats (VectorCraft's own, off by
+    /// default). A selected radial repeat whose radius is above 0 shows a handle at the center of
+    /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
+    /// `center`), and the instance count and radius stay the same.
+    pub radial_repeat_center_handle: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -173,6 +192,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
+    /// dialog modifies its variable-width stroke (off by default); off, the selection from before
+    /// stays.
+    pub select_width_edited_paths: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -265,6 +288,7 @@ pub struct Prefs {
     pub measurement_labels: bool,
     pub spacing_guides: bool,
     pub distance_guides: bool,
+    pub rotation_angle_ticks: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
@@ -284,6 +308,7 @@ pub struct Prefs {
     pub fonts_folder: String,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -298,6 +323,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
+    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -372,6 +399,13 @@ pub struct Prefs {
     pub autosave_interval: u32,
     pub recovery_folder: String,
     pub recovery_off_for_complex: bool,
+    /// File Handling › Save Changes to File Automatically: the desktop app saves the document in
+    /// front to its own `.vectorcraft` file every [`Prefs::save_to_file_interval`] minutes while it
+    /// has unsaved changes (off by default). Documents without a file, in another format, converted
+    /// or recovered are left for File › Save.
+    pub save_to_file_automatically: bool,
+    /// Minutes between the saves [`Prefs::save_to_file_automatically`] makes.
+    pub save_to_file_interval: u32,
     pub recent_files_count: u32,
     pub low_res_proxy_eps: bool,
     /// File Handling › Use fonts embedded in imported PDFs: type in a font a PDF embeds and this
@@ -693,6 +727,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            paintbrush_click_draws_dot: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -715,6 +750,7 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
@@ -723,6 +759,7 @@ impl Default for Prefs {
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
+            whole_ink_percents: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
@@ -730,12 +767,14 @@ impl Default for Prefs {
             key_hold_delay: KEY_HOLD_DELAY,
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
+            radial_repeat_center_handle: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            select_width_edited_paths: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -796,6 +835,7 @@ impl Default for Prefs {
             measurement_labels: true,
             spacing_guides: true,
             distance_guides: true,
+            rotation_angle_ticks: false,
             snap_to_last_location: false,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
@@ -807,12 +847,14 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             plugins_folder: String::new(),
+            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
+            ui_contrast: s("standard"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
@@ -843,6 +885,8 @@ impl Default for Prefs {
             autosave_interval: 2,
             recovery_folder: String::new(),
             recovery_off_for_complex: false,
+            save_to_file_automatically: false,
+            save_to_file_interval: 5,
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
