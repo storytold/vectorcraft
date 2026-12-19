@@ -159,6 +159,45 @@ fn the_drawer_labels_its_show_toggles() {
     assert!(label.left() < first.left(), "the Show label in {label:?} comes before the toggles {first:?}");
 }
 
+#[test]
+fn home_refuses_to_open_the_drawer_of_a_hidden_floating_tools_palette() {
+    for closed in [false, true] {
+        let mut app = app();
+        app.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+        app.run("app.home", json!({})).unwrap();
+        if closed {
+            app.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+            assert!(!crate::toolbar::shown(&app.ui));
+            assert!(app.ui.dock_workspace.hidden().iter().any(|(id, place)| id == "tools" && place.floating.is_some()));
+        }
+        let workspace = serde_json::to_value(&app.ui.dock_workspace).unwrap();
+        let reason = app.run("window.editToolbar", json!({"open": true})).unwrap_err();
+        assert!(reason.contains("Home hides the floating Tools panel"), "{reason}");
+        assert_eq!(app.run("window.editToolbar", json!({})).unwrap_err(), reason);
+        assert!(!app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+        assert_eq!(serde_json::to_value(&app.ui.dock_workspace).unwrap(), workspace, "a refusal keeps the palette's placement");
+
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"toolbar": "Mine", "open": true})).unwrap(), json!(true));
+        let workspace = serde_json::to_value(&app.ui.dock_workspace).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"open": true})).unwrap_err(), reason);
+        assert_eq!(app.run("window.editToolbar", json!({})).unwrap_err(), reason);
+        assert!(app.ui.tools_drawer, "the custom toolbar keeps its drawer");
+        assert_eq!(app.ui.drawer_toolbar.as_deref(), Some("Mine"));
+        assert_eq!(serde_json::to_value(&app.ui.dock_workspace).unwrap(), workspace);
+        assert_eq!(app.run("window.editToolbar", json!({"toolbar": "Mine"})).unwrap(), json!(false));
+        assert!(!app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+
+        app.run("file.new", json!({})).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"open": true})).unwrap(), json!(true));
+        assert!(app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+        assert!(crate::toolbar::shown(&app.ui), "opening a document lets the drawer reveal Tools again");
+    }
+}
+
 /// Every tool is listed once, under a heading; the Basic toolbar's groups come first, in its order.
 #[test]
 fn every_tool_is_listed_once_under_a_heading() {
