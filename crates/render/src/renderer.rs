@@ -28,7 +28,7 @@ mod images;
 pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
-pub(crate) use paint::{min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]

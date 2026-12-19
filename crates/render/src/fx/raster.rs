@@ -251,8 +251,30 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
 /// The effects run in screen colors using a source that may be blended in both ink planes.
 /// The finished raster is converted into the destination plane.
 pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
-    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap);
+    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r));
     ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+}
+
+/// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
+/// effects of `effects` that [`Renderer::raster_fx`] draws (the last [`MAX_RASTERIZE`]).
+pub fn draws_transparent_bitmap(effects: &[vectorcraft_doc::Effect]) -> bool {
+    if !effects.iter().any(|e| e.visible && e.id == crate::effects::RASTERIZE) {
+        return false;
+    }
+    crate::effects::raster_effects(effects)
+        .iter()
+        .rev()
+        .filter_map(|fx| match fx {
+            RasterFx::Rasterize(r) => Some(r),
+            _ => None,
+        })
+        .take(MAX_RASTERIZE)
+        .any(transparent_bitmap)
+}
+
+/// Whether this Rasterize clears light pixels on a transparent background.
+pub(super) fn transparent_bitmap(r: &crate::effects::Rasterize) -> bool {
+    !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap
 }
 
 /// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
