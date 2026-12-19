@@ -731,9 +731,7 @@ fn compare_page_type_measured(
             (
                 o.iter()
                     .enumerate()
-                    .filter_map(|(piece, n)| {
-                        if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds().map(|r| (piece, r)) } else { None }
-                    })
+                    .filter_map(|(piece, n)| if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds().map(|r| (piece, r)) } else { None })
                     .collect(),
                 if count.is_some() { placed_words(o) } else { vec![] },
                 false,
@@ -917,7 +915,8 @@ fn compare_page_type_measured(
     let allocation_unchecked = if count.is_some() {
         let unlimited = reserve_page_objects(&mut objects, &holders, &allocation_unresolved, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
         let (threaded, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut allocation_unresolved, &mut takes, &order, &mut budget);
-        let remaining = reserve_page_objects(&mut objects, &holders, &allocation_unresolved, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
+        let remaining =
+            reserve_page_objects(&mut objects, &holders, &allocation_unresolved, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
         unlimited || threaded || remaining
     } else {
         false
@@ -2250,7 +2249,8 @@ fn reserve_fallback_matches(
                 }
                 if !remaining[local].is_empty() {
                     eligible[local] = p.eligible[j].clone();
-                    local_holders[local] = fallback_page_holders(near.iter().copied(), content, spelled, &shares.known, &mut matches.holders, budget)?;
+                    local_holders[local] =
+                        fallback_page_holders(near.iter().copied(), content, spelled, &shares.known, &mut matches.holders, budget)?;
                 }
             }
             let order: Vec<_> = (0..component.len()).collect();
@@ -3067,13 +3067,8 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let alternative = Rect::new(0.0, 0.0, 120.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let frames = [
-            (0, 0, "END IN", [first; 2]),
-            (0, 1, "", [far; 2]),
-            (1, 0, "END", [alternative; 2]),
-            (1, 1, "", [far; 2]),
-            (2, 0, "A", [second; 2]),
-        ];
+        let frames =
+            [(0, 0, "END IN", [first; 2]), (0, 1, "", [far; 2]), (1, 0, "END", [alternative; 2]), (1, 1, "", [far; 2]), (2, 0, "A", [second; 2])];
         let page = [("END", 30.0), ("END INA", 150.0)];
         let compared = review_page_comparison(&frames, &page);
         assert_eq!((compared.left_out, compared.unchecked), (0, false));
@@ -3693,9 +3688,8 @@ mod tests {
             .collect();
         infos.extend((2..4).map(|story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None }));
         let shown = [vec![review_page_piece(10, "END", 30.0)], vec![review_page_piece(11, "END INA", 150.0)]];
-        let make = || {
-            vec![frame(1, "END IN", first), frame(2, "", far), frame(3, "END", alternative), frame(4, "", far), frame(5, "A", second), None]
-        };
+        let make =
+            || vec![frame(1, "END IN", first), frame(2, "", far), frame(3, "END", alternative), frame(4, "", far), frame(5, "A", second), None];
         let mut warn = vec![];
         let content = plan(&infos, &[None, None, None, None], make(), None, Affine::IDENTITY, [&shown, &[]], &mut warn);
         assert!(!matches!(&content[5], Content::Page(parts) if !parts.is_empty()), "both page objects belong to the made type");
