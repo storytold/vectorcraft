@@ -521,8 +521,9 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// reaching `reach` (device pixels) in a view of `screen` pixels: (left, top, width, height,
 /// scale). It covers what of the reach can show in the view, the blur's spread around it
 /// included, at `scale` raster pixels a device pixel: 1, or less to stay within
-/// [`PIXEL_BUDGET`]. At a high zoom the spread of a wide blur is tens of thousands of pixels a
-/// side, whatever the size of the view (#1706). `None`: nothing to draw.
+/// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
+/// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
+/// (#1706). `None`: nothing to draw.
 pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
@@ -543,7 +544,7 @@ pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, b
     if !(rw >= 1.0 && rh >= 1.0 && rw.is_finite() && rh.is_finite()) {
         return None;
     }
-    let side = f64::from(u16::MAX);
+    let side = f64::from(crate::options::MAX_CONTEXT_SIDE);
     let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
     let (w, h) = ((rw * k).floor().clamp(1.0, side), (rh * k).floor().clamp(1.0, side));
     Some((x0, y0, w as u16, h as u16, k))
