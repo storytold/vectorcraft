@@ -241,6 +241,11 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
     });
+    // Which groups the bar leaves out follows the sizes of these rooms, also in a run that keeps the groups' earlier
+    // measures and runs none of them: the bar reads the sizes in every run.
+    for room in [pointer_room(), timings_room()] {
+        room.size(ui.ctx());
+    }
 
     if stop {
         app.session.script_interrupt().set();
@@ -805,6 +810,32 @@ mod tests {
         }
         let passes: Vec<_> = (0..30_u32).map(|n| frame(4.5 + f64::from(n) * 0.5)).collect();
         assert_eq!(passes, vec![1; 30], "a new frame time costs no extra pass");
+    }
+
+    /// At every width, with room for the readouts or none, the replayed bar is what a fresh run of it shows and reads,
+    /// also after a run that changed only its message: the replay audit panics at the first difference.
+    #[test]
+    fn a_bar_of_any_width_replays_as_a_fresh_run() {
+        use craft::ui::testing::audit_replays;
+        let mut panel = settled_status_bar();
+        let mut left_out = 0;
+        for width in [1600.0_f32, 1300.0, 1100.0, 900.0, 700.0, 500.0] {
+            panel.room(egui::vec2(width, 300.0));
+            for lang in ["de", "en"] {
+                panel.app().run("prefs.set", json!({"key": "interfaceLanguage", "value": lang})).unwrap();
+                panel.frame();
+                panel.frame();
+                panel.app().status(format!("{lang} at {width}"));
+                panel.frame();
+                panel.frame();
+                audit_replays(panel.ctx(), true);
+                panel.frame();
+                panel.frame();
+                audit_replays(panel.ctx(), false);
+            }
+            left_out += usize::from(!panel.texts().iter().any(|(text, _)| text.ends_with(" fps")));
+        }
+        assert!((1..6).contains(&left_out), "some of the widths leave the timings out: {left_out}");
     }
 
     /// The readouts stand where the bar drew them when they were drawn inside it: their tops on the top of the
