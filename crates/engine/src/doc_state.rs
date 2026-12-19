@@ -598,6 +598,8 @@ impl DocState {
             return Vec::new();
         }
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
+    }
+
     /// The document's transparency grid visibility, inheriting the preference when unset.
     pub fn transparency_grid_enabled(&self, default: bool) -> bool {
         self.transparency_grid.unwrap_or(default)
