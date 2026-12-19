@@ -1530,8 +1530,14 @@ fn set_zoom_refuses_a_zoom_of_zero_or_less() {
         assert_eq!(app.run("view.setZoom", params.clone()).unwrap_err(), "`zoom` must be a percentage above 0", "{params}");
         assert_eq!(app.view().map(|v| (v.zoom, v.center)).unwrap(), before, "{params}");
     }
-    app.run("view.setZoom", json!({"zoom": 0.001})).unwrap();
-    assert!(app.view().unwrap().zoom > 0.0);
+    let zoom_at = |app: &mut VectorcraftApp, percent: f64| {
+        app.run("view.setZoom", json!({ "zoom": percent })).unwrap();
+        app.view().unwrap().zoom
+    };
+    let (tiny, small) = (zoom_at(&mut app, 0.001), zoom_at(&mut app, 1.0));
+    assert!(tiny > 0.0 && tiny == small, "both clamp to the smallest zoom: {tiny} {small}");
+    let (huge, large) = (zoom_at(&mut app, 1.0e9), zoom_at(&mut app, 1.0e8));
+    assert!(huge > small && huge == large, "both clamp to the largest zoom: {huge} {large}");
 }
 
 /// Effect › 3D and Materials › 3D (Classic) › Extrude & Bevel (Classic)… opens its effect dialog,

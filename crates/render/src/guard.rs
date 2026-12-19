@@ -15,8 +15,9 @@ use craft_geom::{Affine, BezPath, Point, Rect};
 
 use crate::kurbo::{CubicBez, Line, ParamCurve, PathEl};
 
-/// A shape whose control points reach this far from the frame's origin (device pixels) is cut to
-/// the guard band before drawing. Within it `f32` places a point to 1/16 px.
+/// A shape whose control box, drawn through the view, reaches past this many device pixels from
+/// the frame's origin on either axis is cut to the guard band before drawing ([`needs_cut`]).
+/// Within it `f32` places a point to 1/16 px.
 pub(crate) const TRIGGER_PX: f64 = 1.0e6;
 
 /// Maximum subdivision depth for a curve near the band.
