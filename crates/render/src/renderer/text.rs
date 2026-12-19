@@ -340,13 +340,19 @@ impl Renderer {
             }
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
-            if let vectorcraft_color::Paint::Gradient(gradient) = &run.style.fill
+            let normalized = f.opts.coverage_opacity.then(|| {
+                let mut fill = run.style.fill.clone();
+                vectorcraft_doc::coverage::normalize_paint(&mut fill);
+                fill
+            });
+            let fill = normalized.as_ref().unwrap_or(&run.style.fill);
+            if let vectorcraft_color::Paint::Gradient(gradient) = fill
                 && gradient.contour().is_some()
             {
                 overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
-            } else if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f, &mut self.stats.contour_fallbacks) {
-                self.fold_alpha(ctx, f.ink, &run.style.fill);
+            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, &mut self.stats.contour_fallbacks) {
+                self.fold_alpha(ctx, f.ink, fill);
                 overprint(ctx, overprint_fill);
                 ctx.fill_path(path);
             }
@@ -355,7 +361,12 @@ impl Renderer {
                 overprint(ctx, overprint_stroke);
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
-                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
+                let mut layer = run.style.stroke_layer();
+                if f.opts.coverage_opacity {
+                    (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
+                    vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
+                }
+                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
             }
         }
         overprint(ctx, false);
@@ -459,7 +470,7 @@ impl Renderer {
         // Pixels kept from an earlier frame, for the type of the node itself (not a copy of its
         // text): drawn on output pixels of the same size, rotation and phase, holding those needed.
         let own = matches!(&n.kind, NodeKind::Text(o) if std::ptr::eq(&**o, t));
-        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n));
+        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n), f.opts.coverage_opacity);
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
@@ -647,7 +658,7 @@ impl Renderer {
         tb: Rect,
     ) {
         for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
-            match item {
+            match super::paint::coverage_item(f, item).as_ref() {
                 AppearanceItem::Fill(fl) => {
                     if fl.opacity <= 0.0 {
                         continue;

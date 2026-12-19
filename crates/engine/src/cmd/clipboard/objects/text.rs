@@ -22,7 +22,7 @@ use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, T
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::read::Reader;
-use super::write::{Mode, Writer, invertible, needs};
+use super::write::{Mode, Writer, invertible, needs, on_plane};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
 
 /// Copy: the kind of type object `n` (its type `t`). In [`Mode::Core`] it is drawn with core
@@ -58,11 +58,16 @@ pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], u
     w.fallback(local, unit)
 }
 
-/// Type as its outlines, painted as the type is.
+/// Type as its outlines, painted as the type is, and on its perspective plane when it has one.
 fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str>) -> CoKind {
     // The outlines group carries the node's transparency, which the node itself keeps: only its
     // members are drawn here.
-    let Some(outlines) = crate::cmd::flatten::outlined_text(n) else {
+    let drawn = on_plane(&w.doc, n);
+    if drawn.is_none() && n.projection().is_some() {
+        // Its flat outlines leave the plane.
+        own.push(needs::PERSPECTIVE);
+    }
+    let Some(outlines) = drawn.or_else(|| crate::cmd::flatten::outlined_text(n)) else {
         own.push(needs::TEXT);
         return CoKind::Group(Group::default());
     };
