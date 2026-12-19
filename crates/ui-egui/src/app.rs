@@ -329,6 +329,7 @@ impl VectorcraftApp {
             char_style_preview: Default::default(),
             para_style_preview: Default::default(),
             justification: None,
+            warichu: None,
             bullets_preview: Default::default(),
             pending_paste: None,
             link_asks: None,
@@ -762,6 +763,7 @@ impl VectorcraftApp {
         }
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
+            || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
@@ -830,10 +832,18 @@ impl VectorcraftApp {
         crate::workspaces::sync_units(self);
     }
 
+    /// A document that opened, closed or became active since Home was chosen replaces it.
+    pub(crate) fn clear_stale_home(&mut self) {
+        if self.ui.home.is_some_and(|key| key != menus::home_key(self)) {
+            self.ui.home = None;
+        }
+    }
+
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
     /// Window › Arrange › Tile is on) and the isolation bar over it. While the current document is
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
+        self.clear_stale_home();
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;
@@ -905,7 +915,7 @@ impl VectorcraftApp {
                 }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
-                crate::canvas::value_box::note_has_keys(self, &ctx);
+                self.note_paste_origin(&ctx);
                 io::save::after_ui(self, &ctx);
                 // A font folder problem that a font lookup found, in this pass or before, shows in
                 // the status bar once, in the next frame.
@@ -1006,6 +1016,9 @@ impl VectorcraftApp {
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
+        // had there.
+        chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {

@@ -520,9 +520,44 @@ pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// [`write_save_file`] for a streamed save.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
+    write_save_file_noted(path, fill).map(drop)
+}
+
+/// [`write_save_file_with`] → the metadata of the file written ([`metadata_of_written`]), when it
+/// could be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<Option<std::fs::Metadata>> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    write_checked(path, |f| fill(f)).map_err(|e| save_write_error(path, e))
+    let mut written = None;
+    write_checked(path, |f| {
+        fill(f)?;
+        written = f.metadata().ok();
+        Ok(())
+    })
+    .map_err(|e| save_write_error(path, e))?;
+    Ok(written.map(|w| metadata_of_written(w, path)))
+}
+
+/// The metadata of the file at `path` when it is the file that had the metadata `written` before it
+/// was put in place (which changes its change time on Unix), otherwise `written`: a file another
+/// app put there since is never taken for the one written.
+#[cfg(not(target_arch = "wasm32"))]
+fn metadata_of_written(written: std::fs::Metadata, path: &str) -> std::fs::Metadata {
+    let same = |now: &std::fs::Metadata| {
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt as _;
+            (now.dev(), now.ino()) == (written.dev(), written.ino())
+        };
+        #[cfg(not(unix))]
+        let same_file = now.is_file();
+        same_file && now.len() == written.len() && now.modified().ok() == written.modified().ok()
+    };
+    std::fs::metadata(path).ok().filter(same).unwrap_or(written)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -536,6 +571,14 @@ pub(super) fn save_write_error(path: &str, error: std::io::Error) -> EngineError
 #[cfg(target_arch = "wasm32")]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     write_file_with(path, fill)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<Option<std::fs::Metadata>> {
+    write_file_with(path, fill).map(|()| None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -880,6 +923,31 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    /// A file another app puts at the path as soon as a save is in place is not described as the
+    /// file the save wrote.
+    #[test]
+    fn a_file_put_over_a_saved_one_is_not_taken_for_it() {
+        let dir = std::env::temp_dir().join(format!("vc-access-noted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.vectorcraft");
+        let name = path.to_str().unwrap();
+        let noted = write_save_file_noted(name, &mut |w| w.write_all(b"saved")).unwrap().unwrap();
+        let in_place = std::fs::metadata(&path).unwrap();
+        let other = dir.join("b");
+        std::fs::write(&other, b"another app's version").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let later = metadata_of_written(noted.clone(), name);
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let stamp = |m: &std::fs::Metadata| (m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+            assert_eq!(stamp(&noted), stamp(&in_place), "the save's metadata is that of the file in place");
+        }
+        assert_eq!(noted.len(), in_place.len());
+        assert_eq!(later.len(), 5, "the other app's file is not taken for the saved one");
+    }
 
     #[test]
     fn scoped_read_limit_bounds_reads_and_restores_the_previous_limit() {
