@@ -1470,12 +1470,12 @@ fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_no_width()
     // of 0 or more below 10 gives both paths no width, and the left edge of the visual box stays at
     // -2. With no width each path turns back at its top and bottom, where the miter join bevels,
     // so the visual box runs from y 100 to 150. A negative width turns the paths over, as it does
-    // one path.
+    // one path: the visual box is 37 pt and twice the 7 pt the strokes add to the width, 51 pt.
     let mut wrong = vec![];
     for (width, paths, visual) in [
         (8.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
         (0.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
-        (-37.0, [Rect::new(-44.0, 100.0, 0.0, 150.0), Rect::new(-44.0, 100.0, -13.2, 150.0)], Rect::new(-49.0, 95.0, 1.0, 155.0)),
+        (-37.0, [Rect::new(-45.0, 100.0, 0.0, 150.0), Rect::new(-45.0, 100.0, -13.5, 150.0)], Rect::new(-50.0, 95.0, 1.0, 155.0)),
     ] {
         let (mut s, ids) = thin_and_thick();
         run(&mut s, "object.setBounds", json!({"width": width, "reference": 0, "strokes": false}));
@@ -1485,6 +1485,130 @@ fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_no_width()
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The x and y scales of the live rectangle `id`.
+fn rectangle_scales(s: &Session, id: NodeId) -> [f64; 2] {
+    let Some(vectorcraft_doc::LiveShape::Rectangle { xf, .. }) = s.doc().unwrap().doc.node(id).unwrap().live_shape() else { panic!("the rectangle") };
+    let [a, _, _, d, ..] = xf.as_coeffs();
+    [a, d]
+}
+
+#[test]
+fn a_negative_size_gives_the_visual_box_that_size_when_strokes_scale() {
+    // The 60 × 50 rectangle with a 4 pt stroke has a 64 × 54 visual box. The stroke scales with the
+    // path, so each size given is the size of the turned visual box, and a side not given keeps its size.
+    let mut wrong = vec![];
+    for basis in ["box", "page"] {
+        for interaction in [false, true] {
+            for (params, size) in [
+                (json!({"width": -108}), [108.0, 54.0]),
+                (json!({"width": -3}), [3.0, 54.0]),
+                (json!({"height": -108}), [64.0, 108.0]),
+                (json!({"width": -108, "height": -27}), [108.0, 27.0]),
+                (json!({"width": -108, "height": 27}), [108.0, 27.0]),
+                (json!({"width": 32, "height": -108}), [32.0, 108.0]),
+                (json!({"width": -128, "proportional": true}), [128.0, 108.0]),
+                (json!({"height": -108, "proportional": true}), [128.0, 108.0]),
+            ] {
+                let mut s = session();
+                let id = rect(&mut s, 100.0, 60.0, 4.0);
+                preview(&mut s, true);
+                let mut p = params;
+                p["basis"] = json!(basis);
+                p["strokes"] = json!(true);
+                if interaction {
+                    s.begin_interaction("Set Bounds").unwrap();
+                    s.preview("object.setBounds", &p).unwrap();
+                    s.commit_interaction().unwrap();
+                } else {
+                    run(&mut s, "object.setBounds", p.clone());
+                }
+                let v = s.transform_bounds(&[id]).unwrap();
+                // A proportional size turns both sides, as a uniform scale does.
+                let turned = |key: &str| p[key].as_f64().is_some_and(|size| size < 0.0) || p["proportional"] == json!(true);
+                let scales = rectangle_scales(&s, id);
+                if (v.width() - size[0]).abs() > 1e-6
+                    || (v.height() - size[1]).abs() > 1e-6
+                    || (scales[0] < 0.0) != turned("width")
+                    || (scales[1] < 0.0) != turned("height")
+                    || v.center().distance(Point::new(130.0, 125.0)) > 1e-6
+                {
+                    wrong.push(format!("{p}, interaction {interaction}: {} × {} at {:?}, scales {scales:?}", v.width(), v.height(), v.center()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_size_fits_several_paths_with_different_strokes() {
+    // The visual box is 17 × 60. With scaling strokes a negative size is the size of the turned box.
+    // With strokes kept, the 7 pt that the strokes add to the width, and the 10 pt that they add to
+    // the height, are added twice.
+    let mut wrong = vec![];
+    for basis in ["box", "page"] {
+        for (params, size) in [
+            (json!({"width": -40, "strokes": true}), [40.0, 60.0]),
+            (json!({"height": -90, "strokes": true}), [17.0, 90.0]),
+            (json!({"width": -40, "height": -90, "strokes": true}), [40.0, 90.0]),
+            (json!({"width": -37, "strokes": false}), [51.0, 60.0]),
+            (json!({"height": -90, "strokes": false}), [17.0, 110.0]),
+            (json!({"width": -37, "height": 90, "strokes": false}), [51.0, 90.0]),
+        ] {
+            let (mut s, ids) = thin_and_thick();
+            let mut p = params;
+            p["basis"] = json!(basis);
+            run(&mut s, "object.setBounds", p.clone());
+            let v = s.transform_bounds(&ids).unwrap();
+            if (v.width() - size[0]).abs() > 1e-6 || (v.height() - size[1]).abs() > 1e-6 {
+                wrong.push(format!("{p}: {} × {}, not {size:?}", v.width(), v.height()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_size_measures_art_with_effects_as_drawn() {
+    // Scaled to 50% by its effect, the 100 × 50 rectangle has a 50 × 25 visual box.
+    let mut wrong = vec![];
+    for basis in ["box", "page"] {
+        for (key, size) in [("width", [80.0, 25.0]), ("height", [50.0, 80.0])] {
+            for strokes in [false, true] {
+                let mut s = session();
+                let id = rect(&mut s, 100.0, 100.0, 0.0);
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}, "item": null}));
+                preview(&mut s, true);
+                let before = s.transform_bounds(&[id]).unwrap();
+                assert!((before.width() - 50.0).abs() < 1e-6 && (before.height() - 25.0).abs() < 1e-6, "{before:?}");
+                run(&mut s, "object.setBounds", json!({key: -80, "strokes": strokes, "basis": basis}));
+                let v = s.transform_bounds(&[id]).unwrap();
+                let turned = rectangle_scales(&s, id).map(|k| k < 0.0);
+                if (v.width() - size[0]).abs() > 1e-6 || (v.height() - size[1]).abs() > 1e-6 || turned != [key == "width", key == "height"] {
+                    wrong.push(format!("{basis}, {key}, strokes {strokes}: {v:?}, turned {turned:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_size_no_scale_reaches_still_turns_the_art_over() {
+    // A 4 pt path with a 40 pt stroke inside an unstroked 100 pt one. The strokes kept add nothing to
+    // the visual box, and no scale makes it narrower than 40 pt, so -5 can't be reached.
+    let mut s = session();
+    let inner = rect(&mut s, 148.0, 4.0, 40.0);
+    let outer = rect(&mut s, 100.0, 100.0, 0.0);
+    preview(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [outer.0, inner.0]}));
+    run(&mut s, "object.setBounds", json!({"width": -5, "strokes": false}));
+    let v = s.transform_bounds(&[outer, inner]).unwrap();
+    assert!(v.width() > 40.0, "{v:?}");
+    assert!(rectangle_scales(&s, outer)[0] < 0.0, "{:?}", rectangle_scales(&s, outer));
+    assert!(geometric(&s, outer).width() > 1e-6, "{:?}", geometric(&s, outer));
 }
 
 #[test]
