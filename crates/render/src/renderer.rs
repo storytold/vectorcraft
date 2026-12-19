@@ -30,7 +30,7 @@ mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
-pub(crate) use paint::{min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]

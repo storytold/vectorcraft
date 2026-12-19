@@ -155,6 +155,7 @@ vectorcraft-doc = { workspace = true, features = ["locked-artboard-count", "spin
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }

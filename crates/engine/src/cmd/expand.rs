@@ -539,8 +539,12 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
         }
     }
-    if object && e.text {
-        let _ = run_raw(s, "type.createOutlines", &json!({}));
+    if object
+        && e.text
+        && let Err(error) = run_raw(s, "type.createOutlines", &json!({}))
+        && super::typecmd::is_ruby_layout_omission_refusal(&error)
+    {
+        return Err(error);
     }
     if stroke
         && e.stroke
