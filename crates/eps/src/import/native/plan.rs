@@ -1,12 +1,55 @@
+use std::collections::BTreeMap;
+
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, drawn_box, extent, join_pieces, letters,
     same_type, word_pieces, words,
 };
-use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
+use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
 /// A slot's type made from the file's text document, and roughly where it lies on the document.
 pub(super) type Made = (Box<Node>, Option<Rect>);
+
+/// The stories of a file's text document as its text objects name them, each decoded once however
+/// many name it, with their sizes known before they are decoded.
+pub(super) struct StoryReads<'a> {
+    texts: Option<&'a Texts>,
+    sizes: BTreeMap<u32, Option<(usize, usize)>>,
+    read: BTreeMap<u32, Option<Arc<Story>>>,
+}
+
+impl<'a> StoryReads<'a> {
+    /// The stories of `texts`: none without a text document.
+    pub(super) fn of(texts: Option<&'a Texts>) -> Self {
+        Self { texts, sizes: BTreeMap::new(), read: BTreeMap::new() }
+    }
+
+    /// The frames and size of the story slot `info` names ([`Texts::story_size`]).
+    pub(super) fn size(&mut self, info: &SlotInfo) -> Option<(usize, usize)> {
+        let n = info.story?;
+        *self.sizes.entry(n).or_insert_with(|| self.texts?.story_size(n as usize))
+    }
+
+    /// The sizes of the stories `infos` name, added up for each slot.
+    pub(super) fn size_of_all(&mut self, infos: &[SlotInfo]) -> usize {
+        infos.iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
+    }
+
+    /// The story each of `infos` names, where the text document makes it.
+    pub(super) fn stories(&mut self, infos: &[SlotInfo]) -> Vec<Option<Arc<Story>>> {
+        let story = |i: &SlotInfo| {
+            let n = i.story?;
+            self.read.entry(n).or_insert_with(|| self.texts?.story(n as usize).map(Arc::new)).clone()
+        };
+        infos.iter().map(story).collect()
+    }
+
+    /// The own scale ([`Story::own_scale`]) of the text object made from frame `frame` of story
+    /// `story`, once [`Self::stories`] has read it.
+    pub(super) fn own_scale(&self, story: u32, frame: usize) -> Option<f64> {
+        self.read.get(&story)?.as_ref()?.own_scale(frame)
+    }
+}
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
 /// whose story describes them, including hidden slots.
@@ -1678,6 +1721,11 @@ mod tests {
         Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 100.0), s, style))))
     }
 
+    /// The shown slot of `frame` of `story`, with no look, group or path of its own.
+    fn slot_info(story: Option<u32>, frame: usize) -> SlotInfo {
+        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None }
+    }
+
     /// The page's type is searched for in every made text object that draws where it lies, word by
     /// word: those searches stop when their budget runs out, saying they didn't finish, however many
     /// made text objects lie there. A word is searched for only until a text object has it.
@@ -1742,8 +1790,7 @@ mod tests {
         };
         let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
         let mut content = vec![frame(1, share, first), frame(2, "", second)];
-        let infos: Vec<SlotInfo> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<SlotInfo> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let result = see_page_type(&mut content, shown, Some(&infos));
         (!result.unchecked).then_some(result.left_out)
     }
@@ -1783,8 +1830,7 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
-        let infos: Vec<SlotInfo> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<SlotInfo> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let page = |id: u64, s: &str, y: f64| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -1812,7 +1858,7 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 220.0));
-        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let page = |id, s, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -1841,9 +1887,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let page = |id, s, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -1889,8 +1934,7 @@ mod tests {
         // This story's byte-by-frame estimate exceeds the matching budget, before any flow is attempted.
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let infos: Vec<_> =
-            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..count).map(|frame| slot_info(Some(0), frame)).collect();
         let make = || {
             (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == count - 1 { last } else { first })).collect::<Vec<_>>()
         };
@@ -1916,8 +1960,7 @@ mod tests {
         let last = Rect::new(0.0, 200.0, 200.0, 240.0);
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let infos: Vec<_> =
-            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..count).map(|frame| slot_info(Some(0), frame)).collect();
         let made = (0..count)
             .map(|i| {
                 let r = if i == count - 1 { last } else { first };
@@ -1950,9 +1993,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second, ordinary) = (Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(0.0, 200.0, 200.0, 240.0), Rect::new(10.0, 30.0, 65.0, 65.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let make = || vec![frame(1, "TWO", first), frame(2, "", second), frame(3, "TWO", ordinary)];
         let page = |id, x| {
             let mut piece = text(id, "TWO");
@@ -1978,9 +2020,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let page = |id, s, x, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -2035,9 +2076,7 @@ mod tests {
         let narrow = Rect::new(10.0, 30.0, 65.0, 65.0);
         let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
         let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
-        let infos: Vec<_> = (0..2)
-            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
-            .collect();
+        let infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
         let make = || vec![frame(1, "TWO", wide), frame(2, "", tail_a), frame(3, "TWO", narrow), frame(4, "", tail_b)];
         let page = |id, x| {
             let mut piece = text(id, "TWO");
@@ -2067,9 +2106,8 @@ mod tests {
         let tail = Rect::new(0.0, 200.0, 200.0, 240.0);
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let mut infos: Vec<_> =
-            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.extend((0..2).map(|frame| SlotInfo { story: Some(1), frame, shown: true, art_path: None, look: None, group: None }));
+        let mut infos: Vec<_> = (0..count).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.extend((0..2).map(|frame| slot_info(Some(1), frame)));
         let make = || {
             let mut made: Vec<_> =
                 (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == 0 { narrow } else { tail })).collect();
@@ -2145,10 +2183,8 @@ mod tests {
         let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
         let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
         let distant = Rect::new(10000.0, 10000.0, 10200.0, 10100.0);
-        let mut infos: Vec<_> = (0..2)
-            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
-            .collect();
-        infos.extend((0..1000).map(|_| SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None }));
+        let mut infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
+        infos.extend((0..1000).map(|_| slot_info(None, 0)));
         let mut made = vec![frame(1, "TWO", wide), frame(2, "", tail_a), frame(3, "TWO", narrow), frame(4, "", tail_b)];
         made.extend((0..1000).map(|i| frame(i + 100, "", distant)));
         let page = |id, value, x, y| {
@@ -2400,7 +2436,7 @@ mod tests {
             t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
             Content::Made(Box::new(node), Some(r), false)
         };
-        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let content = [frame(1, "ONE TWO"), frame(2, "")];
         let mut budget = 1;
         let shares = threaded_shares(&infos, &content, &mut budget);
@@ -2408,7 +2444,7 @@ mod tests {
         assert_eq!(shares.unknown, [0, 1].into_iter().collect());
         // A large story must not discard another eligible, affordable story's share.
         let mut infos = infos;
-        infos.extend((0..2).map(|frame| SlotInfo { story: Some(1), frame, shown: true, art_path: None, look: None, group: None }));
+        infos.extend((0..2).map(|frame| slot_info(Some(1), frame)));
         let content = [frame(1, "ONE TWO"), frame(2, ""), frame(3, "X"), frame(4, "")];
         let mut budget = 4;
         let shares = threaded_shares(&infos, &content, &mut budget);
@@ -2584,7 +2620,7 @@ mod tests {
         t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
         t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
         let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };

@@ -92,12 +92,13 @@ pub(super) fn few(names: BTreeSet<String>) -> String {
 
 /// A text slot of the layers.
 pub(super) struct SlotInfo {
+    pub(super) id: NodeId,
     pub(super) story: Option<u32>,
     /// Which of the story's frames it is.
     pub(super) frame: usize,
     /// It, its layer and the objects round it show.
     pub(super) shown: bool,
-    /// Its own frame or path, where the file places it ([`ai::text_frames`]).
+    /// Its own frame or path, where the file places it ([`ai::Structure::slot_frames`]).
     pub(super) art_path: Option<PathData>,
     /// For type that a layer's or group's look draws ([`ai::is_look_slot`]): the box of the group
     /// it is in, the copy of the art that the look draws (that of the group around it when it draws
@@ -128,7 +129,7 @@ fn slots_in<'a>(
             let look = ai::is_look_slot(n.name.as_deref())
                 .then(|| groups.iter().rev().find_map(|g| *boxes.entry(g.id).or_insert_with(|| g.visual_bounds())).unwrap_or(Rect::ZERO));
             let group = groups.last().map(|g| g.id);
-            out.push(SlotInfo { story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group });
+            out.push(SlotInfo { id: n.id, story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group });
         } else if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
             groups.push(n);
             slots_in(c, shown, groups, boxes, out);
@@ -632,7 +633,7 @@ pub(super) fn word_pieces(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Is `c` in one of Unicode's private use areas (Unicode Standard §23.5)?
-fn private_use(c: char) -> bool {
+pub(super) fn private_use(c: char) -> bool {
     matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
