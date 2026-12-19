@@ -2137,6 +2137,44 @@ fn missing_glyph_protection_keeps_glyphs_a_new_font_lacks() {
     assert_eq!(fonts(&s), [to, to, to]);
 }
 
+/// Missing Glyph Protection checks the characters drawn: in All Caps and Small Caps, a letter takes
+/// a new font that has its capital, and keeps its font when the new one has only the letter as typed.
+#[test]
+fn missing_glyph_protection_checks_the_capitals_drawn() {
+    const FROM: &str = "Source Sans 3";
+    const TO: &str = "Cased Protection Test";
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let glyphs = ['H', 'x'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = vectorcraft_text::FileFontInfo { family: TO.into(), style: "Regular".into(), ..Default::default() };
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    for (case, fonts) in [(None, [FROM, TO]), (Some("allCaps"), [TO, FROM]), (Some("smallCaps"), [TO, FROM])] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "hx", "font": FROM})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if let Some(case) = case {
+            s.execute("text.setFormat", &json!({case: true})).unwrap();
+        }
+        s.execute("text.setStyle", &json!({"font": TO})).unwrap();
+        assert_eq!([0, 1].map(|b| style_at(&s, id, b).font_family), fonts, "{case:?}");
+    }
+    // A change of font and case keeps the old font only where it has the characters drawn after it:
+    // with All Caps off, "h" is in neither the old font nor the new one.
+    let one = |family: &str, ch| {
+        let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let glyph = vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &[glyph]).unwrap());
+    };
+    one("Cased Protection Capital", 'H');
+    one("Cased Protection Other", 'z');
+    let mut s = new_doc();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "h", "font": "Cased Protection Capital"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("text.setFormat", &json!({"ids": [id.0], "allCaps": true})).unwrap();
+    let change = json!({"id": id.0, "start": 0, "end": 1, "font": "Cased Protection Other", "allCaps": false});
+    s.execute("text.setRangeStyle", &change).unwrap();
+    assert_eq!(style_at(&s, id, 0).font_family, "Cased Protection Other");
+}
+
 /// A character that keeps its font through Missing Glyph Protection keeps that font's Variable
 /// Font settings too; the characters that take the new font lose them.
 #[test]

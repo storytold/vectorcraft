@@ -1169,18 +1169,25 @@ pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>
     }
     let db = vectorcraft_text::FontDb::global();
     let mut faces = std::collections::HashMap::new();
-    let mut covers = |st: &CharStyle, c: char| {
+    let mut covers = |st: &CharStyle, c: char, capital: bool| {
         let face = faces
             .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone()))
             .or_insert_with(|| db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()));
-        face.as_ref().map(|f| f.covers(c))
+        face.as_ref().map(|f| if capital { c.to_uppercase().all(|c| f.covers(c)) } else { f.covers(c) })
     };
+    // Both fonts are checked for the characters drawn after the change: the digit of the numeral
+    // system, and the capitals in All Caps and Small Caps.
+    let capitals = vectorcraft_text::drawn_in_capitals(runs);
     // Byte ranges that keep a font (family, style, version and Variable Font settings).
     let font = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_axes.clone());
     let mut keep: Vec<(usize, usize, &CharStyle)> = vec![];
-    for ((at, c, old), (_, _, new)) in chars(before).zip(chars(runs)) {
+    for (((at, c, old), (_, _, new)), capital) in chars(before).zip(chars(runs)).zip(capitals) {
         let changed = (&old.font_family, &old.font_style) != (&new.font_family, &new.font_style);
-        if !changed || c.is_whitespace() || c.is_control() || covers(new, c) != Some(false) || covers(old, c) != Some(true) {
+        if !changed || c.is_whitespace() || c.is_control() {
+            continue;
+        }
+        let drawn = new.digits.map(c);
+        if covers(new, drawn, capital) != Some(false) || covers(old, drawn, capital) != Some(true) {
             continue;
         }
         let end = at + c.len_utf8();
