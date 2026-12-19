@@ -442,7 +442,9 @@ impl WindowsClipboardKeys {
             ctx.request_repaint_of(viewport);
         }
         let typing = typing(raw);
-        if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+        // A Copy or Cut in a drawing tool's open value box publishes text too.
+        let copies_text = typing || vectorcraft_ui_egui::VectorcraftApp::paste_origin(ctx).value_box;
+        if copies_text && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
             self.editor_copies.insert(viewport, None);
         }
         let canvas_offer =

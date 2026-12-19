@@ -1593,6 +1593,18 @@ impl Session {
         self.tool.value_box_takes(text)
     }
 
+    /// Select All, or the emptying half of Cut, in the active tool's open value box (see
+    /// `Tool::value_box_edit`). Returns whether the box changed; the document does not.
+    pub fn tool_value_box_edit(&mut self, edit: vectorcraft_tools::value_box::ValueEdit, view: ViewInfo) -> Result<bool> {
+        if self.script_running() {
+            return Err(EngineError::Busy);
+        }
+        self.tell_tool_history_moved();
+        let changed = self.with_tool_cx(view, |t, cx| t.value_box_edit(cx, edit));
+        self.take_tool_panic()?;
+        Ok(changed)
+    }
+
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts
     /// characters).
     pub fn tool_preedit(&mut self, text: &str, active_chars: Option<std::ops::Range<usize>>, view: ViewInfo) -> Result<Vec<UiRequest>> {
