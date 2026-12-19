@@ -48,7 +48,8 @@ pub struct CenterlineBranch {
 
 /// Fit the medial skeleton of a binary mask. The caller chooses the pixel size in document
 /// units. `tolerance` and `minimum_branch_length` are in pixels. Closed skeleton rings retain
-/// their topology; terminal branches shorter than the requested minimum are removed.
+/// their topology. Short terminal branches are pruned shortest first, rejoining runs as side
+/// branches are removed. Only runs at original line ends are eligible.
 pub fn mask_centerlines(
     mask: &[bool],
     width: usize,
@@ -66,8 +67,15 @@ pub fn mask_centerlines_watched(
     height: usize,
     tolerance: f64,
     minimum_branch_length: f64,
-    mut cancelled: impl FnMut() -> bool,
+    mut cancel_requested: impl FnMut() -> bool,
 ) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    // The watched passes can stop on cancellation or an internal error. Preserve a cancellation
+    // they observed so the next poll can distinguish those outcomes.
+    let mut cancellation_seen = false;
+    let mut cancelled = || {
+        cancellation_seen = cancellation_seen || cancel_requested();
+        cancellation_seen
+    };
     let invalid = || crate::TraceError::Decode("invalid centerline mask or fitting parameters".into());
     let n = width.checked_mul(height).filter(|&n| n > 0 && n <= 4_000_000 && n == mask.len()).ok_or_else(invalid)?;
     if !tolerance.is_finite() || tolerance <= 0.0 || !minimum_branch_length.is_finite() || minimum_branch_length < 0.0 {
@@ -111,22 +119,22 @@ pub fn mask_centerlines_watched(
         return Err(crate::TraceError::Cancelled);
     }
     simplified.ok_or_else(complex)?;
-    let degrees = graph.degrees().ok_or_else(complex)?;
+    let components = branch_component_count(&graph).ok_or_else(complex)?;
+    let pruned = graph.drop_short_terminals(minimum_branch_length, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    pruned.ok_or_else(complex)?;
+    // Removing a terminal branch cannot split a component, and joining runs preserves connectivity.
+    if branch_component_count(&graph).ok_or_else(complex)? < components {
+        return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
+    }
     let style = Style { tol: tolerance, max_dev: tolerance.max(0.5), snap: false, restore: None, ..Style::default() };
-    let components = branch_components(&graph).ok_or_else(complex)?;
-    let mut kept = vec![false; components.len()];
     let mut result = vec![];
     let mut anchors = 0usize;
-    for (index, branch) in graph.branches.into_iter().enumerate() {
+    for branch in graph.branches {
         if cancelled() {
             return Err(crate::TraceError::Cancelled);
-        }
-        let terminal = branch.ends.iter().flatten().any(|&i| degrees.get(i).copied() == Some(1));
-        if terminal && branch.length() < minimum_branch_length {
-            continue;
-        }
-        if let Some(seen) = components.get(index).and_then(|&c| kept.get_mut(c)) {
-            *seen = true;
         }
         let mut points = branch.pts.clone();
         if branch.closed
@@ -175,15 +183,11 @@ pub fn mask_centerlines_watched(
     if cancelled() {
         return Err(crate::TraceError::Cancelled);
     }
-    if components.iter().any(|&c| kept.get(c) != Some(&true)) {
-        return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
-    }
     Ok(result)
 }
 
-/// The skeleton component of each branch, as an index per branch: branches that share a node
-/// are in one component, and a branch with no nodes is a component of its own.
-fn branch_components(graph: &graph::Graph) -> Option<Vec<usize>> {
+/// Branches that share a node are in one component. A branch with no nodes is a component of its own.
+fn branch_component_count(graph: &graph::Graph) -> Option<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> Option<usize> {
         while *parent.get(i)? != i {
             let up = *parent.get(*parent.get(i)?)?;
@@ -199,28 +203,19 @@ fn branch_components(graph: &graph::Graph) -> Option<Vec<usize>> {
             *parent.get_mut(a)? = b;
         }
     }
-    let mut ids = vec![usize::MAX; graph.nodes.len()];
-    let mut next = 0usize;
-    let mut components = Vec::with_capacity(graph.branches.len());
+    let mut seen = vec![false; graph.nodes.len()];
+    let mut count = 0;
     for branch in &graph.branches {
-        let component = match branch.ends.iter().flatten().next() {
-            Some(&node) => {
-                let r = root(&mut parent, node)?;
-                let id = ids.get_mut(r)?;
-                if *id == usize::MAX {
-                    *id = next;
-                    next += 1;
-                }
-                *id
+        if let Some(&node) = branch.ends.iter().flatten().next() {
+            let seen = seen.get_mut(root(&mut parent, node)?)?;
+            if *seen {
+                continue;
             }
-            None => {
-                next += 1;
-                next - 1
-            }
-        };
-        components.push(component);
+            *seen = true;
+        }
+        count += 1;
     }
-    Some(components)
+    Some(count)
 }
 
 /// One line of a colour layer: its centre lines and the width to stroke them with.

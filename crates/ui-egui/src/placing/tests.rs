@@ -22,13 +22,22 @@ fn app(background: bool) -> VectorcraftApp {
     app
 }
 
-/// `bytes` written to a fresh file named `name` in a folder of `test`'s own → its path.
+/// `bytes` written to a fresh file named `name` in a folder of `test`'s own → its path. The file
+/// has an old modification time ([`crate::tests_folder::settle`]), so each link to it keeps the
+/// same time however long after the write it is read.
 fn saved(test: &str, name: &str, bytes: &[u8]) -> String {
     let dir = std::env::temp_dir().join(format!("vc-placing-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
+    crate::tests_folder::settle(&path);
     path.to_string_lossy().into_owned()
+}
+
+/// Whether the active document has links and each one keeps its file's modification time.
+fn links_keep_times(app: &VectorcraftApp) -> bool {
+    let times = crate::tests_folder::link_times(&app.session.doc().unwrap().doc);
+    !times.is_empty() && times.iter().all(Option::is_some)
 }
 
 /// A `w` × `h` picture of one color in `format`.
@@ -204,6 +213,7 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
         assert!(crate::opening::long_operation_busy(&app), "{name}");
         assert!(state(&app) == before, "{name}: nothing is placed until the file is read");
         placed(&mut app);
+        assert!(links_keep_times(&at_once), "{name}: the link's time does not depend on when the file is read");
         assert!(state(&app) == state(&at_once), "{name}: placed as at once");
         assert!(app.ui.status.is_empty(), "{name}: {}", app.ui.status);
         assert!(!crate::opening::long_operation_busy(&app), "{name}");
@@ -2119,6 +2129,7 @@ fn the_place_cursors_clicks_read_their_files_off_the_ui_thread() {
         press(app, (100.0, 100.0), (180.0, 110.0));
     }
     placed(&mut app);
+    assert!(links_keep_times(&at_once), "the links' times do not depend on when the files are read");
     assert!(state(&app) == state(&at_once), "the drag places as at once");
     assert_eq!(names(&app), ["a.tif", "b.bmp"]);
     assert_eq!(app.session.tool_id(), at_once.session.tool_id());

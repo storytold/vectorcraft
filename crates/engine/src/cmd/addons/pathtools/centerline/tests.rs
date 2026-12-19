@@ -209,6 +209,116 @@ fn compound_component_with_only_pruned_branches_is_refused_without_editing() {
 }
 
 #[test]
+fn outlined_letters_keep_their_bars_and_stems_on_the_ink() {
+    use craft_geom::kurbo::{Line, ParamCurveNearest, PathEl, Point, Shape, flatten};
+    let mut s = session();
+    let text = s.execute("text.create", &json!({"x":20,"y":120,"text":"fH","size":100,"font":"Source Sans 3","style":"Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.execute("select.set", &json!({"ids":[text]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    // Each glyph outlines to a path, or to a compound path when it has more than one contour.
+    let (mut glyphs, mut parts) = (vec![], vec![]);
+    s.doc().unwrap().doc.walk(|n| match &n.kind {
+        vectorcraft_doc::NodeKind::Compound { children, .. } => {
+            parts.extend(children.iter().map(|c| c.id));
+            glyphs.push((n.id, children.iter().filter_map(|c| c.path_data().map(|p| p.to_bezpath())).collect::<Vec<_>>()));
+        }
+        vectorcraft_doc::NodeKind::Path { path, .. } => glyphs.push((n.id, vec![path.to_bezpath()])),
+        _ => {}
+    });
+    glyphs.retain(|(id, _)| !parts.contains(id));
+    assert_eq!(glyphs.len(), 2, "f and H outline to one object each");
+    for (index, (id, outline)) in glyphs.into_iter().enumerate() {
+        let inside = |p: Point| outline.iter().map(|b| b.winding(p)).sum::<i32>() != 0;
+        let out = s.execute(COMMAND, &json!({"ids":[id.0],"keepOriginal":true})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let bounds = outline.iter().map(|b| b.bounding_box()).reduce(|a, b| a.union(b)).unwrap();
+        let mut strokes = vec![];
+        let mut bars = vec![];
+        let mut stems = [vec![], vec![]];
+        for line in out["ids"].as_array().unwrap() {
+            let node = doc.node(NodeId(line.as_u64().unwrap())).unwrap();
+            let mut points = vec![];
+            let (mut start, mut previous) = (Point::ORIGIN, Point::ORIGIN);
+            let check_ink = |p| assert!(inside(p), "centerline point {p:?} of glyph {id:?} lies outside the glyph");
+            flatten(node.path_data().unwrap().to_bezpath(), 0.05, |el| {
+                let end = match el {
+                    PathEl::MoveTo(p) => {
+                        start = p;
+                        previous = p;
+                        points.push(p);
+                        check_ink(p);
+                        return;
+                    }
+                    PathEl::LineTo(p) => {
+                        points.push(p);
+                        p
+                    }
+                    PathEl::ClosePath => start,
+                    _ => panic!("flatten returned a curve"),
+                };
+                const SAMPLE_SPACING_PT: f64 = 0.5;
+                let steps = (previous.distance(end) / SAMPLE_SPACING_PT).ceil() as usize;
+                for step in 1..steps {
+                    check_ink(previous.lerp(end, step as f64 / steps as f64));
+                }
+                check_ink(end);
+                previous = end;
+            });
+            let width = node.appearance.stroke().unwrap().width;
+            if index == 1 {
+                // Each line of the H is a stem half or the bar. Merged into one crossing, a stem
+                // half runs on along the bar to its middle and spans both directions.
+                let b = node.path_data().unwrap().bounds().unwrap();
+                assert!(b.width().min(b.height()) < width, "H line {b:?} bends from a stem into the bar");
+                let (a, b_end) = (*points.first().unwrap(), *points.last().unwrap());
+                if b.width() > b.height() {
+                    bars.push((width, if a.x <= b_end.x { [a, b_end] } else { [b_end, a] }));
+                } else {
+                    let side = usize::from(b.center().x > bounds.center().x);
+                    stems[side].push(if a.y <= b_end.y { [a, b_end] } else { [b_end, a] });
+                }
+            }
+            strokes.push((width, points));
+        }
+        if index == 1 {
+            assert_eq!(bars.len(), 1, "H must have a single crossbar");
+            let (width, bar_ends) = bars[0];
+            for (halves, bar_end) in stems.iter_mut().zip(bar_ends) {
+                assert_eq!(halves.len(), 2, "each H stem has a half above and below the bar");
+                halves.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
+                let (upper_end, lower_end) = (halves[0][1], halves[1][0]);
+                assert!(upper_end.distance(lower_end) <= width, "H stem halves do not meet: {halves:?}");
+                assert!(
+                    upper_end.distance(bar_end) <= width && lower_end.distance(bar_end) <= width,
+                    "H crossbar end {bar_end:?} misses its stem junction at {upper_end:?} and {lower_end:?}"
+                );
+            }
+        }
+        // How far a point of the glyph lies outside every stroke.
+        let uncovered = |p: Point| {
+            strokes
+                .iter()
+                .flat_map(|(width, points)| points.windows(2).map(move |s| Line::new(s[0], s[1]).nearest(p, 1e-6).distance_sq.sqrt() - width / 2.0))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (mut ink, mut missed) = (0usize, 0usize);
+        for y in (0..).map(|k| bounds.y0 + 0.5 * f64::from(k)).take_while(|&y| y < bounds.y1) {
+            for x in (0..).map(|k| bounds.x0 + 0.5 * f64::from(k)).take_while(|&x| x < bounds.x1) {
+                let p = Point::new(x, y);
+                if inside(p) {
+                    ink += 1;
+                    missed += usize::from(uncovered(p) > 1.0);
+                }
+            }
+        }
+        // A dropped crossbar end leaves a block of the f unpainted.
+        assert!(missed * 20 < ink, "glyph {id:?}: {missed} of {ink} ink samples lie more than 1 pt outside the strokes");
+    }
+}
+
+#[test]
 fn subpixel_disconnected_contour_is_not_deleted_by_replacement() {
     let mut s = session();
     let rect = rectangle(&mut s, 20.0);

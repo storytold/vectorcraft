@@ -85,6 +85,8 @@ pub(crate) struct Runtime {
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
     rails: Tracked<BTreeSet<PanelKey>>,
+    /// The panels kept when Home hides the floating Tools palette.
+    home_panels: Option<Tracked<BTreeSet<PanelKey>>>,
     /// What each tool rail of the layout reads across passes, by its panel.
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// Automatic tool strip closures requested during the dock pass.
@@ -413,10 +415,31 @@ pub(crate) fn showing(ui: &UiState, panel: &str) -> bool {
     if layout.opens_in_flyout(&id) { ui.open_panel.as_deref() == Some(panel) } else { layout.panel_state(&id) == PanelState::Front }
 }
 
-/// Can `panel` be seen: [`showing`] while the panels show ([`panels_shown`])? The Window menu's
-/// check marks follow this.
+/// Can `panel` be seen? The Window menu's check marks follow this.
 pub(crate) fn visible(app: &VectorcraftApp, panel: &str) -> bool {
-    panels_shown(app) && showing(&app.ui, panel)
+    panels_shown(app) && showing(&app.ui, panel) && !(panel == "tools" && home_hides_floating_tools(app))
+}
+
+/// Home omits the floating Tools palette from the dock frame without closing its layout entry.
+pub(crate) fn home_hides_floating_tools(app: &VectorcraftApp) -> bool {
+    crate::menus::home_showing(app) && floating_window(layout_of(&app.ui), "tools").is_some()
+}
+
+/// Why a command cannot reveal Tools. A closed palette returns to its remembered floating place.
+pub(crate) fn tools_reveal_unavailable(app: &VectorcraftApp) -> Option<&'static str> {
+    let was_floating = || app.ui.dock_workspace.hidden().iter().any(|(id, place)| id == "tools" && place.floating.is_some());
+    (home_hides_floating_tools(app) || (crate::menus::home_showing(app) && was_floating()))
+        .then_some("Home hides the floating Tools panel: open a document to make it visible")
+}
+
+/// A reveal keeps the saved placement, which Home can prevent from being shown.
+fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if panel == "tools"
+        && let Some(reason) = tools_reveal_unavailable(app)
+    {
+        return Err(reason.into());
+    }
+    Ok(())
 }
 
 /// Whether the dock draws the body of a panel, including during a temporary edge reveal.
@@ -543,6 +566,7 @@ fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String>
 
 /// [`show_panel`] for a known panel, in any screen mode.
 fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
+    check_panel_reveal(app, panel)?;
     let was_visible = visible(app, panel);
     show_panels(app);
     let id = panel.to_owned();
@@ -962,12 +986,19 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     if id == "window.panel.layout" {
         let action = p.action.ok_or("action is required")?;
         let reveal = match &action {
-            Action::Activate { panel, .. } | Action::Open { panel, .. } | Action::OpenAt { panel, .. } => Some(panel.clone()),
+            Action::Activate { panel, .. } | Action::Open { panel, .. } => {
+                check_panel_reveal(app, panel)?;
+                Some(panel.clone())
+            }
+            Action::OpenAt { panel, .. } => Some(panel.clone()),
             _ => None,
         };
         return run(app, vec![action], reveal);
     }
     let panel = p.panel.clone().ok_or("panel is required")?;
+    if id == "window.panel.activate" {
+        check_panel_reveal(app, &panel)?;
+    }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
         show_alone(app, &panel);
     }
@@ -1385,8 +1416,8 @@ impl Panels<'_> {
     /// The version of what `panel` shows, as [`DockPanels::content`] gives it.
     fn version(&self, panel: &str) -> Option<u64> {
         let app = &*self.app;
-        // A docked panel has a version: not the canvas or a tool rail, and not a panel in a floating window, whose body
-        // takes the keys its own window's pass leaves, in every pass.
+        // A docked panel has a version: not the canvas, and not a panel in a floating window, whose body takes the keys
+        // its own window's pass leaves, in every pass.
         if floating_window(layout_of(&app.ui), panel).is_some() {
             return None;
         }
@@ -1399,10 +1430,18 @@ impl Panels<'_> {
             let holds_flyout = app.ui.open_panel.as_ref().is_some_and(|open| column.panels().any(|held| held == open));
             return Some(if holds_flyout { crate::dock::every_pass(&self.ctx) } else { 0 });
         }
+        // A tool rail has a version of its own.
+        let rail = match rail_owner(&app.ui, panel) {
+            Some(owner) => Some(crate::toolbar::rail_version(app, &self.ctx, &owner)?),
+            None => None,
+        };
         // While a flyout is open or the user is at the dock, the expanded columns run in every pass and stay keyed, so
         // what they hold keeps its place and size.
-        if crate::dock::is_memoized(panel) && (flyout_open || dock_engaged(app, &self.ctx)) {
+        if (rail.is_some() || crate::dock::is_memoized(panel)) && (flyout_open || dock_engaged(app, &self.ctx)) {
             return Some(crate::dock::every_pass(&self.ctx));
+        }
+        if rail.is_some() {
+            return rail;
         }
         // An expanded column's panel has a version only where its body is memoized.
         crate::dock::is_memoized(panel).then(|| crate::dock::body_version(app, &self.ctx, panel))
@@ -1542,6 +1581,15 @@ pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui:
 /// A changed screen mode or queued chrome toggle needs a shell pass before its visibility can be read.
 pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option<bool> {
     let Some(window) = floating_window(layout_of(&app.ui), panel) else { return Some(false) };
+    // Home hides the floating Tools palette without closing its saved layout entry. A
+    // floating group can share that viewport with other panels, which remain visible.
+    if home_hides_floating_tools(app) && window.panels().any(|window_panel| window_panel == "tools") {
+        let shift_tab_hides_panels = app.dock_rt.shell.as_ref().is_some_and(|shell| shell.panels_hidden());
+        let visible_sibling = window.panels().any(|window_panel| window_panel != "tools" && (!shift_tab_hides_panels || is_rail(window_panel)));
+        if !visible_sibling {
+            return Some(false);
+        }
+    }
     if app.dock_rt.visibility_pending || app.dock_rt.floating_visible.is_some_and(|(mode, _)| mode != app.ui.screen_mode) {
         return None;
     }
@@ -1612,9 +1660,24 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     // The specs and rails leave the app for the pass, which lends the app to the panel bodies.
     let specs = std::mem::take(&mut app.dock_rt.specs);
     let rails = std::mem::take(&mut app.dock_rt.rails);
-    // The rails are what Shift+Tab keeps; while the panels show, the area hides none.
+    // Home leaves a floating Tools palette out of the frame without changing its saved placement.
+    // Shift+Tab can still restrict the other visible panels to rails.
+    let mut home_panels = app.dock_rt.home_panels.take();
     let hide = if presenting {
         HidePanels::All
+    } else if home_hides_floating_tools(app) {
+        let kept = workspace
+            .layout()
+            .panels()
+            .into_iter()
+            .filter(|panel| panel.as_str() != "tools" && (!keeps_tools || is_rail(panel)))
+            .map(PanelKey::of)
+            .collect();
+        let home_panels = home_panels.get_or_insert_with(Tracked::default);
+        if **home_panels != kept {
+            home_panels.edit(|panels| *panels = kept);
+        }
+        HidePanels::Except(home_panels)
     } else if keeps_tools {
         HidePanels::Except(&rails)
     } else {
@@ -1646,6 +1709,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     };
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
+    app.dock_rt.home_panels = home_panels;
     app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'

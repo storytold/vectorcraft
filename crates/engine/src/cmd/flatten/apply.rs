@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use super::analysis::{
-    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, outlined_text_as_drawn, outlined_text_in_place, overlapping,
+    painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -113,6 +114,57 @@ struct Raster {
 /// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined and
 /// the object reaches an output region (or `regions` is `None`), or when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool, regions: Option<&[Rect]>) -> Result<Plan> {
+    // Colorized images Preserve Overprints keeps, found among the objects themselves: art drawn
+    // from elsewhere (symbols, placed documents) stays transparency.
+    let white = vectorcraft_doc::overprint::DiscardWhite::of(src);
+    let (mut kept_colorize, mut pixels) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    for &id in roots {
+        o.overprinting_colorize_of(src, id, &white, &mut pixels, &mut kept_colorize);
+    }
+    // An image whose plates other art reaching it prints on stays transparency: made opaque, its
+    // white pixels would hide that ink.
+    if !kept_colorize.is_empty() {
+        // Transparency outside the objects being flattened counts too; the images kept are not.
+        let source = FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() };
+        let painters = super::options::Painters::of(src, o.converts_process, &o.converted_spots, &|n| source.shows_transparency(src, n));
+        let mut shared = vec![];
+        for id in kept_colorize.keys() {
+            vectorcraft_doc::cancel::check()?;
+            if src.node(*id).is_none_or(|n| painters.share_plates_with(n)) {
+                shared.push(*id);
+            }
+        }
+        for id in shared {
+            kept_colorize.remove(&id);
+        }
+    }
+    // A flattened group composited over an object shows the colorized images of that object that
+    // reach the group's output as they are, so those images stay transparency too, and the
+    // flattening is planned again without them. After a pass that changes the plan, the rasters
+    // are rendered only once the plan stops changing.
+    let mut draw = render;
+    loop {
+        let (plan, backdrops) =
+            plan_keeping(src, roots, &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() }, draw, regions)?;
+        let before = kept_colorize.len();
+        for (n, extent) in backdrops.iter().filter_map(|(id, extent)| src.node(*id).map(|n| (n, *extent))) {
+            n.walk(&mut |c| {
+                if reach(c).is_some_and(|r| r.x0 <= extent.x1 && extent.x0 <= r.x1 && r.y0 <= extent.y1 && extent.y0 <= r.y1) {
+                    kept_colorize.remove(&c.id);
+                }
+            });
+        }
+        let settled = kept_colorize.len() == before;
+        if settled && draw == render {
+            return Ok(plan);
+        }
+        draw = render && settled;
+    }
+}
+
+/// [`plan`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and the
+/// objects flattened groups are composited over, each with the area the group's output covers.
+fn plan_keeping(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool, regions: Option<&[Rect]>) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Geometry effects first: what is left on the art are raster effects.
@@ -143,11 +195,14 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     let see_through: Vec<bool> =
         plain.iter().map(|n| o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n) || shows_transparent_tiles(&sc.doc, n, o)).collect();
     let cmyk = src.color_mode == ColorMode::Cmyk;
+    // The Flattener Preview's transparent objects include the colorized images kept in their ink.
+    let source = FlattenOptions { overprinting_colorize: Default::default(), ..o.clone() };
+    let transparent = roots.iter().zip(plain.iter().zip(&see_through)).filter(|(_, (n, t))| **t || source.shows_transparency(&sc.doc, n));
     let mut out = Plan {
         flat: vec![],
         kept: vec![],
         work: vec![],
-        transparent: roots.iter().zip(&see_through).filter(|(_, t)| **t).map(|(id, _)| *id).collect(),
+        transparent: transparent.map(|(id, _)| *id).collect(),
         swatches: vec![],
         output_regions: regions.map(<[Rect]>::to_vec),
     };
@@ -155,6 +210,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     vectorcraft_doc::cancel::check()?;
     let mut queue = groups(src, roots, &plain, &reaches, &see_through, o)?;
     queue.reverse();
+    let mut backdrops = vec![];
     while let Some(g) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         // A group that stays inside the clip groups and clipping layers of its topmost object
@@ -223,6 +279,12 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         if let Some(error) = composited.iter().find_map(|&i| outline_errors[i].take()) {
             return Err(error);
         }
+        // What the group's output covers inside the clip groups and clipping layers of its
+        // objects, where the objects under it show through.
+        let covered = regions.iter().filter_map(|(path, _)| path.bounds()).chain(area.as_ref().map(|a| a.rect)).reduce(|a, b| a.union(b));
+        let clipped_reach = g.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b));
+        let covered = covered.zip(clipped_reach).map(|(a, b)| a.intersect(b));
+        backdrops.extend(covered.into_iter().flat_map(|c| composited[..below].iter().map(move |&i| (roots[i], c))));
         let raster = match area.as_ref().filter(|_| render) {
             Some(a) => {
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
@@ -248,7 +310,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         }
     }
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o)).collect();
-    Ok(out)
+    Ok((out, backdrops))
 }
 
 /// What the outline and overprint options do to one object without transparency, found in one
@@ -267,6 +329,9 @@ pub(super) struct Kept {
     /// The objects with overprints, each with the type or leaf shape that holds it (itself
     /// included) when a step replaces that.
     overprinted: Vec<(NodeId, Option<NodeId>)>,
+    /// The colorized images that Preserve Overprints keeps ([`FlattenOptions::overprinting_colorize`]),
+    /// which become opaque.
+    opaque: Vec<NodeId>,
 }
 
 /// One object [`apply`] outlines.
@@ -292,7 +357,7 @@ struct At {
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
     fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
-        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![] };
+        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![], opaque: vec![] };
         if let Some(n) = d.node(root) {
             k.visit(n, o, At { shown: true, leaf: true, holder: None });
         }
@@ -329,6 +394,10 @@ impl Kept {
         if !o.preserve_overprints && overprints(n) {
             self.changes = true;
             self.overprinted.push((n.id, holder));
+        }
+        if shown && o.is_overprinting_colorize(n) {
+            self.changes = true;
+            self.opaque.push(n.id);
         }
         let Some(children) = n.children() else { return };
         let inside = At {
@@ -1044,10 +1113,12 @@ fn raster_scale(rect: Rect, ppi: f64) -> f64 {
 /// The placed documents and symbol instances of `n`, art of `doc`, whose art shows transparency
 /// replaced by that art, for [`opaque`].
 fn expand_see_through(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node) {
-    expand_coverage(doc, scratch, n, false);
+    expand_coverage(doc, scratch, n, (false, false));
 }
 
-fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, preserve_strokes: bool) {
+/// [`expand_see_through`], with `clipping` set for art in the clipping path of a clip group or
+/// clipping layer, whose type clips by its flat outlines.
+fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, (preserve_strokes, clipping): (bool, bool)) {
     if !n.visible {
         return;
     }
@@ -1055,7 +1126,7 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
     // Live parents keep control of when their strokes and effects are evaluated.
     let group = match &n.kind {
         NodeKind::Text(_) => {
-            if let Some(outline) = outlined_text(n) {
+            if let Some(outline) = if clipping { outlined_text(n) } else { outlined_text_as_drawn(doc, n) } {
                 *n = outline;
             }
             return;
@@ -1068,7 +1139,8 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
             let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
             let clips = n.clips();
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-                expand_coverage(doc, scratch, Arc::make_mut(c), preserve_strokes || (clips && i == 0));
+                let clip = clips && i == 0;
+                expand_coverage(doc, scratch, Arc::make_mut(c), (preserve_strokes || clip, clipping || clip));
             }
             return;
         }
@@ -1623,7 +1695,8 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 
 /// Do what [`Kept`] `k` found to its object of `d` (`brushes`: the document's brushes, for the
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
-/// type included, then its overprints dropped. → the id now standing for the object.
+/// type included, then its overprints dropped and the colorized images Preserve Overprints keeps
+/// made opaque. → the id now standing for the object.
 fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept, o: &FlattenOptions, regions: Option<&[Rect]>) -> Result<NodeId> {
     let mut root = k.id;
     let mut replaced = HashSet::new();
@@ -1646,7 +1719,7 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step
-            && let Some(out) = d.node(id).and_then(outlined_text)
+            && let Some(out) = d.node(id).and_then(|n| outlined_text_in_place(d, n))
         {
             let out = d.reid(&out);
             if leaf && o.strokes_to_outlines {
@@ -1682,6 +1755,13 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             if let Some(n) = d.node_mut(id) {
                 drop_own_overprints(n);
             }
+        }
+    }
+    for id in k.opaque {
+        if let Some(n) = d.node_mut(id) {
+            // The canvas keeps drawing its white pixels clear without Overprint Preview.
+            let mut e = n.extras_mut();
+            (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
         }
     }
     Ok(root)
@@ -1873,6 +1953,35 @@ mod tests {
             }
         }
         assert!(render_raster(&d, &[n], Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &Default::default()).is_ok());
+    }
+
+    /// Raster coverage and plain art keep the flat region that type on a perspective plane clips to
+    /// on the canvas, as the clipping path and in a group that is the clipping path.
+    #[test]
+    fn flatten_coverage_keeps_the_clip_of_type_in_perspective() {
+        for nested in [false, true] {
+            let (mut s, rect) = crate::tests_persp_select::persp_session();
+            let mut clip = s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+            s.execute("perspective.attach", &json!({"ids": [clip], "plane": "right"})).unwrap();
+            if nested {
+                s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+                clip = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            }
+            let mask = s.execute("object.clippingMask.make", &json!({"ids": [rect.0, clip]})).unwrap()["id"].as_u64().unwrap();
+            let doc = Document::clone(&s.doc().unwrap().doc);
+            let masked = doc.node(NodeId(mask)).unwrap();
+            let region = |n: &Node| craft_geom::Shape::bounding_box(&effects::clip_outline(n).unwrap().0);
+            let want = region(masked);
+            let mut covered = masked.clone();
+            expand_see_through(&doc, &mut None, &mut covered);
+            let plain = Scratch::new(doc.clone(), Default::default()).plain(masked);
+            let got = [covered, plain].map(|art| {
+                art.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "outlined"));
+                region(&art)
+            });
+            let near = |r: &Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 0.01);
+            assert!(got.iter().all(near), "nested {nested}: coverage and plain art {got:?}, clipped to {want:?}");
+        }
     }
 
     #[test]
@@ -2296,7 +2405,7 @@ mod tests {
                     }
                 });
                 for t in texts {
-                    let Some(out) = outlined_text(&t) else { continue };
+                    let Some(out) = outlined_text_in_place(d, &t) else { continue };
                     let out = d.reid(&out);
                     if t.id == root {
                         id = out.id;

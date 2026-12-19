@@ -33,6 +33,17 @@ fn ink_options(set: &PrintSettings) -> HashMap<&str, &InkSettings> {
     options
 }
 
+/// The spot inks of `doc` that separations of `set` print on the process plates: all of them
+/// with Convert All Spot Colors to Process, else those set to convert to process.
+pub(super) fn converted_spots(doc: &Document, set: &PrintSettings) -> BTreeSet<String> {
+    let spots = doc.spot_ink_names();
+    if set.output.spots_to_process {
+        return spots;
+    }
+    let options = ink_options(set);
+    spots.into_iter().filter(|name| options.get(name.as_str()).is_some_and(|o| o.convert_to_process)).collect()
+}
+
 /// The inks of a separation of `doc`: the process inks, then one per spot swatch (none for a spot
 /// ink that prints as process, [`document_inks`]), with the options of
 /// [`super::PrintOutput::inks`]; and the notes of [`document_inks`].
