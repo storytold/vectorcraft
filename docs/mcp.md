@@ -13795,11 +13795,13 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
   records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
   keeps the one before the run. `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts
-  back what Transform Again repeated before the group, as a played-back journal has it; a group with no undo step
-  keeps what its entries set. Off, Undo and Redo leave Transform Again on the last transformation made. `edit.undo`
-  and `edit.redo` take `transformAgainFollowsHistory` (true or false, default: the preference) for one call; the
-  journal records it when it is on, and a played-back entry without it acts as off. Params must be an object or null,
-  and a supplied flag must be true or false. Invalid params leave history unchanged.
+  back what Transform Again repeated before the group, as a played-back journal has it. An Undo or Redo in the group
+  of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
+  the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
+  Off, Undo and Redo leave Transform Again on the last transformation made. `edit.undo` and `edit.redo` take
+  `transformAgainFollowsHistory` (true or false, default: the preference) for one call; the journal records it when it
+  is on, and a played-back entry without it acts as off. Params must be an object or null, and a supplied flag must be
+  true or false. Invalid params leave history unchanged.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
   of a global or spot swatch; on, only the same tint.
 
