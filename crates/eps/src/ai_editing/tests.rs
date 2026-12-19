@@ -17488,6 +17488,7 @@ fn an_asset_object_in_an_envelope_written_as_its_art_is_left_out_with_a_warning(
     doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Inside".into(), nodes: vec![member], format_3d: None });
     // Live, the envelope's object is written with its id.
     assert!(program(&doc).contains("(artId)"));
+    assert!(program(&doc).contains("ExportableAssetsKey"), "written while the envelope keeps its look");
     assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
     if let NodeKind::Envelope { content, .. } = &mut doc.node_mut(envelope).unwrap().kind {
         let mut t = Node::new(
@@ -17503,9 +17504,9 @@ fn an_asset_object_in_an_envelope_written_as_its_art_is_left_out_with_a_warning(
         }
         content.push(Arc::new(t));
     }
-    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
     assert!(warnings.iter().any(|w| w == writer::ASSETS), "{warnings:?}");
-    assert!(!String::from_utf8_lossy(&p.data).contains("ExportableAssetsKey"));
+    assert!(!program(&doc).contains("ExportableAssetsKey"), "the collection is left out");
 }
 
 /// An object of an asset inside a live envelope of type is still the asset's when the file opens:
