@@ -36,6 +36,15 @@ fn geom_key(a: &Node) -> usize {
     }
 }
 
+/// The bits of the raster effects resolution ([`Document::raster_ppi`]) that bounds are measured at
+/// with `symbols`, that of their document. The reach of Rasterize, Outer Glow and some other effects
+/// depends on it, in an object or in the symbol or brush art it draws, so bounds kept in
+/// [`Renderer::geom`] and [`Renderer::wide_layers`] are used only at the resolution they were
+/// measured at. Those of another document stay beside them.
+fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
+    symbols.document().raster_ppi().to_bits()
+}
+
 /// The current [`LayerMode`] in three bits, `0` outside one.
 fn mode_bits() -> usize {
     LayerMode::now().map_or(0, |m| usize::from(m.options) | usize::from(m.outline) << 1 | usize::from(m.images) << 2)
@@ -51,6 +60,33 @@ const WIDE_LAYER_VERSIONS: usize = 2;
 /// How many member boxes all wide layers keep together, about 5 MiB; those used longest ago are
 /// let go first ([`Renderer::keep_wide_layer_boxes`]).
 const WIDE_LAYER_BOXES: usize = 131_072;
+
+#[cfg(test)]
+thread_local! {
+    /// The budget [`wide_layer_budget`] gives on this thread ([`with_wide_layer_budget`]).
+    static TEST_WIDE_LAYER_BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(WIDE_LAYER_BOXES) };
+}
+
+/// How many member boxes all wide layers keep together: [`WIDE_LAYER_BOXES`].
+#[cfg(not(test))]
+fn wide_layer_budget() -> usize {
+    WIDE_LAYER_BOXES
+}
+
+/// [`WIDE_LAYER_BOXES`], or the budget that [`with_wide_layer_budget`] sets.
+#[cfg(test)]
+fn wide_layer_budget() -> usize {
+    TEST_WIDE_LAYER_BOXES.get()
+}
+
+/// What `run` returns with room for `boxes` member boxes in each renderer on this thread.
+#[cfg(test)]
+pub(crate) fn with_wide_layer_budget<T>(boxes: usize, run: impl FnOnce() -> T) -> T {
+    let was = TEST_WIDE_LAYER_BOXES.replace(boxes);
+    let out = run();
+    TEST_WIDE_LAYER_BOXES.set(was);
+    out
+}
 
 /// Whether `a` keeps its members' cull bounds ([`WideLayerBoxes`]): a layer with
 /// [`WIDE_LAYER_CHILDREN`] members, with no Image Trace source, effects of its own or Pathfinder
@@ -178,10 +214,11 @@ impl Renderer {
             && LayerMode::now().is_none_or(|mode| !mode.outline)
             && !fx::has_object_fx(a)
             && !effects::has_pathfinder(a);
-        let key = geom_key(a);
+        let (key, raster_ppi) = (geom_key(a), raster_ppi_bits(symbols));
         if !collect_flat
             && let Some(e) = self.geom.get_mut(&key)
             && Arc::ptr_eq(&e.node, a)
+            && e.raster_ppi == raster_ppi
         {
             e.stamp = self.stamp;
             return e.bounds;
@@ -200,7 +237,7 @@ impl Renderer {
                 // A wide layer measures only the members an edit replaced. Sublayers, and guides
                 // and templates that a view can hide, are measured each time and culled as any
                 // member is.
-                let mut wide = self.wide_layer_boxes(a);
+                let mut wide = self.wide_layer_boxes(a, raster_ppi);
                 let dropped = self.wide_layers_dropped;
                 for (i, c) in children.iter().enumerate() {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
@@ -253,7 +290,7 @@ impl Renderer {
                 if let Some((boxes, from)) = wide
                     && self.wide_layers_dropped == dropped
                 {
-                    self.keep_wide_layer_boxes(a, boxes, from);
+                    self.keep_wide_layer_boxes(a, boxes, from, raster_ppi);
                 }
                 if collect_flat {
                     self.flat_layer_bounds =
@@ -320,7 +357,7 @@ impl Renderer {
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, stamp: self.stamp });
         b
     }
 
@@ -422,19 +459,10 @@ impl Renderer {
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
-    /// effect's art, and of the objects that hold them, when the brush library has changed. Drop
-    /// all cached bounds when `doc`'s raster effects resolution is not the one they were measured
-    /// at: the reach of Rasterize, Outer Glow and some other effects depends on it, in an object or
-    /// in the symbol or brush art it draws.
+    /// effect's art, and of the objects that hold them, when the brush library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
-        let raster_ppi = doc.raster_ppi().to_bits();
-        if raster_ppi != self.raster_ppi {
-            self.raster_ppi = raster_ppi;
-            self.geom.clear();
-            self.forget_wide_layers(|_| true);
-        }
         if self
             .flat_layer_bounds
             .as_ref()
@@ -596,7 +624,7 @@ impl Renderer {
             None => Arc::new(a.stroke_path()?),
         };
         let bounds = self.bounds_of(symbols, a);
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path: Some(p.clone()), stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path: Some(p.clone()), raster_ppi: raster_ppi_bits(symbols), stamp: self.stamp });
         Some(p)
     }
 
@@ -1189,19 +1217,20 @@ impl Renderer {
             || f.doc.mask_edit.is_some())
     }
 
-    /// The member boxes kept for layer `n` itself in the current layer mode ([`WideLayerBoxes`]).
-    fn wide_layer_kept(&mut self, n: &Node) -> Option<&mut WideLayerBoxes> {
+    /// The member boxes kept for layer `n` itself in the current layer mode at resolution
+    /// `raster_ppi` ([`WideLayerBoxes`]).
+    fn wide_layer_kept(&mut self, n: &Node, raster_ppi: u64) -> Option<&mut WideLayerBoxes> {
         let versions = self.wide_layers.get_mut(&(n.id, mode_bits()))?;
-        versions.iter_mut().find(|e| std::ptr::eq(Arc::as_ptr(&e.layer), n))
+        versions.iter_mut().find(|e| std::ptr::eq(Arc::as_ptr(&e.layer), n) && e.raster_ppi == raster_ppi)
     }
 
-    /// The member boxes for wide layer `layer` ([`WideLayerBoxes`]) in the current layer mode, to
-    /// be measured into, and the address of the version of the layer they come from: the boxes
-    /// kept for the version that shares the most members with `layer` for those members, `None`
-    /// for the others. A version with as many members shares those at the same place; another
-    /// shares those at its start and end. `None` for a layer that does not keep them
+    /// The member boxes for wide layer `layer` ([`WideLayerBoxes`]) in the current layer mode at
+    /// resolution `raster_ppi`, to be measured into, and the address of the version of the layer they
+    /// come from: the boxes kept for the version that shares the most members with `layer` for those
+    /// members, `None` for the others. A version with as many members shares those at the same
+    /// place; another shares those at its start and end. `None` for a layer that does not keep them
     /// ([`keeps_member_boxes`]).
-    fn wide_layer_boxes(&self, layer: &Arc<Node>) -> Option<(MemberBoxes, Option<usize>)> {
+    fn wide_layer_boxes(&self, layer: &Arc<Node>, raster_ppi: u64) -> Option<(MemberBoxes, Option<usize>)> {
         let NodeKind::Layer { children, .. } = &layer.kind else { return None };
         if !keeps_member_boxes(layer) {
             return None;
@@ -1211,7 +1240,7 @@ impl Renderer {
         // The members of `kept` whose boxes carry over, as ranges of `kept`'s and `layer`'s members.
         let shared = |kept: &WideLayerBoxes| -> Option<SharedRuns> {
             let old = kept.layer.children().map_or(&[][..], Vec::as_slice);
-            if kept.boxes.len() != old.len() {
+            if kept.boxes.len() != old.len() || kept.raster_ppi != raster_ppi {
                 return None;
             }
             if old.len() == children.len() {
@@ -1249,38 +1278,55 @@ impl Renderer {
         Some((boxes, Some(Arc::as_ptr(&kept.layer) as usize)))
     }
 
-    /// Keep `boxes`, measured for wide layer `layer` in the current layer mode, in place of those
-    /// of the version of the layer at address `from` they were made from. Each layer id keeps the
-    /// boxes of up to [`WIDE_LAYER_VERSIONS`] versions, letting go of those used longest ago: a
-    /// renderer that draws two documents in turn keeps the boxes of each. All layers together keep
-    /// up to [`WIDE_LAYER_BOXES`] boxes.
-    fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>) {
+    /// Whether the member boxes of wide layer `n` in the current layer mode fit beside those used in
+    /// this frame: in [`WIDE_LAYER_BOXES`], and in the [`WIDE_LAYER_VERSIONS`] of its id.
+    fn wide_layer_fits(&self, n: &Node) -> bool {
+        let in_use = |e: &&WideLayerBoxes| e.stamp == self.stamp;
+        let boxes: usize = self.wide_layers.values().flatten().filter(in_use).map(|e| e.boxes.len()).sum();
+        let versions = self.wide_layers.get(&(n.id, mode_bits())).map_or(0, |versions| versions.iter().filter(in_use).count());
+        boxes + n.children().map_or(0, Vec::len) <= wide_layer_budget() && versions < WIDE_LAYER_VERSIONS
+    }
+
+    /// Keep `boxes`, measured for wide layer `layer` in the current layer mode at resolution
+    /// `raster_ppi` from those of the version of the layer at address `from`. Each layer id keeps the
+    /// boxes of up to [`WIDE_LAYER_VERSIONS`] versions, letting go of those of `from` first and then
+    /// of those used longest ago: a renderer that draws two documents, or two versions of one, in
+    /// turn keeps the boxes of each. One layer at two resolutions counts as two versions. All layers
+    /// together keep up to [`WIDE_LAYER_BOXES`] boxes, letting go of those used longest ago, and of
+    /// `from`'s before others used as long ago. Boxes used in this frame stay; when `boxes` do not
+    /// fit beside them, `boxes` are not kept.
+    fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>, raster_ppi: u64) {
         let kept = (layer.id, mode_bits());
-        let versions = self.wide_layers.entry(kept).or_default();
-        versions.retain(|e| Some(Arc::as_ptr(&e.layer) as usize) != from && !Arc::ptr_eq(&e.layer, layer));
-        while versions.len() >= WIDE_LAYER_VERSIONS
-            && let Some(oldest) = versions.iter().enumerate().min_by_key(|(_, e)| e.stamp).map(|(i, _)| i)
-        {
-            versions.swap_remove(oldest);
+        let stamp = self.stamp;
+        // Boxes are measured from others at the same resolution only ([`Self::wide_layer_boxes`]).
+        let is_source = |e: &WideLayerBoxes| Some(Arc::as_ptr(&e.layer) as usize) == from && e.raster_ppi == raster_ppi;
+        if let Some(versions) = self.wide_layers.get_mut(&kept) {
+            versions.retain(|e| !Arc::ptr_eq(&e.layer, layer) || e.raster_ppi != raster_ppi);
         }
-        versions.push(WideLayerBoxes { layer: layer.clone(), boxes: boxes.into(), stamp: self.stamp });
-        // All wide layers together keep at most WIDE_LAYER_BOXES boxes, this layer's in other modes
-        // included.
-        while self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() > WIDE_LAYER_BOXES
+        if !self.wide_layer_fits(layer) {
+            return;
+        }
+        let versions = self.wide_layers.entry(kept).or_default();
+        while versions.len() >= WIDE_LAYER_VERSIONS
+            && let Some((at, _)) = versions.iter().enumerate().filter(|(_, e)| e.stamp != stamp).min_by_key(|(_, e)| (!is_source(e), e.stamp))
+        {
+            versions.swap_remove(at);
+        }
+        while self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() + boxes.len() > wide_layer_budget()
             && let Some((key, at)) = self
                 .wide_layers
                 .iter()
                 .flat_map(|(key, versions)| versions.iter().enumerate().map(move |(at, e)| (*key, at, e)))
-                .filter(|(key, _, e)| *key != kept || !Arc::ptr_eq(&e.layer, layer))
-                .min_by_key(|(_, _, e)| e.stamp)
+                .filter(|(_, _, e)| e.stamp != stamp)
+                .min_by_key(|(_, _, e)| (e.stamp, !is_source(e)))
                 .map(|(key, at, _)| (key, at))
             && let Some(versions) = self.wide_layers.get_mut(&key)
         {
             versions.swap_remove(at);
-            if versions.is_empty() {
-                self.wide_layers.remove(&key);
-            }
         }
+        let entry = WideLayerBoxes { layer: layer.clone(), boxes: boxes.into(), raster_ppi, stamp };
+        self.wide_layers.entry(kept).or_default().push(entry);
+        self.wide_layers.retain(|_, versions| !versions.is_empty());
     }
 
     /// The member boxes kept for layer `n` ([`Self::wide_layer_boxes`]) when frame `f` can cull
@@ -1293,26 +1339,23 @@ impl Renderer {
             return None;
         }
         let stamp = self.stamp;
-        let kept = self.wide_layer_kept(n)?;
+        let kept = self.wide_layer_kept(n, raster_ppi_bits(f.symbols))?;
         kept.stamp = stamp;
         Some(kept.boxes.clone())
     }
 
     /// The member boxes of wide layer `n`, drawn in frame `f`, made again from its members when they
     /// were let go while its bounds were kept, for example after undo brings back an earlier
-    /// version of the layer. `None` when they would not fit beside the boxes kept for other layers
-    /// ([`WIDE_LAYER_BOXES`]), and in a patch frame, where measuring a member the draw would skip
-    /// could reject the patch: the members are then drawn as in any layer.
+    /// version of the layer, or to make room for others. `None` when they would not fit beside the
+    /// boxes used in this frame ([`Self::wide_layer_fits`]), and in a patch frame, where
+    /// measuring a member the draw would skip could reject the patch: the members are then drawn as
+    /// in any layer.
     fn wide_layer_remeasured(&mut self, f: &Frame, n: &Node) -> Option<Arc<[Option<Option<Rect>>]>> {
-        if f.patch.is_some()
-            || !Self::culls_by_kept_boxes(f)
-            || !keeps_member_boxes(n)
-            || self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() + n.children().map_or(0, Vec::len) > WIDE_LAYER_BOXES
-        {
+        if f.patch.is_some() || !Self::culls_by_kept_boxes(f) || !keeps_member_boxes(n) || !self.wide_layer_fits(n) {
             return None;
         }
-        let key = geom_key(n);
-        let layer = self.geom.get(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n))?.node.clone();
+        let (key, raster_ppi) = (geom_key(n), raster_ppi_bits(f.symbols));
+        let layer = self.geom.get(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n) && e.raster_ppi == raster_ppi)?.node.clone();
         self.geom.remove(&key);
         self.frame_bounds_of(f, &layer);
         self.wide_layer_drawn(f, n)
@@ -1512,7 +1555,7 @@ impl Renderer {
     fn node_bounds(&mut self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         match self.geom.get(&geom_key(n)) {
             // The entry keeps its node alive, so the address is that node's.
-            Some(e) if std::ptr::eq(Arc::as_ptr(&e.node), n) => e.bounds,
+            Some(e) if std::ptr::eq(Arc::as_ptr(&e.node), n) && e.raster_ppi == raster_ppi_bits(symbols) => e.bounds,
             _ => fx::cull_bounds(symbols, n),
         }
     }

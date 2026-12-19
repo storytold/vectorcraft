@@ -796,6 +796,21 @@ pub fn hit_test_with_unfilled_interior_origin(doc: &Document, p: Point, opt: Hit
     hit_test_skipping_with_unfilled_interior_origin(doc, p, opt, &|_| false, true)
 }
 
+/// [`hit_test`] without [`HitOptions::unfilled_interiors`], and whether it hit nothing but passed an
+/// unfilled closed path holding `p`. Only then can a hit test with that option hit something, and
+/// [`hit_test_in_unfilled_interiors`] finds it with the second walk alone.
+pub fn hit_test_noting_unfilled_interiors(doc: &Document, p: Point, opt: HitOptions) -> (Option<Hit>, bool) {
+    hit_test_walk_noting_interiors(doc, p, HitOptions { unfilled_interiors: true, ..opt }, &|_| false, true)
+}
+
+/// The second walk of a hit test with [`HitOptions::unfilled_interiors`], after
+/// [`hit_test_noting_unfilled_interiors`] passed an unfilled closed path holding `p`. It tests each
+/// object over that path again, its strokes as well as its interior: a compound shape's members are
+/// reached only once its unfilled area counts as hit.
+pub fn hit_test_in_unfilled_interiors(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
+    hit_test_walk(doc, p, HitOptions { unfilled_interiors: true, ..opt }, &|_| false, true)
+}
+
 /// Visibility of source anchors in the active view, sharing clip geometry and a work budget
 /// across the candidates for one hover.
 pub struct SourceAnchorVisibility<'d> {
@@ -1627,18 +1642,29 @@ fn hit_test_skipping_with_unfilled_interior_origin(
     skip: &dyn Fn(NodeId) -> bool,
     editable_only: bool,
 ) -> (Option<Hit>, bool) {
-    let probe = InteriorProbe::open(opt.unfilled_interiors && !opt.path_only && !opt.outline);
-    let painted = hit_test_walk(doc, p, HitOptions { unfilled_interiors: false, ..opt }, skip, editable_only);
-    if painted.is_some() {
+    let (painted, passed_interior) = hit_test_walk_noting_interiors(doc, p, opt, skip, editable_only);
+    if !passed_interior {
         return (painted, false);
     }
-    if !opt.unfilled_interiors || opt.path_only || opt.outline || !probe.seen() {
-        return (None, false);
-    }
-    drop(probe);
     let interior = hit_test_walk(doc, p, opt, skip, editable_only);
     let found_interior = interior.is_some();
     (interior, found_interior)
+}
+
+/// The walk of [`hit_test_skipping`] that does not look inside unfilled closed paths, and whether it
+/// hit nothing but passed one holding `p` that `opt` would hit inside ([`InteriorProbe`]).
+fn hit_test_walk_noting_interiors(
+    doc: &Document,
+    p: Point,
+    opt: HitOptions,
+    skip: &dyn Fn(NodeId) -> bool,
+    editable_only: bool,
+) -> (Option<Hit>, bool) {
+    let wanted = opt.unfilled_interiors && !opt.path_only && !opt.outline;
+    let probe = InteriorProbe::open(wanted);
+    let painted = hit_test_walk(doc, p, HitOptions { unfilled_interiors: false, ..opt }, skip, editable_only);
+    let passed_interior = wanted && painted.is_none() && probe.seen();
+    (painted, passed_interior)
 }
 
 /// One walk of [`hit_test_skipping`], with `opt` as given.

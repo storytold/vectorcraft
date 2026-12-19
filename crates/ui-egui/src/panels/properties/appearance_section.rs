@@ -5,9 +5,7 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{
-    Bind, Gap, LabelScheme, MemoKey, MemoProps, MemoView, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked,
-};
+use craft::ui::contract::{Bind, Gap, LabelScheme, MemoProps, MemoView, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked};
 use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
@@ -20,13 +18,28 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, Unit, WidthProfile};
 use vectorcraft_engine::cmd::globaledit;
 
+use super::document_sections::memoized_with_layout;
+use super::selection_sections::{Live, SectionProps, gesture_layout, previewing};
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_edits};
 use crate::panels::{self, appearance, first_selected, stroke};
 
 /// The Appearance section for the first selected object: its Fill and Stroke, the stroke's width
 /// profile, Opacity and the effect controls.
+///
+/// It shows in a `MemoView` keyed on [`AppearanceInputs`], so a frame that changes nothing it shows replays it.
 pub(super) fn appearance_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(n) = first_selected(app) else { return };
+    let inputs = AppearanceInputs::of(app, ui.ctx(), &n);
+    let layout = gesture_layout(app, ui.ctx());
+    memoized_with_layout("properties-appearance", SectionProps { app, inputs }, layout, appearance_body, ui);
+}
+
+/// The Appearance section's header and rows.
+fn appearance_body(p: &mut SectionProps<'_, AppearanceInputs>, ui: &mut Ui) {
+    #[cfg(test)]
+    super::selection_sections::tests::count_run(super::selection_sections::tests::Section::Appearance);
+    let app = &mut *p.app;
     let Some(n) = first_selected(app) else { return };
     super::section(tl!("Appearance")).show(ui, |ui, _| {
         fill_stroke_rows(app, ui);
@@ -34,6 +47,39 @@ pub(super) fn appearance_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         opacity_row(app, ui, &n);
         effects_row(app, ui, &n);
     });
+}
+
+/// What can change the Appearance section from outside it.
+#[derive(MemoProps)]
+struct AppearanceInputs {
+    /// What the Fill and Stroke rows follow, with the interface language and whether the section runs in every pass.
+    rows: RowInputs,
+    /// A generation of what the Profile, Opacity and effect rows show and edit.
+    shown: u64,
+    /// The plug-ins' revision: the fx button's menu lists their effects.
+    plugins: u64,
+}
+
+impl AppearanceInputs {
+    /// The inputs of the section now, with `n` the first selected object.
+    fn of(app: &mut VectorcraftApp, ctx: &egui::Context, n: &Node) -> Self {
+        let effects: Vec<(Option<usize>, usize, String)> = shown_effects(app, n).into_iter().map(|(item, k, id)| (item, k, id.to_owned())).collect();
+        // Only a single effect is named. Its name follows the interface language and the plug-ins.
+        let named = match effects.as_slice() {
+            [(_, _, id)] => Some(appearance::shown_effect_label(id)),
+            _ => None,
+        };
+        let shown = (
+            (n.id, n.opacity, panels::selection_target(app)),
+            (effects, named, effects_editable(app)),
+            profile_shows(app).then(|| stroke::profile_select_inputs(app)),
+        );
+        AppearanceInputs {
+            rows: RowInputs::of(app, ctx),
+            shown: crate::dock::inputs::generation(ctx, "properties-appearance", shown),
+            plugins: vectorcraft_plugins::registry::revision(),
+        }
+    }
 }
 
 /// The command button that shows `panel` in the dock, for the More Options icons.
@@ -63,19 +109,28 @@ fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     });
 }
 
+/// Whether the effect row adds and removes effects: not for a part of a symbol instance.
+fn effects_editable(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.symbol_part.is_none())
+}
+
+/// The effects of `n` while it is the one selected object: the fill's and stroke's (with the Appearance row that holds
+/// each) as well as its own. None for several objects.
+fn shown_effects<'n>(app: &VectorcraftApp, n: &'n Node) -> Vec<(Option<usize>, usize, &'n str)> {
+    if panels::selection_len(app) != 1 {
+        return vec![];
+    }
+    let own = n.appearance.effects.iter().enumerate().map(|(k, e)| (None, k, e.id.as_str()));
+    let items =
+        n.appearance.items.iter().enumerate().flat_map(|(i, it)| it.effects().iter().enumerate().map(move |(k, e)| (Some(i), k, e.id.as_str())));
+    own.chain(items).collect()
+}
+
 /// The fx button that opens the effect menu, as the Appearance panel's does, the Delete icon and
 /// the icon that shows the Appearance panel.
 fn effects_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
-    let editable = app.session.active().is_some_and(|st| st.selection.symbol_part.is_none());
-    // The effects of one selected object: the fill's and stroke's as well as its own.
-    let effects: Vec<(Option<usize>, usize, &str)> = if panels::selection_len(app) == 1 {
-        let own = n.appearance.effects.iter().enumerate().map(|(k, e)| (None, k, e.id.as_str()));
-        let items =
-            n.appearance.items.iter().enumerate().flat_map(|(i, it)| it.effects().iter().enumerate().map(move |(k, e)| (Some(i), k, e.id.as_str())));
-        own.chain(items).collect()
-    } else {
-        vec![]
-    };
+    let editable = effects_editable(app);
+    let effects = shown_effects(app, n);
     Row::new().show(ui, |ui, _| {
         let fx = Button::new("fx").tooltip(tl!("Add New Effect")).enabled(editable).show(ui);
         if editable {
@@ -131,12 +186,16 @@ fn edited_strokes_profiled(app: &mut VectorcraftApp) -> bool {
 /// The row also shows when the shown stroke is uniform and another stroke the list edits has a
 /// variable width ([`edited_strokes_profiled`]), so that Uniform can remove it.
 fn width_profile_row(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if profile_shows(app) {
+        Field::new(tl!("Profile")).show(ui, |ui, _| stroke::profile_select(app, ui));
+    }
+}
+
+/// Whether [`width_profile_row`] shows.
+fn profile_shows(app: &mut VectorcraftApp) -> bool {
     let stroke = panels::current_stroke(app);
     let profile = stroke.as_ref().and_then(|s| s.profile.as_ref());
-    if app.session.tool_id() != "width" && WidthProfile::id_of(profile) == "uniform" && !edited_strokes_profiled(app) {
-        return;
-    }
-    Field::new(tl!("Profile")).show(ui, |ui, _| stroke::profile_select(app, ui));
+    app.session.tool_id() == "width" || WidthProfile::id_of(profile) != "uniform" || edited_strokes_profiled(app)
 }
 
 /// The Fill and Stroke rows, with the Control bar's widgets: the chips (a click opens the
@@ -146,6 +205,7 @@ fn width_profile_row(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// They show in a `MemoView` keyed on [`RowInputs`], so a frame that changes nothing they show replays them.
 pub(super) fn fill_stroke_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let inputs = RowInputs::of(app, ui.ctx());
+    let layout = gesture_layout(app, ui.ctx());
     let props = RowProps { app, inputs };
     #[cfg(test)]
     if super::document_sections::tests::shown_directly() {
@@ -154,7 +214,12 @@ pub(super) fn fill_stroke_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         props.app.ui.properties_panel.stroke_popover_open = open;
         return;
     }
-    let open = MemoView::new("properties-fill-stroke", props, rows).shown_out_of_view().show(ui).unwrap_or(false);
+    let view = MemoView::new("properties-fill-stroke", props, rows).shown_out_of_view();
+    let open = match layout {
+        Some(layout) => view.layout_version(layout).show(ui),
+        None => view.show(ui),
+    };
+    let open = open.unwrap_or(false);
     app.ui.properties_panel.stroke_popover_open = open;
 }
 
@@ -199,10 +264,9 @@ impl RowInputs {
         let weight = stroke::shown_weight(app, panels::current_stroke(app).as_ref(), &panels::stroke_mixed(app, ctx));
         let unit = app.session.stroke_unit();
         // A chip's popover (Swatches, Color Mixer, Gradient) and the Stroke popover show whole panels, which read far more
-        // of the app than the rows do. An open preview or a gesture in progress changes what the rows show without a
-        // revision the key follows.
+        // of the app than the rows do. A field's, a dialog's or a menu's preview can change what the rows show without
+        // anything the key follows. The active tool's gesture changes it only where the paints or the weight change.
         let popover = app.ui.paint_popover.is_some() || app.ui.properties_panel.stroke_popover_open;
-        let previewing = !app.edit_previews.is_empty() || !app.edit_scopes.is_empty() || app.session.in_interaction();
         RowInputs {
             paints: (stroke::paint_digest(&fill), stroke::paint_digest(&stroke_paint)),
             color: panels::color_key(),
@@ -211,23 +275,8 @@ impl RowInputs {
             target: stroke::target_key(&stroke::edit_target(app, ctx)),
             unit: Unit::ALL.iter().position(|u| *u == unit).unwrap_or(usize::MAX),
             bare_points: app.session.prefs.numbers_without_units_are_points,
-            live: Live(popover || previewing),
+            live: Live(popover || previewing(app)),
             lang: crate::i18n::current(),
-        }
-    }
-}
-
-/// Whether the rows run in every pass: while a popover they open is open, or a preview or a gesture is in progress.
-/// Their key then changes in every pass, so the containers in the rows measure as they do shown directly.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Live(bool);
-
-impl MemoProps for Live {
-    fn key(&self, key: &mut MemoKey) {
-        if self.0 {
-            key.changes_every_pass();
-        } else {
-            key.feed_hash(&0u8);
         }
     }
 }
