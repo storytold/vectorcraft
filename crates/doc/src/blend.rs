@@ -781,6 +781,13 @@ fn hide_stroke(o: &mut StrokeLayer) {
     o.plate_source = None;
 }
 
+/// Whether step stroke `s` (appearance item `item`) draws in the composite: [`paints`], with the
+/// paint a separation plate cleared ([`source_paint`]), so arrowheads keep their contours on
+/// every plate.
+fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
+    item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
+}
+
 /// Find the key that supplies each drawn arrowhead end. When both keys supply the same end,
 /// use the nearer key because all strokes share the same contour order.
 fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> (Option<Side>, Option<Side>) {
@@ -797,7 +804,7 @@ fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> 
     if appearance_stacks_match(a, b) {
         for ((item, x), y) in out.items.iter().zip(&a.items).zip(&b.items) {
             if let (AppearanceItem::Stroke(stroke), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) = (item, x, y)
-                && paints(item)
+                && draws_in_composite(item, stroke)
             {
                 let side = painted_against_none(source_paint(x), source_paint(y), tc);
                 add(stroke, if side == Some(Side::B) { Side::B } else { near });
@@ -808,7 +815,7 @@ fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> 
         let top = out.items.iter().rposition(|item| !item.is_fill());
         for (i, item) in out.items.iter().enumerate() {
             if let AppearanceItem::Stroke(stroke) = item
-                && paints(item)
+                && draws_in_composite(item, stroke)
             {
                 add(stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near });
             }
@@ -3994,10 +4001,19 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
                 _ => 0,
             })
             .sum()
-    } else if let (Some(x), Some(y)) = (a.stroke(), b.stroke()) {
-        stroke_cost(x, y)
     } else {
-        0
+        // A front key's stroke against a back key with no stroke row is not interpolated: it is
+        // copied whole (out and back when an open key blends with a closed one) or switched in
+        // halfway.
+        match (a.stroke(), b.stroke()) {
+            (Some(x), Some(y)) => stroke_cost(x, y),
+            (None, Some(y)) => {
+                let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
+                let folds = closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open;
+                profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny })
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -4858,6 +4874,9 @@ mod tests {
         let closed = (StrokeClosure::Closed, StrokeClosure::Closed);
         assert_eq!(appearance_profile_weight(&a, &b, closed), profile_tuple_weight(n));
         assert!(profile_tuple_weight(n) > 0);
+        // A back key with no stroke row at all is charged the same.
+        let filled = Appearance { items: vec![AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::None))], ..Default::default() };
+        assert_eq!(appearance_profile_weight(&filled, &b, closed), profile_tuple_weight(n));
         // An open front key against a closed back key draws its profile out and back.
         assert_eq!(appearance_profile_weight(&a, &b, (StrokeClosure::Closed, StrokeClosure::Open)), profile_tuple_weight(2 * n));
         assert_eq!(
@@ -5014,6 +5033,39 @@ mod tests {
         assert_eq!(end_heads[0].kind, Arrowhead::Triangle);
         assert!(start_heads[0].tip.y.abs() < 1e-9);
         assert!((end_heads[0].tip.y - 20.0).abs() < 1e-9);
+    }
+
+    /// A step's arrowheads stay on the same contours on a separation plate that clears a stroke's
+    /// paint as in the composite.
+    #[test]
+    fn arrowheads_keep_their_contours_on_a_plate_that_clears_a_stroke() {
+        let black = Paint::solid(Color::BLACK);
+        let end = arrowed(None, Some(Arrowhead::Triangle)).stroke().unwrap().clone();
+        let key = |id, x, ys: &[f64], first: StrokeLayer, second: StrokeLayer| {
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(first), AppearanceItem::Stroke(second)], ..Default::default() };
+            Node::path(NodeId(id), PathData::new(lines(x, x + 10.0, ys)), appearance)
+        };
+        // The back key's lower stroke has an end arrowhead; the front key grows another one.
+        let a = key(1, 0.0, &[0.0, 20.0, 40.0], end.clone(), StrokeLayer::new(Paint::None, 2.0));
+        let b = key(2, 100.0, &[0.0, 20.0], StrokeLayer::new(black.clone(), 2.0), end);
+        let grown_head = |a: &Node, b: &Node| {
+            let step = Lerp::new(a, b, (None, None)).at(0.25);
+            let path = step.stroke_path().unwrap();
+            let AppearanceItem::Stroke(grown) = &step.appearance.items[1] else { panic!("a step stroke") };
+            crate::arrow::stroke_pieces(&path, grown).heads[0].tip.y
+        };
+        let composite = grown_head(&a, &b);
+        // On the plate the lower strokes print no ink; their paint is kept as the plate source.
+        let clear = |n: &Node| {
+            let mut n = n.clone();
+            let mut ap = (*n.appearance).clone();
+            if let AppearanceItem::Stroke(s) = &mut ap.items[0] {
+                s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::None)));
+            }
+            n.appearance = ap.into();
+            n
+        };
+        assert_eq!(grown_head(&clear(&a), &clear(&b)), composite);
     }
 
     #[test]
