@@ -903,12 +903,12 @@ fn flat_wrap(w: &vectorcraft_doc::WrapShape, union_budget: &mut usize) -> Vec<Fl
     let offset = wrap_offset(w.wrap.offset);
     let invert = w.wrap.invert;
     let original = w.path.to_bezpath();
-    if !in_range(&original) {
-        return vec![];
-    }
     let Some(mut members) = w.group_members() else {
         return polygons(&original).filter(|p| !p.is_empty()).map(|p| vec![(p, offset, invert)]).unwrap_or_default();
     };
+    if !in_range(&original) {
+        return vec![];
+    }
     // Bound the additional sweep work across all the groups in one text frame.
     let segments = original.elements().len();
     if let Some(remaining) = union_budget.checked_sub(segments.saturating_mul(segments)) {
