@@ -973,6 +973,57 @@ fn printing_notes_a_damaged_unlinked_placed_document_opacity_mask_on_a_translate
     }
 }
 
+/// A placed document moves the unlinked masks inside its symbols with the instances that draw them.
+#[test]
+fn printing_notes_a_damaged_unlinked_symbol_opacity_mask_in_a_placed_document_on_a_translated_tile() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut source = session(1);
+    let board = source.doc().unwrap().doc.artboards[0].rect;
+    let rect = json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 50, "height": 35});
+    let art = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    source.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut source, 8, 8);
+    let at = source.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    source.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 7.0 - at.x0, "dy": board.y0 + 6.0 - at.y0})).unwrap();
+    let mask = source.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    source.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    source.execute("transparency.unlinkOpacityMask", &json!({"ids": [art]})).unwrap();
+    source.execute("symbol.new", &json!({"name": "Unlinked mask", "ids": [art], "keepArt": false})).unwrap();
+    let doc = &source.doc().unwrap().doc;
+    let def = doc.symbols.iter().find(|d| d.name == "Unlinked mask").unwrap();
+    let mut pending = vec![def.art.as_ref()];
+    let mut unlinked = false;
+    while let Some(n) = pending.pop() {
+        unlinked |= n.extras().mask.as_ref().is_some_and(|m| !m.linked);
+        pending.extend(n.children().into_iter().flatten().map(|c| c.as_ref()));
+    }
+    assert!(unlinked, "the symbol keeps the unlinked mask");
+    let dir = crate::tests_links::Folder::new("print-placed-damaged-unlinked-symbol-mask");
+    let path = dir.file("masked.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
+
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let placed = s.execute("file.place", &json!({"path": path, "link": true, "at": [board.center().x + 40.0, board.center().y + 35.0]})).unwrap();
+    assert_eq!(placed["linked"], true);
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, vectorcraft_doc::NodeKind::PlacedDocument(_)));
+    // Tile 4 contains the translated instance, while the damaged image lies on tile 1 in the placed file.
+    let tiled = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "4"});
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}}}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}),
+    ];
+    for mut p in jobs {
+        for (k, v) in tiled.as_object().unwrap() {
+            p["settings"][k] = v.clone();
+        }
+        let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{p}: {}", v["warnings"]);
+    }
+}
+
 /// With artboards ignored, the sheets follow the art: a damaged image the flattener or Print as
 /// Bitmap draws into an image gets the warning once.
 #[test]

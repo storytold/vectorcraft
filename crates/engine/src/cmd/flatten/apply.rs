@@ -1355,10 +1355,10 @@ pub(crate) fn mask_drops_on<'a>(
     fn walk_visible<B>(
         n: &Node,
         mut clip: Rect,
-        (symbols, font_doc): (&vectorcraft_doc::SymbolBoxes, &Document),
+        (symbols, font_doc, placed_xf): (&vectorcraft_doc::SymbolBoxes, &Document, Affine),
         skip_templates: bool,
         f: &mut impl FnMut(&Node, Rect, &Document) -> std::ops::ControlFlow<B>,
-        expand: &mut impl FnMut(&Node, Rect) -> std::ops::ControlFlow<B, Option<Node>>,
+        expand: &mut impl FnMut(&Node, Rect, Affine) -> std::ops::ControlFlow<B, Option<Node>>,
         (depth, placed_depth, inline_depth): (usize, usize, u32),
     ) -> std::ops::ControlFlow<B> {
         use craft_geom::kurbo::Shape;
@@ -1380,15 +1380,21 @@ pub(crate) fn mask_drops_on<'a>(
         if (placed && placed_depth >= vectorcraft_doc::placed_document::MAX_DEPTH) || (inline && inline_depth >= vectorcraft_doc::MAX_INLINE_DEPTH) {
             return Continue(());
         }
-        if let Some(art) = expand(n, clip)? {
+        if let Some(art) = expand(n, clip, placed_xf)? {
             let read = match &n.kind {
                 NodeKind::PlacedDocument(p) => p.art_read(Some(symbols.document())).0,
                 _ => None,
             };
             let _lent = read.as_ref().map(|read| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts));
             let font_doc = read.as_ref().map_or(font_doc, |read| read.doc.as_ref());
+            // Expanded art carries the placement. The symbol definitions it refers to stay in the
+            // placed file's coordinates, so their unlinked masks are moved when they are expanded.
+            let placed_xf = match (&n.kind, read.as_ref()) {
+                (NodeKind::PlacedDocument(p), Some(read)) => p.art_xf(read.frame).unwrap_or(placed_xf),
+                _ => placed_xf,
+            };
             let depths = (depth + 1, placed_depth + usize::from(placed), inline_depth + u32::from(inline));
-            return walk_visible(&art, clip, (symbols, font_doc), skip_templates, f, expand, depths);
+            return walk_visible(&art, clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, depths);
         }
         // A compound paints its combined path with the compound's own appearance and mask.
         if evaluates_children(n) || matches!(n.kind, NodeKind::Compound { .. }) {
@@ -1398,7 +1404,7 @@ pub(crate) fn mask_drops_on<'a>(
         if n.clips() {
             let Some(path) = children.next() else { return Continue(()) };
             // The clipping path can paint outside its own outline.
-            walk_visible(path, clip, (symbols, font_doc), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
+            walk_visible(path, clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
             let Some((outline, _)) = effects::clip_outline(path) else { return Continue(()) };
             clip = clip.intersect(outline.bounding_box());
         }
@@ -1406,7 +1412,7 @@ pub(crate) fn mask_drops_on<'a>(
             return Continue(());
         }
         for child in children {
-            walk_visible(child, clip, (symbols, font_doc), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
+            walk_visible(child, clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
         }
         Continue(())
     }
@@ -1562,7 +1568,7 @@ pub(crate) fn mask_drops_on<'a>(
     let symbols = doc.symbol_boxes();
     let mut image_masks = HashMap::new();
     let mut expanded_nodes = 0_u64;
-    let mut expand = |n: &Node, clip: Rect| -> std::ops::ControlFlow<Result<bool>, Option<Node>> {
+    let mut expand = |n: &Node, clip: Rect, placed_xf: Affine| -> std::ops::ControlFlow<Result<bool>, Option<Node>> {
         if let NodeKind::PlacedDocument(p) = &n.kind {
             if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0) {
                 return Continue(None);
@@ -1646,6 +1652,11 @@ pub(crate) fn mask_drops_on<'a>(
                 // Inline artwork follows the glyph placement, including stroke scaling.
                 let mut art = (*def.art).clone();
                 art.transform(resolved.xf * inline.xf * doc.symbol_natural_xf(&run.symbol), true);
+                if placed_xf != Affine::IDENTITY
+                    && let Err(e) = place_unlinked_masks(&mut art, placed_xf)
+                {
+                    return Break(Err(e));
+                }
                 art.visible = true;
                 expanded_nodes += count;
                 children.push(Arc::new(art));
@@ -1718,11 +1729,16 @@ pub(crate) fn mask_drops_on<'a>(
         if let Err(e) = vectorcraft_doc::cancel::check() {
             return Break(Err(e.into()));
         }
+        let Some(mut art) = placed else { return Continue(None) };
+        // Inside a placed file, the unlinked masks of the definition are drawn with the placement.
+        if placed_xf != Affine::IDENTITY
+            && let Err(e) = place_unlinked_masks(&mut art, placed_xf)
+        {
+            return Break(Err(e));
+        }
         // The placed root draws regardless of the definition root's visibility.
-        Continue(placed.map(|mut art| {
-            art.visible = true;
-            art
-        }))
+        art.visible = true;
+        Continue(Some(art))
     };
     let mut check_mask = |n: &Node, clip: Rect, font_doc: &Document| {
         let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && may_draw_image(&m.art)) else { return Continue(()) };
@@ -1760,7 +1776,7 @@ pub(crate) fn mask_drops_on<'a>(
         probe(mask_art, bounds, font_doc)
     };
     for root in art {
-        let found = walk_visible(root, raster, (&symbols, doc), opts.skip_templates, &mut check_mask, &mut expand, (0, 0, 0));
+        let found = walk_visible(root, raster, (&symbols, doc, Affine::IDENTITY), opts.skip_templates, &mut check_mask, &mut expand, (0, 0, 0));
         if let Break(result) = found {
             return result;
         }
