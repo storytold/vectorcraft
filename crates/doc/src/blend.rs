@@ -2318,8 +2318,10 @@ fn group_appearance(n: &Node) -> &Appearance {
 /// Pairs of member indexes of two keys, `None` standing for a member that has no counterpart.
 type MemberPairs = Vec<(Option<usize>, Option<usize>)>;
 
-/// Whether a member can pair with several others without repeating child art or opacity mask art.
-/// Path and compound path steps do not copy the mask.
+/// Whether a member is eligible to pair with several others, subject to the shared weight limit.
+/// Paths and compound paths qualify even with a mask. Fallback steps can retain descendants.
+/// Text, images, symbol instances, placed documents and meshes qualify only without a mask.
+/// Groups and all other kinds are ineligible.
 fn is_shareable(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
@@ -4601,8 +4603,8 @@ impl StepCount {
     }
 
     /// What one step between keys `a` and `b` makes: itself and the steps of the blends in it.
-    /// Keys that blend member by member pair as [`member_pairing`] pairs them; anything else is a
-    /// copy of the nearer key.
+    /// Keys that blend member by member pair as [`member_pairing`] pairs them. For other pairs,
+    /// conservatively count the larger of the two keys as a copy, allowing for interpolated profiles.
     fn step(&mut self, a: &Node, b: &Node) -> usize {
         let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
         let inner = match member_pairing(a, b) {
@@ -8587,6 +8589,22 @@ mod tests {
     }
 
     #[test]
+    fn point_reach_includes_a_recycled_members_stroke() {
+        let black = || Paint::solid(Color::BLACK);
+        let (point, line) = point_and_line(
+            vec![round_stroke(Paint::None, 8.0, None), round_stroke(black(), 64.0, Some(0.125))],
+            vec![round_stroke(black(), 8.0, None), round_stroke(Paint::None, 64.0, Some(0.125))],
+        );
+        let one = Arc::new(group_of(vec![(*line).clone()]));
+        let two = Arc::new(group_of(vec![(*line).clone(), (*point).clone()]));
+        let widest = widest_step_outset(&line, &point);
+        assert!(widest > line.appearance.outset().max(point.appearance.outset()));
+        let reach = point_pair_reach(&one, &two, None).unwrap();
+        assert!(point_pair_pad(&one, &two, None) >= widest);
+        assert_steps_within(&one, &two, reach);
+    }
+
+    #[test]
     fn rail_reach_covers_cross_row_strokes_when_aligned_to_path() {
         // Both keys' strokes reach 4. Halfway, the step's stroke reaches about 102.
         let black = || Paint::solid(Color::BLACK);
@@ -9405,19 +9423,28 @@ mod tests {
         assert_eq!(member_pairs((4, 2), any, not_one)[3], (Some(3), None));
     }
 
-    /// A member that is a group is not shared among the other key's extra members, so a group of
-    /// many paths blended to a group holding one group of many paths makes steps no larger than
-    /// the two keys together.
+    /// A nested group pairs only with the first member of the larger group.
     #[test]
     fn shared_members_do_not_repeat_a_groups_members() {
-        let many = |x: f64| (0..40).map(|i| filled_square(x + f64::from(i) * 3.0, 0.0, 2.0)).collect::<Vec<_>>();
+        let many = |x: f64| (0..3).map(|i| filled_square(x + f64::from(i) * 3.0, 0.0, 2.0)).collect::<Vec<_>>();
         let flat = group_of(many(0.0));
         let nested = group_of(vec![group_of(many(500.0))]);
-        let lerp = Lerp::new(&flat, &nested, (None, None));
-        let limit = flat.count_with_masks() + nested.count_with_masks();
-        for t in [0.25, 0.75] {
-            let step = lerp.at(t);
-            assert!(step.count_with_masks() <= limit, "a step at {t} holds {} objects, more than {limit}", step.count_with_masks());
+        let shared = member_pairs((3, 1), |_| true, |_| true);
+        assert!(step_weight(&flat, &nested, &shared) < SMALL_STEP_WEIGHT);
+        assert_eq!(member_pairing(&flat, &nested), Some((false, vec![(Some(0), Some(0)), (Some(1), None), (Some(2), None)])));
+    }
+
+    #[test]
+    fn recycled_members_keep_the_picked_start() {
+        let one = group_of(vec![segment((0.0, 0.0), (40.0, 0.0))]);
+        let two = group_of(vec![segment((0.0, 100.0), (40.0, 100.0)), segment((0.0, 200.0), (40.0, 200.0))]);
+        let step = Lerp::new(&one, &two, (Some(1), None)).at(0.5);
+        let members = step_members(&step);
+        assert_eq!(members.len(), 2);
+        for member in members {
+            let path = member.path_data().unwrap();
+            let anchors = &path.subpaths[0].anchors;
+            assert!(anchors[0].p.x > anchors.last().unwrap().p.x, "each member starts at the right end");
         }
     }
 
@@ -9498,6 +9525,15 @@ mod tests {
         let rim: Vec<(f64, f64)> = (0..200).map(|i| (f64::from(i) * PI / 100.0).sin_cos()).map(|(y, x)| (500.0 + 50.0 * x, 50.0 * y)).collect();
         let step = Lerp::new(&squares, &polygon(&rim, Color::BLACK), (None, None)).at(0.75);
         assert_eq!(step_members(&step).len(), 10, "every square morphs into the detailed path");
+    }
+
+    #[test]
+    fn nested_group_fan_out_limits_shared_geometry() {
+        let rim: Vec<(f64, f64)> = (0..1000).map(|i| (f64::from(i) * PI / 500.0).sin_cos()).map(|(y, x)| (500.0 + 50.0 * x, 50.0 * y)).collect();
+        let path = polygon(&rim, Color::BLACK);
+        let branch = |y| group_of((0..10).map(|j| filled_square(f64::from(j) * 3.0, y, 2.0)).collect());
+        let nested = group_of(vec![group_of(vec![branch(0.0), branch(3.0)])]);
+        assert!(member_pairing(&nested, &path).is_none(), "the path would be repeated across too many nested members");
     }
 
     /// Expansion reserves the objects made by each shared member pair, including compound contours.
@@ -9640,6 +9676,18 @@ mod tests {
             blend_step_count(&group_of(vec![circle(0.0, 0.0, 20.0, red)]), &circle(200.0, 0.0, 20.0, blue), BlendSpacing::SmoothColor, 200.0);
         assert_eq!(grouped, plain);
         assert!(plain > 100, "red to blue asks for many steps, got {plain}");
+    }
+
+    #[test]
+    fn smooth_color_includes_recycled_member_pairs() {
+        let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+        let shared = circle(200.0, 0.0, 40.0, red);
+        let extra = circle(30.0, 0.0, 40.0, blue);
+        let plain = blend_step_count(&extra, &shared, BlendSpacing::SmoothColor, 200.0);
+        let two = group_of(vec![circle(0.0, 0.0, 40.0, red), extra]);
+        let one = group_of(vec![shared]);
+        assert_eq!(blend_step_count(&two, &one, BlendSpacing::SmoothColor, 200.0), plain);
+        assert!(plain > 100);
     }
 
     /// The steps of a group blended to a path are counted object by object as they expand.

@@ -21772,10 +21772,10 @@ rules are VectorCraft's own. The members that only the larger group has pair wit
 turn, starting from its first, so each morphs into one of them; one whose turn falls on a group or a live object such as a blend,
 an envelope or a repeat, or that meets an empty group, grows out of the other group's center. Only paths, compound paths, text,
 images, symbol instances, placed documents and meshes can be shared, and only paths and compound paths can be shared with an
-opacity mask. A group blended to a path, compound path or live shape pairs every
+opacity mask. A nonempty, nonclipping group blended to a path, compound path or live shape pairs every
 member with that shape, so each step is a group whose members morph into the shape, and the shape's fills and strokes
-stay on the members. Each pair of keys, and each pair of groups inside them, has its own limit: when repeating shared
-members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
+stay on the members. An empty group blended to a shape gives scaled copies of the nearer key. Each pair of keys, and each
+pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
 nearer key. A clipping group pairs only with a clipping group of as many members; against any other key its steps are
 scaled copies of the nearer key. Compound paths stay compound paths unless one key is a single point (a step of
