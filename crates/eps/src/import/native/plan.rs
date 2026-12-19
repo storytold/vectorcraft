@@ -775,7 +775,9 @@ const SAME_PLACE: f64 = 0.5;
 type Cell = (i64, i64);
 impl At {
     fn cell(&self) -> Option<Cell> {
-        self.start.filter(|p| p.x.is_finite() && p.y.is_finite()).zip(self.look.as_ref())
+        self.start
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .zip(self.look.as_ref())
             .map(|(p, _)| (steps(p.x, SAME_PLACE), steps(p.y, SAME_PLACE)))
     }
 }
@@ -892,7 +894,8 @@ impl Takes {
             if let Some(groups) = self.0.get_mut(w).and_then(|taken| taken.places.get_mut(look)) {
                 // A compatible group anchor is in one of the nine neighboring cells. Choose
                 // the earliest one if a cell can join more than one group.
-                let matching = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+                let matching = (-1..=1)
+                    .flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
                     .filter_map(|anchor| groups.get(&anchor).and_then(|bounds| bounds.including(cell).map(|next| (anchor, *bounds, next))))
                     .min_by_key(|(anchor, _, _)| *anchor);
                 if let Some((anchor, before, after)) = matching {
@@ -1059,7 +1062,12 @@ fn joined_by_two(word: &str, by: &[Arc<Holder>]) -> bool {
 
 /// Prepare only page objects whose ownership is undecided. Already-owned objects bypass the
 /// comparison and must not spend its layout or sorting budget.
-fn prepare_threaded_words(shown: &[Vec<Arc<Node>>], owner: &[Option<usize>], regions: &[Rect], budget: &mut usize) -> Option<(Vec<Placed>, Vec<usize>)> {
+fn prepare_threaded_words(
+    shown: &[Vec<Arc<Node>>],
+    owner: &[Option<usize>],
+    regions: &[Rect],
+    budget: &mut usize,
+) -> Option<(Vec<Placed>, Vec<usize>)> {
     let mut placed = Vec::with_capacity(shown.len());
     let unowned = shown.iter().enumerate().filter(|(j, _)| owner.get(*j).copied().flatten().is_none()).count();
     *budget = budget.checked_sub(unowned.checked_mul(regions.len())?)?;
@@ -1176,10 +1184,14 @@ pub(super) fn plan(
     let prepared = if shares.known.is_empty() {
         None
     } else {
-        let regions: Vec<_> = shares.known.keys().filter_map(|&slot| match content.get(slot) {
-            Some(Content::Made(_, Some(region), _)) => Some(*region),
-            _ => None,
-        }).collect();
+        let regions: Vec<_> = shares
+            .known
+            .keys()
+            .filter_map(|&slot| match content.get(slot) {
+                Some(Content::Made(_, Some(region), _)) => Some(*region),
+                _ => None,
+            })
+            .collect();
         prepare_threaded_words(shown, &owner, &regions, &mut flow_budget)
     };
     let ordinary_order: Vec<_> = (0..shown.len()).collect();
@@ -1911,14 +1923,18 @@ mod tests {
         let last = Rect::new(0.0, 200.0, 200.0, 240.0);
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let infos: Vec<_> = (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        let made = (0..count).map(|i| {
-            let r = if i == count - 1 { last } else { first };
-            let mut t = TextObject::point(Point::ZERO, if i == 0 { story.as_str() } else { "" }, CharStyle { size: 12.0, ..CharStyle::default() });
-            t.xf = Affine::IDENTITY;
-            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
-            Some((Box::new(Node::new(NodeId(i as u64 + 1), NodeKind::Text(Box::new(t)))), Some(r)))
-        }).collect();
+        let infos: Vec<_> =
+            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let made = (0..count)
+            .map(|i| {
+                let r = if i == count - 1 { last } else { first };
+                let mut t =
+                    TextObject::point(Point::ZERO, if i == 0 { story.as_str() } else { "" }, CharStyle { size: 12.0, ..CharStyle::default() });
+                t.xf = Affine::IDENTITY;
+                t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+                Some((Box::new(Node::new(NodeId(i as u64 + 1), NodeKind::Text(Box::new(t)))), Some(r)))
+            })
+            .collect();
         let page = |id, s, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -1941,7 +1957,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second, ordinary) = (Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(0.0, 200.0, 200.0, 240.0), Rect::new(10.0, 30.0, 65.0, 65.0));
-        let mut infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let mut infos: Vec<_> =
+            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
         let make = || vec![frame(1, "TWO", first), frame(2, "", second), frame(3, "TWO", ordinary)];
         let page = |id, x| {
@@ -1968,7 +1985,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
-        let mut infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let mut infos: Vec<_> =
+            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
         let page = |id, s, x, y| {
             let mut piece = text(id, s);
@@ -1978,7 +1996,15 @@ mod tests {
         };
         let shown = [page(10, "ONE", 10.0, 14.0), page(11, "TWO EXTRA", 20.0, 214.0), page(12, "TWO", 20.5, 214.0), page(13, "TWO", 21.0, 214.0)];
         let mut warn = vec![];
-        let content = plan(&infos, &[None, None], vec![frame(1, "ONE\nTWO", first), frame(2, "", second), None], None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+        let content = plan(
+            &infos,
+            &[None, None],
+            vec![frame(1, "ONE\nTWO", first), frame(2, "", second), None],
+            None,
+            Affine::IDENTITY,
+            [&shown, &[]],
+            &mut warn,
+        );
         let Some(Content::Page(parts)) = content.get(2) else { panic!("expected spare page text: {warn:?}") };
         assert_eq!(parts.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(11)]);
         assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
