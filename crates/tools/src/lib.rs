@@ -565,6 +565,30 @@ pub(crate) mod testutil {
         (d, id)
     }
 
+    /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
+    /// spine that leaves the first key to the right and comes down to `key`, which turns `key` a
+    /// quarter turn about its center. Returns the transform from where the key is stored to where
+    /// it is drawn.
+    pub fn add_turned_blend_key(d: &mut Document, key: Node) -> craft_geom::Affine {
+        use std::sync::Arc;
+        use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, NodeKind};
+        let (l, blend, first, key_id) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), key.id);
+        let first = Node::path(first, shapes::rectangle(Rect::new(-210.0, -110.0, -190.0, -90.0)), Appearance::default_art());
+        let spine = craft_geom::SubPath::polyline(&[Point::new(-200.0, -100.0), Point::new(100.0, -100.0), Point::new(100.0, 100.0)], false);
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(craft_geom::PathData::single(spine)),
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
+        let keys = vec![Arc::new(first), Arc::new(key)];
+        d.insert(Some(l), usize::MAX, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+        let m = vectorcraft_doc::hit::drawn_transform(d, key_id);
+        assert!((m * Point::new(130.0, 100.0)).distance(Point::new(100.0, 130.0)) < 1e-6, "a quarter turn about (100, 100)");
+        m
+    }
+
     /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
     /// box `r`; returns its id. Its file is never read.
     pub fn add_linked_page(d: &mut Document, r: Rect, path: &str) -> NodeId {
@@ -855,6 +879,7 @@ pub(crate) mod testutil {
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
             shape_widgets: true,
+            radial_repeat_center: false,
             fill_active: true,
             gradient_stop: None,
             tool_paints: false,
@@ -876,6 +901,7 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
+            select_width_edited_paths: false,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
@@ -902,6 +928,7 @@ pub(crate) mod testutil {
             measurement_labels: true,
             transform_tools_guides: true,
             spacing_guides: true,
+            drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,

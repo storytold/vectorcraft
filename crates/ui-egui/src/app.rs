@@ -4,7 +4,7 @@ use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::variant::Tone;
+use craft::theme::{ContrastChoice, variant::Tone};
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
@@ -116,7 +116,8 @@ impl VectorcraftApp {
                     },
                 ))
             }
-        };
+        }
+        .limits(crate::sysclip::CLIPBOARD_LIMITS);
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {
@@ -167,6 +168,7 @@ impl VectorcraftApp {
                 selection_box: None,
                 selection_page_bounds: None,
                 selection_bounds: None,
+                task_bar_anchor: None,
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
@@ -192,11 +194,15 @@ impl VectorcraftApp {
                 pressed_at: None,
                 pointer_presses_at: None,
                 keys_at: None,
+                type_keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
                 scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
+                value_pastes: vec![],
+                #[cfg(any(windows, test))]
+                value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
                 panes: Default::default(),
@@ -233,6 +239,7 @@ impl VectorcraftApp {
             },
             display_profile: Default::default(),
             perf: Perf::default(),
+            spans: Default::default(),
             dock_rt: Default::default(),
             titlebar_inset: 0.0,
             last_effect: None,
@@ -282,6 +289,7 @@ impl VectorcraftApp {
             retype_runs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
             prefs: None,
@@ -530,9 +538,11 @@ impl VectorcraftApp {
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.raw_input_with_removed_keys(ctx, raw, |_| {});
+        let modifiers = ctx.input_for(raw.viewport_id, |i| i.modifiers);
+        crate::canvas::value_box::note_keys(self, ctx, raw, modifiers);
     }
 
-    /// Reports the original indices of key events removed from this input.
+    /// Prepares input before Windows clipboard routing and reports the indices of removed keys.
     pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
@@ -540,7 +550,15 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
-        crate::canvas::value_box::note_keys(self, ctx, raw);
+    }
+
+    /// Saves the input that reached the Windows router's output, before the runtime filters it.
+    #[cfg(any(windows, test))]
+    pub fn remember_routed_value_input(ctx: &egui::Context, raw: &egui::RawInput) {
+        let mut raw = raw.clone();
+        let (time, modifiers) = ctx.input_for(raw.viewport_id, |input| (input.time, input.modifiers));
+        raw.time.get_or_insert_with(|| time + f64::from(raw.predicted_dt));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.routed"), (raw, modifiers)));
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
@@ -548,6 +566,17 @@ impl VectorcraftApp {
     /// stops and the scrub choice from the preferences, the command states and the host with
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
+        let t0 = monotonic_ms();
+        // Every pass of the frame before has run, a rerun its end-of-pass hooks asked for included.
+        self.spans.publish();
+        let input = self.frame_input_work(out);
+        self.spans.next_input_ms = monotonic_ms() - t0;
+        self.spans.input_runs += 1;
+        input
+    }
+
+    /// [`Self::frame_input`]'s work.
+    fn frame_input_work(&mut self, out: FrameOutput) -> FrameInput {
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
         // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
         if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
@@ -728,6 +757,7 @@ impl VectorcraftApp {
         }
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
+            || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
@@ -742,6 +772,9 @@ impl VectorcraftApp {
         }
         if let Some(wait) = recovery::frame(self, now) {
             // The timer and heartbeat run in an idle window too.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        if let Some(wait) = crate::autosave::frame(self, now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
         crate::keymap::note_os(ctx);
@@ -849,9 +882,13 @@ impl VectorcraftApp {
     /// input to the automation roots and turns a panic into an error message.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let pass_t0 = monotonic_ms();
         if ctx.current_pass_index() == 0 && self.ticked_pass != Some(ctx.cumulative_pass_nr()) {
             self.perf.early_events_ms = 0.0;
         }
+        // Floating document windows draw inside this pass, so only the last pass's canvases count.
+        self.spans.next_dock_ms = 0.0;
+        self.spans.next_canvas.clear();
         self.adopt_context(&ctx);
         updates_ui::frame_drawn(self, &ctx);
         self.note_confined_drop(&ctx);
@@ -864,6 +901,7 @@ impl VectorcraftApp {
                 }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                crate::canvas::value_box::note_has_keys(self, &ctx);
                 io::save::after_ui(self, &ctx);
                 // A font folder problem that a font lookup found, in this pass or before, shows in
                 // the status bar once, in the next frame.
@@ -892,6 +930,21 @@ impl VectorcraftApp {
         }
         // After the pass's UI, which reads whether the pass carries injected input.
         self.poll_input(&ctx);
+        self.end_pass_spans(&ctx, pass_t0);
+    }
+
+    /// Adds this pass's time and its requests to discard a pass to its frame's, which the next
+    /// [`Self::frame_input`] publishes. A request egui's pass limit denies is listed too.
+    fn end_pass_spans(&mut self, ctx: &egui::Context, pass_t0: f64) {
+        let spans = &mut self.spans;
+        if ctx.current_pass_index() == 0 {
+            spans.next_passes_ms = 0.0;
+            spans.next_discard_reasons.clear();
+        }
+        spans.next_passes = ctx.current_pass_index() + 1;
+        spans.next_passes_ms += monotonic_ms() - pass_t0;
+        spans.next_discard_reasons.extend(ctx.output(|o| o.request_discard_reasons.iter().map(discard_reason).collect::<Vec<_>>()));
+        spans.next_accesskit = ctx.with_accesskit_parents(|_| ()).is_some();
     }
 
     /// [`Self::ui`]'s work, inside its guard: the window's shell with its bars and the panels and
@@ -939,7 +992,9 @@ impl VectorcraftApp {
             .screen_mode(Bind::given(given))
             .allow_reveal(!self.ui.presenting())
             .body(|ui, cx, app: &mut VectorcraftApp| {
+                let t0 = monotonic_ms();
                 panel_docking::show(app, ui, cx.shell().as_ref());
+                app.spans.next_dock_ms += monotonic_ms() - t0;
                 crate::place::window_files(app, ui);
             });
         // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes
@@ -947,7 +1002,10 @@ impl VectorcraftApp {
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
-        crate::font_studio::show(self, &ctx);
+        // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
+        // had there.
+        chrome::status_readouts(self, ui);
+        crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
@@ -1014,6 +1072,13 @@ impl VectorcraftApp {
     }
 }
 
+/// A discard request as `file:line reason`, with the file's name only, so a reply does not carry
+/// the folders the app was built in.
+fn discard_reason(cause: &egui::RepaintCause) -> String {
+    let file = std::path::Path::new(cause.file).file_name().map_or(cause.file.into(), |name| name.to_string_lossy());
+    format!("{file}:{} {}", cause.line, cause.reason)
+}
+
 /// Use the same supported scale for the interface and the canvas. Invalid saved values fall back to 100%.
 fn applied_ui_scaling(saved: f64) -> f32 {
     if saved.is_finite() && saved > 0.0 { saved.clamp(0.75, 2.0) as f32 } else { 1.0 }
@@ -1036,7 +1101,8 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
-    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
+    let contrast = if prefs.ui_contrast == "high" { ContrastChoice::High } else { ContrastChoice::Standard };
+    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
@@ -1075,9 +1141,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(CaptionInk::Normal);
     // Menu rows, open menu bar titles and the command palette's active row show production's hover highlight.
     root.values.set(CommandHighlight::Hover);
-    // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
+    // Check boxes, radio buttons and switches that are on take the accent fill with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
-    root.values.set(ChoiceLook::Strong);
+    root.values.set(ChoiceLook::Fill);
     // Color swatches and the Fill and Stroke wells keep square corners, so a small sample shows its whole color.
     root.values.set(SwatchCorners::Square);
     // Floating panel groups and tool palettes are square palettes with a small shadow.

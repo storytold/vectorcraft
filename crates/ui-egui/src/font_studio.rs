@@ -10,10 +10,12 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce,
 };
+use craft::ui::dialog::Dialog;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
+use craft::ui::runtime::focus::{self, FocusTarget, Initial};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
@@ -23,6 +25,23 @@ use vectorcraft_engine::font_export::{
     export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
     validate_png_sample, validate_web_sample, web_package,
 };
+use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
+
+/// The focused control the Create Font body is scrolling into view, and the body's last scroll to it.
+#[derive(Clone, Debug)]
+struct FocusReveal {
+    id: egui::Id,
+    last_attempt: Option<RevealAttempt>,
+}
+
+/// One scroll of the Create Font body to a focused control: the control's rect, the part of it no clip cut off, and the
+/// time the scroll's animation ends.
+#[derive(Clone, Debug)]
+struct RevealAttempt {
+    rect: egui::Rect,
+    visible: egui::Rect,
+    settles_at: f64,
+}
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -51,6 +70,16 @@ pub(crate) struct Studio {
     suggestion: Option<(bool, String, bool)>,
     #[serde(skip)]
     opened_glyph: Option<u32>,
+    /// The control that took the focus, while the body scrolls it into view.
+    #[serde(skip)]
+    reveal: Option<FocusReveal>,
+    /// The last measured dialog width needed by the body's widest row.
+    #[serde(skip)]
+    min_dialog_width: f32,
+    /// Where the dialog opened and the last measured size that shows the whole body. The dialog keeps that top left
+    /// and takes that size until the user resizes it; a dialog the user moved grows from where it was put.
+    #[serde(skip)]
+    fit_dialog_rect: Option<egui::Rect>,
     #[serde(skip)]
     error: String,
     #[serde(skip)]
@@ -84,6 +113,12 @@ pub(crate) struct Studio {
     pair: Option<(char, char)>,
     #[serde(skip)]
     checked_format: Option<&'static str>,
+    #[serde(skip)]
+    specimen_sizes: Option<Vec<f64>>,
+    /// The number of the PDF specimen export whose sizes may still show. A later export or a settings change drops it,
+    /// so a save that finishes afterwards shows no notice.
+    #[serde(skip)]
+    specimen_export: Option<u64>,
     #[serde(skip)]
     kern_left: String,
     #[serde(skip)]
@@ -288,9 +323,24 @@ impl Studio {
         Ok(())
     }
 
+    /// Clears the size notice and drops the specimen export that may still report its sizes.
+    fn clear_specimen_notice(&mut self) {
+        self.specimen_sizes = None;
+        self.specimen_export = None;
+    }
+
     fn perform_action(&mut self, app: &mut VectorcraftApp, action: &str) {
         self.error.clear();
         self.suggestion = None;
+        // Each export clears the previous size notice and save error before validation.
+        if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf" | "web" | "ttc" | "otc") {
+            self.clear_specimen_notice();
+            app.ui.font_import_error = None;
+        }
+        if action == "pdf" {
+            app.ui.font_specimen_exports += 1;
+            self.specimen_export = Some(app.ui.font_specimen_exports);
+        }
         if action == "import" {
             app.ui.font_import_error = self.build(app, action).err();
             return;
@@ -331,15 +381,16 @@ impl Studio {
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
             file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Free, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
-                if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-                    app.ui.font_import_error = Some(error.clone());
-                }
+                show_in_panel(app, "document.exportFont", &error);
                 Err(error)
             });
             return Ok(());
         }
         if ext == "png" {
             validate_png_sample(&self.sample)?;
+        }
+        if ext == "pdf" {
+            check_sample_limits(&self.sample)?;
         }
         if ext == "web" {
             validate_web_sample(&self.sample)?;
@@ -352,7 +403,7 @@ impl Studio {
             if !file_asks::can(app, PickKind::Open) {
                 return Err("No file picker is available.".into());
             }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff", "woff2"]);
             let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
             let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
@@ -436,6 +487,8 @@ impl Studio {
         letters.check_format(ext)?;
         let request = if ext == "png" {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
+        } else if ext == "pdf" {
+            PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
         } else if ext == "csv" {
             spacing_csv_request()
         } else if ext == "web" {
@@ -448,64 +501,82 @@ impl Studio {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
         };
-        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_import_error = None;
+        let command = if ext == "pdf" { SPECIMEN_COMMAND } else { "document.exportFont" };
+        let exporting = app.session.active().map(|st| st.uid);
+        let specimen_export = self.specimen_export;
         if app.files_host().files().browser_saves() {
+            let mut specimen_sizes = None;
             let (bytes, warnings) = if ext == "png" {
                 let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 (image.encode_png().map_err(|e| e.to_string())?, Vec::new())
+            } else if ext == "pdf" {
+                let pdf = specimen(letters, &self.family, &self.pairs, &self.sample, &self.features, None)?;
+                specimen_sizes = Some(pdf.sizes);
+                (pdf.bytes, Vec::new())
             } else if ext == "web" {
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 (web_package(letters, &self.family, &self.pairs, sample)?, Vec::new())
             } else {
                 vectorcraft_engine::font_export::export_with_warnings(letters, &self.family, &self.pairs, ext)?
             };
-            app.ui.font_import_error = None;
-            // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
+            let uid = self.uid;
             // The bytes are already built, so the save does not depend on the active drawing.
             file_asks::save_with_failures(app, request, bytes, Owner::Free, move |app, picked| {
-                let Picked::Failed(error) = picked else {
-                    show_export_warnings(app, uid, warnings);
-                    return Ok(serde_json::Value::Null);
-                };
-                if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-                    app.ui.font_import_error = Some(error.clone());
+                if let Picked::Failed(error) = picked {
+                    show_in_panel(app, command, &error);
+                    return Err(error);
                 }
-                Err(error)
+                if matches!(picked, Picked::Saved { .. } | Picked::Downloaded(_))
+                    && let Some(sizes) = specimen_sizes
+                {
+                    record_specimen_sizes(app, uid, specimen_export, sizes);
+                }
+                show_export_warnings(app, exporting, warnings);
+                Ok(serde_json::Value::Null)
             });
         } else {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
             params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
-            if matches!(ext, "png" | "csv" | "web") {
+            if matches!(ext, "png" | "pdf" | "csv" | "web") {
                 let sample = if ext == "csv" && self.sample.is_empty() { &self.mapped } else { &self.sample };
                 params["sample"] = sample.clone().into();
             }
-            let revision = app.session.active().map(|st| st.revision);
-            app.ui.font_import_error = None;
-            file_asks::ask(app, request, Owner::Document, move |app, picked| {
-                let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
-                let result = if app.session.tool_editing() {
-                    Err("Finish the current tool edit before working with the font.".into())
-                } else if app.session.active().map(|st| st.revision) != revision {
-                    Err("The document changed. Export the font again.".into())
-                } else if let Some(path) = path.to_str() {
+            if command == SPECIMEN_COMMAND {
+                params.as_object_mut().map(|params| params.remove("format"));
+            }
+            let uid = self.uid;
+            let document = app.session.active().map(|st| (st.uid, st.revision));
+            crate::io::save::ask_save_path(
+                app,
+                request,
+                Owner::Document,
+                (if ext == "web" { "zip" } else { ext }.to_string(), |_| false),
+                |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
+                Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, error)),
+                move |app, path| {
+                    if app.session.tool_editing() {
+                        return Err("Finish the current tool edit before working with the font.".into());
+                    }
+                    if app.session.active().map(|st| (st.uid, st.revision)) != document {
+                        return Err("The document changed. Export the font again.".into());
+                    }
                     params["path"] = path.into();
-                    app.run("document.exportFont", params)
-                } else {
-                    Err("Choose a Unicode file name.".into())
-                };
-                // A failed export also shows in the panel, which stays readable when the status bar is hidden.
-                if let Err(error) = &result {
-                    show_in_panel(app, "document.exportFont", error);
-                }
-                let result = result?;
-                let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
-                show_export_warnings(app, uid, warnings.iter().filter_map(serde_json::Value::as_str));
-                Ok(result)
-            });
+                    let result = app.run(command, params)?;
+                    if command == SPECIMEN_COMMAND
+                        && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
+                    {
+                        record_specimen_sizes(app, uid, specimen_export, sizes);
+                    }
+                    let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    show_export_warnings(app, exporting, warnings.iter().filter_map(serde_json::Value::as_str));
+                    Ok(result)
+                },
+            );
         }
         Ok(())
     }
@@ -544,12 +615,13 @@ impl Studio {
             .suggested_extension(ext)
             .filter("Font Collection", &[ext]);
         app.ui.font_import_error = None;
+        let command = "document.exportFontCollection";
         if app.files_host().files().browser_saves() {
             let collection = export_collection(&app.session, ext, None)?;
             // A failed save also shows in the panel, which stays readable when the status bar is hidden.
-            file_asks::save_with_failures(app, request, collection.bytes, Owner::Free, |app, picked| {
+            file_asks::save_with_failures(app, request, collection.bytes, Owner::Free, move |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
-                show_in_panel(app, "document.exportFontCollection", &error);
+                show_in_panel(app, command, &error);
                 Err(error)
             });
             return Ok(());
@@ -566,7 +638,7 @@ impl Studio {
         // The collection names its drawings, so the request outlives a change of the active drawing.
         file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
             if let Picked::Failed(error) = picked {
-                show_in_panel(app, "document.exportFontCollection", &error);
+                show_in_panel(app, command, &error);
                 return Err(error);
             }
             let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
@@ -576,13 +648,11 @@ impl Studio {
                 match (members(app), path.to_str()) {
                     (None, _) => Err("The drawings changed. Export the family collection again.".into()),
                     (Some(_), None) => Err("Choose a Unicode file name.".into()),
-                    (Some(documents), Some(path)) => {
-                        app.run("document.exportFontCollection", serde_json::json!({"format":format,"documents":documents,"path":path}))
-                    }
+                    (Some(documents), Some(path)) => app.run(command, serde_json::json!({"format":format,"documents":documents,"path":path})),
                 }
             };
             if let Err(error) = &result {
-                show_in_panel(app, "document.exportFontCollection", error);
+                show_in_panel(app, command, error);
             }
             result
         });
@@ -590,13 +660,41 @@ impl Studio {
     }
 }
 
-/// Shows a failed font or collection save in the open Create Font panel as well as in the status
-/// bar. The panel drops `cmd`'s parameter-error prefix and translates the command's message.
-fn show_in_panel(app: &mut VectorcraftApp, cmd: &str, error: &str) {
-    if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-        let prefix = vectorcraft_engine::EngineError::BadParams { cmd: cmd.into(), msg: String::new() }.to_string();
+/// Shows a save error and scrolls it into view in the open Create Font panel. The message leaves out the command's
+/// parameter-error prefix so the panel can translate it. Cancellation stays silent.
+fn show_in_panel(app: &mut VectorcraftApp, command: &str, error: &str) {
+    if error != "cancelled" && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
+        let prefix = vectorcraft_engine::EngineError::BadParams { cmd: command.into(), msg: String::new() }.to_string();
         app.ui.font_import_error = Some(error.strip_prefix(prefix.as_str()).unwrap_or(error).to_owned());
+        app.ui.scroll_to_font_import_error = true;
     }
+}
+
+/// Shows the `sizes` that specimen export number `export` used, unless a later export or a settings change in the window
+/// dropped that export.
+fn record_specimen_sizes(app: &mut VectorcraftApp, uid: Option<u64>, export: Option<u64>, sizes: Vec<f64>) {
+    let studio = app.ui.font_studio.as_mut().filter(|s| s.uid == uid).or_else(|| uid.and_then(|uid| app.ui.font_drafts.get_mut(&uid)));
+    if let Some(studio) = studio.filter(|studio| studio.specimen_export == export) {
+        studio.specimen_sizes = (sizes.len() < DEFAULT_SIZES.len()).then_some(sizes);
+    }
+}
+
+/// The notice naming the sizes a specimen uses and the default sizes it left out.
+fn specimen_size_notice(lang: crate::i18n::Lang, used: &[f64]) -> Option<String> {
+    let tr = |v: &'static str| crate::i18n::tr(lang, v);
+    let list = |sizes: &[f64]| {
+        let (last, rest) = sizes.split_last()?;
+        let last = last.to_string();
+        if rest.is_empty() {
+            return Some(last);
+        }
+        let first = rest.iter().map(f64::to_string).collect::<Vec<_>>().join(", ");
+        Some(tr("{first} and {last}").replace("{first}", &first).replace("{last}", &last))
+    };
+    let skipped: Vec<_> = DEFAULT_SIZES.into_iter().filter(|size| !used.contains(size)).collect();
+    let sizes = list(used)?;
+    let skipped = list(&skipped)?;
+    Some(tr("The specimen uses {sizes} pt. {skipped} pt did not fit the sample.").replace("{sizes}", &sizes).replace("{skipped}", &skipped))
 }
 
 /// Shows what a saved export left out in the status bar and keeps it for the exporting drawing's
@@ -647,8 +745,61 @@ fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked
     Ok(result)
 }
 
-fn show_error(ui: &mut egui::Ui, lang: crate::i18n::Lang, error: &str) {
-    Notice::new(Tone::Bad, error_text(lang, error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+fn show_error(ui: &mut egui::Ui, lang: crate::i18n::Lang, error: &str) -> egui::Response {
+    Notice::new(Tone::Bad, error_text(lang, error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui).response
+}
+
+/// Scrolls the Create Font body `ui` to the control that took the focus, starting the frame after the focus moved.
+/// `pending` tracks the control until its full bounds are visible, including when an inner list scrolls it into view. A control on the
+/// body's layer belongs to the body when its visible bounds lie inside the body's clip or it is fully clipped. The
+/// body stops after one scroll if the control exceeds the viewport on either axis, or after an animation ends with
+/// no change in the control's full or visible bounds. Only the painted pass updates `pending` and scrolls.
+fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let focused = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id));
+    let Some(control) = focused.filter(|control| {
+        control.layer_id == ui.layer_id() && (!control.interact_rect.is_positive() || ui.clip_rect().contains_rect(control.interact_rect))
+    }) else {
+        *pending = None;
+        return;
+    };
+    if control.gained_focus() {
+        *pending = Some(FocusReveal { id: control.id, last_attempt: None });
+        ctx.request_repaint();
+        return;
+    }
+    let Some(reveal) = pending.as_mut().filter(|reveal| reveal.id == control.id) else {
+        *pending = None;
+        return;
+    };
+    let (rect, visible) = (control.rect, control.interact_rect);
+    if visible.contains_rect(rect.shrink(0.5)) {
+        *pending = None;
+        return;
+    }
+    let (now, dt) = ctx.input(|input| (input.time, f64::from(input.unstable_dt)));
+    if let Some(last) = &reveal.last_attempt
+        && (last.rect, last.visible) == (rect, visible)
+    {
+        // Check again after the animation if the control's full and visible bounds are unchanged.
+        if now - dt <= last.settles_at {
+            ctx.request_repaint_after_secs((last.settles_at - now).max(0.) as f32);
+        } else {
+            *pending = None;
+        }
+        return;
+    }
+    ui.scroll_to_rect(rect, None);
+    if rect.width() > ui.clip_rect().width() || rect.height() > ui.clip_rect().height() {
+        *pending = None;
+    } else {
+        let settles_at = now + f64::from(ui.style().scroll_animation.duration.max);
+        reveal.last_attempt = Some(RevealAttempt { rect, visible, settles_at });
+        ctx.request_repaint();
+    }
 }
 
 /// The text of a panel error in `lang`. The family collection's drawing label at the end of a
@@ -989,7 +1140,9 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
-pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
+/// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
@@ -1046,6 +1199,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.spacing = None;
         s.mapped.clear();
         s.checked_format = None;
+        s.clear_specimen_notice();
     }
     let lang = app.ui_language();
     let tr = |v: &'static str| crate::i18n::tr(lang, v);
@@ -1059,7 +1213,25 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if active_board.map(|board| board.id) != s.opened_glyph {
         s.opened_glyph = None;
     }
-    egui::Window::new(tr("Create Font")).open(&mut open).default_width(480.).vscroll(true).show(ctx, |ui| {
+    // A tool window: Tab and Shift+Tab move on past its first and last controls to the rest of the window.
+    let width = s.min_dialog_width;
+    let fit_rect = s.fit_dialog_rect;
+    let dialog = Dialog::new(tr("Create Font").to_owned())
+        .modeless()
+        .resizable(true)
+        .initial_focus(Initial::Keep)
+        .overlay(|overlay| {
+            let focus = overlay.focus.trap(false);
+            overlay.focus(focus).min_size(egui::vec2(width, 0.)).fit_saved_layer_size_to_room(true)
+        })
+        .opened(Bind::bound(&mut open));
+    // A section opened or closed after the dialog opened resizes the dialog to the body from the same top left, or from
+    // where the user moved it, until the user resizes it.
+    let dialog = match fit_rect {
+        Some(rect) => dialog.first_place(rect.min, egui::Align2::LEFT_TOP).overlay(|overlay| overlay.size(rect.size())),
+        None => dialog,
+    };
+    let mut body = |ui: &mut egui::Ui| {
         ui.push_id(uid, |ui| {
             if st.is_some() {
                 ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
@@ -1069,12 +1241,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let label = tr("Characters to import");
                 ui.label(label);
                 TextField::new(label, Bind::bound(&mut s.import_characters)).show(ui);
-                if Button::new(tr("Choose TTF, OTF, or WOFF")).show(ui).clicked() {
+                if Button::new(tr("Choose TTF, OTF, WOFF, or WOFF2")).show(ui).clicked() {
                     action = Some("import");
                 }
             });
+            let scroll_to_error = std::mem::take(&mut app.ui.scroll_to_font_import_error);
             if let Some(error) = &app.ui.font_import_error {
-                show_error(ui, lang, error);
+                let response = show_error(ui, lang, error);
+                if scroll_to_error {
+                    response.scroll_to_me(None);
+                }
             }
             let Some(st) = st else { return };
             let mut changed = false;
@@ -1089,22 +1265,20 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ("Trademark", &mut metadata.trademark),
                     ("License website", &mut metadata.license_url),
                 ] {
-                    let label = ui.label(tr(caption));
-                    let response = ui.text_edit_singleline(value).labelled_by(label.id);
-                    if response.gained_focus() {
-                        response.scroll_to_me(None);
-                    }
-                    changed |= response.changed();
+                    let label = tr(caption);
+                    ui.label(label);
+                    let before = value.clone();
+                    TextField::new(label, Bind::bound(&mut *value)).limit(None).escape_keeps().show(ui);
+                    changed |= *value != before;
                 }
                 for (caption, value) in
                     [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
                 {
-                    let label = ui.label(tr(caption));
-                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
-                    if response.gained_focus() {
-                        response.scroll_to_me(None);
-                    }
-                    changed |= response.changed();
+                    let label = tr(caption);
+                    ui.label(label);
+                    let before = value.clone();
+                    TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
+                    changed |= *value != before;
                 }
             });
             ui.collapsing(tr("Glyph components and anchors"), |ui| {
@@ -1113,12 +1287,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ("Base anchors (A=top:300:700)", &mut s.features.base_anchors),
                     ("Mark anchors (choose top or bottom)", &mut s.features.mark_anchors),
                 ] {
-                    let label = ui.label(tr(caption));
-                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
-                    if response.gained_focus() {
-                        response.scroll_to_me(None);
-                    }
-                    changed |= response.changed();
+                    let label = tr(caption);
+                    ui.label(label);
+                    let before = value.clone();
+                    TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
+                    changed |= *value != before;
                 }
                 ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
                 ui.label(tr("Composed glyphs use the first component's advance and metrics."));
@@ -1329,8 +1502,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
             ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
             ui.collapsing(tr("Glyph metrics"), |ui| {
-                let label = ui.label(tr("Character for custom metrics"));
-                let character = ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
+                let label = tr("Character for custom metrics");
+                ui.label(label);
+                let character = TextField::new(label, Bind::bound(&mut s.metric_character)).limit(None).escape_keeps().show(ui).response.id;
                 if ui.button(tr("Set custom metrics")).clicked() {
                     match s.set_custom_metrics(&st.doc) {
                         Ok(()) => changed = true,
@@ -1371,8 +1545,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if let Some((ch, had_focus)) = remove {
                     s.features.glyph_metrics.remove(&ch);
                     if had_focus {
-                        character.request_focus();
-                        character.scroll_to_me(None);
+                        focus::request(ui.ctx(), FocusTarget::Id(character));
                     }
                     changed = true;
                 }
@@ -1457,6 +1630,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 s.error.clear();
                 s.mapped.clear();
                 s.checked_format = None;
+                s.clear_specimen_notice();
             }
             ui.horizontal(|ui| {
                 if ui.button(tr("Save Settings")).clicked() {
@@ -1482,6 +1656,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if ui.button(tr("PNG Proof")).clicked() {
                     action = Some("png");
                 }
+                if ui.button(tr("PDF Specimen")).clicked() {
+                    action = Some("pdf");
+                }
                 if ui.button(tr("Web font package")).clicked() {
                     action = Some("web");
                 }
@@ -1496,6 +1673,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
             if let Some(format) = s.checked_format {
                 let message = format!("{format} {}", tr("export is ready."));
+                Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            }
+            if let Some(message) = s.specimen_sizes.as_deref().and_then(|sizes| specimen_size_notice(lang, sizes)) {
                 Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
             if !s.mapped.is_empty() {
@@ -1545,7 +1725,48 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
             Notice::new(Tone::Warn, warnings.join(" ")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
+        reveal_focused(ui, &mut s.reveal);
+    };
+    // The body scrolls inside the dialog, so a control that takes the focus scrolls into view.
+    let mut measured_width = width;
+    let mut measured_rect = fit_rect;
+    dialog.show(ui, |ui, _| {
+        // The scroll view ends where the dialog shows its body, so a control scrolled into the view is in sight.
+        let shown = (ui.clip_rect().bottom() - ui.max_rect().top()).max(0.);
+        let body_width = ui.max_rect().width();
+        let scroll = egui::ScrollArea::vertical().id_salt("create-font-body").max_height(shown).min_scrolled_height(shown.min(64.)).show(ui, |ui| {
+            body(ui);
+        });
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            let scrollbar = if scroll.content_size.y > scroll.inner_rect.height() { ui.spacing().scroll.allocated_width() } else { 0. };
+            let viewport_width = body_width - scrollbar;
+            let content_width = scroll.content_size.x;
+            let layer = ui.ctx().memory(|memory| memory.area_rect(ui.layer_id().id));
+            // Keep the previous floor unless the content exceeds the offered width by more than a pixel.
+            if content_width - viewport_width > 1. / ui.pixels_per_point()
+                && let Some(layer) = layer
+            {
+                let chrome = (layer.width() - body_width).max(0.);
+                measured_width = content_width + chrome + scrollbar;
+            }
+            // The height that shows the whole body: the layer's chrome around the scroll view and the body's height.
+            if let Some(layer) = layer {
+                let height = layer.height() - scroll.inner_rect.height() + scroll.content_size.y;
+                let size = egui::vec2(layer.width(), height);
+                if fit_rect.is_none_or(|fit| (fit.size() - size).abs().max_elem() > 0.5) {
+                    measured_rect = Some(egui::Rect::from_min_size(fit_rect.map_or(layer.min, |fit| fit.min), size));
+                }
+            }
+        }
     });
+    if measured_width != width {
+        s.min_dialog_width = measured_width;
+        ctx.request_repaint();
+    }
+    if measured_rect != fit_rect {
+        s.fit_dialog_rect = measured_rect;
+        ctx.request_repaint();
+    }
     if add.is_some() || jump.is_some() {
         s.error.clear();
     }
@@ -1603,6 +1824,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     if !open {
         app.ui.font_import_error = None;
+        app.ui.scroll_to_font_import_error = false;
     }
     s.open = open;
     app.ui.font_studio = Some(s);
@@ -1824,7 +2046,9 @@ mod tests {
         let mut app = app_with_artboards(&[]);
         let picker = crate::tests::picks::scripted(&mut app);
         let mut studio = Studio { family: "Proof".into(), sample: "A\n".repeat(21), ..Default::default() };
+        app.ui.font_import_error = Some("Could not show the save dialog.".into());
         studio.perform_action(&mut app, "png");
+        assert!(app.ui.font_import_error.is_none());
         assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
         assert!(picker.requests().is_empty());
 
@@ -1845,6 +2069,27 @@ mod tests {
         studio.perform_action(&mut app, "png");
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    /// PDF Specimen refuses a sample over its limits before it asks for a file, a single line over 80 characters
+    /// included, and asks for a file for a sample at the limits.
+    #[test]
+    fn pdf_specimen_checks_the_sample_before_asking_for_a_file() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), ..Default::default() };
+        for sample in ["A\n".repeat(21), format!("A\n{}", "é".repeat(81)), "A".repeat(81)] {
+            studio.sample = sample;
+            studio.perform_action(&mut app, "pdf");
+            assert!(picker.requests().is_empty(), "no file is asked for with {:?}", studio.sample);
+            assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        }
+
+        studio.sample = format!("{}{}", "A\r\n".repeat(19), "é".repeat(80));
+        studio.perform_action(&mut app, "pdf");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
         Ok(())
     }
 
@@ -1869,7 +2114,7 @@ mod tests {
         studio.perform_action(&mut desktop, "web");
         assert!(studio.error.is_empty(), "{}", studio.error);
         desktop.run("shape.rectangle", serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20}))?;
-        desktop_picker.answer(&["/tmp/Proof-Regular-web.zip"]);
+        desktop_picker.answer_saved("/tmp/Proof-Regular-web.zip", None);
         file_asks::poll(&mut desktop);
         assert_eq!(desktop.ui.font_import_error.as_deref(), Some("The document changed. Export the font again."));
         studio.sample = "A".repeat(81);
@@ -1929,6 +2174,7 @@ mod tests {
         file_asks::poll(&mut app);
         assert_eq!(app.ui.status, "Could not save spacing.csv");
         assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save spacing.csv"));
+        assert!(app.ui.scroll_to_font_import_error, "a failed CSV save scrolls to its error");
         assert!(studio.spacing.is_some());
 
         studio.build(&mut app, "csv")?;
@@ -2428,9 +2674,11 @@ mod tests {
         app.run("type.createFont", serde_json::json!({}))?;
         app.select_tool("artboard");
         app.session.set_tool_option("selected", &serde_json::json!([1, 0]));
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.));
         panel.click("Assign glyph artboards");
+        panel.advance(1.);
+        panel.frame();
         assert!(!panel.enabled("Assign characters"), "no characters entered");
         let notice = "Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.";
         assert!(!panel.shows(notice));
@@ -2460,9 +2708,10 @@ mod tests {
         app.run("type.createFont", serde_json::json!({}))?;
         app.select_tool("artboard");
         app.session.set_tool_option("selected", &serde_json::json!([1, 0]));
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.));
         panel.click("Assign glyph artboards");
+        panel.advance(1.);
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.assign_characters = "XY".into();
         }
@@ -2489,7 +2738,7 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut app = app_with_artboards(&[]);
         app.run("type.createFont", serde_json::json!({}))?;
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.));
         panel.click("Assign glyph artboards");
         let notice = "Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.";
@@ -2880,10 +3129,8 @@ mod tests {
         let uid = app.session.active().map(|st| st.uid);
         let features = Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=100".into(), ..Default::default() };
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
-        panel.room(egui::vec2(800., 1600.));
-        let edge = panel.rect("Resize window bottom edge");
-        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
         panel.click("OpenType features");
         panel.advance(1.);
         panel.frame();
@@ -2932,10 +3179,10 @@ mod tests {
         let picker = Arc::new(ScriptedFiles::held().in_browser());
         picks::install_window_files(&mut app, Arc::clone(&picker));
         app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF, OTF, or WOFF";
+        let choose = "Choose TTF, OTF, WOFF, or WOFF2";
         panel.focus(choose);
         for picked in [
             Picked::Failed("Test font read failed.".into()),
@@ -3032,12 +3279,12 @@ mod tests {
         let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
         app.host.with_files(files.clone()).install(&ctx);
         app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
         let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert_eq!(files.limits(), [Some(limit)]);
         picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. large.ttf exceeds this limit.")));
         file_asks::poll(&mut panel.app());
@@ -3045,7 +3292,7 @@ mod tests {
         assert_eq!(panel.app().ui.font_import_error.as_deref(), Some("Choose a font file of at most 32 MiB."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert_eq!(files.limits(), [Some(limit), Some(limit)]);
         picker.answer(Picked::Cancelled);
         file_asks::poll(&mut panel.app());
@@ -3071,28 +3318,29 @@ mod tests {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let picker = picks::scripted_browser(&mut app);
         app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("Save Settings"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
-        panel.focus("Choose TTF, OTF, or WOFF");
-        assert!(panel.focused("Choose TTF, OTF, or WOFF"));
+        panel.focus("Choose TTF, OTF, WOFF, or WOFF2");
+        assert!(panel.focused("Choose TTF, OTF, WOFF, or WOFF2"));
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(picker.requests().is_empty());
         assert!(panel.shows_role("Enter 1 to 256 characters to import.", Role::ALERT));
 
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
+        assert_eq!(picker.requests()[0].filters[0].extensions, ["ttf", "otf", "woff", "woff2"]);
         picker.cancel();
         file_asks::poll(&mut panel.app());
         assert!(panel.app().session.documents().is_empty());
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         picker.fail("Test font read failed.");
         file_asks::poll(&mut panel.app());
         assert!(panel.app().ui.status.contains("Test font read failed."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         picker.answer_contents(&[("proof.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -3102,7 +3350,7 @@ mod tests {
         panel.click("Import font outlines");
         panel.advance(1.);
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert!(panel.app().session.close_document(0));
         panel.frame();
         assert!(panel.shows("Import font outlines"));
@@ -3126,10 +3374,8 @@ mod tests {
         let uid = app.session.active().map(|st| st.uid);
         let features = Features { ligatures: "f=g".into(), small_caps: "a=b".into(), ..Default::default() };
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
-        panel.room(egui::vec2(800., 1600.));
-        let edge = panel.rect("Resize window bottom edge");
-        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
         panel.focus("Fit margins to visible outlines");
         assert!(panel.ctx().memory(|m| m.focused()).is_some(), "the fit margins checkbox takes the focus");
         panel.app().session.set_active(1);
@@ -3167,6 +3413,537 @@ mod tests {
         }
     }
 
+    /// PDF Specimen writes to the chosen path and records a step after a successful desktop save.
+    #[test]
+    fn pdf_specimen_saves_the_specimen_where_picked() -> Result<(), String> {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+        use crate::tests::panel_harness::Panel;
+        use serde_json::json;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let notice = "The specimen uses 48, 36, 24, 18 and 12 pt. 72 pt did not fit the sample.";
+        for browser in [false, true] {
+            for (width, right, skipped) in [(300., 260., false), (10000., 9020., true)] {
+                let mut doc = Document::new(width, 1000.);
+                doc.artboards[0].name = "A".into();
+                let layer = doc.layers[0].id;
+                let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 200., right, 800.)), Appearance::default_art());
+                doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+                let mut session = vectorcraft_engine::Session::new();
+                session.add_document(doc, None);
+                let mut app = VectorcraftApp::new(session, Default::default());
+                app.session.prefs.interface_language = "en".into();
+                let picker = if browser { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
+                let uid = app.session.active().map(|st| st.uid);
+                app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+                let mut panel = Panel::showing(app, show);
+                panel.room(egui::vec2(800., 1600.)).frame();
+                let recording = panel.app().run(START_RECORDING, json!({}))?;
+                let name = recording["name"].as_str().ok_or("no recording name")?;
+                let ctx = panel.ctx().clone();
+                if !browser {
+                    let start = panel.app().session.journal.len();
+                    panel.click("PDF Specimen");
+                    assert_eq!(picker.requests().len(), 1, "PDF Specimen opens a save panel to cancel");
+                    picker.cancel();
+                    crate::tests::picks::poll(&mut panel.app(), &ctx);
+                    assert!(panel.app().session.journal_for_action(start).is_empty(), "canceling the save records no step");
+                }
+                panel.click("PDF Specimen");
+                panel.frame();
+                assert!(!panel.announces(notice), "the size notice waits for the save");
+                let request = picker.requests().pop().ok_or("PDF Specimen asks for no file")?;
+                assert_eq!(request.file_name.as_deref(), Some("Proof-specimen.pdf"), "the pick suggests a name for the specimen");
+                let dir = vectorcraft_testkit::TempDir::new("font-specimen-ui");
+                let file = dir.join(if browser { "Proof-specimen.pdf" } else { "Proof.pdf" });
+                let picked = if browser { file.clone() } else { dir.join("Proof") };
+                let collision = !browser && skipped;
+                if collision {
+                    std::fs::write(&file, b"existing proof").map_err(|e| e.to_string())?;
+                    panel.app().services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).is_file()));
+                }
+                picker.answer_saved(&picked.to_string_lossy(), None);
+                crate::tests::picks::poll(&mut panel.app(), &ctx);
+                if collision {
+                    assert_eq!(crate::tests::picks::replace_asked(&panel.app()).as_deref(), Some("Proof.pdf"));
+                    assert_eq!(std::fs::read(&file).map_err(|e| e.to_string())?, b"existing proof");
+                    crate::tests::picks::answer_replace(&mut panel.app(), true);
+                }
+                let written = if browser {
+                    picker.file(&file.to_string_lossy()).ok_or("the browser saved no specimen")?
+                } else {
+                    assert!(file.is_file(), "a bare save name writes Proof.pdf");
+                    assert!(!picked.exists(), "only Proof.pdf is written");
+                    std::fs::read(&file).map_err(|e| e.to_string())?
+                };
+                let error = panel.app().ui.font_studio.as_ref().map(|s| s.error.clone()).unwrap_or_default();
+                assert!(written.starts_with(b"%PDF-"), "the picked file holds the specimen PDF; error: {error}");
+                panel.frame();
+                let reported = panel.statuses().into_iter().find(|message| message.starts_with("The specimen uses "));
+                assert_eq!(reported.as_deref(), skipped.then_some(notice), "the panel announces the used sizes after saving, browser: {browser}");
+                let mut app = panel.app();
+                app.run(STOP_RECORDING, json!({}))?;
+                let action = app.ui.actions.actions().iter().find(|action| action.name == name).ok_or("no recorded action")?;
+                if browser {
+                    assert!(action.steps.is_empty(), "a browser download records no step");
+                } else {
+                    assert_eq!(action.steps.len(), 1, "only the successful specimen save records a step");
+                    assert_eq!(action.steps[0].command, SPECIMEN_COMMAND);
+                    assert_eq!(action.steps[0].params["path"], json!(file.to_string_lossy()));
+                    assert_eq!(action.steps[0].params["family"], json!("Proof"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_specimen_notice_names_skipped_sizes_below_the_largest() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(Document::new(300., 1000.), None);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.session.prefs.interface_language = "en".into();
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        record_specimen_sizes(&mut panel.app(), uid, None, vec![72., 36., 24., 18.]);
+        panel.frame();
+        assert!(panel.announces("The specimen uses 72, 36, 24 and 18 pt. 48 and 12 pt did not fit the sample."));
+    }
+
+    /// Each export of the window, the CSV spacing proof included, clears the size notice of an earlier specimen. The
+    /// actions that write no file keep it.
+    #[test]
+    fn another_export_clears_the_specimen_size_notice() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing(&mut app, "bold")?;
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        for action in ["", "spacing", "validate"] {
+            studio.specimen_sizes = Some(vec![72., 36.]);
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            assert!(studio.specimen_sizes.is_some(), "{action:?} keeps the size notice");
+        }
+        for (index, action) in ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "csv", "pdf", "ttc", "otc"].into_iter().enumerate() {
+            studio.specimen_sizes = Some(vec![72., 36.]);
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            assert_eq!(picker.requests().len(), index + 1, "{action} asks for a file");
+            assert!(studio.specimen_sizes.is_none(), "{action} clears the size notice");
+            picker.cancel();
+            file_asks::poll(&mut app);
+        }
+        Ok(())
+    }
+
+    /// A specimen save that finishes after the settings changed or another export started shows no size notice.
+    #[test]
+    fn a_late_specimen_save_keeps_the_cleared_size_notice_hidden() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        for (browser, later) in [(true, "settings"), (true, "export"), (true, ""), (false, "settings"), (false, "")] {
+            let mut doc = Document::new(10000., 1000.);
+            doc.artboards[0].name = "A".into();
+            let layer = doc.layers[0].id;
+            let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 200., 9020., 800.)), Appearance::default_art());
+            doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+            let mut session = vectorcraft_engine::Session::new();
+            session.add_document(doc, None);
+            let mut app = VectorcraftApp::new(session, Default::default());
+            app.session.prefs.interface_language = "en".into();
+            let picker = if browser { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
+            let uid = app.session.active().map(|st| st.uid);
+            app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+            let mut panel = Panel::showing(app, show);
+            panel.room(egui::vec2(800., 1600.)).frame();
+            let ctx = panel.ctx().clone();
+            panel.click("PDF Specimen");
+            panel.frame();
+            assert_eq!(picker.requests().len(), 1, "PDF Specimen asks for a file");
+            match later {
+                "settings" => panel.click("Fit margins to visible outlines"),
+                "export" => {
+                    panel.click("TTF");
+                    assert_eq!(picker.requests().len(), 2, "TTF asks for a file while the specimen save waits");
+                    picker.cancel();
+                }
+                _ => {}
+            }
+            panel.frame();
+            let dir = vectorcraft_testkit::TempDir::new("font-specimen-late");
+            picker.answer_saved(&dir.join("Proof.pdf").to_string_lossy(), None);
+            crate::tests::picks::poll(&mut panel.app(), &ctx);
+            panel.frame();
+            let shown = panel.app().ui.font_studio.as_ref().is_some_and(|studio| studio.specimen_sizes.is_some());
+            assert_eq!(shown, later.is_empty(), "browser: {browser}, after the click: {later:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn specimen_save_failure_keeps_the_other_drawing_active() -> Result<(), String> {
+        use crate::tests::picks::{scripted, scripted_browser};
+
+        for (browser, close_original) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let other = app.session.add_document(Document::new(100., 100.), None);
+            let mut studio = family_drawing(&mut app, "regular")?;
+            let original = app.session.active_index().ok_or("Missing specimen drawing")?;
+            let picker = if browser { scripted_browser(&mut app) } else { scripted(&mut app) };
+            app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+
+            studio.perform_action(&mut app, "pdf");
+            assert!(studio.error.is_empty(), "{}", studio.error);
+            assert_eq!(picker.requests().len(), 1);
+            app.run("document.activate", serde_json::json!({ "index": other }))?;
+            if close_original {
+                assert!(app.session.close_document(original));
+            }
+
+            let error = if browser { "Could not save Poster-specimen.pdf" } else { "Could not show the save dialog." };
+            picker.fail(error);
+            file_asks::poll(&mut app);
+            assert_eq!(app.session.active_index(), Some(other), "browser={browser}, close_original={close_original}");
+            assert_eq!(app.ui.font_import_error.as_deref(), Some(error), "browser={browser}, close_original={close_original}");
+            assert_eq!(app.ui.status, error, "browser={browser}, close_original={close_original}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn font_save_errors_show_in_the_panel_with_the_status_bar_hidden() -> Result<(), String> {
+        use crate::tests::picks::{scripted, scripted_browser};
+
+        for (format, destination_error) in
+            [("pdf", "Choose a specimen destination other than an open drawing."), ("ttf", "Choose a font destination other than an open drawing.")]
+        {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let mut studio = family_drawing(&mut app, "regular")?;
+            let path = std::env::temp_dir().join(format!("font-save-error.{format}")).to_string_lossy().into_owned();
+            app.session.active_mut().ok_or("Missing drawing")?.path = Some(path.clone());
+            app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+            app.ui.status_bar = false;
+
+            let browser = scripted_browser(&mut app);
+            studio.build(&mut app, format)?;
+            let browser_error = "Could not save the font export.";
+            browser.fail(browser_error);
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error.as_deref(), Some(browser_error), "{format} browser save");
+            assert_eq!(app.ui.status, browser_error);
+
+            studio.build(&mut app, format)?;
+            assert!(app.ui.font_import_error.is_none(), "a new {format} browser save clears the previous error");
+            let status_sets = app.ui.status_sets;
+            browser.cancel();
+            file_asks::poll(&mut app);
+            assert!(app.ui.font_import_error.is_none(), "canceling a {format} browser save stays silent");
+            assert_eq!(app.ui.status_sets, status_sets);
+
+            let desktop = scripted(&mut app);
+            studio.build(&mut app, format)?;
+            let picker_error = "Could not show the save dialog.";
+            desktop.fail(picker_error);
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error.as_deref(), Some(picker_error), "{format} desktop picker");
+            assert_eq!(app.ui.status, picker_error);
+
+            studio.build(&mut app, format)?;
+            assert!(app.ui.font_import_error.is_none(), "a new {format} desktop save clears the previous error");
+            desktop.answer_saved(&path, None);
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error.as_deref(), Some(destination_error), "{format} export command");
+            assert!(app.ui.status.ends_with(destination_error), "{format}: {}", app.ui.status);
+
+            studio.build(&mut app, format)?;
+            let status_sets = app.ui.status_sets;
+            desktop.cancel();
+            file_asks::poll(&mut app);
+            assert!(app.ui.font_import_error.is_none(), "canceling a {format} desktop save stays silent");
+            assert_eq!(app.ui.status_sets, status_sets);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_failure_scrolls_the_font_error_into_view_once() -> Result<(), String> {
+        use crate::tests::{panel_harness::Panel, picks};
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.prefs.interface_language = "en".into();
+        app.ui.status_bar = false;
+        let studio = family_drawing(&mut app, "regular")?;
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..studio });
+        let picker = picks::scripted(&mut app);
+        let mut panel = Panel::showing(app, show);
+        panel.ctx().global_style_mut(|style| style.animation_time = 0.);
+        panel.exact_window(egui::vec2(800., 300.)).frame();
+        panel.frame();
+
+        let fully_visible = |panel: &Panel, text| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect));
+        let export = "PDF Specimen";
+        let wheel_at = panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG).center_bottom() - egui::vec2(0., 40.);
+        assert!(!fully_visible(&panel, export), "the export starts below the visible area");
+        panel.scroll_at(wheel_at, -2000.);
+        panel.frame();
+        assert!(fully_visible(&panel, export), "scrolling down reveals the export");
+        panel.click(export);
+        assert_eq!(picker.requests().len(), 1);
+
+        let error = "Could not show the save dialog.";
+        picker.fail(error);
+        file_asks::poll(&mut panel.app());
+        panel.frame_with(vec![egui::Event::PointerGone]);
+        panel.advance(1.);
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows_assertive_alert(error));
+        assert!(fully_visible(&panel, error), "the whole error is inside the Create Font window's visible area");
+
+        panel.scroll_at(wheel_at, -2000.);
+        panel.advance(1.);
+        panel.frame();
+        panel.frame();
+        assert!(fully_visible(&panel, export), "the user can scroll back to the export");
+        assert!(!panel.painted_runs(error).iter().any(|(rect, clip, _)| clip.intersects(*rect)), "the error scrolls out of view");
+        Ok(())
+    }
+
+    /// A Create Font widened past a window that then shrinks fits inside the window, and takes its width back when the
+    /// window grows again.
+    #[test]
+    fn resized_create_font_fits_the_window_and_recovers_its_width() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        let wide_room = egui::vec2(2000., 900.);
+        let narrow_room = egui::vec2(800., wide_room.y);
+        let dialog = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG);
+        panel.room(wide_room).frame();
+        panel.frame();
+
+        let initial = dialog(&panel);
+        let grip = initial.right_center() - egui::vec2(1., 0.);
+        let drag = (narrow_room.x + 160. - initial.width()).max(160.);
+        panel.drag_hold_between(grip, grip + egui::vec2(drag, 0.));
+        panel.release();
+        let widened = dialog(&panel);
+        assert!(widened.width() > initial.width(), "dragging the right edge widens the dialog");
+
+        panel.room(narrow_room).frame();
+        panel.frame();
+        let window = panel.ctx().content_rect();
+        let fitted = dialog(&panel);
+        assert!(widened.width() > window.width(), "the saved width exceeds the smaller window");
+        assert!(window.contains_rect(fitted), "{fitted:?} fits inside {window:?}");
+
+        panel.room(wide_room).frame();
+        panel.frame();
+        assert_eq!(dialog(&panel).width(), widened.width(), "the wider window restores the drag width");
+    }
+
+    /// Dragging the dialog inward keeps the glyph metrics row visible and the resulting width stable.
+    #[test]
+    fn create_font_resize_keeps_reset_metrics_visible() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, ..Default::default() };
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(1600., 1600.)).frame();
+        panel.click("Glyph metrics");
+        panel.advance(1.);
+        panel.frame();
+
+        let dialog = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG);
+        let grip = dialog(&panel).right_center() - egui::vec2(1., 0.);
+        panel.drag_hold_between(grip, grip + egui::vec2(200., 0.));
+        panel.release();
+        let wide = dialog(&panel);
+        let grip = wide.right_center() - egui::vec2(1., 0.);
+        panel.drag_hold_between(grip, egui::pos2(wide.left() + wide.width() * 0.1, grip.y));
+        panel.release();
+        for _ in 0..3 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+
+        let narrow = dialog(&panel);
+        let reset = panel.rect("Reset metrics A");
+        assert!(narrow.width() < wide.width(), "dragging the right edge narrows the dialog");
+        assert!(reset.is_positive() && narrow.contains_rect(reset), "the whole Reset metrics button fits inside the dialog");
+        let floor = panel.app().ui.font_studio.as_ref().unwrap().min_dialog_width;
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+            let current_floor = panel.app().ui.font_studio.as_ref().unwrap().min_dialog_width;
+            assert!((dialog(&panel).width() - narrow.width()).abs() < 0.5, "the dialog width stays stable");
+            assert!((current_floor - floor).abs() < 0.5, "the body width floor stays stable");
+        }
+
+        panel.focus("Reset metrics A");
+        assert!(panel.focused("Reset metrics A"), "Reset metrics A receives focus");
+        let ctx = panel.ctx();
+        let reset = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id)).expect("Reset metrics A has a focused response");
+        assert!(dialog(&panel).contains_rect(reset.rect), "the unclipped Reset metrics button fits inside the dialog");
+        assert!(
+            reset.interact_rect.expand(0.5).contains_rect(reset.rect) && reset.rect.expand(0.5).contains_rect(reset.interact_rect),
+            "the Reset metrics interaction rect matches the unclipped rect within 0.5 points"
+        );
+    }
+
+    /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
+    #[test]
+    fn focus_reveal_stops_when_scrolling_cannot_clear_the_clip() {
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Clipped control";
+        for clip_vertically in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.ui.font_studio = Some(Studio::default());
+            let mut panel = Panel::showing(app, move |app, ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    let (id, rect) = ui.allocate_space(egui::vec2(120., 48.));
+                    let body_clip = ui.clip_rect();
+                    let mut control_clip = rect.intersect(body_clip);
+                    if clip_vertically {
+                        control_clip.max.y = rect.center().y;
+                    } else {
+                        control_clip.max.x = rect.center().x;
+                    }
+                    ui.set_clip_rect(control_clip);
+                    let control = ui.interact(rect, id, egui::Sense::click());
+                    control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, LABEL));
+                    ui.set_clip_rect(body_clip);
+                    reveal_focused(ui, &mut app.ui.font_studio.as_mut().unwrap().reveal);
+                });
+            });
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            assert!(panel.focused(LABEL), "Tab focuses the clipped control");
+            panel.frame();
+            assert!(
+                panel.app().ui.font_studio.as_ref().unwrap().reveal.as_ref().is_some_and(|reveal| reveal.last_attempt.is_some()),
+                "the body attempts to reveal the clipped control"
+            );
+            for _ in 0..4 {
+                panel.advance(1.);
+                panel.frame();
+            }
+            assert!(panel.focused(LABEL), "the clipped control keeps focus");
+            assert!(!focused_shows_whole(&panel), "the control remains clipped");
+            assert!(
+                panel.app().ui.font_studio.as_ref().unwrap().reveal.is_none(),
+                "the reveal stops retrying with vertical clipping set to {clip_vertically}"
+            );
+        }
+    }
+
+    /// Focusing a distant row scrolls the inner list and then reveals the row in the outer body.
+    #[test]
+    fn focus_reveal_follows_a_row_outside_the_body_layout() {
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Last glyph metric";
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio::default());
+        let mut panel = Panel::new(app, |app, ui| {
+            egui::ScrollArea::vertical().max_height(100.).animated(false).show(ui, |ui| {
+                ui.add_space(70.);
+                let row = egui::ScrollArea::vertical()
+                    .max_height(90.)
+                    .animated(false)
+                    .show(ui, |ui| {
+                        for index in 0..24 {
+                            ui.label(format!("Glyph metric {index}"));
+                        }
+                        let row = ui.button(LABEL);
+                        if ui.input(|input| input.key_pressed(egui::Key::End)) {
+                            row.request_focus();
+                        }
+                        if row.gained_focus() {
+                            row.scroll_to_me(None);
+                        }
+                        row
+                    })
+                    .inner;
+                ui.add_space(60.);
+                if row.gained_focus() {
+                    assert!(!ui.min_rect().intersects(row.rect), "the focused row starts beyond the body layout");
+                    assert!(!row.interact_rect.is_positive(), "the inner list hides the entire row");
+                }
+                reveal_focused(ui, &mut app.ui.font_studio.as_mut().unwrap().reveal);
+            });
+        });
+        panel.key(egui::Key::End, egui::Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused(LABEL), "the last row keeps keyboard focus");
+        assert!(focused_shows_whole(&panel), "the inner list and the body reveal the whole row");
+    }
+
+    /// A sizing pass and a measuring pass leave a pending focus reveal for the painted pass, which scrolls the control
+    /// into view.
+    #[test]
+    fn focus_reveal_waits_for_the_painted_pass() {
+        use craft::ui::runtime::measure;
+
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Clipped control";
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio::default());
+        let mut panel = Panel::new(app, |app, ui| {
+            egui::ScrollArea::vertical().max_height(100.).animated(false).show(ui, |ui| {
+                ui.add_space(80.);
+                let (id, rect) = ui.allocate_space(egui::vec2(120., 48.));
+                let control = ui.interact(rect, id, egui::Sense::click());
+                control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, LABEL));
+                ui.add_space(60.);
+
+                let pending = &mut app.ui.font_studio.as_mut().unwrap().reveal;
+                if control.has_focus() && !control.gained_focus() && pending.as_ref().is_some_and(|reveal| reveal.last_attempt.is_none()) {
+                    assert!(control.interact_rect.bottom() < rect.bottom(), "the viewport clips the focused control");
+                    let still_pending =
+                        |pending: &Option<FocusReveal>| pending.as_ref().is_some_and(|reveal| reveal.id == id && reveal.last_attempt.is_none());
+                    let mut sizing = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
+                    sizing.expand_to_include_rect(rect);
+                    reveal_focused(&mut sizing, pending);
+                    assert!(still_pending(pending), "egui sizing leaves the reveal pending");
+
+                    let ctx = ui.ctx().clone();
+                    measure::run(&ctx, || reveal_focused(ui, pending));
+                    assert!(still_pending(pending), "craft measuring leaves the reveal pending");
+                }
+                reveal_focused(ui, pending);
+            });
+        });
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused(LABEL), "the control keeps keyboard focus");
+        assert!(focused_shows_whole(&panel), "the painted pass scrolls the control into view");
+    }
+
     /// Tabbing to a font metadata field scrolls the whole field into view.
     #[test]
     fn tab_scrolls_font_metadata_fields_into_view() {
@@ -3186,36 +3963,38 @@ mod tests {
             ..Default::default()
         };
         app.ui.font_studio = Some(Studio { open: true, uid, features, ..Default::default() });
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
-        let bottom_edge = "Resize window bottom edge";
+        let mut panel = Panel::showing(app, show);
         let fields = [("License website", Role::TEXT_INPUT, license_url), ("License text", Role::MULTILINE_TEXT_INPUT, license)];
+        // The field lies wholly inside the dialog, which clips its scrolled body, and inside the window.
+        let whole = |panel: &Panel, role: Role, value: &str| {
+            let rect = panel.rect_role_with_value(role, value);
+            panel.ctx().content_rect().contains_rect(rect) && panel.rect_role("Create Font", Role::DIALOG).contains_rect(rect)
+        };
         panel.room(egui::vec2(800., 1600.)).frame();
         panel.ctx().global_style_mut(|style| {
             style.animation_time = 0.;
             style.scroll_animation = egui::style::ScrollAnimation::none();
         });
-        let edge = panel.rect(bottom_edge);
-        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
         panel.click("Font metadata");
         panel.frame();
-        let window_bottom = panel.rect(bottom_edge).center().y;
         for (name, role, value) in fields {
-            let rect = panel.rect_role_with_value(role, value);
-            assert!(rect.bottom() <= window_bottom, "opening Font metadata shows {name} at {rect:?} above the window edge at {window_bottom}");
+            assert!(whole(&panel, role, value), "opening Font metadata in a tall window shows all of {name}");
         }
 
-        let edge = panel.rect(bottom_edge);
-        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 240.), egui::Modifiers::NONE);
-        let room = egui::vec2(800., 600.);
-        panel.room(room).frame();
+        // More open sections make the body longer than a short window, and the wheel takes it to its end.
+        for section in ["OpenType features", "Glyph metrics"] {
+            panel.click(section);
+            panel.frame();
+        }
+        panel.exact_window(egui::vec2(800., 400.)).frame();
         panel.frame();
-        let room_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, room);
-        let window_bottom = panel.rect(bottom_edge).center().y;
-        assert!(window_bottom < room_rect.bottom(), "the resized window ends inside the room at {window_bottom}");
-
+        let body = panel.rect("Font metadata").center();
+        for _ in 0..40 {
+            panel.scroll_at(body, -120.);
+        }
+        panel.end_wheel();
         for (name, role, value) in fields {
-            let rect = panel.rect_role_with_value(role, value);
-            assert!(rect.top() >= window_bottom, "{name} at {rect:?} starts below the window edge at {window_bottom}");
+            assert!(!whole(&panel, role, value), "at the end of the dialog's scroll {name} is out of sight");
         }
         for (name, role, value) in fields {
             for _ in 0..64 {
@@ -3225,13 +4004,252 @@ mod tests {
                 }
             }
             panel.frame();
+            panel.frame();
             assert!(panel.focused_role_with_value(role, value), "Tab reaches {name}");
-            let rect = panel.rect_role_with_value(role, value);
-            let window_bottom = panel.rect(bottom_edge).center().y;
-            assert!(
-                room_rect.contains_rect(rect) && rect.bottom() <= window_bottom,
-                "focused {name} at {rect:?} scrolls inside the room and above the window edge at {window_bottom}"
-            );
+            assert!(whole(&panel, role, value), "focused {name} scrolls into the dialog");
+            assert!(focused_shows_whole(&panel), "no clip cuts off focused {name}");
         }
+    }
+
+    /// A point inside the canvas and clear of its scroll bars, near one of its corners, that no window layer such as the
+    /// Create Font dialog covers.
+    fn canvas_point_beside_create_font(window: &crate::tests::panel_harness::Panel) -> egui::Pos2 {
+        let Some(canvas) = window.app().canvas_view().map(|view| view.rect) else { panic!("the canvas shows the document") };
+        let (bar_x, bar_y) = window.app().canvas.scroll_bar_strips;
+        let inner = egui::Rect::from_min_max(canvas.min, canvas.max - egui::vec2(bar_x, bar_y)).shrink(8.);
+        let corners = [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()];
+        let uncovered = |corner: &egui::Pos2| window.ctx().layer_id_at(*corner).is_some_and(|layer| layer.order == egui::Order::Background);
+        let Some(point) = corners.into_iter().find(uncovered) else { panic!("a window layer covers every corner of the canvas at {canvas:?}") };
+        point
+    }
+
+    /// Whether the focused control shows whole: no clip around it, of the dialog's body or of a list inside it, cuts
+    /// any of it off, and it lies inside the window.
+    fn focused_shows_whole(panel: &crate::tests::panel_harness::Panel) -> bool {
+        let ctx = panel.ctx();
+        let focused = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id));
+        focused.is_some_and(|control| control.interact_rect.contains_rect(control.rect.shrink(0.5)) && ctx.content_rect().contains_rect(control.rect))
+    }
+
+    /// The wheel over Create Font scrolls the dialog and never reaches the canvas behind it, at either end of the
+    /// dialog's scroll.
+    #[test]
+    fn the_wheel_over_create_font_does_not_move_the_canvas_behind_it() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..Default::default() });
+        let mut window = Panel::new(app, |app, ui| app.ui(ui));
+        window.exact_window(egui::vec2(1200., 480.)).frame();
+        window.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        window.frame();
+        window.click("Font metadata");
+        window.frame();
+        let view = |window: &Panel| window.app().canvas_view().map(|view| (view.center, view.zoom, view.rotation));
+        let row_y = |window: &Panel| window.rect("Suggest Kerning").center().y;
+        let dialog = window.rect_role("Create Font", Role::DIALOG);
+        let at = dialog.center();
+        assert!(at.y > window.rect("Font metadata").bottom(), "the wheel starts inside the body below the title");
+        assert!(row_y(&window) > dialog.bottom(), "the tracked row starts below the viewport");
+        // The same wheel over the canvas beside the dialog scrolls the canvas.
+        let beside = canvas_point_beside_create_font(&window);
+        let start = view(&window);
+        window.scroll_at(beside, -120.);
+        window.end_wheel();
+        assert_ne!(view(&window), start, "a wheel over the canvas beside Create Font scrolls the canvas");
+        let before = view(&window);
+        let top = row_y(&window);
+        for dy in [-120., 120.] {
+            let start_y = row_y(&window);
+            let mut steps = 0;
+            let limit = loop {
+                assert!(steps < 32, "the body reaches its scroll limit for a wheel of {dy}");
+                steps += 1;
+                let previous = row_y(&window);
+                window.scroll_at(at, dy);
+                assert_eq!(view(&window), before, "a wheel of {dy} over Create Font leaves the canvas view as it was");
+                let current = row_y(&window);
+                if current == previous {
+                    break current;
+                }
+            };
+            assert!((limit - start_y) * dy > 0., "the body moves in the wheel direction before reaching its limit");
+            window.scroll_at(at, dy);
+            window.end_wheel();
+            assert_eq!(row_y(&window), limit, "another wheel of {dy} leaves the body at its limit");
+            assert_eq!(view(&window), before, "another wheel of {dy} at the limit leaves the canvas view unchanged");
+        }
+        assert_eq!(row_y(&window), top, "wheeling up returns the body to its starting position");
+    }
+
+    /// Between the rows of Create Font, the pointer shows the dialog's arrow, not the cursor of the Type tool on the
+    /// canvas behind it.
+    #[test]
+    fn the_canvas_tool_cursor_does_not_show_over_create_font() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..Default::default() });
+        app.select_tool("type");
+        let mut window = Panel::new(app, |app, ui| app.ui(ui));
+        window.room(egui::vec2(1200., 640.)).frame();
+        window.frame();
+        let fit = window.rect("Fit margins to visible outlines");
+        let button = window.rect("Suggest Kerning");
+        // A canvas point outside the dialog, and the gap between two of the dialog's rows.
+        let clear = canvas_point_beside_create_font(&window);
+        let gap = egui::pos2(button.center().x, (fit.bottom() + button.top()) / 2.);
+        assert!(button.top() > fit.bottom(), "the Suggest Kerning row follows the checkbox's row");
+        window.frame_with(vec![egui::Event::PointerMoved(clear)]);
+        window.frame();
+        let tool = window.cursor();
+        window.frame_with(vec![egui::Event::PointerMoved(gap)]);
+        window.frame();
+        let over = window.cursor();
+        assert_ne!(tool, egui::CursorIcon::Default, "the Type tool shows its own cursor over the canvas");
+        assert_ne!(over, tool, "the Type tool's cursor shows over the dialog");
+        assert_ne!(over, egui::CursorIcon::Text, "a text cursor shows between the dialog's rows");
+    }
+
+    /// Resetting a glyph's custom metrics from the keyboard puts the focus back in the character field.
+    #[test]
+    fn resetting_custom_metrics_from_the_keyboard_focuses_the_character_field() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, metric_character: "Q".into(), ..Default::default() };
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Glyph metrics");
+        panel.frame();
+        assert!(!panel.focused_role_with_value(Role::TEXT_INPUT, "Q"), "the character field starts without the focus");
+        panel.focus("Reset metrics A");
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        panel.frame();
+        let left = panel.app().ui.font_studio.as_ref().map(|s| s.features.glyph_metrics.len());
+        assert_eq!(left, Some(0), "Space on Reset metrics A removes A's metrics");
+        assert!(panel.focused_role_with_value(Role::TEXT_INPUT, "Q"), "the character field takes the focus back");
+    }
+
+    /// Escape in a font metadata field leaves the field and keeps what was typed.
+    #[test]
+    fn escape_in_a_metadata_field_keeps_the_typed_text() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Font metadata");
+        panel.frame();
+        let field = panel.rect_role("Copyright", craft::ui::contract::Role::MULTILINE_TEXT_INPUT);
+        panel.click_at(field.center());
+        panel.type_text("Proof Foundry");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(!panel.focused("Copyright"), "Escape leaves the field");
+        let copyright = panel.app().ui.font_studio.as_ref().map(|s| s.features.metadata.copyright.clone());
+        assert_eq!(copyright.as_deref(), Some("Proof Foundry"), "the typed copyright stays after Escape");
+    }
+
+    /// Tab to a glyph's Reset button in a short Create Font scrolls the dialog's body until the button shows.
+    #[test]
+    fn tab_scrolls_glyph_metric_controls_into_view() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, ..Default::default() };
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        for section in ["Font metadata", "OpenType features", "Glyph metrics"] {
+            panel.click(section);
+            panel.frame();
+        }
+        panel.exact_window(egui::vec2(800., 400.)).frame();
+        panel.frame();
+        let reset = "Reset metrics A";
+        let shown = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG).contains_rect(panel.rect(reset));
+        assert!(!shown(&panel), "in a short window {reset} starts out of sight");
+        panel.focus("Font metadata");
+        for _ in 0..200 {
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            if panel.focused(reset) {
+                break;
+            }
+        }
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused(reset), "Tab reaches {reset}");
+        assert!(shown(&panel), "focused {reset} scrolls into the dialog");
+        assert!(focused_shows_whole(&panel), "no clip cuts off focused {reset}");
+    }
+
+    /// Shift+Tab back into a long glyph metrics list focuses its last row, which the list and then the dialog's body
+    /// scroll into sight, with their scroll animations running.
+    #[test]
+    fn shift_tab_into_a_long_glyph_metrics_list_shows_its_last_row() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, ..Default::default() };
+        for ch in 'A'..='T' {
+            studio.features.glyph_metrics.insert(ch, GlyphMetrics { advance: 600, left_bearing: 20 });
+        }
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        for section in ["Font metadata", "Glyph metrics", "Edit kerning pairs"] {
+            panel.click(section);
+            panel.advance(1.);
+            panel.frame();
+        }
+        panel.exact_window(egui::vec2(800., 500.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let last = "Reset metrics T";
+        panel.focus("Edit kerning pairs");
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        // Both scrolls run their animations to the end.
+        for _ in 0..30 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        assert!(panel.focused(last), "Shift+Tab from the next section reaches {last}");
+        assert!(focused_shows_whole(&panel), "no clip cuts off focused {last}");
     }
 }

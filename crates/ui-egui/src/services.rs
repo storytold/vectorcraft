@@ -60,8 +60,6 @@ pub struct Services {
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     /// Takes a clipboard snapshot whose data can be read on the paste worker.
     pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
-    /// The clipboard sequence recorded by the last successful write on this host.
-    pub clipboard_written_sequence: Option<fn() -> Option<u32>>,
     /// The system clipboard's change counter, sampled around a paste of a picture beside its address.
     /// The counter can also move when an app supplies a format on demand.
     pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,

@@ -99,6 +99,11 @@ impl Panel {
         self.app.borrow_mut()
     }
 
+    /// The cursor the latest frame asked the platform for.
+    pub(crate) fn cursor(&self) -> egui::CursorIcon {
+        self.fixture.cursor_icon()
+    }
+
     /// The egui context of the fixture.
     pub(crate) fn ctx(&self) -> &egui::Context {
         self.fixture.ctx()
@@ -143,6 +148,22 @@ impl Panel {
     fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
+    }
+
+    /// What screen readers read in the latest frame, in reading order: each node's depth, role and name.
+    pub(crate) fn read_out(&self) -> Vec<String> {
+        fn walk(tree: &craft::ui::testing::access::AccessTree, key: craft::ui::testing::access::NodeKey, depth: usize, out: &mut Vec<String>) {
+            for child in tree.seen_children_of(key) {
+                out.push(format!("{depth} {:?} {}", tree.role_of(child), tree.name_of(child).unwrap_or_default()));
+                walk(tree, child, depth + 1, out);
+            }
+        }
+        let tree = self.fixture.tree();
+        let mut out = Vec::new();
+        if let Some(root) = tree.root_key() {
+            walk(tree, root, 0, &mut out);
+        }
+        out
     }
 
     /// The control named `name` in the latest frame.
@@ -400,6 +421,20 @@ impl Panel {
         self.after();
     }
 
+    /// A screen reader's `SetValue` carrying `text` for the control named `name`, which keeps the keyboard focus where
+    /// it is.
+    pub(crate) fn set_text(&mut self, name: &str, text: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: Some(egui::accesskit::ActionData::Value(text.into())),
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        self.after();
+    }
+
     /// Turns the wheel by `dy` points over `at`.
     pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);
@@ -461,6 +496,12 @@ impl Panel {
     /// Draws the panel in `room` from the next frame on.
     pub(crate) fn room(&mut self, room: Vec2) -> &mut Self {
         self.fixture.room(room);
+        self
+    }
+
+    /// Draws the panel in a window of exactly `size` from the next frame on, smaller than 800 by 600 points too.
+    pub(crate) fn exact_window(&mut self, size: Vec2) -> &mut Self {
+        self.fixture.window(size);
         self
     }
 
@@ -729,6 +770,16 @@ impl Panel {
     /// The description of the control named `name` (a list row's trailing texts).
     pub(crate) fn description(&self, name: &str) -> Option<String> {
         self.fixture.tree().description_of(self.look(name).node).map(str::to_owned)
+    }
+
+    /// The automation key (AccessKit author id) of the control named `name`.
+    pub(crate) fn automation_key(&self, name: &str) -> Option<String> {
+        self.fixture.tree().key_of(self.look(name).node).map(str::to_owned)
+    }
+
+    /// How many reported controls of the latest frame carry the automation key `key`.
+    pub(crate) fn count_keyed(&self, key: &str) -> usize {
+        self.fixture.tree().find_key(key).len()
     }
 
     /// The value texts of the latest frame's controls, in tree order.
