@@ -576,6 +576,8 @@ struct Measured {
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
     anchor_boxes: Option<ScopedAnchorBoxes>,
     lone_anchors: Option<ScopedAnchors>,
+    /// The anchors [`SelectionTool::nearby_guide_anchor`] has checked.
+    anchor_coverage: Option<AnchorCoverage>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
     /// The last guide point used by Selection's pointer, cursor, or press at the same position.
@@ -586,6 +588,41 @@ type HoverPoint = Option<(Point, &'static str)>;
 type HoverPoints = (HoverPoint, HoverPoint);
 type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
 type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
+
+/// Whether each anchor checked so far has no art above it covering it, by its path and its
+/// position. The answers hold for one document state, one set of hit-test options and the placed
+/// files read so far, whose art can cover an anchor.
+struct AnchorCoverage {
+    options: vectorcraft_doc::hit::HitOptions,
+    /// [`vectorcraft_doc::placed_document::reads_revision`].
+    placed_reads: u64,
+    uncovered: HashMap<(NodeId, u64, u64), bool>,
+}
+
+impl AnchorCoverage {
+    /// How many answers are kept at most. One hover looks at no more than [`ANCHOR_BUDGET`]
+    /// anchors, so the answers for pointer positions near each other fit together.
+    const KEPT: usize = 4 * ANCHOR_BUDGET;
+
+    fn new(options: vectorcraft_doc::hit::HitOptions) -> Self {
+        Self { options, placed_reads: vectorcraft_doc::placed_document::reads_revision(), uncovered: HashMap::new() }
+    }
+
+    /// The kept answer for the anchor of `owner` at `at`, else `check`'s, which is then kept. Once
+    /// [`Self::KEPT`] answers are kept, a new one drops them.
+    fn uncovered(&mut self, owner: NodeId, at: Point, check: impl FnOnce() -> bool) -> bool {
+        let key = (owner, at.x.to_bits(), at.y.to_bits());
+        if let Some(kept) = self.uncovered.get(&key) {
+            return *kept;
+        }
+        let answer = check();
+        if self.uncovered.len() >= Self::KEPT {
+            self.uncovered.clear();
+        }
+        self.uncovered.insert(key, answer);
+        answer
+    }
+}
 
 struct MeasuredHoverPoint {
     key: HoverPointKey,
@@ -688,6 +725,7 @@ impl PreviewMemo {
             part_boxes: None,
             anchor_boxes: None,
             lone_anchors: None,
+            anchor_coverage: None,
             behind: None,
             hover_point: None,
         };
@@ -1603,6 +1641,9 @@ impl SelectionTool {
     }
 
     /// Labels also reach an anchor just outside its path, including a path with only one point.
+    /// The session's [`PreviewMemo`] keeps which anchors are covered, so moves over the same area
+    /// test each anchor for covering art once while the document and the hit-test options stay as
+    /// they are.
     fn nearby_guide_anchor(cx: &ToolContext, p: Point) -> HoverPoint {
         if !cx.smart_guides || !cx.anchor_path_labels {
             return None;
@@ -1617,6 +1658,13 @@ impl SelectionTool {
         let mut budget = ANCHOR_BUDGET;
         let mut visibility = vectorcraft_doc::hit::SourceAnchorVisibility::new(cx.doc, opt, ANCHOR_BUDGET);
         let cover = vectorcraft_doc::hit::HitOptions { hide_templates: cx.hide_templates, ..opt };
+        let live = vectorcraft_doc::hit::live_inputs();
+        let mut coverage = cx
+            .preview_memo
+            .and_then(|memo| PreviewMemo::current(&mut *memo.0.try_borrow_mut().ok()?, cx).anchor_coverage.take())
+            .filter(|kept| kept.options == cover && kept.placed_reads == vectorcraft_doc::placed_document::reads_revision())
+            .unwrap_or_else(|| AnchorCoverage::new(cover));
+        let mut found = None;
         for &(id, _) in nearby {
             if budget == 0 {
                 break;
@@ -1624,14 +1672,25 @@ impl SelectionTool {
             let Some(node) = cx.doc.node(id).filter(|_| editable(id)) else { continue };
             let anchor = anchor_near_where(node, p, reach, &mut budget, None, |owner, anchor| {
                 visibility.shows(owner, anchor)
-                    && vectorcraft_doc::hit::hit_test_covering_art(cx.doc, anchor, cover)
-                        .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
+                    && coverage.uncovered(owner, anchor, || {
+                        #[cfg(test)]
+                        tests::COVERING_ART_TESTS.with(|count| count.set(count.get() + 1));
+                        vectorcraft_doc::hit::hit_test_covering_art(cx.doc, anchor, cover)
+                            .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
+                    })
             });
             if let Some(anchor) = anchor {
-                return Some((anchor, "anchor"));
+                found = Some((anchor, "anchor"));
+                break;
             }
         }
-        None
+        if let Some(Ok(mut state)) = cx.preview_memo.map(|memo| memo.0.try_borrow_mut()) {
+            let entry = PreviewMemo::current(&mut state, cx);
+            if entry.live == live {
+                entry.anchor_coverage = Some(coverage);
+            }
+        }
+        found
     }
 
     /// The point a press `ev` grabs the selection by ([`Self::hover_point`]), and whether it is an

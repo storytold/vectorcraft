@@ -2907,9 +2907,19 @@ impl Spine {
             return (self.pts.first().copied().unwrap_or_default(), 0.0);
         }
         let i = segment_at(&self.anchors, n, s, || {});
-        let c = sp.segment(i);
+        self.on_segment(i, s)
+    }
+
+    /// Arc length at the start and at the end of segment `i`.
+    fn segment_span(&self, i: usize) -> (f64, f64) {
         let start = if i == 0 { 0.0 } else { self.anchor_length(i).unwrap_or(0.0) };
-        let end = self.anchor_length(i + 1).unwrap_or(self.length());
+        (start, self.anchor_length(i + 1).unwrap_or(self.length()))
+    }
+
+    /// Point and tangent angle of segment `i` at arc length `s`, which is clamped to the segment.
+    fn on_segment(&self, i: usize, s: f64) -> (Point, f64) {
+        let c = self.subpath.segment(i);
+        let (start, end) = self.segment_span(i);
         let local_s = (s - start).max(0.0) / (end - start).max(1e-12) * c.arclen(1e-9);
         let t = c.inv_arclen(local_s, 1e-9).clamp(0.0, 1.0);
         let e = c.eval(t);
@@ -2918,6 +2928,20 @@ impl Spine {
         // direction between points a little before and after instead.
         let tv = if tv.hypot2() < 1e-24 { c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)) } else { tv };
         (Point::new(e.x, e.y), tv.y.atan2(tv.x))
+    }
+
+    /// Tangent angle (radians) at arc length `s` of the segment that leaves it: the first one that
+    /// ends past `s`, or the last one when none does. Where [`Spine::at_length`] takes the
+    /// direction a spine arrives at an anchor with, this takes the one it goes on with.
+    pub fn leaving_angle(&self, s: f64) -> f64 {
+        let s = if s.is_finite() { s.clamp(0.0, self.length()) } else { 0.0 };
+        let n = self.subpath.segment_count();
+        if n == 0 {
+            return 0.0;
+        }
+        let ends = self.anchors.get(1..n.min(self.anchors.len())).unwrap_or_default();
+        let i = ends.partition_point(|&end| end <= s).min(n - 1);
+        self.on_segment(i, s).1
     }
 }
 
@@ -3263,8 +3287,52 @@ struct Rail {
     /// Arc length of each key.
     stops: Vec<f64>,
     centers: Vec<Point>,
-    rotate: bool,
+    /// With Align to Path, where the direction of the objects between keys `i` and `i + 1` comes
+    /// from; empty with Align to Page.
+    spans: Vec<SpanAngle>,
+    /// With Align to Path, the spine's direction at the key nearest its start (the first key,
+    /// unless the keys sit on its anchors in another order): each object turns by how far the
+    /// spine's direction where it sits has turned from this one, so that key, and every object on a
+    /// straight spine, keeps its drawn orientation. `None` when the objects do not turn: Align to
+    /// Page, or no two neighboring keys are [`MIN_TURN_SPAN`] apart along the spine.
+    reference: Option<f64>,
 }
+
+/// Where the direction of the objects between two neighboring keys comes from, with Align to Path.
+#[derive(Clone, Copy)]
+enum SpanAngle {
+    /// The spine's direction where each object sits: the keys are at least [`MIN_TURN_SPAN`] apart.
+    Own,
+    /// Every object between keys less than [`MIN_TURN_SPAN`] apart takes the direction at the
+    /// shared key of the only neighboring long span when there is just one. Otherwise, of the
+    /// nearest long spans on either side in key order, the one whose shared key is earlier along
+    /// the spine supplies the direction. Ties favor the preceding span in key order.
+    Fixed(f64),
+    /// No direction: no two neighboring keys are [`MIN_TURN_SPAN`] apart.
+    Flat,
+}
+
+impl SpanAngle {
+    /// The direction of an object where the spine's own direction is `own`.
+    fn of(self, own: impl FnOnce() -> f64) -> Option<f64> {
+        match self {
+            SpanAngle::Own => Some(own()),
+            SpanAngle::Fixed(a) => Some(a),
+            SpanAngle::Flat => None,
+        }
+    }
+}
+
+/// Angle `a` the short way round: from -π to π, so a full turn counts as none.
+fn short_turn(a: f64) -> f64 {
+    (a + PI).rem_euclid(2.0 * PI) - PI
+}
+
+/// Shortest arc length, in points, between two neighboring keys whose spine direction turns the
+/// objects between them with Align to Path. The direction of a shorter stretch, such as the line
+/// between the centers of two keys drawn round one center, turns right round when one of them
+/// moves a fraction of a point.
+const MIN_TURN_SPAN: f64 = 0.5;
 
 impl Rail {
     /// `None` when nothing moves: no stored spine and the steps keep the page's orientation.
@@ -3293,9 +3361,64 @@ impl Rail {
                 }
                 v
             }
-            None => (0..k).map(|i| total * i as f64 / (k - 1).max(1) as f64).collect(),
+            None => (0..k)
+                .map(|i| {
+                    // The last key must land exactly at the end of a lap on a closed spine.
+                    if k >= 2 && i == k - 1 { total } else { total * i as f64 / (k - 1).max(1) as f64 }
+                })
+                .collect(),
         };
-        Some(Self { spine, stops, centers: keys.iter().map(|k| center_of(k)).collect(), rotate })
+        let spans = if rotate { span_angles(&spine, &stops) } else { Vec::new() };
+        let mut rail = Self { spine, stops, centers: keys.iter().map(|k| center_of(k)).collect(), spans, reference: None };
+        let nearest_start = (0..rail.stops.len()).min_by(|&a, &b| rail.stops[a].total_cmp(&rail.stops[b]));
+        rail.reference = nearest_start.and_then(|i| {
+            let raw = rail.stops[i];
+            let s = Self::on_spine(&rail.spine, raw);
+            rail.angle(i, 0.0, s, Self::arriving(&rail.spine, raw))
+        });
+        Some(rail)
+    }
+
+    /// The direction the spine arrives at arc length `s` with. At the end of a lap round a closed
+    /// spine that is the closing segment's direction, not the first segment's.
+    fn arriving(spine: &Spine, s: f64) -> f64 {
+        let on = Self::on_spine(spine, s);
+        spine.at_length(if Self::is_lap_end(spine, s, on) { spine.length() } else { on }).1
+    }
+
+    /// A positive arc length `raw` ends a lap on a closed spine when `wrapped` is exactly zero.
+    fn is_lap_end(spine: &Spine, raw: f64, wrapped: f64) -> bool {
+        spine.closed && raw > 0.0 && wrapped <= 0.0
+    }
+
+    /// With Align to Path, the direction of the object at `t` between keys `i` and `i + 1`, at arc
+    /// length `s` where the spine arrives with direction `arriving` ([`Spine::at_length`]'s). A key
+    /// (`t` = 0) takes the direction of the span between it and its neighbor nearer the spine's
+    /// start, as the spine arrives at it; a key with no such neighbor takes the direction of the
+    /// span to its nearer neighbor, as the spine leaves it. So a key's direction depends on where
+    /// the keys sit along the spine, not on their order. `None` with Align to Page, or when the
+    /// spine gives no direction ([`SpanAngle::Flat`]).
+    fn angle(&self, i: usize, t: f64, s: f64, arriving: f64) -> Option<f64> {
+        let last = self.spans.len().checked_sub(1)?;
+        if t > 0.0 {
+            return self.spans.get(i.min(last))?.of(|| arriving);
+        }
+        let here = *self.stops.get(i)?;
+        // Each neighbor as the span between it and the key, and its arc length.
+        let prev = i.checked_sub(1).and_then(|j| self.stops.get(j).map(|&o| (j, o)));
+        let next = self.stops.get(i + 1).map(|&o| (i, o));
+        let neighbors = || [prev, next].into_iter().flatten();
+        let earlier = neighbors().filter(|&(_, o)| o < here).max_by(|a, b| a.1.total_cmp(&b.1));
+        let (span, leaving) = match earlier {
+            Some((span, _)) => (span, false),
+            None => (neighbors().min_by(|a, b| a.1.total_cmp(&b.1))?.0, true),
+        };
+        self.spans.get(span.min(last))?.of(|| if leaving { self.spine.leaving_angle(s) } else { arriving })
+    }
+
+    /// Arc length `s` brought onto `spine`: round a closed spine, as many times as it is long.
+    fn on_spine(spine: &Spine, s: f64) -> f64 {
+        if spine.closed { s.rem_euclid(spine.length().max(1e-12)) } else { s }
     }
 
     /// Arc length between keys `i` and `i + 1`.
@@ -3308,8 +3431,9 @@ impl Rail {
 
     /// Move `n`, the object at `t` between keys `i` and `i + 1` (a key at `t` = 0), onto the
     /// spine: by how far the spine there is from the straight line between the key centres (so
-    /// steps keep their own interpolated position on a straight spine), turned to the spine's
-    /// direction with Align to Path.
+    /// steps keep their own interpolated position on a straight spine), turned with Align to Path
+    /// by how far the spine's direction there has turned from its direction at the key nearest its
+    /// start ([`Rail::reference`]).
     fn place(&self, n: &mut Node, i: usize, t: f64) {
         let m = self.transform(n, i, t);
         if m != Affine::IDENTITY {
@@ -3319,14 +3443,22 @@ impl Rail {
 
     fn transform(&self, n: &Node, i: usize, t: f64) -> Affine {
         let (Some(&s0), Some(&c0)) = (self.stops.get(i), self.centers.get(i)) else { return Affine::IDENTITY };
-        let (s, base) = match (self.stops.get(i + 1), self.centers.get(i + 1)) {
+        let (raw, base) = match (self.stops.get(i + 1), self.centers.get(i + 1)) {
             (Some(&s1), Some(&c1)) if t > 0.0 => (lerp_f64(s0, s1, t), c0.lerp(c1, t)),
             _ => (s0, c0),
         };
-        let (p, ang) = self.spine.at_length(if self.spine.closed { s.rem_euclid(self.spine.length().max(1e-12)) } else { s });
+        let s = Self::on_spine(&self.spine, raw);
+        let (p, arriving) = self.spine.at_length(s);
         let off = p - base;
         let mut m = if off.hypot() > 1e-9 { Affine::translate(off) } else { Affine::IDENTITY };
-        if self.rotate && ang.abs() > 1e-12 {
+        let ang = self
+            .reference
+            .and_then(|r| {
+                let arriving = if Self::is_lap_end(&self.spine, raw, s) { self.spine.at_length(self.spine.length()).1 } else { arriving };
+                Some(short_turn(self.angle(i, t, s, arriving)? - r))
+            })
+            .unwrap_or(0.0);
+        if ang.abs() > 1e-12 {
             let c = (center_of(n) + off).to_vec2();
             m = Affine::translate(c) * Affine::rotate(ang) * Affine::translate(-c) * m;
         }
@@ -3338,6 +3470,46 @@ impl Rail {
 thread_local! {
     /// How many times blend key transforms were computed on this thread.
     pub(crate) static PLACED_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns where the objects between neighboring keys at arc lengths `stops` along `spine` get
+/// their directions. Each run of consecutive short spans borrows one direction from its bordering
+/// long spans. If both exist, the run uses the direction at the shared key earlier along the
+/// spine. Ties favor the preceding span in key order. If only one donor exists, it supplies the
+/// direction. If neither exists, the run stays flat.
+fn span_angles(spine: &Spine, stops: &[f64]) -> Vec<SpanAngle> {
+    let spans = stops.len().saturating_sub(1);
+    let long = |j: usize| matches!((stops.get(j), stops.get(j + 1)), (Some(a), Some(b)) if (b - a).abs() >= MIN_TURN_SPAN);
+    // Use the leaving direction at `s` if the donor's other key is farther along the spine.
+    // Use the arriving direction otherwise.
+    let at = |s: f64, other: f64| {
+        if s < other { spine.leaving_angle(Rail::on_spine(spine, s)) } else { Rail::arriving(spine, s) }
+    };
+    let mut out: Vec<SpanAngle> = (0..spans).map(|j| if long(j) { SpanAngle::Own } else { SpanAngle::Flat }).collect();
+    if out.iter().all(|a| matches!(a, SpanAngle::Own)) {
+        return out;
+    }
+    let mut next_start = 0;
+    for run in out.split_mut(|angle| matches!(angle, SpanAngle::Own)) {
+        let start = next_start;
+        let end = start + run.len();
+        next_start = end + 1;
+        if run.is_empty() {
+            continue;
+        }
+
+        let before = start.checked_sub(1).and_then(|j| stops.get(start).zip(stops.get(j)));
+        let after = stops.get(end).zip(stops.get(end + 1));
+        let donor = match (before, after) {
+            (Some((shared, _)), Some((next_shared, _))) if next_shared < shared => after,
+            (Some(_), _) => before,
+            (None, _) => after,
+        };
+        if let Some((&shared, &other)) = donor {
+            run.fill(SpanAngle::Fixed(at(shared, other)));
+        }
+    }
+    out
 }
 
 /// Each transform maps a key's stored coordinates to its displayed position. The transforms follow key order.
@@ -4878,6 +5050,302 @@ mod tests {
             }
             prev = Some(ang);
         }
+    }
+
+    /// A rectangle `w` wide and `h` high centered on `c`.
+    fn box_key(c: Point, w: f64, h: f64) -> Arc<Node> {
+        Arc::new(Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(c.x - w / 2.0, c.y - h / 2.0, c.x + w / 2.0, c.y + h / 2.0)),
+            Appearance::default(),
+        ))
+    }
+
+    fn turn_of(m: Affine) -> f64 {
+        decompose(m)[2]
+    }
+
+    /// With Align to Path, keys on a straight spine that runs at an angle keep the orientation they
+    /// were drawn in, and so do the steps between them.
+    #[test]
+    fn aligned_objects_on_a_straight_diagonal_spine_keep_the_drawn_orientation() {
+        let keys = vec![box_key(Point::new(10.0, 5.0), 20.0, 10.0), box_key(Point::new(110.0, 105.0), 20.0, 10.0)];
+        let drawn = keys[0].geometric_bounds().unwrap();
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), orientation: BlendOrientation::AlignToPath, ..Default::default() };
+        for m in blend_key_transforms(&keys, &spec) {
+            assert!(turn_of(m).abs() < 1e-9, "{m:?}");
+        }
+        let out = blend_expand(&keys, &spec);
+        assert_eq!(out.len(), 5);
+        for n in &out {
+            let b = n.geometric_bounds().unwrap();
+            assert!((b.width() - drawn.width()).abs() < 1e-6 && (b.height() - drawn.height()).abs() < 1e-6, "{b:?}");
+        }
+    }
+
+    /// Two keys drawn round one center have a spine a fraction of a point long, whose direction
+    /// turns right round as one of them moves a little: moving the inner key leaves the outer one as
+    /// it was drawn, with Align to Path.
+    #[test]
+    fn moving_one_of_two_concentric_keys_a_little_does_not_turn_the_other() {
+        let center = Point::new(50.0, 50.0);
+        let outer = box_key(center, 80.0, 60.0);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(4), orientation: BlendOrientation::AlignToPath, ..Default::default() };
+        for shift in [Vec2::new(0.2, 0.3), Vec2::new(-0.1, 0.4), Vec2::new(0.0, -0.3)] {
+            let keys = vec![outer.clone(), box_key(center + shift, 10.0, 10.0)];
+            assert!(turn_of(blend_key_transforms(&keys, &spec)[0]).abs() < 1e-9, "{shift:?}");
+            let out = blend_expand(&keys, &spec);
+            assert_eq!(out[0].geometric_bounds(), outer.geometric_bounds(), "{shift:?}");
+        }
+    }
+
+    /// Two keys less than [`MIN_TURN_SPAN`] apart along the spine turn nothing between them: the
+    /// objects there take the direction of the nearest longer stretch between keys, before them when
+    /// there is one and otherwise after them.
+    #[test]
+    fn a_short_spine_segment_between_keys_turns_nothing() {
+        let p = Point::new;
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), orientation: BlendOrientation::AlignToPath, ..Default::default() };
+        for centers in [[p(5.0, 5.0), p(105.0, 5.0), p(105.2, 5.3)], [p(5.0, 5.0), p(5.2, 5.3), p(105.0, 5.3)]] {
+            let keys: Vec<Arc<Node>> = centers.iter().map(|&c| box_key(c, 20.0, 10.0)).collect();
+            for (i, m) in blend_key_transforms(&keys, &spec).into_iter().enumerate() {
+                assert!(turn_of(m).abs() < 1e-9, "key {i} of {centers:?}: {m:?}");
+            }
+        }
+    }
+
+    /// On a closed spine, a key that ends a lap back at the first anchor takes the direction of the
+    /// closing segment it arrives along, as the steps before it do.
+    #[test]
+    fn a_key_at_the_end_of_a_closed_spine_takes_the_closing_direction() {
+        let p = Point::new;
+        // Right, down, left, and closed back up to the start.
+        let spine = PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0), p(0.0, 100.0)], true));
+        let keys = vec![box_key(p(0.0, 0.0), 20.0, 10.0), box_key(p(0.0, 0.0), 20.0, 10.0)];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(7),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(spine),
+            key_anchors: vec![0, 0],
+            ..Default::default()
+        };
+        let turns: Vec<f64> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].abs() < 1e-9, "{turns:?}");
+        assert!((turns[1].abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turns:?}");
+    }
+
+    /// The last evenly spaced key takes the closing direction even when the spacing formula rounds up.
+    #[test]
+    fn the_last_evenly_spaced_key_takes_the_closing_direction() {
+        let p = Point::new;
+        let pts = [p(0.0, 0.0), p(20.0, 0.0), p(0.0, 35.0)];
+        let path = PathData::single(SubPath::polyline(&pts, true));
+        let spine = Spine::new(&path).unwrap();
+        let keys = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].map(|f| box_key(spine.at(f).0, 20.0, 10.0));
+        let spec = BlendSpec { orientation: BlendOrientation::AlignToPath, spine: Some(path), key_anchors: Vec::new(), ..Default::default() };
+        let turn = turn_of(blend_key_transforms(&keys, &spec)[3]);
+        assert!((turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turn}");
+    }
+
+    /// A key just past the seam keeps the outgoing direction because it does not end a lap.
+    /// A key exactly at the end of a lap takes the closing direction.
+    #[test]
+    fn a_step_just_past_the_closed_spine_seam_does_not_end_a_lap() {
+        let p = Point::new;
+        let pts = [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0), p(0.0, 100.0)];
+        let keys = [box_key(pts[0], 20.0, 10.0), box_key(pts[0], 20.0, 10.0)];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(7),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(PathData::single(SubPath::polyline(&pts, true))),
+            key_anchors: vec![0, 0],
+            ..Default::default()
+        };
+        let mut rail = Rail::new(&keys, &spec).unwrap();
+        rail.stops[1] = 400.0;
+        let turn = turn_of(rail.transform(&keys[1], 1, 0.0));
+        assert!((turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turn}");
+
+        rail.stops[1] = 400.0 + 1e-10;
+        let turn = turn_of(rail.transform(&keys[1], 1, 0.0));
+        assert!(turn.abs() < 1e-6, "{turn}");
+    }
+
+    /// Keys on a spine's anchors in the other order, as the `.ai` reader can leave them, turn as
+    /// they would in spine order: the key nearest the spine's start keeps its drawn orientation, a
+    /// key at a corner takes the direction the spine arrives at it with, and the one at the end
+    /// turns by how far the spine turns.
+    #[test]
+    fn keys_on_a_spine_in_reverse_order_turn_as_they_did() {
+        let p = Point::new;
+        // Right and then down, with a key at the corner.
+        let spine = PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)], false));
+        let keys = vec![box_key(p(0.0, 0.0), 20.0, 10.0), box_key(p(100.0, 0.0), 20.0, 10.0), box_key(p(100.0, 100.0), 20.0, 10.0)];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(3),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(spine),
+            key_anchors: vec![0, 1, 2],
+            ..Default::default()
+        };
+        let reversed = BlendSpec { key_anchors: vec![2, 1, 0], ..spec.clone() };
+        let keys_back: Vec<Arc<Node>> = keys.iter().rev().cloned().collect();
+        let mut turns_back: Vec<f64> = blend_key_transforms(&keys_back, &reversed).into_iter().map(turn_of).collect();
+        turns_back.reverse();
+        let turns: Vec<f64> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        assert_eq!(turns.len(), 3);
+        assert!(turns[0].abs() < 1e-9 && turns[1].abs() < 1e-9 && (turns[2] - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turns:?}");
+        assert!(turns.iter().zip(&turns_back).all(|(a, b)| (a - b).abs() < 1e-9), "{turns:?} and reversed {turns_back:?}");
+        let bounds = |out: Vec<Node>| -> Vec<Rect> { out.iter().filter_map(|n| n.geometric_bounds()).collect() };
+        let mut back = bounds(blend_expand(&keys_back, &reversed));
+        back.reverse();
+        assert_eq!(bounds(blend_expand(&keys, &spec)).len(), back.len());
+        for (a, b) in bounds(blend_expand(&keys, &spec)).iter().zip(&back) {
+            assert!(a.center().distance(b.center()) < 1e-6 && (a.width() - b.width()).abs() < 1e-6, "{a:?} and reversed {b:?}");
+        }
+    }
+
+    /// A short span between long spans borrows from the earlier one along the spine in either key order.
+    #[test]
+    fn a_short_span_borrows_from_earlier_along_the_spine() {
+        let p = Point::new;
+        let points = [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 0.3), p(100.0, 100.0)];
+        let keys = points.map(|center| box_key(center, 20.0, 10.0));
+        let spec = BlendSpec {
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(PathData::single(SubPath::polyline(&points, false))),
+            key_anchors: vec![0, 1, 2, 3],
+            ..Default::default()
+        };
+        let reversed = BlendSpec { key_anchors: vec![3, 2, 1, 0], ..spec.clone() };
+        let keys_back: Vec<_> = keys.iter().rev().cloned().collect();
+        let turns: Vec<_> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        let turns_back: Vec<_> = blend_key_transforms(&keys_back, &reversed).into_iter().rev().map(turn_of).collect();
+        assert_eq!(turns.len(), keys.len());
+        assert_eq!(turns_back.len(), turns.len());
+        assert!(turns[2].abs() < 1e-9, "the short span should borrow the horizontal direction: {turns:?}");
+        assert!(turns.iter().zip(&turns_back).all(|(a, b)| (a - b).abs() < 1e-9), "{turns:?} and reversed {turns_back:?}");
+    }
+
+    /// When most keys run forward along an open spine and the last one goes back to its start, a
+    /// short span still borrows the direction of the long span before it along the spine: the key
+    /// at its far end keeps the horizontal direction instead of taking the vertical one after it.
+    #[test]
+    fn a_short_span_borrows_from_earlier_along_the_spine_in_mixed_key_order() {
+        let p = Point::new;
+        // Right to anchor 2, a 0.3 pt step down to anchor 3, then down to anchor 4.
+        let points = [p(0.0, 0.0), p(100.0, 0.0), p(200.0, 0.0), p(200.0, 0.3), p(200.0, 100.0)];
+        let key_anchors = [1, 2, 3, 4, 0];
+        let keys = key_anchors.map(|anchor| box_key(points[anchor as usize], 20.0, 10.0));
+        let spec = BlendSpec {
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(PathData::single(SubPath::polyline(&points, false))),
+            key_anchors: key_anchors.to_vec(),
+            ..Default::default()
+        };
+        let turns: Vec<_> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        assert_eq!(turns.len(), 5);
+        // The key on anchor 3 ends the short span.
+        assert!(turns[2].abs() < 1e-9, "{turns:?}");
+        // The key on anchor 4 turns with the vertical stretch.
+        assert!((turns[3].abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turns:?}");
+    }
+
+    /// A short span borrows from the earlier shared key along the spine even when most spans run backward.
+    #[test]
+    fn a_short_span_borrows_from_earlier_along_the_spine_with_a_backward_majority() {
+        let p = Point::new;
+        let points = [p(-80.0, 0.0), p(-60.0, 0.0), p(-40.0, 0.0), p(-20.0, 0.0), p(0.0, 0.0), p(100.0, 0.0), p(100.0, 0.3), p(100.0, 100.0)];
+        let key_anchors = [4, 5, 6, 7, 3, 2, 1, 0];
+        let keys = key_anchors.map(|anchor| box_key(points[anchor as usize], 20.0, 10.0));
+        let spec = BlendSpec {
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(PathData::single(SubPath::polyline(&points, false))),
+            key_anchors: key_anchors.to_vec(),
+            ..Default::default()
+        };
+        let turns: Vec<_> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        assert_eq!(turns.len(), 8);
+        assert!(turns[2].abs() < 1e-9, "{turns:?}");
+        assert!((turns[3].abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turns:?}");
+    }
+
+    /// A first key at a corner of the spine takes the direction the spine leaves it with, into the
+    /// blend: the objects on a straight stretch from there keep their drawn orientation.
+    #[test]
+    fn a_first_key_at_a_spine_corner_takes_the_direction_into_the_blend() {
+        let p = Point::new;
+        // From the left to the first key, then down to the second.
+        let spine = PathData::single(SubPath::polyline(&[p(-100.0, 0.0), p(0.0, 0.0), p(0.0, 100.0)], false));
+        let keys = vec![box_key(p(0.0, 0.0), 20.0, 10.0), box_key(p(0.0, 100.0), 20.0, 10.0)];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(3),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(spine),
+            key_anchors: vec![1, 2],
+            ..Default::default()
+        };
+        for m in blend_key_transforms(&keys, &spec) {
+            assert!(turn_of(m).abs() < 1e-9, "{m:?}");
+        }
+        let drawn = keys[0].geometric_bounds().unwrap();
+        for n in blend_expand(&keys, &spec) {
+            let b = n.geometric_bounds().unwrap();
+            assert!((b.width() - drawn.width()).abs() < 1e-6 && (b.height() - drawn.height()).abs() < 1e-6, "{b:?}");
+        }
+    }
+
+    /// A spine made of many segments shorter than [`MIN_TURN_SPAN`] still turns the objects with
+    /// Align to Path: the length that counts is the one between neighboring keys.
+    #[test]
+    fn a_finely_divided_spine_still_turns_the_objects() {
+        let p = Point::new;
+        // Right 50 pt from the first key's center, then down 50 pt, in quarter-point segments.
+        let mut points: Vec<Point> = (0..=200).map(|i| p(10.0 + f64::from(i) * 0.25, 5.0)).collect();
+        points.extend((1..=200).map(|i| p(60.0, 5.0 + f64::from(i) * 0.25)));
+        let spine = PathData::single(SubPath::polyline(&points, false));
+        let last = points.len() - 1;
+        let keys = vec![box_key(p(10.0, 5.0), 20.0, 10.0), box_key(p(60.0, 55.0), 20.0, 10.0)];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(3),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(spine),
+            key_anchors: vec![0, u32::try_from(last).unwrap()],
+            ..Default::default()
+        };
+        let turns: Vec<f64> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        assert!(turns[0].abs() < 1e-9 && (turns[1].abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{turns:?}");
+        let out = blend_expand(&keys, &spec);
+        let last_step = out[3].geometric_bounds().unwrap();
+        assert!(last_step.width() < last_step.height(), "the step on the second stretch turns a quarter round: {last_step:?}");
+    }
+
+    /// On a curved spine Align to Path still turns the steps, by how far the spine has turned from
+    /// its direction at the first key, which stays as drawn.
+    #[test]
+    fn a_curved_spine_turns_the_steps_from_the_first_keys_direction() {
+        let p = Point::new;
+        // Starts heading down and right at 45°, heads up and right at its middle (a quarter turn
+        // from its start) and ends heading down and right again.
+        let spine =
+            PathData::single(SubPath::new(vec![Anchor::smooth(p(0.0, 0.0), p(50.0, 50.0)), Anchor::smooth(p(100.0, 0.0), p(150.0, 50.0))], false));
+        let keys = vec![box_key(p(0.0, 0.0), 20.0, 10.0), box_key(p(100.0, 0.0), 20.0, 10.0)];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: Some(spine),
+            key_anchors: vec![0, 1],
+            ..Default::default()
+        };
+        let turns: Vec<f64> = blend_key_transforms(&keys, &spec).into_iter().map(turn_of).collect();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|t| t.abs() < 1e-6), "both ends head the same way: {turns:?}");
+        let out = blend_expand(&keys, &spec);
+        let drawn = keys[0].geometric_bounds().unwrap();
+        assert_eq!(out[0].geometric_bounds(), Some(drawn), "the first key stays as drawn");
+        let mid = out[1].geometric_bounds().unwrap();
+        assert!(mid.width() < mid.height() && drawn.width() > drawn.height(), "the middle step turns a quarter round: {mid:?}");
     }
 
     /// Where the spine starts at an anchor whose handle sits on it, the first step still faces along
