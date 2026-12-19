@@ -76,17 +76,16 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
-    /// General › Repeat › Open Repeat Options After Making a Repeat: on, Object › Repeat ›
-    /// Radial, Grid and Mirror from a menu make the repeat and then open Repeat Options on it,
-    /// whose Cancel also takes the new repeat back. Off (the default), they make the repeat only.
+    /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
+    /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
+    /// a standalone make only while it is still the document's last edit.
     pub repeat_options_on_make: bool,
-    /// General › Repeat › Preview in Radial and Mirror Repeat Options: on, Repeat Options for a
-    /// radial or mirror repeat shows a Preview checkbox, as it does for a grid repeat. Off (the
-    /// default), only the grid repeat's options preview.
+    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
+    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
-    /// General › Repeat › Repeater Options in a Dialog: on, Object › Repeat › Options… with a
-    /// Repeater selected opens a dialog of the Repeater's options. Off (the default), it shows the
-    /// Repeater panel.
+    /// General › Repeat › Repeater Options in a Dialog (off by default).
+    /// Options… opens a dialog when the only repeat target is a Repeater. With several
+    /// repeat targets including a Repeater, Options… shows the Repeater panel.
     pub repeater_options_dialog: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,

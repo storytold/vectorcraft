@@ -1066,7 +1066,7 @@ pub use compoundshape::selected_member_modes;
 /// Make Compound Shape's warning when a member is an open path that encloses no area.
 pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 
-/// The repeats `object.repeat.options` changes when called without `ids`: those of the selection.
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
 
 /// Pathfinder Options (`Prefs::pathfinder`).

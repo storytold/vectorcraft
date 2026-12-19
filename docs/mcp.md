@@ -13696,9 +13696,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Off, their fields apply on OK only.
 - `repeaterOptionsDialog` (General › Repeat › Repeater Options in a Dialog, off by default): on, Object › Repeat ›
   Options… opens a dialog with a Preview checkbox when the selection has exactly one repeat target and it is a
-  Repeater. The dialog shows the options its layout reads (`object.repeater.options`): the cell, spacing, shift,
-  content and tile settings for a Grid layout, Rotation where the Repeater panel shows it, and Clipped Content,
-  Colorizer, Scaling, Scale Min, Scale Max, Rotate by Tone and Tone Rotation for every layout.
+  Repeater. The dialog shows the options its layout reads (`object.repeater.options`). Grid shows Extent W,
+  Extent H, Space X, Space Y, Shift X, Shift Y, Content, Fixed Tile Count, Vertical First, Flip Rows Horizontal,
+  Flip Rows Vertical, Flip Columns Horizontal, and Flip Columns Vertical. The dialog shows Angle where the
+  Repeater panel shows Rotation. Every layout shows Clipped, Colorizer, Scaling, Scale Min, Scale Max,
+  Rotate By Tone, and Tone Rotation.
   Preview and OK apply the dialog's values to the selected
   Repeater. OK keeps the changes as one undo step, and a recorded Action uses the selection at playback.
   The layouts' own options stay in the Repeater panel. Options… shows the Repeater panel when the selection
@@ -13706,14 +13708,16 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 
   Object › Repeat › Options for radial, grid and mirror repeats shows the first target's values. Preview and OK use
   the current selection after checking that the target IDs and kinds still match those at opening. Each selected
-  object contributes its outermost repeat, and shared targets are included once.
+  object contributes its nearest repeat, including itself if it is a repeat. Shared targets are included once.
 
-  Repeat Options and Repeater Options edit the document they opened on. With another document active, OK closes the
-  dialog without a change. If Cancel leaves a standalone make in the opening document because another document is
-  active, the status bar explains why. After an Undo or Redo while a dialog is open, Preview stops and OK keeps the
-  dialog open and asks to reopen it. Preview also stops and OK asks to reopen the dialog if its selected targets
-  change, a repeat changes kind, or a Repeater changes geometry or which fields its layout uses. Document edits made
-  outside either dialog while Preview is on have their own undo steps and survive Cancel.
+  Repeat Options and Repeater Options require the document named by `__doc` to be active when opening. With
+  another document active, OK closes the dialog without a change and Cancel keeps a standalone make in the opening
+  document and explains why in the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open
+  and asks to reopen it. The same happens if the dialog's targets change, a repeat changes kind, or a Repeater
+  changes geometry or which fields its layout uses. This also applies to Repeater Options opened with
+  `__params.ids`. For Repeater Options, `__params` takes only `ids`.
+  Its fields are limited to the options its layout shows.
+  Document edits made outside either dialog while Preview is on have their own undo steps and survive Cancel.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,

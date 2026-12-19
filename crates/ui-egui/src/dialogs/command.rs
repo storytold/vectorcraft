@@ -110,37 +110,54 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
 /// whose objects the dialog edits). Repeat Options and Repeater Options default to the active document and record
-/// its history restore count for Preview and OK. They also save the selected targets and their repeat kinds or
-/// Repeater layouts when using the selection. Repeater Options with `__params.ids` edits those Repeaters; Repeat
-/// Options always follows the selection.
+/// its history restore count, targets, and repeat kinds or Repeater layouts for Preview and OK.
+/// Repeater Options with `__params.ids` uses those targets. Repeat Options always uses the selection.
 pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
     };
-    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let fixed = match params.remove("__params") {
         Some(Value::Object(m)) => m,
-        _ => Map::new(),
+        Some(_) => return Err("`__params` must be an object".into()),
+        None => Map::new(),
     };
+    if command == "object.repeater.options" && fixed.keys().any(|key| key != "ids") {
+        return Err(tl!("Repeater Options takes only `ids` in `__params`.").into());
+    }
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
-    let named = command == "object.repeater.options" && fixed.contains_key("ids");
-    // Repeater Options can edit named targets regardless of selection. Repeat Options always follows the selection.
+    if matches!(command, "object.repeat.options" | "object.repeater.options")
+        && let Some(uid) = doc
+        && app.session.active().is_none_or(|st| st.uid != uid)
+    {
+        return Err(tl!("Activate the target document before opening this dialog.").into());
+    }
     let repeat_targets = match command {
-        "object.repeat.options" => Some(repeat_targets(app, command).ok_or_else(|| tl!("Select a repeat to open Repeat Options.").to_owned())?),
-        "object.repeater.options" if !named => {
-            Some(repeat_targets(app, command).ok_or_else(|| tl!("Select a Repeater to open Repeater Options.").to_owned())?)
+        "object.repeat.options" => {
+            Some(repeat_targets(app, command, &fixed).ok_or_else(|| tl!("Select a repeat to open Repeat Options.").to_owned())?)
+        }
+        "object.repeater.options" => {
+            Some(repeat_targets(app, command, &fixed).ok_or_else(|| tl!("Select a Repeater to open Repeater Options.").to_owned())?)
         }
         _ => None,
     };
-    // A refused Repeat or Repeater Options request (above) leaves the open dialog as it is.
+    if repeat_targets.as_ref().is_some_and(|targets| {
+        targets.iter().any(|(_, layout)| {
+            matches!(layout, RepeatLayout::Repeater(_, keys)
+                if params.keys().any(|key| !key.starts_with("__") && !keys.contains(&key.as_str())))
+        })
+    }) {
+        return Err(tl!("Repeater Options shows only the options of its layout.").into());
+    }
+    // Keep the current dialog in place until the new request passes validation.
     if let Some(old) = app.command_dialog.open.take()
         && on_document(app, &old)
         && !reverted(app, &old)
     {
         old.preview.cancel(app);
     }
-    let guard_history = repeat_targets.is_some() || named;
+    let guard_history = repeat_targets.is_some();
     let doc = doc.or_else(|| app.session.active().filter(|_| guard_history).map(|st| st.uid));
     let doc = doc.map(|uid| {
         let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
@@ -283,8 +300,8 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
 /// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
 /// closes without applying its values once another document is the active one. That dialog, and a dialog that
 /// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
-/// Repeat and Repeater Options refuse to run after a history restore. When using the selection, they also refuse
-/// after a change to the selected targets, repeat kinds, or Repeater layouts.
+/// Repeat and Repeater Options refuse to run after a history restore or a change to the targets, repeat kinds,
+/// or Repeater layouts.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
     let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
@@ -393,28 +410,37 @@ enum RepeatLayout {
 
 type RepeatTargets = Vec<(NodeId, RepeatLayout)>;
 
-/// The selected targets in ID order, so changing selection order keeps the same targets. A Repeater's layout
+/// The distinct targets in ID order, so changing selection order keeps the same targets. A Repeater's layout
 /// includes the keys of its dialog fields, which can change without changing geometry.
-fn repeat_targets(app: &VectorcraftApp, command: &str) -> Option<RepeatTargets> {
+fn repeat_targets(app: &VectorcraftApp, command: &str, fixed: &Map<String, Value>) -> Option<RepeatTargets> {
     let doc = &app.session.active()?.doc;
     let repeater_options = command == "object.repeater.options";
+    let named = fixed.get("ids").filter(|_| repeater_options);
+    let ids = match named {
+        Some(ids) => ids.as_array()?.iter().map(|id| id.as_u64().map(NodeId)).collect::<Option<Vec<_>>>()?,
+        None => vectorcraft_engine::cmd::selected_repeats(&app.session),
+    };
     let mut targets = Vec::new();
-    for id in vectorcraft_engine::cmd::selected_repeats(&app.session) {
+    for id in ids {
         let NodeKind::Repeat(spec) = &doc.node(id)?.kind else { return None };
-        let layout = if repeater_options {
-            let RepeatKind::Repeater(layout) = &spec.kind else { continue };
-            RepeatLayout::Repeater(layout.geometry, crate::panels::repeater::dialog_keys(layout).collect())
-        } else {
-            RepeatLayout::Repeat(std::mem::discriminant(&spec.kind))
+        let layout = match &spec.kind {
+            RepeatKind::Repeater(layout) if repeater_options => {
+                RepeatLayout::Repeater(layout.geometry, crate::panels::repeater::dialog_keys(layout).collect())
+            }
+            RepeatKind::Repeater(_) => return None,
+            _ if named.is_some() => return None,
+            _ if repeater_options => continue,
+            kind => RepeatLayout::Repeat(std::mem::discriminant(kind)),
         };
         targets.push((id, layout));
     }
     targets.sort_unstable_by_key(|(id, _)| id.0);
+    targets.dedup_by_key(|(id, _)| *id);
     (!targets.is_empty()).then_some(targets)
 }
 
 fn repeat_targets_changed(app: &VectorcraftApp, open: &Open) -> bool {
-    open.repeat_targets.as_ref().is_some_and(|opening| repeat_targets(app, &open.command).as_ref() != Some(opening))
+    open.repeat_targets.as_ref().is_some_and(|opening| repeat_targets(app, &open.command, &open.fixed).as_ref() != Some(opening))
 }
 
 /// The rows of `command`'s dialog: one per value it opens with that the command takes, in `order(command)` first and
@@ -1242,6 +1268,28 @@ mod tests {
     }
 
     #[test]
+    fn cancel_repeat_options_reports_an_interaction_opened_after_the_make() {
+        let mut app = windowed();
+        app.run("file.new", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert!(repeat_value(&app, "cols").is_some());
+        let made = app.session.active().unwrap().history.step();
+        app.session.begin_interaction("Another edit").unwrap();
+        assert!(app.session.active().unwrap().undo_group.is_none());
+
+        answer_cancel(&mut app);
+
+        assert!(app.command_dialog.open.is_none());
+        assert!(app.session.in_interaction());
+        assert!(repeat_value(&app, "cols").is_some());
+        assert_eq!(app.session.active().unwrap().history.step(), made);
+        assert_eq!(app.ui.status, "Cancel did not undo the repeat because another edit is in progress.");
+    }
+
+    #[test]
     fn post_make_repeat_options_refuse_a_different_repeat_selection() {
         let mut app = windowed();
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
@@ -1499,6 +1547,108 @@ mod tests {
         assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
         assert_eq!(content(&mut app, named), json!(55.0), "the named Repeater changes");
         assert_eq!(content(&mut app, other.as_u64().unwrap()), before, "the selected Repeater keeps its options");
+    }
+
+    #[test]
+    fn repeater_options_refuse_fixed_geometry_and_keep_the_open_dialog() {
+        let mut app = with_repeater(true);
+        let command = "object.repeater.options";
+        let named = repeater(&mut app)["id"].clone();
+        let params = json!({"__params": {"ids": [named]}, "content": 40.0});
+        app.run("ui.paramDialog", json!({"command": command, "params": params})).unwrap();
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+
+        let params = json!({"__params": {"ids": [named], "geometry": "concentric"}, "content": 40.0});
+        let error = app.run("ui.paramDialog", json!({"command": command, "params": params})).unwrap_err();
+        assert!(error.contains("Repeater Options takes only `ids` in `__params`."));
+        let open = app.command_dialog.open.as_ref().expect("the original dialog stays open");
+        assert!(Arc::ptr_eq(&open.token, &token));
+    }
+
+    #[test]
+    fn repeater_options_refuse_geometry_as_a_field_and_keep_the_open_dialog() {
+        let mut app = with_repeater(true);
+        let named = repeater(&mut app)["id"].clone();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+
+        for params in [json!({"geometry": "concentric"}), json!({"__params": {"ids": [named]}, "geometry": "concentric"})] {
+            let error = app.run("ui.paramDialog", json!({"command": "object.repeater.options", "params": params})).unwrap_err();
+            assert!(error.contains("Repeater Options shows only the options of its layout."), "{error}");
+            let open = app.command_dialog.open.as_ref().expect("the original dialog stays open");
+            assert!(Arc::ptr_eq(&open.token, &token));
+        }
+    }
+
+    #[test]
+    fn repeater_options_refuse_a_grid_field_for_concentric_and_keep_the_open_dialog() {
+        let mut app = with_repeater(true);
+        let grid = repeater(&mut app)["id"].clone();
+        let concentric = make_repeater(&mut app, 200);
+        let command = "object.repeater.options";
+        app.run(command, json!({"ids": [concentric], "geometry": "concentric"})).unwrap();
+        app.run("select.set", json!({"ids": [grid]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+
+        let params = json!({"__params": {"ids": [concentric]}, "content": 40.0});
+        let error = app.run("ui.paramDialog", json!({"command": command, "params": params})).unwrap_err();
+        assert!(error.contains("Repeater Options shows only the options of its layout."), "{error}");
+        let open = app.command_dialog.open.as_ref().expect("the original dialog stays open");
+        assert!(Arc::ptr_eq(&open.token, &token));
+    }
+
+    #[test]
+    fn repeater_options_with_named_ids_refuse_a_changed_layout() {
+        let mut app = with_repeater(true);
+        let named = repeater(&mut app)["id"].clone();
+        let other = make_repeater(&mut app, 200);
+        let params = json!({"__params": {"ids": [named]}, "content": 40.0});
+        app.run("ui.paramDialog", json!({"command": "object.repeater.options", "params": params})).unwrap();
+        app.run("select.set", json!({"ids": [other]})).unwrap();
+        app.run("object.repeater.options", json!({"ids": [named], "geometry": "concentric"})).unwrap();
+        let changed = app.session.doc().unwrap().doc.clone();
+
+        set(&mut app, "content", json!(55.0));
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, changed);
+    }
+
+    #[test]
+    fn repeater_options_refuse_a_named_id_that_is_not_a_repeater() {
+        let mut app = with_repeater(true);
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let error = app
+            .run("ui.paramDialog", json!({"command": "object.repeater.options", "params": {"__params": {"ids": [rect["id"]]}, "content": 40.0}}))
+            .unwrap_err();
+        assert!(error.contains("Select a Repeater to open Repeater Options."));
+        assert!(app.command_dialog.open.is_none());
+    }
+
+    #[test]
+    fn repeater_options_refuse_an_inactive_target_document() {
+        let mut app = with_repeater(true);
+        let inactive = app.session.active().unwrap().uid;
+        app.run("file.new", json!({})).unwrap();
+        make_repeater(&mut app, 0);
+
+        let error =
+            app.run("ui.paramDialog", json!({"command": "object.repeater.options", "params": {"__doc": inactive, "content": 40.0}})).unwrap_err();
+        assert!(error.contains("Activate the target document before opening this dialog."));
+        assert!(app.command_dialog.open.is_none());
+    }
+
+    #[test]
+    fn repeat_options_refuse_a_selection_that_includes_a_repeater() {
+        let mut app = with_repeater(true);
+        let repeater_id = repeater(&mut app)["id"].clone();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 20, "height": 20})).unwrap();
+        let grid = app.run("object.repeat.grid", json!({"ids": [rect["id"]]})).unwrap();
+        app.run("select.set", json!({"ids": [grid["id"], repeater_id]})).unwrap();
+
+        let error = app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"cols": 3}})).unwrap_err();
+        assert!(error.contains("Select a repeat to open Repeat Options."));
+        assert!(app.command_dialog.open.is_none());
     }
 
     #[test]
@@ -2072,6 +2222,7 @@ mod tests {
             (json!({"command": "no.such", "params": {}}), "unknown command `no.such`"),
             (json!({"command": "gradient.presets.save", "label": 7, "params": {"name": "a"}}), "`label` must be a string"),
             (json!({"command": "gradient.presets.save", "params": ["a"]}), "`params` must be an object"),
+            (json!({"command": "gradient.presets.save", "params": {"__params": ["a"]}}), "`__params` must be an object"),
             (json!({"command": "edit.findReplace", "params": "a"}), "`params` must be an object"),
         ];
         for (params, want) in &refused {

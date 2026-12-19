@@ -496,7 +496,9 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         && let Some((_, mut fields)) = crate::panels::pattern_options::repeat_fields(app)
     {
         fields["__doc"] = json!(uid);
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Repeat Options", "params": fields}));
+        if let Err(e) = app.run("ui.paramDialog", json!({"command": id, "label": "Repeat Options", "params": fields})) {
+            app.status(e);
+        }
         return true;
     }
     false
@@ -623,6 +625,19 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert_ne!(plain, "Grid", "French translates Grid");
         assert_eq!(dotted, format!("{plain}…"));
+    }
+
+    #[test]
+    fn repeat_options_reports_a_missing_window() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let grid = app.run("object.repeat.grid", json!({"ids": [rect["id"]]})).unwrap();
+        app.run("select.set", json!({"ids": [grid["id"]]})).unwrap();
+
+        invoke(&mut app, "object.repeat.options", json!({}));
+
+        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
     }
 
     #[test]
