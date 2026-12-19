@@ -47,10 +47,29 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   transferred away or shrank past it). An `ArrayBuffer` already transferred away isn't heard. The `name` is
   cleaned of folders and control characters, and its extension chooses how the file is read
   (`.svg`, `.pdf`, `.ai`, `.vectorcraft`, …), so one without a name, or whose name cleans to
-  nothing, is refused too. The file opens as `window.vectorcraft.openFile`
+  nothing, is refused too. The bridge keeps the first 255 characters of the cleaned name.
+  Send a name of at most 255 characters, including its extension, so the app receives it whole.
+  With `window.vectorcraft.openFile`, a cleaned name longer than 255 characters opens the document
+  untitled even with the preference on. Its first Save asks for a name and a format.
+  The file opens as `window.vectorcraft.openFile`
   opens one, as the page's script: what needs the person (installing a plug-in) still waits for
-  them. A file that can't be read shows its error in the app; the host isn't told. The opened
-  document has no file of its own, so its first Save asks for a name and a format.
+  them. A file that can't be read shows its error in the app; the host isn't told. By default the
+  opened document has no file of its own, so its first Save asks for a name and a format. With
+  Preferences › File Handling › Save Files Opened by the Host Page Back Under Their Name
+  (`hostSaveInPlace`, off by default) on, the document keeps the file's name (without folders),
+  and Save posts `vectorcraft:save` under that name in the file's format without asking, as Save
+  does for a file opened from disk. A file in a format Save doesn't write (`.png`, `.dxf`, a
+  template), a PDF opened in part, or a `.ai` file without VectorCraft's document still asks for a
+  name and a format, and one that opened with something left out asks before it is replaced. A
+  file whose name another open document already saves under opens untitled. Save of a document
+  whose name another open document also saves under asks, suggesting a numbered name
+  (`figure-2.svg`) that no open document uses. The app checks the suggestion again after any
+  follow-up options or confirmation dialog and asks again if another document took the name.
+  An automatic save to the hosting page checks every filename it will write, including companion
+  files. If a name is taken or too long, the app stops before writing any files.
+  The app compares names as received by the host. It takes the last path component, removes
+  control characters, trims surrounding whitespace, and keeps up to 255 characters. Save As
+  and Save a Copy still ask. A PDF's pages never open linked in the web build.
 - **Saving.** Every file the app would otherwise download comes as `vectorcraft:save`: Save,
   Save As, Save a Copy and exports alike, each under its own name (`logo.vectorcraft`,
   `logo.png`), with `saveAs: false`; the host tells them apart by name. A save is done once it is

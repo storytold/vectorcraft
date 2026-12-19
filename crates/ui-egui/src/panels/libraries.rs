@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::behavior::{Axis, EditEvent, EditPolicy, IconId, keyed};
+use craft::behavior::{EditEvent, EditPolicy, IconId, keyed};
 use craft::host::PickRequest;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
@@ -39,7 +39,7 @@ use craft::ui::sections::{DropAction, FooterAction, FooterBar, Panel, Section, S
 use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
-use egui::{Color32, ColorImage, CornerRadius, Rect, Response, Shape, Ui};
+use egui::{Color32, ColorImage, Rect, Response, Shape, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::resample::{Resample, fitted};
@@ -280,6 +280,11 @@ fn model_value(color: &Color) -> Option<String> {
     let unit = if matches!(color, Color::Cmyk { .. } | Color::Gray { .. }) { "%" } else { "" };
     (!matches!(color, Color::Rgb { .. }))
         .then(|| color_channels(*color).into_iter().map(|(channel, value)| format!("{channel} {value}{unit}")).collect::<Vec<_>>().join(" "))
+}
+
+/// The values of a color in its own model: [`model_value`], or the hex of an RGB color.
+pub(super) fn own_value(color: &Color) -> String {
+    model_value(color).unwrap_or_else(|| color.to_hex())
 }
 
 impl Look<'_> {
@@ -681,7 +686,7 @@ impl<'a> View<'a> {
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
-                let value = model_value(&color).unwrap_or_else(|| color.to_hex());
+                let value = own_value(&color);
                 // Named, so a screen reader reads the value with the row, as it is seen beside the name.
                 let row = if value.eq_ignore_ascii_case(name) { row } else { row.trailing_named(value.clone(), value) };
                 row.thumb(ThumbSize::Small, move |cx, rect| Look::Color(color).paint(cx, rect))
@@ -941,18 +946,14 @@ fn kind_param(kind: ItemKind) -> &'static str {
     }
 }
 
-/// A gradient's stops as a strip from left to right, over the checkerboard where a stop is
-/// see-through.
-// shortcut: a radial, conic or freeform gradient shows its stops as a strip, not laid out as on
-// art; upgrade when the content-paint kit draws a gradient by its kind.
+/// A gradient laid out as on an object of the chip's shape (by its kind, angle, contour or
+/// freeform points), with the mesh the Swatches panel's chip draws
+/// ([`crate::paint_preview::gradient_mesh`]), over the checkerboard where a stop is see-through.
 fn paint_gradient(cx: &ContentPainterCx<'_>, rect: Rect, paint: &GradientPaint) {
-    let stops: Vec<(f32, [u8; 4])> = paint.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgba8(s.opacity))).collect();
-    if stops.iter().any(|(_, [.., a])| *a < u8::MAX) {
+    if paint.gradient.stops.iter().any(|s| s.color.to_rgba8(s.opacity)[3] < u8::MAX) {
         cx.checker(rect);
     }
-    let ramp: Vec<(f32, DataColor)> =
-        stops.into_iter().map(|(at, [r, g, b, a])| (at, DataColor::new(Color32::from_rgba_unmultiplied(r, g, b, a)))).collect();
-    cx.ramp(rect, CornerRadius::ZERO, &ramp, Axis::X);
+    crate::paint_preview::gradient_mesh(cx, rect, paint);
 }
 
 /// The largest side of a graphic or pattern thumbnail, in pixels.

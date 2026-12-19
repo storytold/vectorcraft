@@ -249,20 +249,26 @@ fn uses_of_a_long_text_stop_taking_their_properties_past_the_limit() {
 /// the whole path again.
 #[test]
 fn uses_of_a_text_on_a_long_path_stop_taking_their_properties_past_the_limit() {
-    let d = format!("M0 0{}", "h1".repeat(350_000));
-    let uses: String = (1..=4).map(|i| format!(r##"<use href="#t" font-size="{}"/>"##, i * 10)).collect();
+    // Stay under the per-path command cap. Eleven distinct styles fit within the aggregate
+    // budget, and the twelfth takes it over.
+    let d = format!("M0 0{}", "h1".repeat(90_000));
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#t" font-size="{}"/>"##, i * 10)).collect();
     let body = format!(r##"<defs><path id="p" d="{d}"/><text id="t"><textPath href="#p">HI</textPath></text></defs>{uses}"##);
     let (d, w) = import_with_report(&svg(&body)).unwrap();
-    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
-    assert_eq!(sizes.len(), 4, "{sizes:?}");
-    assert!(close(sizes[0], 10.0, 1e-9) && close(sizes[1], 20.0, 1e-9), "{sizes:?}");
-    assert!(close(sizes[2], 12.0, 1e-9) && close(sizes[3], 12.0, 1e-9), "{sizes:?}");
+    let text = texts(&d);
+    assert_eq!(text.len(), 13, "{w:?}");
+    let sizes: Vec<f64> = text.iter().map(|t| t.first_style().size).collect();
+    assert!(text.iter().all(|t| matches!(t.kind, TextKind::OnPath { .. })), "{w:?}");
+    assert!(sizes[..11].iter().enumerate().all(|(i, &size)| close(size, ((i + 1) * 10) as f64, 1e-9)), "{sizes:?}");
+    assert!(sizes[11..].iter().all(|&size| close(size, 12.0, 1e-9)), "{sizes:?}");
     assert_eq!(w.iter().filter(|w| w.contains("KiB of text and text paths shown through <use> elements")).count(), 1, "{w:?}");
-    // The same text on a short path is within the limit however many `<use>` elements show it.
+    // These 300 uses of the same text on a short path fit within the budget.
     let uses: String = (1..=300).map(|i| format!(r##"<use href="#t" font-size="{i}"/>"##)).collect();
     let body = format!(r##"<defs><path id="p" d="M0 20L150 20"/><text id="t"><textPath href="#p">HI</textPath></text></defs>{uses}"##);
     let (d, w) = import_with_report(&svg(&body)).unwrap();
-    assert!(texts(&d).iter().enumerate().all(|(i, t)| close(t.first_style().size, (i + 1) as f64, 1e-9)), "{w:?}");
+    let text = texts(&d);
+    assert_eq!(text.len(), 300, "{w:?}");
+    assert!(text.iter().enumerate().all(|(i, t)| close(t.first_style().size, (i + 1) as f64, 1e-9)), "{w:?}");
     assert!(!w.iter().any(|w| w.contains("shown through <use> elements")), "{w:?}");
 }
 
@@ -300,6 +306,72 @@ fn text_path_becomes_type_on_a_path() {
     let width: f64 = layout(FontDb::global(), t[2]).glyphs.iter().map(|g| g.advance).sum();
     assert!(*start < 0.5 && close(first.x + width / 2.0, 110.0, 0.5), "{start} {first:?} {width}");
     assert_eq!(t[2].para.justify, Justify::Left);
+}
+
+#[test]
+fn text_path_arcs_correct_small_radii_for_inline_and_referenced_paths() {
+    let source = r##"<defs><path id="p" d="M50 150 A0.000001 0.000001 0 0 1 , 150 150" transform="translate(0 20)"/></defs>
+        <text><textPath path="M50 150 A0.000001 0.000001 0 0 , 1 150 150">Inline</textPath></text>
+        <text><textPath href="#p">Referenced</textPath></text>"##;
+    let doc = open(source);
+    let text = texts(&doc);
+    assert_eq!(text.len(), 2);
+    for (object, y) in text.into_iter().zip([150.0, 170.0]) {
+        let TextKind::OnPath { path, .. } = &object.kind else { panic!("expected editable text on an arc") };
+        let bounds = object.xf.transform_rect_bbox(path.bounds().unwrap());
+        assert!(close(bounds.y1, y, 1e-9) && close(bounds.height(), 50.0, 1e-9), "{bounds:?}");
+    }
+}
+
+#[test]
+fn invalid_text_path_arcs_keep_text_with_a_warning() {
+    for source in [
+        r#"<text><textPath path="M0 100 L100 100 A10">Text</textPath></text>"#,
+        r##"<defs><path id="p" d="M0 100 L100 100 A10"/></defs><text><textPath href="#p">Text</textPath></text>"##,
+    ] {
+        let (doc, warnings) = import_with_report(&svg(source)).unwrap();
+        let text = only_text(&doc);
+        assert!(matches!(text.kind, TextKind::Point), "{source}");
+        assert_eq!(text.plain_text(), "Text");
+        assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
+    }
+}
+
+#[test]
+fn large_text_paths_without_arcs_stay_editable_on_the_path() {
+    let data = format!("M0 100{}", "h1".repeat(350_000));
+    let source = format!(r#"<text><textPath path="{data}">Text</textPath></text>"#);
+    let (doc, warnings) = import_with_report(&svg(&source)).unwrap();
+    let text = only_text(&doc);
+    let TextKind::OnPath { path, .. } = &text.kind else { panic!("expected editable text on a path: {warnings:?}") };
+    assert_eq!(path.subpaths[0].segment_count(), 350_000);
+    assert_eq!(text.plain_text(), "Text");
+}
+
+#[test]
+fn oversized_text_paths_keep_text_with_a_warning() {
+    let data = format!("M0 100 A10 10 0 0 1 20 100 {}", "h1 ".repeat(100_000));
+    for source in [
+        format!(r#"<text><textPath path="{data}">Text</textPath></text>"#),
+        format!(r##"<defs><path id="p" d="{data}"/></defs><text><textPath href="#p">Text</textPath></text>"##),
+    ] {
+        let (doc, warnings) = import_with_report(&svg(&source)).unwrap();
+        let text = only_text(&doc);
+        assert!(matches!(text.kind, TextKind::Point));
+        assert_eq!(text.plain_text(), "Text");
+        assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
+    }
+}
+
+#[test]
+fn a_text_path_transform_that_overflows_keeps_text_with_a_warning() {
+    let source = r##"<defs><path id="p" d="M0 100 A10 10 0 0 1 20 100" transform="scale(1e308)"/></defs>
+        <text><textPath href="#p">Text</textPath></text>"##;
+    let (doc, warnings) = import_with_report(&svg(source)).unwrap();
+    let text = only_text(&doc);
+    assert!(matches!(text.kind, TextKind::Point));
+    assert_eq!(text.plain_text(), "Text");
+    assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
 }
 
 #[test]

@@ -9,12 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
+use super::super::clipboard::resources::{numbered_swatch_copy, numbered_swatch_name};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
+use super::super::links::{SpotPlates, document_plate_usage, mapped_plate_names, rename_image_plates};
 use super::unique_name;
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
@@ -32,7 +34,9 @@ pub(super) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
 
 /// A reference from art to a document resource.
 enum Ref<'a> {
-    Image(&'a mut String),
+    // The flag selects embedded raster references, which can take a rewritten TIFF.
+    Image(&'a mut String, bool),
+    LinkedPlate(&'a str),
     Symbol(&'a mut String),
     Pattern(&'a mut String),
     Brush(&'a mut String),
@@ -126,11 +130,18 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
                     }
                 }
                 if let Some(fonts) = &mut t.file_fonts {
-                    fonts.map_keys(|key| f(Ref::Image(key)));
+                    fonts.map_keys(|key| f(Ref::Image(key, false)));
                 }
             }
-            NodeKind::Image(im) => f(Ref::Image(&mut im.key)),
-            NodeKind::PlacedDocument(pl) => f(Ref::Image(&mut pl.key)),
+            NodeKind::Image(im) => {
+                f(Ref::Image(&mut im.key, im.link.is_none()));
+                if let Some(link) = &im.link {
+                    for name in mapped_plate_names(link) {
+                        f(Ref::LinkedPlate(name));
+                    }
+                }
+            }
+            NodeKind::PlacedDocument(pl) => f(Ref::Image(&mut pl.key, false)),
             NodeKind::SymbolInstance { symbol, .. } => f(Ref::Symbol(symbol)),
             _ => {}
         }
@@ -144,9 +155,10 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
         }
         // A color-masked image's masked pixels come along, and the key they were made from
         // follows the image's.
+        let embedded_raster = matches!(&n.kind, NodeKind::Image(im) if im.link.is_none());
         if let Some(cm) = n.extras_if_any().and_then(|e| e.color_mask.as_deref_mut()) {
-            f(Ref::Image(&mut cm.key));
-            f(Ref::Image(&mut cm.from));
+            f(Ref::Image(&mut cm.key, false));
+            f(Ref::Image(&mut cm.from, embedded_raster));
         }
     });
 }
@@ -155,6 +167,9 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
 #[derive(Default)]
 struct Used {
     images: Vec<String>,
+    embedded_rasters: Vec<String>,
+    original_images: BTreeSet<String>,
+    linked_plates: BTreeSet<String>,
     symbols: Vec<String>,
     patterns: Vec<String>,
     brushes: Vec<String>,
@@ -164,7 +179,20 @@ struct Used {
 impl Used {
     fn note(&mut self, r: Ref) {
         let (list, name) = match r {
-            Ref::Image(k) => (&mut self.images, &*k),
+            Ref::Image(k, embedded) => {
+                if embedded {
+                    if !self.embedded_rasters.contains(k) {
+                        self.embedded_rasters.push(k.clone());
+                    }
+                } else {
+                    self.original_images.insert(k.clone());
+                }
+                (&mut self.images, &*k)
+            }
+            Ref::LinkedPlate(name) => {
+                self.linked_plates.insert(name.to_owned());
+                return;
+            }
             Ref::Symbol(k) => (&mut self.symbols, &*k),
             Ref::Pattern(k) => (&mut self.patterns, &*k),
             Ref::Brush(k) => (&mut self.brushes, &*k),
@@ -180,6 +208,13 @@ impl Used {
 /// What each resource the art uses is called in the document (`None`: a swatch link to drop) and
 /// whether its definition is copied in.
 type Renames = BTreeMap<String, (Option<String>, bool)>;
+
+// Images, symbols, patterns, brushes, swatches, and rewritten embedded rasters.
+type ResourceNames<'a> = [&'a Renames; 6];
+
+fn image_names<'a>(key: &str, embedded: bool, images: &'a Renames, rasters: &'a Renames) -> &'a Renames {
+    if embedded && rasters.contains_key(key) { rasters } else { images }
+}
 
 /// Names in `dst` for the `used` definitions of `src` (`def`): the same name when `dst` has none
 /// (copied) or one that is the `same` (shared), else a free variant (`taken`, copied).
@@ -249,16 +284,17 @@ fn same_pattern(dst: &Document, a: &PatternDef, b: &PatternDef) -> bool {
 
 /// Does art `a` use a resource that `m` (images, symbols, patterns, brushes, swatches) gives
 /// another name, or a swatch whose link `m` drops?
-fn uses_moved(a: &Node, m: [&Renames; 5]) -> bool {
+fn uses_moved(a: &Node, m: ResourceNames<'_>) -> bool {
     let moved = |map: &Renames, k: &str| map.get(k).is_some_and(|(new, _)| new.as_deref() != Some(k));
     let (mut a, mut any) = (a.clone(), false);
     refs(&mut a, &mut |r| {
         any |= match r {
-            Ref::Image(k) => moved(m[0], k),
+            Ref::Image(k, embedded) => moved(image_names(k, embedded, m[0], m[5]), k),
             Ref::Symbol(k) => moved(m[1], k),
             Ref::Pattern(k) => moved(m[2], k),
             Ref::Brush(k) => moved(m[3], k),
             Ref::Swatch(link) => link.as_deref().is_some_and(|k| moved(m[4], k)),
+            Ref::LinkedPlate(_) => false,
         }
     });
     any
@@ -291,12 +327,13 @@ fn brush_art(b: &mut Brush) -> Vec<&mut Node> {
 }
 
 /// Apply the final resource-name plan to one incoming reference.
-fn rename_ref(r: Ref<'_>, maps: [&Renames; 5]) {
+fn rename_ref(r: Ref<'_>, maps: ResourceNames<'_>) {
     let (map, key) = match r {
-        Ref::Image(key) => (maps[0], key),
+        Ref::Image(key, embedded) => (image_names(key, embedded, maps[0], maps[5]), key),
         Ref::Symbol(key) => (maps[1], key),
         Ref::Pattern(key) => (maps[2], key),
         Ref::Brush(key) => (maps[3], key),
+        Ref::LinkedPlate(_) => return,
         Ref::Swatch(link) => {
             if let Some((new, _)) = link.as_deref().and_then(|key| maps[4].get(key)) {
                 *link = new.clone();
@@ -326,7 +363,7 @@ fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], pe
             Ref::Symbol(name) => (ResourceKind::Symbol, name.clone()),
             Ref::Pattern(name) => (ResourceKind::Pattern, name.clone()),
             Ref::Brush(name) => (ResourceKind::Brush, name.clone()),
-            Ref::Image(_) | Ref::Swatch(_) => return,
+            Ref::Image(..) | Ref::Swatch(_) | Ref::LinkedPlate(_) => return,
         };
         if pending.contains(&key) {
             dependencies.insert(key);
@@ -393,7 +430,7 @@ fn reusable_name(
     src_brushes: &[Brush],
     dst_brushes: &[Brush],
     used: &Used,
-    maps: [&Renames; 5],
+    maps: ResourceNames<'_>,
 ) -> Option<String> {
     match key.0 {
         ResourceKind::Symbol => {
@@ -461,7 +498,7 @@ fn reuse_remapped_resources(
     src_brushes: &[Brush],
     dst_brushes: &[Brush],
     used: &Used,
-    fixed: [&Renames; 2],
+    fixed: [&Renames; 3],
     changing: [&mut Renames; 3],
 ) {
     let [symbols, patterns, brushes] = changing;
@@ -483,7 +520,7 @@ fn reuse_remapped_resources(
         }
     }
     while let Some(key) = ready.pop_first() {
-        let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1]];
+        let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1], fixed[2]];
         if let Some(name) = reusable_name(&key, dst, src, src_brushes, dst_brushes, used, maps) {
             let map = match key.0 {
                 ResourceKind::Symbol => &mut *symbols,
@@ -566,10 +603,19 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool) -> (U
     let src_brushes = vectorcraft_brush::library(src);
     // Symbol, pattern and brush art and tint swatches can use more resources (the lists grow while
     // they are walked).
-    let (mut si, mut pi, mut wi, mut bi) = (0, 0, 0, 0);
+    let (mut si, mut pi, mut wi, mut bi, mut ii) = (0, 0, 0, 0, 0);
     loop {
         let mut art: Vec<Node> = vec![];
-        if let Some(name) = used.symbols.get(si) {
+        if let Some(name) = used.embedded_rasters.get(ii) {
+            ii += 1;
+            if let Some(image) = src.images.get(name) {
+                for (name, _) in image.spot_plates() {
+                    if !used.swatches.contains(&name) {
+                        used.swatches.push(name);
+                    }
+                }
+            }
+        } else if let Some(name) = used.symbols.get(si) {
             si += 1;
             art.extend(src.symbols.iter().find(|s| s.name == *name).map(|s| (*s.art).clone()));
         } else if let Some(name) = used.patterns.get(pi) {
@@ -598,6 +644,260 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool) -> (U
     (used, src_brushes, families, dimension_families)
 }
 
+struct RasterInks<'a> {
+    aliases: BTreeMap<String, String>,
+    images: BTreeMap<&'a str, vectorcraft_doc::ImageBlob>,
+}
+
+fn matching_alias_swatch(source: &Swatch, candidate: &Swatch) -> bool {
+    *candidate == Swatch { name: candidate.name.clone(), ..source.clone() }
+}
+
+fn placed_plate_aliases(
+    dst: &Document,
+    src: &Document,
+    raster_inks: &BTreeSet<String>,
+    incoming_names: &BTreeSet<String>,
+    destination_inks: &BTreeSet<String>,
+    cmd: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut aliases = BTreeMap::new();
+    let mut taken: BTreeSet<_> = incoming_names
+        .iter()
+        .chain(destination_inks)
+        .chain(dst.swatches_iter().map(|swatch| &swatch.name))
+        .chain(dst.swatch_groups.iter().map(|group| &group.name))
+        .cloned()
+        .collect();
+    for name in raster_inks {
+        let source = src.swatch(name);
+        let occupied = dst.swatch_name_taken(name) || (source.is_some() && destination_inks.contains(name));
+        if !occupied || source.is_some_and(|swatch| dst.swatch(name) == Some(swatch)) {
+            continue;
+        }
+        let existing = source.and_then(|source| {
+            dst.swatches_iter().find(|candidate| {
+                numbered_swatch_copy(name, &candidate.name)
+                    && !incoming_names.contains(&candidate.name)
+                    && !aliases.values().any(|name| *name == candidate.name)
+                    && matching_alias_swatch(source, candidate)
+            })
+        });
+        let alias = existing
+            .map(|swatch| swatch.name.clone())
+            .or_else(|| {
+                (2..=taken.len().saturating_add(2)).map(|index| numbered_swatch_name(name, index, true)).find(|candidate| !taken.contains(candidate))
+            })
+            .ok_or_else(|| super::super::bad(cmd, "could not choose a free name for a placed image plate"))?;
+        taken.insert(alias.clone());
+        aliases.insert(name.clone(), alias);
+    }
+    Ok(aliases)
+}
+
+/// Group by plate count and ordered equivalents. Treat both representations of zero alike.
+fn plate_equivalents(plates: &[(String, [f32; 4])]) -> Vec<[u32; 4]> {
+    plates.iter().map(|(_, color)| color.map(|value| if value == 0.0 { 0 } else { value.to_bits() })).collect()
+}
+
+/// Destinations that share the ordered equivalents can still have unrelated names. Index each
+/// position by name so only rows with a possible replacement reach TIFF verification.
+type PlatePositions<'a> = BTreeMap<(usize, &'a str), Vec<usize>>;
+
+struct PlateCandidates<'a> {
+    destination: &'a [SpotPlates],
+    by_equivalents: BTreeMap<Vec<[u32; 4]>, PlatePositions<'a>>,
+}
+
+impl<'a> PlateCandidates<'a> {
+    fn new(destination: &'a [SpotPlates]) -> Self {
+        let mut by_equivalents: BTreeMap<_, PlatePositions<'_>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (row, plates) in destination.iter().enumerate() {
+            let equivalents = plate_equivalents(plates);
+            let names: Vec<_> = plates.iter().map(|(name, _)| name.as_str()).collect();
+            if !seen.insert((equivalents.clone(), names)) {
+                continue;
+            }
+            let positions = by_equivalents.entry(equivalents).or_default();
+            for (index, (name, _)) in plates.iter().enumerate() {
+                positions.entry((index, name)).or_default().push(row);
+            }
+        }
+        Self { destination, by_equivalents }
+    }
+
+    fn matching(&self, source: &SpotPlates, available: &BTreeMap<String, BTreeSet<&str>>) -> impl Iterator<Item = &'a SpotPlates> {
+        let mut rows = BTreeSet::new();
+        if let Some(positions) = self.by_equivalents.get(&plate_equivalents(source)) {
+            for (index, (name, _)) in source.iter().enumerate() {
+                for alias in available.get(name).into_iter().flatten() {
+                    rows.extend(positions.get(&(index, alias)).into_iter().flatten().copied());
+                }
+            }
+        }
+        let destination = self.destination;
+        rows.into_iter().map(move |row| &destination[row])
+    }
+}
+
+/// The ordered plate metadata proposes mappings for unbound aliases. Verify them
+/// against the entire rewritten TIFF before reuse.
+fn matching_plate_aliases(
+    source: &[(String, [f32; 4])],
+    target: &[(String, [f32; 4])],
+    aliases: &BTreeMap<String, String>,
+    available: &BTreeMap<String, BTreeSet<&str>>,
+) -> Option<BTreeMap<String, String>> {
+    if source.len() != target.len() {
+        return None;
+    }
+    let mut reused = BTreeMap::new();
+    for ((name, color), (candidate, other_color)) in source.iter().zip(target) {
+        if color != other_color {
+            return None;
+        }
+        if aliases.get(name).unwrap_or(name) == candidate {
+            continue;
+        }
+        if !available.get(name).is_some_and(|names| names.contains(candidate.as_str())) || reused.values().any(|alias| alias == candidate) {
+            return None;
+        }
+        reused.insert(name.clone(), candidate.clone());
+    }
+    (!reused.is_empty()).then_some(reused)
+}
+
+fn previous_raster_aliases<'a>(
+    dst: &Document,
+    blob: &ImageBlob,
+    source: &SpotPlates,
+    destination: impl Iterator<Item = &'a SpotPlates>,
+    aliases: &BTreeMap<String, String>,
+    available: &BTreeMap<String, BTreeSet<&str>>,
+) -> Option<(BTreeMap<String, String>, ImageBlob)> {
+    // Reuse is optional. Similar plate metadata can belong to many different sample streams.
+    const MAX_REWRITES: usize = 4;
+    let mut tried = BTreeSet::new();
+    let mut plans = destination
+        .filter_map(|candidate| matching_plate_aliases(source, candidate, aliases, available))
+        .filter(|plan| tried.insert(plan.clone()))
+        .take(MAX_REWRITES);
+    plans.find_map(|plan| {
+        let mut proposed = aliases.clone();
+        proposed.extend(plan.clone());
+        let renamed = rename_image_plates(blob, &proposed).ok().flatten()?;
+        let existing = dst.images.get(&renamed.content_key())?;
+        (!existing.is_proxy() && existing.bytes == renamed.bytes).then_some((plan, renamed))
+    })
+}
+
+fn reuse_verified_plate_aliases<'a>(
+    dst: &Document,
+    src: &Document,
+    embedded: &BTreeMap<&'a str, SpotPlates>,
+    destination: &[SpotPlates],
+    incoming: &BTreeSet<String>,
+    aliases: &mut BTreeMap<String, String>,
+) -> BTreeMap<&'a str, ImageBlob> {
+    let existing_names: BTreeSet<_> = destination.iter().flatten().map(|(name, _)| name.as_str()).filter(|name| !incoming.contains(*name)).collect();
+    let assigned: BTreeSet<_> = aliases.values().map(String::as_str).collect();
+    let mut available: BTreeMap<_, _> = aliases
+        .iter()
+        .filter(|(name, _)| src.swatch(name).is_none())
+        .map(|(name, _)| {
+            let candidates = existing_names
+                .iter()
+                .copied()
+                .filter(|candidate| !assigned.contains(candidate))
+                .filter(|candidate| !dst.swatch_name_taken(candidate) && numbered_swatch_copy(name, candidate))
+                .collect::<BTreeSet<_>>();
+            (name.clone(), candidates)
+        })
+        .filter(|(_, candidates)| !candidates.is_empty())
+        .collect();
+    if available.is_empty() {
+        return BTreeMap::new();
+    }
+    let candidates = PlateCandidates::new(destination);
+    let mut reused = BTreeMap::new();
+    for (&key, plates) in embedded {
+        if !plates.iter().any(|(name, _)| available.contains_key(name)) {
+            continue;
+        }
+        let selected = candidates.matching(plates, &available);
+        let Some((plan, blob)) = previous_raster_aliases(dst, &src.images[key], plates, selected, aliases, &available) else { continue };
+        for (name, alias) in plan {
+            available.retain(|_, candidates| {
+                candidates.remove(alias.as_str());
+                !candidates.is_empty()
+            });
+            aliases.insert(name, alias);
+        }
+        // A later match must use the same assignments for every plate in this image.
+        for (name, _) in plates {
+            available.remove(name);
+        }
+        reused.insert(key, blob);
+    }
+    reused
+}
+
+fn placed_raster_inks<'a>(dst: &Document, src: &Document, used: &'a Used, cmd: &str) -> Result<RasterInks<'a>> {
+    let plate_names = |key: &'a String| Some((key.as_str(), src.images.get(key)?.spot_plates()));
+    let embedded: BTreeMap<_, _> = used.embedded_rasters.iter().filter_map(plate_names).filter(|(_, plates)| !plates.is_empty()).collect();
+    let raster_inks: BTreeSet<_> = embedded.values().flatten().map(|(name, _)| name.clone()).collect();
+    if raster_inks.is_empty() {
+        return Ok(RasterInks { aliases: BTreeMap::new(), images: BTreeMap::new() });
+    }
+    let mut incoming = raster_inks.clone();
+    incoming.extend(used.swatches.iter().cloned());
+    incoming.extend(used.linked_plates.iter().cloned());
+    incoming.extend(used.original_images.iter().filter_map(plate_names).flat_map(|(_, plates)| plates.into_iter().map(|(name, _)| name)));
+    let (destination, linked) = document_plate_usage(dst);
+    let destination_inks = destination.iter().flatten().map(|(name, _)| name.clone()).chain(linked.iter().cloned()).collect();
+    let mut aliases = placed_plate_aliases(dst, src, &raster_inks, &incoming, &destination_inks, cmd)?;
+    if aliases.is_empty() {
+        return Ok(RasterInks { aliases, images: BTreeMap::new() });
+    }
+    incoming.extend(linked);
+    let mut renamed_images = reuse_verified_plate_aliases(dst, src, &embedded, &destination, &incoming, &mut aliases);
+    for key in embedded.into_keys() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = renamed_images.entry(key)
+            && let Some(renamed) = rename_image_plates(&src.images[key], &aliases).map_err(|why| super::super::bad(cmd, why))?
+        {
+            entry.insert(renamed);
+        }
+    }
+    Ok(RasterInks { aliases, images: renamed_images })
+}
+
+/// Store edited rasters independently of the source file's content key.
+fn map_renamed_raster_keys(
+    dst: &Document,
+    src: &Document,
+    renamed_images: &BTreeMap<&str, ImageBlob>,
+    images: &Renames,
+    cmd: &str,
+) -> Result<Renames> {
+    let mut rasters = Renames::new();
+    let mut planned: BTreeMap<String, &ImageBlob> =
+        copies(images).into_iter().filter_map(|(old, new)| src.images.get(old).map(|blob| (new.to_string(), blob))).collect();
+    // Keep the source key available for linked images and for later placements of the original.
+    for (source_key, blob) in renamed_images {
+        let key = blob.content_key();
+        let existing = dst.images.get(&key).filter(|blob| !blob.is_proxy());
+        let conflicts = |other: &ImageBlob| other.bytes != blob.bytes;
+        if existing.is_some_and(conflicts) || planned.get(&key).is_some_and(|other| conflicts(other)) {
+            return Err(super::super::bad(cmd, "renamed image plates conflict with existing image data"));
+        }
+        let copy = existing.is_none() && !planned.contains_key(&key);
+        planned.insert(key.clone(), blob);
+        rasters.insert(source_key.to_string(), (Some(key), copy));
+    }
+    Ok(rasters)
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
@@ -618,6 +918,11 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         families.iter().any(|family| CompositeFont::named(&fonts, family).is_none() && CompositeFont::named(&dst.composite_fonts, family).is_some());
     // All representability/validation errors precede incoming or destination mutation.
     let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
+    let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
+    let mut images = names(&used.images, |key| src.images.get(key), |key| dst.images.get(key), |a, b| a == b, |key| dst.images.contains_key(key));
+    images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
+    let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
+
     let staged;
     let mut aliased = false;
     let src = if let Some(plan) = &plan {
@@ -627,7 +932,6 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         src
     };
 
-    let images = names(&used.images, |k| src.images.get(k), |k| dst.images.get(k), |a, b| a == b, |c| dst.images.contains_key(c));
     // Symbol and pattern art copied in takes ids of `dst`, so their art is compared by what it
     // draws: placing the same file again shares what the first placement brought.
     let mut symbols = names(
@@ -638,17 +942,18 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         |c| dst.symbols.iter().any(|s| s.name == c),
     );
     let mut patterns = names(&used.patterns, |n| src.pattern(n), |n| dst.pattern(n), |a, b| same_pattern(dst, a, b), |c| dst.pattern(c).is_some());
-    // A swatch the document defines differently isn't renamed (that would add look-alike swatches):
-    // the colours linked to it keep their look, unlinked.
+    // An incoming raster plate can carry a swatch under an alias. Other conflicting swatches
+    // leave their linked colors as unlinked colors.
     let swatches: Renames = used
         .swatches
         .iter()
         .filter_map(|n| {
             let w = src.swatch(n)?;
-            let entry = match dst.swatch(n) {
-                None => (Some(n.clone()), true),
-                Some(e) if e == w => (Some(n.clone()), false),
-                Some(_) => (None, false),
+            let entry = match (aliases.get(n), dst.swatch(n)) {
+                (Some(alias), _) => (Some(alias.clone()), dst.swatch(alias).is_none()),
+                (None, None) => (Some(n.clone()), true),
+                (None, Some(e)) if e == w => (Some(n.clone()), false),
+                (None, Some(_)) => (None, false),
             };
             Some((n.clone(), entry))
         })
@@ -661,11 +966,11 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         for a in brush_art(&mut b) {
             refs(a, &mut |r| {
                 any |= match r {
-                    Ref::Image(k) => moved(&images, k),
+                    Ref::Image(k, embedded) => moved(image_names(k, embedded, &images, &rasters), k),
                     Ref::Symbol(k) => moved(&symbols, k),
                     Ref::Pattern(k) => moved(&patterns, k),
                     Ref::Swatch(link) => link.as_deref().is_some_and(|k| moved(&swatches, k)),
-                    Ref::Brush(_) => false,
+                    Ref::Brush(_) | Ref::LinkedPlate(_) => false,
                 }
             });
         }
@@ -682,7 +987,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     // Likewise a symbol, pattern or brush whose art uses a resource that moves isn't the
     // document's of that name: it is copied under a free name, which can move what uses it in turn.
     loop {
-        let maps = [&images, &symbols, &patterns, &brushes, &swatches];
+        let maps = [&images, &symbols, &patterns, &brushes, &swatches, &rasters];
         let shared = |map: &Renames| map.iter().filter(|(_, (_, copy))| !*copy).map(|(k, _)| k.clone()).collect::<Vec<_>>();
         let sym: Vec<String> =
             shared(&symbols).into_iter().filter(|n| src.symbols.iter().any(|s| s.name == *n && uses_moved(&s.art, maps))).collect();
@@ -700,22 +1005,27 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
     }
 
-    if aliased || symbols.values().any(|(_, copy)| *copy) {
-        reuse_remapped_resources(dst, src, &src_brushes, &dst_brushes, &used, [&images, &swatches], [&mut symbols, &mut patterns, &mut brushes]);
+    if aliased || !rasters.is_empty() || symbols.values().any(|(_, copy)| *copy) {
+        reuse_remapped_resources(
+            dst,
+            src,
+            &src_brushes,
+            &dst_brushes,
+            &used,
+            [&images, &swatches, &rasters],
+            [&mut symbols, &mut patterns, &mut brushes],
+        );
     }
 
     if let Some(plan) = plan {
         dst.composite_fonts = plan.combined.into();
     }
-    let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &brushes, &swatches]);
+    let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &brushes, &swatches, &rasters]);
     for n in nodes.iter_mut() {
         refs(n, &mut rename);
     }
-    for (old, new) in copies(&images) {
-        if let Some(blob) = src.images.get(old) {
-            dst.images.insert(new.to_string(), blob.clone());
-        }
-    }
+    dst.images.extend(copies(&images).into_iter().filter_map(|(old, new)| src.images.get(old).map(|blob| (new.to_string(), blob.clone()))));
+    dst.images.extend(copies(&rasters).into_iter().map(|(old, new)| (new.to_string(), renamed_images[old].clone())));
     // Equal font bytes can reuse an existing image entry whose runtime lease is still empty.
     // Transfer the validated source lease too: cached text nodes hold only weak references.
     for (old, (new, copy)) in &images {
@@ -762,11 +1072,494 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         }
         vectorcraft_brush::store(dst, &dst_brushes);
     }
-    for (old, _) in copies(&swatches) {
+    for (old, new) in copies(&swatches) {
         if let Some(mut w) = src.swatch(old).cloned() {
+            w.name = new.to_string();
             paint_refs(&mut w.paint, &mut rename);
             dst.swatches.push(w);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod separated_image_tests {
+    use super::*;
+    use serde_json::json;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeId};
+
+    #[test]
+    fn editable_placement_and_swatch_edit_keep_the_raster_spot_plate() {
+        let mut source = Document::new(10.0, 10.0);
+        let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] };
+        let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+        let source_key = blob.content_key();
+        source.images.insert(source_key.clone(), blob);
+        source.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+        let mut art = Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(ImageObject {
+                key: source_key.clone(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 10, "height": 10})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+        s.edit("Place", |d, _| {
+            let mut second = art.clone();
+            adopt(d, &source, std::slice::from_mut(&mut art), "file.place")?;
+            adopt(d, &source, std::slice::from_mut(&mut second), "file.place")?;
+            assert!(d.swatch("Ink 3").is_none());
+            art.id = d.alloc_id();
+            d.insert(d.default_layer(), 0, art).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let check = |s: &crate::Session, name: &str| {
+            let d = &s.doc().unwrap().doc;
+            let NodeKind::Image(image) = &d.layers[0].children().unwrap()[0].kind else { panic!("placed image") };
+            assert_eq!(image.key, d.images[&image.key].content_key());
+            let separated = d.images[&image.key].separated().unwrap();
+            assert_eq!(separated.plates[0].name, name);
+            assert_eq!(separated.plates[0].data, [128]);
+            assert!(d.swatch(name).unwrap().spot);
+        };
+        check(&s, "Ink 2");
+        s.execute("swatch.edit", &json!({"name": "Ink 2", "newName": "Print Ink"})).unwrap();
+        check(&s, "Print Ink");
+        s.execute("edit.undo", &json!({})).unwrap();
+        check(&s, "Ink 2");
+    }
+
+    #[test]
+    fn editable_placement_refuses_conflicting_renamed_raster_storage() {
+        let mut source = Document::new(10.0, 10.0);
+        let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] };
+        let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+        let key = blob.content_key();
+        source.images.insert(key.clone(), blob.clone());
+        source.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+        let mut art = [Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(ImageObject {
+                key,
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        )];
+        let mut target = Document::new(10.0, 10.0);
+        target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        let renamed = rename_image_plates(&blob, &BTreeMap::from([("Ink".into(), "Ink 2".into())])).unwrap().unwrap();
+        target.images.insert(renamed.content_key(), blob);
+        let before = target.images.clone();
+        assert!(adopt(&mut target, &source, &mut art, "file.place").is_err());
+        assert_eq!(target.images, before);
+        assert!(target.swatch("Ink 2").is_none());
+    }
+
+    fn raster_with_spot() -> (Document, Node) {
+        let mut source = Document::new(10.0, 10.0);
+        let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] };
+        let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+        let key = blob.content_key();
+        source.images.insert(key.clone(), blob);
+        source.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+        let node = Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(ImageObject {
+                key,
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        (source, node)
+    }
+
+    #[test]
+    fn editable_placement_reuses_pattern_with_a_remapped_raster() {
+        let (mut source, raster) = raster_with_spot();
+        let mut tile = PatternDef::new("Tile", vec![Arc::new(raster)]);
+        source.patterns.push(tile.clone());
+        let mut paint = vectorcraft_doc::Appearance::default();
+        paint.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        let node = Node::path(NodeId(1), craft_geom::PathData::default(), paint);
+        let mut target = Document::new(10.0, 10.0);
+        target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+
+        for _ in 0..2 {
+            adopt(&mut target, &source, &mut [node.clone()], "file.place").unwrap();
+        }
+        assert_eq!(target.patterns.len(), 1, "the repeated tile shares the remapped definition");
+
+        tile.tile.x1 += 2.0;
+        source.patterns[0] = tile;
+        adopt(&mut target, &source, &mut [node], "file.place").unwrap();
+        assert_eq!(target.patterns.len(), 2, "a different tile keeps its own definition");
+    }
+
+    #[test]
+    fn editable_placement_preserves_embedded_plates_shared_with_a_link() {
+        let (source, embedded) = raster_with_spot();
+        let NodeKind::Image(image) = &embedded.kind else { panic!("embedded image") };
+        let key = &image.key;
+        let mut linked = embedded.clone();
+        let NodeKind::Image(image) = &mut linked.kind else { panic!("linked image") };
+        let link_info = Some(vectorcraft_doc::links::LinkInfo::new("/images/ink.tiff"));
+        image.link.clone_from(&link_info);
+
+        for conflict in [false, true] {
+            let mut target = Document::new(10.0, 10.0);
+            if conflict {
+                target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+            }
+            let mut art = [linked.clone(), embedded.clone()];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let [NodeKind::Image(link), NodeKind::Image(embed)] = art.each_ref().map(|node| &node.kind) else { panic!("placed images") };
+            assert_eq!(link.key, *key);
+            assert_eq!(link.link, link_info);
+            assert_eq!(target.images[key], source.images[key]);
+            assert_eq!(embed.key != *key, conflict);
+            let blob = &target.images[&embed.key];
+            assert_eq!(embed.key, blob.content_key());
+            let sep = blob.separated().unwrap();
+            assert_eq!(sep.plates[0].data, [128]);
+            let spot = target.swatch(&sep.plates[0].name).unwrap();
+            assert_eq!(spot.paint, source.swatch("Ink").unwrap().paint);
+        }
+
+        let mut target = Document::new(10.0, 10.0);
+        adopt(&mut target, &source, &mut [linked], "file.place").unwrap();
+        assert!(target.swatch("Ink").is_none());
+    }
+
+    #[test]
+    fn editable_placement_reserves_other_linked_plate_names() {
+        let (mut source, embedded) = raster_with_spot();
+        let NodeKind::Image(image) = &embedded.kind else { panic!("embedded image") };
+        let mut shared = embedded.clone();
+        let mut linked_only = embedded.clone();
+        let NodeKind::Image(shared_image) = &mut shared.kind else { panic!("linked image") };
+        shared_image.link = Some(vectorcraft_doc::links::LinkInfo::new("/images/ink.tiff"));
+        let NodeKind::Image(linked_image) = &mut linked_only.kind else { panic!("linked image") };
+        let linked = rename_image_plates(&source.images[&image.key], &BTreeMap::from([("Ink".into(), "Ink 2".into())])).unwrap().unwrap();
+        linked_image.key = linked.content_key();
+        linked_image.link = Some(vectorcraft_doc::links::LinkInfo::new("/images/ink-2.tiff"));
+        let linked_key = linked_image.key.clone();
+        linked_image.link.as_mut().unwrap().plate_names.insert("Stored".into(), "Ink 2".into());
+
+        for have_tiff in [true, false] {
+            source.images.remove(&linked_key);
+            if have_tiff {
+                source.images.insert(linked_key.clone(), linked.clone());
+                let NodeKind::Image(link) = &mut linked_only.kind else { panic!("linked image") };
+                link.link.as_mut().unwrap().plate_names.clear();
+            } else {
+                let NodeKind::Image(link) = &mut linked_only.kind else { panic!("linked image") };
+                link.link.as_mut().unwrap().plate_names.insert("Stored".into(), "Ink 2".into());
+            }
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+            let mut art = [shared.clone(), linked_only.clone(), embedded.clone()];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let [_, NodeKind::Image(link), NodeKind::Image(embed)] = art.each_ref().map(|node| &node.kind) else { panic!("placed images") };
+            assert_eq!(target.images.get(&link.key), have_tiff.then_some(&linked));
+            assert!(target.swatch("Ink 2").is_none(), "the linked plate keeps its stored color");
+            let embedded_plates = target.images[&embed.key].spot_plates();
+            assert!(target.swatch(&embedded_plates[0].0).is_some_and(|swatch| swatch.spot));
+        }
+    }
+
+    #[test]
+    fn editable_placement_reserves_destination_link_mappings() {
+        let (source, embedded) = raster_with_spot();
+        for absent in [false, true] {
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+            let mut linked = embedded.clone();
+            let NodeKind::Image(image) = &mut linked.kind else { panic!("linked image") };
+            let mut link = vectorcraft_doc::links::LinkInfo::new("/images/ink.tiff");
+            link.plate_names.insert("Stored".into(), "Ink 2".into());
+            if absent {
+                link.absent_plates.insert("Stored".into());
+            }
+            image.link = Some(link);
+            let layer = target.layers.first_mut().unwrap();
+            Arc::make_mut(layer).children_mut().unwrap().push(Arc::new(linked));
+            let mut placed = [embedded.clone()];
+            adopt(&mut target, &source, &mut placed, "file.place").unwrap();
+            let NodeKind::Image(image) = &placed[0].kind else { panic!("placed image") };
+            let plates = target.images[&image.key].spot_plates();
+            assert_eq!(plates[0].0 == "Ink 2", absent);
+            assert_eq!(target.swatch("Ink 2").is_some(), absent);
+        }
+    }
+
+    #[test]
+    fn editable_placement_searches_only_compatible_raster_alias_metadata() {
+        let cyan = [1.0, 0.0, 0.0, 0.0];
+        let magenta = [0.0, 1.0, 0.0, 0.0];
+        let magenta_signed_zero = [-0.0, 1.0, 0.0, 0.0];
+        let source = vec![("Ink".into(), magenta), ("Second".into(), cyan)];
+        let destination = [
+            vec![("Ink 2".into(), magenta)],
+            vec![("Ink 2".into(), cyan), ("Second".into(), magenta)],
+            vec![("Another Ink".into(), magenta), ("Second".into(), cyan)],
+            vec![("Ink 2".into(), magenta_signed_zero), ("Second".into(), cyan)],
+            vec![("Ink 2".into(), magenta), ("Second".into(), cyan)],
+            vec![("Second".into(), magenta), ("Ink 2".into(), cyan)],
+        ];
+        let candidates = PlateCandidates::new(&destination);
+        let available = BTreeMap::from([("Ink".into(), BTreeSet::from(["Ink 2"]))]);
+        assert_eq!(candidates.matching(&source, &available).collect::<Vec<_>>(), [&destination[3]]);
+        assert_eq!(candidates.matching(&source, &BTreeMap::new()).count(), 0);
+    }
+
+    #[test]
+    fn editable_placement_limits_optional_tiff_rewrites() {
+        let (source, node) = raster_with_spot();
+        let NodeKind::Image(image) = &node.kind else { panic!("source image") };
+        let blob = &source.images[&image.key];
+        let plates = blob.spot_plates();
+        let mut target = Document::new(10.0, 10.0);
+        let mut destination = Vec::new();
+        let mut candidates = BTreeSet::new();
+        for index in 2..=17 {
+            let name = format!("Ink {index}");
+            destination.push(vec![(name.clone(), plates[0].1)]);
+            candidates.insert(name);
+        }
+        let matching = rename_image_plates(blob, &BTreeMap::from([("Ink".into(), "Ink 17".into())])).unwrap().unwrap();
+        target.images.insert(matching.content_key(), matching);
+        let candidates = BTreeMap::from([("Ink".into(), candidates.iter().map(String::as_str).collect())]);
+        let planned = BTreeMap::from([("Ink".into(), "Ink 18".into())]);
+        assert!(previous_raster_aliases(&target, blob, &plates, destination.iter(), &planned, &candidates).is_none());
+        destination.rotate_right(1);
+        assert!(previous_raster_aliases(&target, blob, &plates, destination.iter(), &planned, &candidates).is_some());
+    }
+
+    #[test]
+    fn editable_placement_reuses_matching_unbound_raster_aliases() {
+        let (mut source, node) = raster_with_spot();
+        source.swatches.retain(|swatch| swatch.name != "Ink");
+        let mut target = Document::new(10.0, 10.0);
+        target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        let other = InkPlate { name: "Ink 2".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![42] };
+        let other = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![other]).unwrap(), None, &[]).unwrap();
+        let mut existing = node.clone();
+        let NodeKind::Image(image) = &mut existing.kind else { panic!("existing image") };
+        image.key = other.content_key();
+        target.images.insert(image.key.clone(), other);
+        let layer = target.layers[0].id;
+        existing.id = target.alloc_id();
+        let other_id = existing.id;
+        target.insert(Some(layer), 0, existing).unwrap();
+
+        let [mut first, mut second, mut third] = [node.clone(), node.clone(), node.clone()];
+        adopt(&mut target, &source, std::slice::from_mut(&mut first), "file.place").unwrap();
+        first.id = target.alloc_id();
+        target.insert(Some(layer), 0, first.clone()).unwrap();
+        adopt(&mut target, &source, std::slice::from_mut(&mut second), "file.place").unwrap();
+        let (NodeKind::Image(first), NodeKind::Image(second)) = (&first.kind, &second.kind) else { panic!("placed images") };
+        let plates = target.images[&first.key].separated().unwrap();
+        assert_ne!(plates.plates[0].name, "Ink 2", "different samples occupy their own plate");
+        assert_eq!(plates.plates[0].data, [128]);
+        assert_eq!(first.key, second.key, "repeated placement shares the rewritten TIFF");
+        assert_eq!(target.images.len(), 2);
+
+        target.swatches.push(Swatch { name: plates.plates[0].name.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        adopt(&mut target, &source, std::slice::from_mut(&mut third), "file.place").unwrap();
+        let NodeKind::Image(third) = &third.kind else { panic!("placed image") };
+        assert_ne!(first.key, third.key, "an alias that now has a swatch cannot be reused");
+        assert!(target.swatch(&target.images[&third.key].spot_plates()[0].0).is_none());
+
+        target.remove(other_id).unwrap();
+        let mut placed_after_removal = [node.clone()];
+        adopt(&mut target, &source, &mut placed_after_removal, "file.place").unwrap();
+        let NodeKind::Image(placed_after_removal) = &placed_after_removal[0].kind else { panic!("placed image") };
+        assert_eq!(target.images[&placed_after_removal.key].spot_plates()[0].0, "Ink 2");
+    }
+
+    #[test]
+    fn editable_placement_reuses_unambiguous_numbered_plate_aliases() {
+        let name = "A".repeat(240);
+        let alias = format!("{name} 2");
+        let mut results = Vec::new();
+        for bound in [true, false] {
+            let (mut source, mut node) = raster_with_spot();
+            let NodeKind::Image(image) = &mut node.kind else { panic!("embedded image") };
+            let original = source.images.remove(&image.key).unwrap();
+            let rename = |name: &str| rename_image_plates(&original, &BTreeMap::from([("Ink".into(), name.into())])).unwrap().unwrap();
+            let incoming = rename(&name);
+            image.key = incoming.content_key();
+            source.images.insert(image.key.clone(), incoming);
+            let source_ink = source.swatch("Ink").unwrap().clone();
+            source.swatches.retain(|swatch| swatch.name != "Ink");
+            if bound {
+                source.swatches.push(Swatch { name: name.clone(), ..source_ink.clone() });
+            }
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.push(Swatch { name: name.clone(), paint: Paint::solid(Color::BLACK), ..source_ink.clone() });
+            if bound {
+                target.swatches.push(Swatch { name: alias.clone(), ..source_ink });
+            }
+            let existing = rename(&alias);
+            let existing_key = existing.content_key();
+            target.images.insert(existing_key.clone(), existing);
+            let mut existing_node = node.clone();
+            let NodeKind::Image(image) = &mut existing_node.kind else { panic!("existing image") };
+            image.key.clone_from(&existing_key);
+            existing_node.id = target.alloc_id();
+            target.insert(target.default_layer(), 0, existing_node).unwrap();
+            let swatches = target.swatches.len();
+
+            adopt(&mut target, &source, std::slice::from_mut(&mut node), "file.place").unwrap();
+            let NodeKind::Image(image) = &node.kind else { panic!("placed image") };
+            results.push((bound, image.key == existing_key, target.images.len(), target.swatches.len() - swatches));
+        }
+        assert_eq!(results, [(true, true, 1, 0), (false, true, 1, 0)]);
+    }
+
+    #[test]
+    fn editable_placement_reserves_legacy_plate_aliases_without_provenance() {
+        // The legacy limit falls inside the last UTF-8 character of this prefix.
+        let prefix = "é".repeat(116) + "€";
+        let name = format!("{prefix}Original");
+        let legacy = format!("{} 2", &prefix[..232]);
+        let (mut source, mut node) = raster_with_spot();
+        let NodeKind::Image(image) = &mut node.kind else { panic!("embedded image") };
+        let original = source.images.remove(&image.key).unwrap();
+        let rename =
+            |from: &ImageBlob, old: &str, new: &str| rename_image_plates(from, &BTreeMap::from([(old.into(), new.into())])).unwrap().unwrap();
+        let blob = rename(&original, "Ink", &name);
+        image.key = blob.content_key();
+        source.images.insert(image.key.clone(), blob);
+        let source_swatch = source.swatches.iter_mut().find(|swatch| swatch.name == "Ink").unwrap();
+        source_swatch.name.clone_from(&name);
+        let source_swatch = source_swatch.clone();
+
+        for (same_swatch, same_pixels) in [(true, true), (true, false), (false, true)] {
+            let mut target = Document::new(10.0, 10.0);
+            let conflict = Swatch { name: name.clone(), paint: Paint::solid(Color::BLACK), ..source_swatch.clone() };
+            target.swatches.push(conflict.clone());
+            let old = if same_pixels {
+                rename(&original, "Ink", &legacy)
+            } else {
+                let mut plates = original.separated().unwrap().as_ref().clone();
+                plates.plates[0].data[0] ^= 1;
+                ImageBlob::separated_tiff(&plates, None, &[]).map(|blob| rename(&blob, "Ink", &legacy)).unwrap()
+            };
+            let old_key = old.content_key();
+            let mut legacy_image = node.clone();
+            let NodeKind::Image(image) = &mut legacy_image.kind else { panic!("legacy image") };
+            image.key.clone_from(&old_key);
+            legacy_image.id = target.alloc_id();
+            target.insert(Some(target.layers[0].id), 0, legacy_image).unwrap();
+            target.images.insert(old_key.clone(), old);
+            target.swatches.push(Swatch { name: legacy.clone(), ..if same_swatch { source_swatch.clone() } else { conflict } });
+            let mut art = [node.clone()];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::Image(image) = &art[0].kind else { panic!("placed image") };
+            assert_ne!(image.key, old_key, "same swatch {same_swatch}, same samples {same_pixels}");
+            assert_ne!(target.images[&image.key].spot_plates()[0].0, legacy);
+            let mut repeated = [node.clone()];
+            adopt(&mut target, &source, &mut repeated, "file.place").unwrap();
+            let NodeKind::Image(repeated) = &repeated[0].kind else { panic!("placed image") };
+            assert_eq!(repeated.key, image.key);
+        }
+    }
+
+    #[test]
+    fn editable_placement_does_not_confuse_a_literal_source_with_a_legacy_prefix() {
+        let prefix = "A".repeat(vectorcraft_doc::separated::MAX_NAME - 21);
+        let (mut source, mut node) = raster_with_spot();
+        let NodeKind::Image(image) = &mut node.kind else { panic!("embedded image") };
+        let original = source.images.remove(&image.key).unwrap();
+        let rename = |name: String| rename_image_plates(&original, &BTreeMap::from([("Ink".into(), name)])).unwrap().unwrap();
+        let blob = rename(prefix.clone());
+        image.key = blob.content_key();
+        source.images.insert(image.key.clone(), blob);
+        let mut swatch = source.swatch("Ink").unwrap().clone();
+        source.swatches.retain(|swatch| swatch.name != "Ink");
+        swatch.name.clone_from(&prefix);
+        source.swatches.push(swatch.clone());
+        let mut target = Document::new(10.0, 10.0);
+        target.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..swatch.clone() });
+        let legacy = format!("{prefix} 2");
+        let legacy_blob = rename(legacy.clone());
+        let legacy_key = legacy_blob.content_key();
+        target.images.insert(legacy_key.clone(), legacy_blob);
+        target.swatches.push(Swatch { name: legacy, ..swatch });
+
+        adopt(&mut target, &source, std::slice::from_mut(&mut node), "file.place").unwrap();
+        let NodeKind::Image(image) = &node.kind else { panic!("placed image") };
+        assert_ne!(image.key, legacy_key);
+    }
+
+    #[test]
+    fn editable_placement_keeps_distinct_long_plate_names_separate() {
+        let mut target = Document::new(10.0, 10.0);
+        let prefix = "S".repeat(vectorcraft_doc::separated::MAX_NAME - 1);
+        let mut keys = Vec::new();
+        for suffix in ['A', 'B'] {
+            let name = format!("{prefix}{suffix}");
+            let (mut source, mut node) = raster_with_spot();
+            let NodeKind::Image(image) = &mut node.kind else { panic!("embedded image") };
+            let original = source.images.remove(&image.key).unwrap();
+            let blob = rename_image_plates(&original, &BTreeMap::from([("Ink".into(), name.clone())])).unwrap().unwrap();
+            image.key = blob.content_key();
+            source.images.insert(image.key.clone(), blob);
+            source.swatches.iter_mut().find(|swatch| swatch.name == "Ink").unwrap().name.clone_from(&name);
+            target.swatches.push(Swatch { name, paint: Paint::solid(Color::BLACK), global: true, spot: true });
+            for _ in 0..2 {
+                let mut art = [node.clone()];
+                adopt(&mut target, &source, &mut art, "file.place").unwrap();
+                let NodeKind::Image(image) = &art[0].kind else { panic!("placed image") };
+                keys.push(image.key.clone());
+            }
+        }
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[2], keys[3]);
+        assert_ne!(keys[0], keys[2], "different source inks retain separate aliases when their names are shortened");
+        assert_eq!(target.images.len(), 2);
+    }
+
+    #[test]
+    fn editable_placement_preserves_the_fallback_of_a_plate_without_a_swatch() {
+        let (mut source, node) = raster_with_spot();
+        source.swatches.retain(|swatch| swatch.name != "Ink");
+        for conflict in [false, true] {
+            let mut target = Document::new(10.0, 10.0);
+            if conflict {
+                target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: false });
+            } else {
+                // Placing the same unbound plate again should keep its common separation.
+                adopt(&mut target, &source, &mut [node.clone()], "file.place").unwrap();
+            }
+            let mut art = [node.clone()];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::Image(image) = &art[0].kind else { panic!("placed image") };
+            let sep = target.images[&image.key].separated().unwrap();
+            let plate = &sep.plates[0];
+            assert_eq!(plate.name != "Ink", conflict);
+            assert!(target.swatch(&plate.name).is_none());
+            assert_eq!(plate.cmyk, [0.0, 1.0, 1.0, 0.0]);
+            assert_eq!(plate.data, [128]);
+        }
+    }
 }

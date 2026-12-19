@@ -10,9 +10,7 @@ pub(crate) fn is_guide_path(d: &Document, id: NodeId) -> bool {
 pub(crate) fn deselect_guides(d: &Document, sel: &mut Selection) -> bool {
     let paths: Vec<NodeId> = sel.objects.iter().copied().filter(|id| is_guide_path(d, *id)).collect();
     let any = !paths.is_empty() || !sel.guides.is_empty();
-    for id in paths {
-        sel.remove(id);
-    }
+    sel.remove_all(paths);
     sel.guides.clear();
     sel.key_guide = None;
     // A key object kept only for the guides to line up on goes with them.
@@ -45,7 +43,7 @@ pub(crate) fn doc_sane(d: &Document, sel: &Selection) -> bool {
         && d.ruler_origin.x.abs() <= MAX_COORD
         && d.ruler_origin.y.abs() <= MAX_COORD
         && d.artboards.iter().all(|a| rect_in_range(a.rect))
-        && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= MAX_COORD)
+        && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= MAX_COORD && g.angle.is_finite())
         && objects_in_range(d, &sel.objects)
 }
 

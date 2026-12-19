@@ -1,0 +1,1 @@
+The Tabs panel's Center-Justified button shows ↔, and a stylistic set's name in the Glyphs and OpenType panels shows its ▲ or ▼, instead of a missing-glyph box. In builds with the bundled fonts, the interface draws letters and symbols that the framework's Inter leaves out in the bundled Inter.

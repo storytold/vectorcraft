@@ -444,8 +444,9 @@ pub(crate) enum Opened {
         document: Option<(u64, u64)>,
         params: Arc<[Param]>,
     },
-    /// An importer's parameters, with Open With's own parameters (`path`, `importer`, `picked`) kept for Open.
-    Import { plugin: String, open: Value, params: Arc<[Param]> },
+    /// An importer's parameters, with Open With's own parameters (`path`, `importer`, `picked`) kept for Open;
+    /// `bytes` holds the file the web's picker answered (`open` then names it with `name`).
+    Import { plugin: String, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
 }
 
 impl PluginDialog {
@@ -1059,6 +1060,16 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
 /// `open`, Open With's own parameters (`path`, `importer`, and `picked` for a file from the
 /// picker, which is read off the UI thread), kept for Open.
 pub fn open_import(app: &mut VectorcraftApp, plugin: &Plugin, open: Value) {
+    open_import_with(app, plugin, open, None);
+}
+
+/// [`open_import`] for the file named `name` in `open` that the web's picker answered with its
+/// `bytes`: Open opens those bytes with the importer.
+pub fn open_import_bytes(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, bytes: Arc<[u8]>) {
+    open_import_with(app, plugin, open, Some(bytes));
+}
+
+fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, bytes: Option<Arc<[u8]>>) {
     let m = plugin.manifest();
     let look = Look {
         plugin: plugin.id().to_string(),
@@ -1070,7 +1081,9 @@ pub fn open_import(app: &mut VectorcraftApp, plugin: &Plugin, open: Value) {
         ok: Some(tl!("Open")),
     };
     match open_hosted(app, IMPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
-        Ok((id, params)) => app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, params } }),
+        Ok((id, params)) => {
+            app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, bytes, params } })
+        }
         Err(e) => app.status(e),
     }
 }
@@ -1093,10 +1106,15 @@ fn export_with(app: &mut VectorcraftApp, export: Value, document: Option<(u64, u
     crate::io::export(app, format.as_deref(), path, &p)
 }
 
-/// Opens the file with Open With's parameters and the plug-in's, as `params`.
-fn import_with(app: &mut VectorcraftApp, open: Value, values: Map<String, Value>) -> Result<Value, String> {
+/// Opens the file with Open With's parameters and the plug-in's, as `params`: `bytes`, the file
+/// the web's picker answered, when it is given.
+fn import_with(app: &mut VectorcraftApp, open: Value, bytes: Option<Arc<[u8]>>, values: Map<String, Value>) -> Result<Value, String> {
     let mut p = Some(open).filter(Value::is_object).ok_or("no file to open")?;
     p["params"] = Value::Object(values);
+    if let Some(bytes) = bytes {
+        let name = p.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        return crate::io::import_bytes(app, &p, &name, bytes);
+    }
     let picked = p["picked"] == true;
     crate::io::open_with_on(app, &p, picked && crate::opening::available())
 }
@@ -1223,7 +1241,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
         Opened::Filter { .. } => confirm_filter(app, &mut open.kind, values),
         Opened::Generate { plugin, edit, .. } => generate_with(app, plugin, edit, values),
         Opened::Export { export, document, .. } => export_with(app, export, document, values),
-        Opened::Import { open, .. } => import_with(app, open, values),
+        Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
     };
     if let Err(e) = done {
         app.status(e);

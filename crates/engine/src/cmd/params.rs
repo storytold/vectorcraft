@@ -376,7 +376,10 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|k| !keys.contains(&k.as_str())) {
+    match given.keys().find(|key| {
+        let key = key.as_str();
+        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
+    }) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
     }
@@ -463,9 +466,11 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// effect takes (those of its dialog defaults and of its params description), each of the type
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
-/// glow's `mode` that names a blend mode ([`check_effect_blend`]). Numbers out of range
-/// pass: the effect clamps them when it draws. An installed effect plug-in's are checked against its
-/// manifest, and an unknown effect is the command's to report.
+/// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
+/// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
+/// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
+/// and an unknown effect is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {
@@ -482,6 +487,12 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     }
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
+    }
+    if matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer")
+        && let Some(basis) = given.get("_textureBasis")
+        && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
+    {
+        return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -526,6 +537,8 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_channel(id, effect, params)?;
     check_effect_center(id, effect, params)?;
     check_effect_halftone_style(id, effect, params)?;
+    check_effect_halftone_screening(id, effect, params)?;
+    check_effect_halftone_inks(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -533,12 +546,32 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
 /// error unless it names Custom or one of the named styles, in any letter case. `effect.apply` and
 /// `effect.setParams` run this themselves before they edit, as they run [`check_effect_channel`].
 pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value) -> Result<()> {
-    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style};
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style, style_ids};
     let Some(v) = params.get("style") else { return Ok(()) };
     if effect != HALFTONE || v.as_str().and_then(style).is_some() {
         return Ok(());
     }
-    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle"))
+    Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
+}
+
+/// The `screening`, `minDot`, `spread` and `seed` in `params` of Vector Halftone (`effect`), as
+/// command `id` was given them ([`super::halftone::screening_param`]). `effect.apply` and `effect.setParams` run
+/// this themselves before they edit, as they run [`check_effect_halftone_style`].
+pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::screening_param(id, params).map(|_| ())
+}
+
+/// Validates Vector Halftone's ink angles and visibility ([`super::halftone::inks_param`]).
+/// CMYK screens require at least one visible ink. `effect.setParams` also checks each edited
+/// effect's resulting mode and ink visibility.
+pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::inks_param(id, params).map(|_| ())
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -568,7 +601,7 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
 /// effect's params description names takes the type the effect reads ([`undefaulted_type`]), and
 /// an installed effect plug-in's take the types its manifest gives them. The `style` of Crop Marks
 /// is `roman` or `japanese`. A number given as text (`"10 pt"`), `true` for a number, `1` for a
-/// switch and `null` for either are refused.
+/// switch and `null` for either are refused, except the null defaults for Halftone screening.
 fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {
@@ -579,6 +612,11 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     }
     let Some(info) = vectorcraft_render::effects::effect_info(effect) else { return Ok(()) };
     for (key, v) in given {
+        // Halftone reads null screening settings as their defaults, just as the object command
+        // does. Validate those defaults before the generic number check can reject null.
+        let screening =
+            effect == vectorcraft_render::effects::addons::halftone::HALFTONE && matches!(key.as_str(), "screening" | "minDot" | "spread" | "seed");
+        let v = if screening && v.is_null() { info.defaults.get(key).unwrap_or(v) } else { v };
         let want = info.defaults.get(key).cloned().or_else(|| undefaulted_type(effect, key));
         match want {
             Some(Value::Number(_)) if !v.is_number() => return Err(bad(id, format!("`{key}` must be a number"))),
@@ -794,7 +832,6 @@ pub const UNCHECKED: &[&str] = &[
     "object.puppetWarp",
     "object.rasterize",
     "object.repeat.options",
-    "object.setBounds",
     "object.setOverprint",
     "object.setProps",
     "object.slice.divide",
@@ -1098,8 +1135,7 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// [`check_params`] for a step of a batch when `in_batch`: batches can't nest, so the steps of a
-/// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
+/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
     if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
@@ -1120,15 +1156,18 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     if in_batch {
         crate::schemas::check(spec, params, false)?;
     }
-    if matches!(id, "command.batch" | "action.batch") && !in_batch {
-        for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-                let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
-                // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
-                match checked {
-                    Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
-                    checked => checked?,
-                }
+    let steps = match id {
+        "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
+        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    };
+    for (i, step) in steps.into_iter().flatten().enumerate() {
+        if let Some(step_id) = step.get("command").and_then(Value::as_str) {
+            let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
+            // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
+            match checked {
+                Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
+                checked => checked?,
             }
         }
     }

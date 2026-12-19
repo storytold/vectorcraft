@@ -233,8 +233,8 @@ fn render_layer(
 /// Premultiplied sRGB float pixel `p` as a straight RGBA8 pixel in color model `model`, `white`
 /// when `p` is already on the white background. Grayscale and Bitmap map the straight color before
 /// the coverage is rounded, so an edge pixel takes the gray or the black or white of the surface it
-/// covers. Bitmap on a transparent background is black and transparent: a dark pixel at least half
-/// covered is opaque black, and every other pixel is transparent.
+/// covers. On a transparent background, Bitmap turns a dark pixel with at least 50% alpha opaque
+/// black and clears every other pixel.
 fn color_model_pixel(p: [f32; 4], model: RasterColorModel, white: bool) -> [u8; 4] {
     let a = p[3].clamp(0.0, 1.0);
     let straight = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
