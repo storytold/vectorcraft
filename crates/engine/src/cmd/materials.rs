@@ -500,8 +500,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn library_list(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(dir) = &s.material_library_dir else { return Ok(json!({"available": false, "materials": []})) };
-    let list = crate::file_access::unconfined(|| fileio::list_dir(dir, 4096));
-    let entries = list.map(|(entries, _)| entries).unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    match std::fs::metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"available": true, "materials": []})),
+        Err(error) => return Err(bad(C, format!("Cannot read the Materials library: {error}"))),
+        Ok(meta) if !meta.is_dir() => return Err(bad(C, "The Materials library path is not a folder")),
+        Ok(_) => {}
+    }
+    let (entries, truncated) = crate::file_access::unconfined(|| fileio::list_dir(dir, 4096))?;
+    if truncated {
+        return Err(bad(C, "The Materials library has too many entries to list"));
+    }
     let materials: Vec<_> = entries
         .into_iter()
         .filter_map(|entry| {
