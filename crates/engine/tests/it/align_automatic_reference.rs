@@ -19,6 +19,36 @@ fn align_with(s: &mut Session, mut params: Value, automatic: bool) {
 }
 
 #[test]
+fn guide_only_align_defaults_to_selection() {
+    for to in [None, Some("selection"), Some("auto")] {
+        let mut s = session();
+        for pos in [100, 160, 220] {
+            s.execute("guide.add", &json!({"vertical": true, "pos": pos})).unwrap();
+        }
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0, 1, 2], "toggle": true})).unwrap();
+        let selection = s.doc().unwrap().selection.clone();
+        assert!(selection.is_empty());
+        assert!(!selection.has_key());
+        let positions = |s: &Session| {
+            let doc = &s.doc().unwrap().doc;
+            selection.guides.iter().map(|&id| doc.ruler_guide(id).unwrap().pos).collect::<Vec<_>>()
+        };
+        let before = positions(&s);
+        assert_eq!(before.len(), 3);
+
+        let mut params = json!({"horizontal": "left"});
+        if let Some(to) = to {
+            params["to"] = json!(to);
+        }
+        s.execute("object.align", &params).unwrap();
+        assert_eq!(positions(&s), [100.0; 3], "reference: {to:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(positions(&s), before, "one undo restores the guides for {to:?}");
+    }
+}
+
+#[test]
 fn automatic_align_keeps_one_objects_key_guide_reference() {
     for automatic in [false, true] {
         let mut s = session();
