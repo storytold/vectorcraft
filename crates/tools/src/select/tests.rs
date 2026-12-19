@@ -2671,7 +2671,7 @@ fn ctrl_shift_reserves_pattern_art_and_its_box_without_stealing_other_cmd_presse
     let mut mask = d.node(id).unwrap().clone();
     mask.id = d.alloc_id();
     let n = d.node_mut(id).unwrap();
-    n.appearance = vectorcraft_doc::Appearance::default_art();
+    n.appearance = vectorcraft_doc::Appearance::default_art().into();
     n.extras_mut().mask = Some(Box::new(vectorcraft_doc::node::OpacityMask::new(mask, true)));
     assert!(tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
     d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().linked = false;
