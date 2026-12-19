@@ -6269,7 +6269,11 @@ fn type_the_data_cant_hold_is_written_as_its_outlines() {
     let mut wrapped = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Wrapped round", style(10.0, Color::BLACK));
     wrapped.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)) };
     wrapped.xf = Affine::IDENTITY;
-    wrapped.wrap = vec![vectorcraft_doc::WrapShape { path: shapes::rectangle(Rect::new(30.0, 20.0, 50.0, 40.0)), wrap: Default::default() }];
+    wrapped.wrap = vec![vectorcraft_doc::WrapShape {
+        member_ends: Vec::new(),
+        path: shapes::rectangle(Rect::new(30.0, 20.0, 50.0, 40.0)),
+        wrap: Default::default(),
+    }];
     let wrapped = text_node(&mut doc, wrapped);
     doc.insert(Some(layer), usize::MAX, wrapped).unwrap();
     // Type on an open path whose ends meet: it would be read back on a closed path.

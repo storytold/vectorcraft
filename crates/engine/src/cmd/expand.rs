@@ -539,13 +539,17 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
         }
     }
-    if object && e.text {
-        let _ = run_raw(s, "type.createOutlines", &json!({}));
+    if object
+        && e.text
+        && let Err(error) = run_raw(s, "type.createOutlines", &json!({}))
+        && super::typecmd::is_ruby_layout_omission_refusal(&error)
+    {
+        return Err(error);
     }
     if stroke
         && e.stroke
         && let Err(e) = run_raw(s, "object.path.outlineStroke", &json!({}))
-        && super::pathops::is_outline_too_complex(&e)
+        && !super::pathops::is_no_stroked_paths(&e)
     {
         return Err(e);
     }

@@ -250,8 +250,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
             }
         });
     }
-    transform_section(app, ui);
-    transform_section::corner_rows(app, ui);
+    selection_sections::transform(app, ui);
     // The Gradient tool: the gradient's type and, for a freeform one, how clicks add points (#921).
     if app.session.tool_id() == "gradient" {
         section(tl!("Gradient")).show(ui, |ui, _| {
@@ -277,26 +276,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         crate::dialogs::dimension::properties_section(app, ui);
     }
     appearance_section::appearance_section(app, ui);
-    section(tl!("Align")).show(ui, |ui, _| {
-        Row::new().wrap(true).show(ui, |ui, _| {
-            super::align::align_buttons(app, ui);
-            // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-            more_options(ui, "align", tl!("More Align options"));
-        });
-    });
+    selection_sections::align(app, ui);
     if n_sel > 1 {
-        pathfinder_section(app, ui);
+        selection_sections::pathfinder(app, ui);
     }
     if anchors != crate::chrome::AnchorControls::None {
         section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
     }
-    section(tl!("Quick Actions")).show(ui, |ui, _| {
-        if is_image {
-            crate::panels::image_trace::trace_button(app, ui);
-        }
-        quick_action_buttons(app, ui);
-        appearance_section::global_edit_row(app, ui);
-    });
+    selection_sections::quick_actions(app, ui, is_image);
 }
 
 /// The Pathfinder section, shown for two or more selected objects. Its Shape Mode buttons are the
@@ -570,6 +557,7 @@ mod appearance_section;
 mod artboard_sections;
 mod document_sections;
 mod object_sections;
+mod selection_sections;
 mod tool_section;
 mod transform_section;
 mod type_sections;

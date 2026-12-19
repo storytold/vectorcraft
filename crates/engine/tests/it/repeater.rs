@@ -1,10 +1,10 @@
 //! Repeater command refusals, boundary roles, and atomic option updates.
 
-use craft_geom::Affine;
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vectorcraft_doc::{Node, NodeId, NodeKind, RepeatKind};
-use vectorcraft_engine::{Session, UiRequest, ViewInfo};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, SymbolRegistration};
+use vectorcraft_engine::{Prefs, Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 fn session() -> Session {
@@ -32,6 +32,265 @@ fn info(s: &mut Session) -> Value {
 }
 fn undo_steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
+}
+
+#[test]
+fn style_edits_sources_as_one_step_without_touching_the_boundary() {
+    let mut s = session();
+    for (name, w) in [("Block", 9.0), ("Dash", 12.0)] {
+        let art = rect(&mut s, 180.0, 0.0, w, 8.0);
+        select(&mut s, &[art]);
+        s.execute("symbol.new", &json!({ "name": name, "keepArt": true, "registration": 0 })).unwrap();
+    }
+    let (boundary, square) = shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap()).0;
+    let before = undo_steps(&s);
+    let added = s.execute("object.repeater.editSources", &json!({ "id": id, "action": "add", "symbol": "Block" })).unwrap();
+    let block = added["sources"][1]["id"].as_u64().unwrap();
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(added["sources"][0]["id"], square.0);
+    assert_ne!(block, boundary.0);
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::Repeat(spec) = &doc.node(NodeId(id)).unwrap().kind else { panic!("missing Repeater") };
+    let symbols = doc.symbol_boxes();
+    let centers: Vec<_> = spec.repeated().iter().map(|source| source.geometric_bounds_with(&symbols).unwrap().center()).collect();
+    assert!(centers[0].distance(centers[1]) < 1e-9, "registration does not move the added source away from the selection");
+    let moved = s.execute("object.repeater.editSources", &json!({ "action": "move", "source": block, "to": 0 })).unwrap();
+    assert_eq!(moved["sources"][0]["symbol"], "Block");
+    assert_eq!(undo_steps(&s), before + 2);
+    let replaced = s.execute("object.repeater.editSources", &json!({ "action": "replace", "source": block, "symbol": "Dash" })).unwrap();
+    assert_eq!(replaced["sources"][0]["id"], block);
+    assert_eq!(replaced["sources"][0]["symbol"], "Dash");
+    for unchanged in [json!({ "action": "replace", "source": block, "symbol": "Dash" }), json!({ "action": "move", "source": block, "to": 0 })] {
+        assert_eq!(s.execute("object.repeater.editSources", &unchanged).unwrap(), replaced);
+        assert_eq!(undo_steps(&s), before + 3, "{unchanged} changes nothing");
+    }
+    assert!(s.execute("object.repeater.editSources", &json!({ "action": "remove", "source": boundary.0 })).is_err());
+    assert_eq!(undo_steps(&s), before + 3);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let undone = s.execute("object.repeater.sources", &json!({ "id": id })).unwrap();
+    assert_eq!(undone, moved);
+    s.execute("object.repeater.editSources", &json!({ "action": "remove", "source": block })).unwrap();
+    assert!(s.execute("object.repeater.editSources", &json!({ "action": "remove", "source": square.0 })).is_err());
+    assert_eq!(info(&mut s)["boundary"], boundary.0);
+}
+
+#[test]
+fn style_centers_added_and_replaced_symbols_by_their_art() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let target = rect(&mut s, 10.0, 15.0, 6.0, 4.0);
+    let art = rect(&mut s, 45.0, 35.0, 18.0, 8.0);
+    select(&mut s, &[art]);
+    let existing = id_of(&s.execute("symbol.new", &json!({ "name": "Offset", "registration": 0 })).unwrap());
+    s.edit("Displace the symbol art and name the target", |doc, _| {
+        Arc::make_mut(&mut doc.symbols[0].art).transform(Affine::translate((18.0, -12.0)), false);
+        doc.node_mut(target).unwrap().name = Some("Keep this name".into());
+        Ok(())
+    })
+    .unwrap();
+
+    let (add_at, replace_at, existing_center, existing_xf) = {
+        let doc = &s.doc().unwrap().doc;
+        let symbols = doc.symbol_boxes();
+        let target = doc.node(target).unwrap().geometric_bounds_with(&symbols).unwrap();
+        let existing = doc.node(existing).unwrap();
+        let NodeKind::SymbolInstance { xf, .. } = &existing.kind else { panic!("missing symbol instance") };
+        let actual = existing.geometric_bounds_with(&symbols).unwrap();
+        let add_at = target.union(actual).center();
+        let nominal = target.union(existing.geometric_bounds().unwrap()).center();
+        assert!(add_at.distance(nominal) > 1.0, "the displaced art changes the center of the source bounds");
+        (add_at, target.center(), actual.center(), *xf)
+    };
+    let id = id_of(&s.execute("object.repeater.make", &json!({ "ids": [boundary.0, target.0, existing.0], "boundary": boundary.0 })).unwrap());
+    let check_source = |s: &Session, source: NodeId, at: Point| {
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("missing Repeater") };
+        let source = spec.repeated().iter().find(|node| node.id == source).unwrap();
+        let NodeKind::SymbolInstance { symbol, xf } = &source.kind else { panic!("missing symbol instance") };
+        assert_eq!(symbol, "Offset");
+        let bounds = source.geometric_bounds_with(&doc.symbol_boxes()).unwrap();
+        assert!(bounds.center().distance(at) < 1e-9, "expected center {at:?}, got {bounds:?}");
+        assert_eq!(doc.symbol_registration(symbol), SymbolRegistration(0));
+        let expected = Affine::translate(at - existing_center) * existing_xf;
+        let error: f64 = xf.as_coeffs().into_iter().zip(expected.as_coeffs()).map(|(got, want)| (got - want).abs()).sum();
+        assert!(error < 1e-9, "centering preserves the natural scale and moves the registration point with the art: {error}");
+    };
+
+    let added = s.execute("object.repeater.editSources", &json!({ "id": id.0, "action": "add", "symbol": "Offset" })).unwrap();
+    let sources = added["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 3);
+    check_source(&s, id_of(&sources[2]), add_at);
+    let replaced =
+        s.execute("object.repeater.editSources", &json!({ "id": id.0, "action": "replace", "source": target.0, "symbol": "Offset" })).unwrap();
+    let replaced = replaced["sources"].as_array().unwrap().iter().find(|source| source["id"] == target.0).unwrap();
+    assert_eq!(replaced["name"], "Keep this name");
+    check_source(&s, target, replace_at);
+}
+
+#[test]
+fn style_geometry_copies_applies_and_round_trips_without_replacing_art() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({ "spaceX": 19 })).unwrap()).0;
+    let packet = s.execute("object.repeater.geometry.copy", &json!({ "id": id })).unwrap();
+    s.execute("object.repeater.geometry.save", &json!({ "id": id, "name": "Open grid" })).unwrap();
+    s.execute("object.repeater.geometry.save", &json!({ "id": id, "name": "Wide grid", "scope": "preset" })).unwrap();
+    let drawing = serde_json::to_vec(&s.doc().unwrap().doc).unwrap();
+    let file: Document = serde_json::from_slice(&drawing).unwrap();
+    assert!(file.repeater_styles.contains_key("Open grid"));
+    assert!(!file.repeater_styles.contains_key("Wide grid"));
+    let prefs: Prefs = serde_json::from_slice(&serde_json::to_vec(&s.prefs).unwrap()).unwrap();
+    assert!(prefs.repeater_presets.contains_key("Wide grid"));
+    s.execute("object.repeater.options", &json!({ "spaceX": 3, "ids": [id] })).unwrap();
+    let before = undo_steps(&s);
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({ "id": id, "data": packet })).unwrap()["changed"], true);
+    assert_eq!(info(&mut s)["spaceX"], 19.0);
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(s.execute("object.repeater.geometry.apply", &json!({ "id": id, "name": "Open grid" })).unwrap()["changed"], false);
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(s.execute("object.repeater.sources", &json!({ "id": id })).unwrap()["sources"][0]["id"], square.0);
+    assert_eq!(info(&mut s)["boundary"], boundary.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], 3.0);
+}
+
+#[test]
+fn style_geometry_keeps_target_source_rotation_history() {
+    let mut s = session();
+    let make_rotated = |s: &mut Session, angle| {
+        let boundary = rect(s, 0.0, 0.0, 100.0, 60.0);
+        let art = rect(s, 10.0, 10.0, 12.0, 4.0);
+        select(s, &[boundary, art]);
+        let id = id_of(&s.execute("object.repeater.make", &json!({"geometry":"alongPath","pathOptions":{"rotateByPath":true}})).unwrap());
+        s.execute("object.rotate", &json!({"angle":angle,"origin":[0,0]})).unwrap();
+        id.0
+    };
+    let art_angle = |s: &Session, id| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("missing Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("missing Repeater geometry") };
+        grid.guide_art_angle
+    };
+    let donor = make_rotated(&mut s, 90);
+    let target = make_rotated(&mut s, 180);
+    s.execute("object.repeater.options", &json!({"ids":[donor],"pathOptions":{"fixedCount":7}})).unwrap();
+    let donor_angle = art_angle(&s, donor);
+    let target_angle = art_angle(&s, target);
+    assert_ne!(donor_angle, 0.0);
+    assert_ne!(target_angle, 0.0);
+    assert_ne!(donor_angle, target_angle);
+
+    let mut packet = s.execute("object.repeater.geometry.copy", &json!({"id":donor})).unwrap();
+    assert!(packet["geometry"].get("guideArtAngle").is_none());
+    for scope in ["style", "preset"] {
+        s.execute("object.repeater.geometry.save", &json!({"id":donor,"name":"Along Path","scope":scope})).unwrap();
+        let saved = if scope == "style" { &s.doc().unwrap().doc.repeater_styles } else { &s.prefs.repeater_presets };
+        assert_eq!(saved["Along Path"].guide_art_angle, 0.0);
+        assert_eq!(s.execute("object.repeater.geometry.apply", &json!({"id":target,"name":"Along Path","scope":scope})).unwrap()["changed"], true);
+        assert_eq!(art_angle(&s, target), target_angle);
+        assert_eq!(s.execute("object.repeater.info", &json!({"ids":[target]})).unwrap()["repeaters"][0]["pathOptions"]["fixedCount"], 7);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({"id":target})).unwrap()["changed"], true);
+    assert_eq!(art_angle(&s, target), target_angle);
+    s.execute("edit.undo", &json!({})).unwrap();
+    packet["geometry"]["guideArtAngle"] = json!(donor_angle);
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({"id":target,"data":packet})).unwrap()["changed"], true);
+    assert_eq!(art_angle(&s, target), target_angle);
+}
+
+#[test]
+fn style_distorted_switch_applies_boundary_effects_to_the_repeated_art() {
+    let mut s = session();
+    let (boundary, _) = shapes(&mut s);
+    s.edit("Move Boundary Appearance", |doc, _| {
+        doc.node_mut(boundary).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({ "moveH": 40 }),
+            visible: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let evaluated = |session: &Session| {
+        let doc = &session.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("missing Repeater") };
+        spec.expand(Some(doc))
+    };
+    let artwork = evaluated(&s);
+    assert!(artwork[0].appearance.effects.is_empty());
+    let clip = &artwork[0].children().unwrap()[0];
+    assert!(clip.geometric_bounds().unwrap().x0 > 0.0);
+    let steps = undo_steps(&s);
+    s.execute("object.repeater.options", &json!({ "distorted": true })).unwrap();
+    let distorted = evaluated(&s);
+    assert_eq!(distorted[0].appearance.effects[0].id, "distort.transform");
+    assert_eq!(distorted[0].appearance.effects[0].params["moveH"], 40);
+    assert_eq!(distorted[0].children().unwrap()[0].geometric_bounds().unwrap().x0, 0.0);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
+#[test]
+fn pasting_geometry_keeps_the_distortion_a_plain_boundary_stored() {
+    let mut s = session();
+    let (boundary, art) = shapes(&mut s);
+    s.execute("effect.apply", &json!({ "ids": [boundary.0], "effect": "distort.transform", "params": { "moveH": 40 } })).unwrap();
+    select(&mut s, &[boundary, art]);
+    let id = id_of(&s.execute("object.repeater.make", &json!({ "distorted": true })).unwrap());
+    // A drawing can hold the stored distortion alone, without the effect on the boundary.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(boundary).unwrap().appearance.effects.clear();
+    let distortion = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("missing Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("missing Repeater geometry") };
+        grid.boundary_distortion.clone()
+    };
+    let stored = distortion(&s);
+    assert_eq!(stored.as_ref().unwrap().effects[0].id, "distort.transform");
+    let mut packet = s.execute("object.repeater.geometry.copy", &json!({ "id": id.0 })).unwrap();
+    let steps = undo_steps(&s);
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({ "id": id.0, "data": packet })).unwrap()["changed"], false);
+    assert_eq!((undo_steps(&s), distortion(&s)), (steps, stored.clone()));
+    packet["geometry"]["spaceX"] = json!(7);
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({ "id": id.0, "data": packet })).unwrap()["changed"], true);
+    assert_eq!(distortion(&s), stored, "a changed geometry keeps the target's distortion too");
+}
+
+#[test]
+fn expand_keeps_the_random_boundary_effects_where_they_draw() {
+    for clipped in [false, true] {
+        let mut s = session();
+        let (boundary, _) = shapes(&mut s);
+        s.edit("Move Boundary Appearance", |doc, _| {
+            doc.node_mut(boundary).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: json!({ "moveH": 1000, "moveV": 1000, "random": true }),
+                visible: true,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        s.execute("object.repeater.options", &json!({ "ids": [id.0], "distorted": true, "clipped": clipped })).unwrap();
+        let drawn = {
+            let doc = &s.doc().unwrap().doc;
+            let live = doc.node(id).unwrap();
+            vectorcraft_render::effects::expand_live_for_drawing(Some(doc), live)
+                .iter()
+                .filter_map(|art| vectorcraft_render::painted_bounds(doc, art))
+                .reduce(|a, b| a.union(b))
+                .unwrap()
+        };
+        s.execute("object.repeat.expand", &json!({ "ids": [id.0] })).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let expanded = doc.node(id).unwrap();
+        assert!(!matches!(expanded.kind, NodeKind::Repeat(_)), "clipped {clipped}: Expand replaced the Repeater");
+        let mut holders = 0;
+        expanded.walk(&mut |c| holders += usize::from(c.id == id));
+        assert_eq!(holders, 1, "clipped {clipped}: one object keeps the Repeater's id");
+        assert_eq!(vectorcraft_render::painted_bounds(doc, expanded), Some(drawn), "clipped {clipped}: the copies stay where they drew");
+    }
 }
 
 #[test]
@@ -223,6 +482,136 @@ fn repeater_review_work_limit_refuses_make_and_options_atomically() {
     assert!(info(&mut s)["copies"].as_u64().unwrap() > 0);
 }
 
+fn geometry_replay_session(doc: &Document) -> Session {
+    let mut replay = session();
+    replay
+        .edit("Restore drawing", |drawing, _| {
+            *drawing = doc.clone();
+            Ok(())
+        })
+        .unwrap();
+    replay
+}
+
+#[test]
+fn style_geometry_clipboard_paste_records_replay_data() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    let mut packet = s.execute("object.repeater.geometry.copy", &json!({"id":id})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let drawing = s.doc().unwrap().doc.clone();
+    s.execute("object.repeater.geometry.paste", &json!({"id":id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    let mut replay = geometry_replay_session(&drawing);
+    assert!(replay.execute(&command, &json!({"id":id})).unwrap_err().to_string().contains("copy Repeater geometry first"));
+    replay.replay(&command, &params).unwrap();
+    select(&mut replay, &[NodeId(id)]);
+    assert_eq!(info(&mut replay)["spaceX"], 19.0);
+    // Explicit packets win over the clipboard and retain extra fields verbatim.
+    packet["geometry"]["spaceX"] = json!(7.0);
+    packet["note"] = json!("explicit packet");
+    s.execute(&command, &json!({"id":id,"data":packet})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["data"], packet);
+    assert_eq!(info(&mut s)["spaceX"], 7.0);
+    let before = s.doc().unwrap().doc.clone();
+    let entries = s.journal.len();
+    for data in [json!({"format":"bad"}), json!({"format":"vectorcraft.repeater.geometry","geometry":{}})] {
+        assert!(s.execute(&command, &json!({"id":id,"data":data})).is_err());
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.journal.len(), entries);
+}
+
+#[test]
+fn a_failed_batch_or_script_keeps_the_geometry_copied_before_it() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    s.execute("object.repeater.geometry.copy", &json!({"id":id})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let pasted = |s: &mut Session| {
+        s.execute("object.repeater.geometry.paste", &json!({"id":id})).unwrap();
+        let space = info(s)["spaceX"].clone();
+        s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+        space
+    };
+    let steps = json!({"commands":[
+        {"command":"object.repeater.geometry.copy","params":{"id":id}},
+        {"command":"no.such.command","params":{}},
+    ]});
+    assert!(s.execute("command.batch", &steps).is_err());
+    assert_eq!(pasted(&mut s), 19.0, "the failed batch");
+    let copy = format!("vc.run('object.repeater.geometry.copy', {{id: {id}}});");
+    let failing = json!({"name":"t.js","source":format!("{copy} throw new Error('stop');")});
+    assert!(s.execute("script.run", &failing).is_err());
+    assert_eq!(pasted(&mut s), 19.0, "the failed script");
+    s.execute("script.run", &json!({"name":"t.js","source":copy})).unwrap();
+    assert_eq!(pasted(&mut s), 3.0, "a script that ends keeps what it copied");
+}
+
+#[test]
+fn a_failed_batch_or_script_keeps_the_geometry_presets_saved_before_it() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    let save = |name: &str| json!({"id":id,"name":name,"scope":"preset"});
+    s.execute("object.repeater.geometry.save", &save("Wide")).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let before = s.prefs.repeater_presets.clone();
+    let step = |name: &str| json!({"command":"object.repeater.geometry.save","params":save(name)});
+    // One step replaces a preset and the next adds one.
+    let failing = json!({"commands":[step("Wide"), step("Narrow"), {"command":"no.such.command","params":{}}]});
+    assert!(s.execute("command.batch", &failing).is_err());
+    assert_eq!(s.prefs.repeater_presets, before, "the failed batch");
+    let source = format!("vc.run('object.repeater.geometry.save', {}); throw new Error('stop');", save("Wide"));
+    assert!(s.execute("script.run", &json!({"name":"t.js","source":source})).is_err());
+    assert_eq!(s.prefs.repeater_presets, before, "the failed script");
+    s.execute("command.batch", &json!({"commands":[step("Wide"), step("Narrow")]})).unwrap();
+    assert_ne!(s.prefs.repeater_presets["Wide"], before["Wide"], "a batch that ends keeps what it saved");
+    assert!(s.prefs.repeater_presets.contains_key("Narrow"));
+}
+
+#[test]
+fn style_geometry_apply_records_resolved_style_and_preset() {
+    for scope in ["style", "preset"] {
+        let mut s = session();
+        shapes(&mut s);
+        let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+        s.execute("object.repeater.geometry.save", &json!({"id":id,"name":"Wide","scope":scope})).unwrap();
+        s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+        let drawing = s.doc().unwrap().doc.clone();
+        s.execute("object.repeater.geometry.apply", &json!({"id":id,"name":"Wide","scope":scope})).unwrap();
+        let (command, params) = s.journal.last().unwrap().clone();
+        for conflicting in [false, true] {
+            let mut replay = geometry_replay_session(&drawing);
+            replay
+                .edit("Clear styles", |doc, _| {
+                    doc.repeater_styles.clear();
+                    Ok(())
+                })
+                .unwrap();
+            select(&mut replay, &[NodeId(id)]);
+            if conflicting {
+                replay.execute("object.repeater.geometry.save", &json!({"id":id,"name":"Wide","scope":scope})).unwrap();
+            }
+            replay.replay(&command, &params).unwrap();
+            assert_eq!(info(&mut replay)["spaceX"], 19.0);
+            let packet = params["data"].clone();
+            assert_eq!(replay.execute(&command, &json!({"id":id,"data":packet})).unwrap()["changed"], false);
+            assert_eq!(replay.journal.last().unwrap().1["data"], packet);
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let entries = s.journal.len();
+        assert!(s.execute(&command, &json!({"id":id,"name":"Missing","scope":scope})).is_err());
+        for data in [json!({"format":"bad"}), json!({"format":"vectorcraft.repeater.geometry","geometry":{}})] {
+            assert!(s.execute(&command, &json!({"id":id,"data":data})).is_err());
+        }
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.journal.len(), entries);
+    }
+}
+
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, Affine::IDENTITY, &Default::default())
 }
@@ -287,6 +676,58 @@ fn nested_options_are_atomic() {
 }
 
 #[test]
+fn style_edits_keep_the_enclosing_repeater_valid() {
+    let enclose = |s: &mut Session, inner: NodeId, options: Value| {
+        let boundary = rect(s, 0.0, 0.0, 200.0, 200.0);
+        let mut params = options;
+        params["ids"] = json!([inner.0, boundary.0]);
+        params["boundary"] = json!(boundary.0);
+        s.execute("object.repeater.make", &params).unwrap();
+    };
+    let refused = |s: &mut Session, command: &str, params: &Value| {
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(s);
+        assert!(s.execute(command, params).is_err(), "{command}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(s), steps);
+    };
+
+    // Unclipped copies at no size leave the enclosing Grid nothing to fit in a cell.
+    let mut s = session();
+    shapes(&mut s);
+    let params = json!({"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true,"content":0});
+    let inner = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    s.execute("object.repeater.options", &json!({"ids":[inner.0],"clipped":false})).unwrap();
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id":inner.0})).unwrap();
+    s.execute("object.repeater.geometry.save", &json!({"id":inner.0,"name":"Unclipped"})).unwrap();
+    s.execute("object.repeater.options", &json!({"ids":[inner.0],"clipped":true})).unwrap();
+    for (command, params) in [
+        ("object.repeater.geometry.paste", json!({"id":inner.0,"data":packet})),
+        ("object.repeater.geometry.apply", json!({"id":inner.0,"name":"Unclipped"})),
+    ] {
+        // The inner Repeater takes the geometry while no other Repeater holds it.
+        assert_eq!(s.execute(command, &params).unwrap()["changed"], true, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    enclose(&mut s, inner, json!({}));
+    refused(&mut s, "object.repeater.geometry.paste", &json!({"id":inner.0,"data":packet}));
+    refused(&mut s, "object.repeater.geometry.apply", &json!({"id":inner.0,"name":"Unclipped"}));
+
+    // Without its large source the inner Repeater is so low that the waves one copy's height apart
+    // pass the enclosing layout's work limit.
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let dash = rect(&mut s, 5.0, 5.0, 1.0, 0.05);
+    let params = json!({"ids":[boundary.0,square.0,dash.0],"boundary":boundary.0,"geometry":"random","scatterOptions":{"count":1},"clipped":false});
+    let inner = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    let remove = json!({"id":inner.0,"action":"remove","source":square.0});
+    s.execute("object.repeater.editSources", &remove).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    enclose(&mut s, inner, json!({"geometry":"waves","pathOptions":{"gap":0,"spacing":10,"amplitude":2000,"frequency":1}}));
+    refused(&mut s, "object.repeater.editSources", &remove);
+}
+
+#[test]
 fn footer_targets_one_repeat() {
     for command in ["object.repeat.expand", "object.repeat.release"] {
         let mut s = session();
@@ -337,6 +778,45 @@ fn footer_targets_one_repeat() {
         assert!(s.execute(command, &json!({"ids":[outer.0,inner.0]})).is_err());
         assert_eq!(s.doc().unwrap().doc, before);
     }
+}
+
+#[test]
+fn style_source_edits_protect_locked_and_hidden_sources() {
+    let mut s = session();
+    let art = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[art]);
+    s.execute("symbol.new", &json!({"name":"Block"})).unwrap();
+    let (_, source) = shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap()).0;
+    s.execute("object.repeater.editSources", &json!({"id":id,"action":"add","symbol":"Block"})).unwrap();
+    for hidden in [false, true] {
+        s.edit("Protect source", |doc, _| {
+            let node = doc.node_mut(source).unwrap();
+            node.locked = !hidden;
+            node.visible = !hidden;
+            Ok(())
+        })
+        .unwrap();
+        for action in ["remove", "replace", "move"] {
+            let before = s.doc().unwrap().doc.clone();
+            let steps = undo_steps(&s);
+            assert!(
+                s.execute("object.repeater.editSources", &json!({"id":id,"action":action,"source":source.0,"symbol":"Block","to":1})).is_err(),
+                "{action}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        }
+        s.execute("object.repeater.editSources", &json!({"id":id,"action":"add","symbol":"Block"})).unwrap();
+    }
+    s.edit("Unlock source", |doc, _| {
+        let node = doc.node_mut(source).unwrap();
+        node.locked = false;
+        node.visible = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.repeater.editSources", &json!({"id":id,"action":"remove","source":source.0})).unwrap();
 }
 
 #[test]
@@ -1521,7 +2001,7 @@ fn rotated_symbol_keeps_wrap_in_definition_space() {
     let NodeKind::Text(text) = &children[0].kind else { panic!("area text") };
     let mut path = wrap_outline(&children[1]);
     path.transform(text.xf.inverse());
-    let expected = vec![WrapShape { path, wrap: children[1].extras().wrap.unwrap() }];
+    let expected = vec![WrapShape { member_ends: Vec::new(), path, wrap: children[1].extras().wrap.unwrap() }];
     assert_ne!(expected, before, "the definition-space outline changes");
     assert!(text.wrap == expected, "the shared text wraps around the definition-space outline");
 }
