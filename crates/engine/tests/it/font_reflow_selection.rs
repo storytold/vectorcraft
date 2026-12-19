@@ -188,7 +188,7 @@ fn a_lost_font_reflow_range_is_cleared_before_the_next_batch_step() {
             "command.batch",
             &json!({"commands": [
                 {"command": "text.rescanFonts", "params": {}},
-                {"command": "tool.setOption", "params": {"tool": "type"}}
+                {"command": "select.all", "params": {"editing": true}}
             ]}),
         )
         .unwrap();
