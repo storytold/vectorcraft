@@ -57,6 +57,8 @@ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "6360d
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
+# The craft-objects clipboard payload other Craft apps paste: objects, text, images and their resources.
+craft-objects = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
 craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # Booleans (Pathfinder), Shape Builder regions, Live Paint planar maps, offset, outline stroke and simplify.
@@ -177,7 +179,6 @@ egui = "0.37"
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
-arboard = { version = "3.6", default-features = false }
 clipboard-win = "5.4"
 
 [workspace.lints.rust]
@@ -228,10 +229,8 @@ krilla = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
 # skrifa 0.44 (epaint, glifo, usvg) with the automatic hinter's long blue-zone exit (craft-libs vendor/skrifa).
 skrifa = { git = "https://github.com/storytold/craft-libs", rev = "6360dd9d8b46b2ea2c31d734b2130704f20cba37" }
-# The egui family at craft::egui_fork::REV (craft-libs#9721): storytold/egui next at the merge of egui#135. It has
-# axis and feature tags given as bytes that no longer panic when a font's tag breaks the OpenType tag rules (#12440),
-# right-to-left menu items that keep their text on the correct sides (egui#82), and owned and modal viewport windows
-# on Windows (egui#130, #135).
+# The egui family at craft::egui_fork::REV: it contains storytold/egui#127 (axis and feature tags given as bytes that
+# no longer panic when a font's tag breaks the OpenType tag rules, #12440).
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
 epaint = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }

@@ -57,7 +57,13 @@ pub(crate) fn skipped_restoration(error: &EngineError) -> Option<Value> {
 }
 
 pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
-    batch_impl(s, p, false)
+    batch_impl(s, p, false, |_| {})
+}
+
+/// [`batch`], giving each step, as given, to `hook` just before it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn batch_with(s: &mut Session, p: &Value, hook: impl FnMut(&Value)) -> Result<Value> {
+    batch_impl(s, p, false, hook)
 }
 
 /// A trail is only the basic shape steps the Backtick gesture sends (copies plus the last shape).
@@ -80,16 +86,17 @@ pub(crate) fn checked_shape_trail_steps(p: &Value) -> Result<&[Value]> {
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = checked_shape_trail_steps(p)?;
     if s.batch_stash.is_none() {
-        return batch_impl(s, p, true);
+        return batch_impl(s, p, true, |_| {});
     }
     // Playback can already be in a batch. Its rollback and undo step cover the trail as well.
     let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
-    let results = run_steps(s, label, None, false, &mut commands, &mut vec![], true)?;
+    let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
+    let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
     Ok(json!({ "results": results }))
 }
 
-fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<Value> {
+fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl FnMut(&Value)) -> Result<Value> {
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
@@ -145,9 +152,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
     let mut grouped = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || {
-        run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped, keep_shape_selection)
-    });
+    let options = StepOptions { artboard, require_save_path, keep_shape_selection };
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -285,10 +291,17 @@ fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::Automa
     Ok((no_files, require_save_path))
 }
 
+#[derive(Default)]
+struct StepOptions {
+    artboard: Option<u64>,
+    require_save_path: bool,
+    keep_shape_selection: bool,
+}
+
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
-/// `artboard`, as the Artboards panel shows it in the document the step runs in: past that
+/// `options.artboard`, as the Artboards panel shows it in the document the step runs in: past that
 /// document's last artboard, the last one; a Paste in Place, in Front or in Back step that names
 /// `artboards` keeps them, and one that names neither, while the Artboard tool is chosen with
 /// several artboards selected, pastes on those. A Fit to Artwork Bounds step that names neither
@@ -298,19 +311,20 @@ fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::Automa
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
-/// With `require_save_path`, a save step must write a file ([`save_without_file`]).
+/// With `options.require_save_path`, a save step must write a file ([`save_without_file`]).
 /// `cmds` becomes the journal's resolved sequence, including selection restored before a
 /// document switch. The results still correspond to the requested steps.
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
+/// `hook` gets each step, as given, just before it runs.
 fn run_steps(
     s: &mut Session,
     label: &str,
-    artboard: Option<u64>,
-    require_save_path: bool,
+    options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
-    keep_shape_selection: bool,
+    mut hook: impl FnMut(&Value),
 ) -> Result<Vec<Value>> {
+    let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
     let opening_selection = if keep_shape_selection {
         let doc = s.doc()?;
         Some((doc.uid, doc.selection.clone(), s.active_appearance_item.clone()))
@@ -330,6 +344,7 @@ fn run_steps(
         if s.active().is_some() {
             s.begin_interaction(label)?;
         }
+        hook(&c);
         // `"params": null` reads as no params, so the artboards below can still be added.
         let mut params = c.get("params").filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
         let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id.as_str()) {

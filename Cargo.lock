@@ -1223,8 +1223,6 @@ dependencies = [
  "craft-tablet",
  "craft-text",
  "craft-theme",
- "craft-theme-editor",
- "craft-theme-store",
  "craft-timeline",
  "craft-tracked",
  "craft-ui",
@@ -1531,6 +1529,18 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "craft-document-bundle"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
+dependencies = [
+ "craft-zip",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
@@ -1879,6 +1889,7 @@ dependencies = [
  "craft-keymap",
  "craft-quit",
  "craft-theme",
+ "craft-theme-store",
  "craft-ui",
  "craft-window",
  "egui",
@@ -1934,6 +1945,18 @@ source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d7
 dependencies = [
  "uds_windows",
  "winsafe",
+]
+
+[[package]]
+name = "craft-objects"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
+dependencies = [
+ "craft-document-bundle",
+ "craft-geom",
+ "kurbo 0.13.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2010,22 +2033,35 @@ name = "craft-platform"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
 dependencies = [
+ "arboard",
  "async-channel",
  "async-io",
  "async-process",
+ "clipboard-win",
  "craft-appkit",
  "craft-atomic",
  "craft-docpath",
  "craft-host",
  "craft-i18n",
+ "craft-png",
  "craft-theme",
+ "craft-tiff",
+ "craft-wayland",
+ "craft-win32",
+ "fmv-macos-events",
  "futures-lite",
+ "getrandom 0.3.4",
+ "image",
  "js-sys",
+ "libc",
  "log",
  "notify",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -2036,6 +2072,7 @@ dependencies = [
  "web-sys",
  "winapi-util",
  "windows",
+ "wl-clipboard-rs",
  "x11rb",
  "xcap",
  "zbus",
@@ -2055,6 +2092,15 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
 dependencies = [
  "kurbo 0.13.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-png"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
+dependencies = [
+ "png 0.18.1",
  "thiserror 2.0.21",
 ]
 
@@ -2176,6 +2222,7 @@ dependencies = [
  "serde_json",
  "toml",
  "toml_edit",
+ "wasm-bindgen",
  "web-sys",
  "web-time",
 ]
@@ -2290,6 +2337,7 @@ name = "craft-theme"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
 dependencies = [
+ "base64 0.23.1",
  "bitflags 2.13.2",
  "craft-tracked",
  "craft-ui-macros",
@@ -2301,29 +2349,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-theme-editor"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
-dependencies = [
- "craft-behavior",
- "craft-theme",
- "craft-ui",
- "egui",
-]
-
-[[package]]
 name = "craft-theme-store"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6360dd9d8b46b2ea2c31d734b2130704f20cba37#6360dd9d8b46b2ea2c31d734b2130704f20cba37"
 dependencies = [
  "craft-atomic",
- "craft-behavior",
+ "craft-settings",
  "craft-theme",
- "craft-ui",
+ "craft-tracked",
+ "craft-ui-macros",
  "dirs",
- "egui",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -2480,6 +2519,7 @@ dependencies = [
  "craft-pdf",
  "craft-platform",
  "craft-theme",
+ "craft-theme-store",
  "craft-ui-macros",
  "craft-ui-panels",
  "egui",
@@ -2501,6 +2541,7 @@ dependencies = [
  "craft-platform",
  "craft-svg",
  "craft-theme",
+ "craft-theme-store",
  "craft-ui-macros",
  "craft-ui-panels",
  "craft-window",
@@ -2547,7 +2588,6 @@ dependencies = [
  "ed25519-dalek",
  "egui",
  "flate2",
- "image",
  "log",
  "plist",
  "rustix 1.1.6",
@@ -3458,6 +3498,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "fmv-macos-events"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90642cf66dde7f205dc8b42dfe57b47d0f3a29f571b832742883ef512e23fe55"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -8454,7 +8505,6 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 name = "vectorcraft"
 version = "0.25.3"
 dependencies = [
- "arboard",
  "block2 0.6.2",
  "clipboard-win",
  "craft",
@@ -8477,7 +8527,6 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pollster 1.0.1",
  "raw-window-handle",
- "rustix 1.1.6",
  "serde_json",
  "tempfile",
  "vectorcraft-affinity",
@@ -8491,7 +8540,6 @@ dependencies = [
  "vectorcraft-text",
  "vectorcraft-tools",
  "vectorcraft-ui-egui",
- "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "webbrowser",
@@ -8501,7 +8549,6 @@ dependencies = [
  "winreg",
  "winresource",
  "winsafe",
- "wl-clipboard-rs",
  "x11rb",
  "zbus",
 ]
@@ -8686,6 +8733,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-jxl",
+ "craft-objects",
  "craft-pathops",
  "craft-proof",
  "craft-psd",
@@ -8706,6 +8754,7 @@ dependencies = [
  "keyring-core",
  "kurbo 0.13.1",
  "log",
+ "md-5 0.10.6",
  "proptest",
  "rayon",
  "rustix 1.1.6",

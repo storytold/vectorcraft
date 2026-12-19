@@ -1164,13 +1164,34 @@ fn dump_source_strings() {
         all.extend(tl_literals());
         all.extend(undo_labels());
         all.extend(undo_scan().templates);
+        all.extend(runtime_choice_names().into_iter().map(str::to_string));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
+        assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
+        let names = runtime_choice_names();
+        let missing: Vec<&str> = names.iter().copied().filter(|n| !text.lines().any(|l| l == *n)).collect();
+        assert!(missing.is_empty(), "the dump lacks run-time choice names: {missing:?}");
         std::fs::write(path, text).expect("write dump");
     }
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
         let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
         std::fs::write(path, text).expect("write dump");
     }
+}
+
+/// Names the menus and captions look up at run time: document units, DXF drawing units, grid sizes,
+/// grid color choices and built-in flattener presets.
+fn runtime_choice_names() -> std::collections::BTreeSet<&'static str> {
+    use vectorcraft_engine::cmd::FlattenOptions;
+
+    vectorcraft_doc::Unit::ALL
+        .iter()
+        .map(|u| u.label())
+        .chain(vectorcraft_cad::import::UNITS_NAMES)
+        .chain(vectorcraft_doc::GridSize::ALL.iter().map(|g| g.label()))
+        .chain(vectorcraft_doc::setup::GRID_COLOR_PRESETS.iter().map(|(name, _)| *name))
+        .chain(["Custom"])
+        .chain(FlattenOptions::PRESETS.into_iter().filter_map(FlattenOptions::preset_label))
+        .collect()
 }
 
 /// Languages whose catalogs leave [`MENU_KEEP_AS_IS`] in English.
@@ -1392,8 +1413,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
 /// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings, default swatch names and the words of the
-/// Missing Profile and Embedded Profile Mismatch questions. The interface
+/// status and error messages, PostScript error meanings, default swatch names, run-time choice names
+/// and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1439,6 +1460,7 @@ fn untranslated_report() {
         .chain([vectorcraft_color::swatch::REGISTRATION.to_string()])
         .filter(|n| !n.starts_with("K="))
         .collect();
+    let choice_names = runtime_choice_names();
 
     for lang in Lang::all().filter(|l| l.complete_menus()) {
         let code = lang.code();
@@ -1458,6 +1480,7 @@ fn untranslated_report() {
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
         add(code, "profile question words", framework_word_gaps(&catalog, lang));
+        add(code, "run-time choice names", choice_names.iter().filter(|n| !has(lang, n)).map(|n| n.to_string()).collect());
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels
