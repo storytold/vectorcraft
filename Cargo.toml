@@ -17,6 +17,7 @@ craft-proof = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca
 # Language packs: the Craft apps' shared font store installs them (#4936).
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
 craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
+craft-font-features = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
 # The `.vectorcraft` envelope: its members, version, embedded images and the data after the JSON.
 craft-vectorcraft-format = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
 craft-gzip = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
