@@ -2180,9 +2180,13 @@ fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] 
     [after[0] - before[0], after[1] - before[1]]
 }
 
-/// A window with the default workspace after its first frames, with nothing left to settle.
+/// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
+/// settle.
 fn settled() -> Harness {
     let mut h = Harness::new();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
+    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
+    vectorcraft_text::FontDb::global().family_list();
     h.frames(10);
     h
 }
