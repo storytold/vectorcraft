@@ -17320,8 +17320,8 @@ that carries Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, named af
 collected as a 3D asset keeps it. An object in `ids` without such an effect is refused. Without `ids`, the selected
 objects without one are left out, and so are a group or layer whose 3D effect is on a fill or stroke (it draws nothing
 to export) and a selected object inside another selected 3D object; the command is refused when no selected object is
-left. A 3D asset's Format is `usda` (the
-default), `usdz`, `gltf` or `obj`; the panel shows a Format row for the 3D assets it would export, and
+left. A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default to `usda`, or `gltf`
+when the object uses a library surface. The panel shows a Format row for the 3D assets it would export, and
 `assets.set3DFormat {assets, format}` sets it (an undo step only when the format changes). `assets.list` gives each
 asset's `format3D` (null for a picture asset).
 
@@ -17357,6 +17357,8 @@ profile, its length), on a mesh of the side's triangles; its end caps and cut si
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
+Library surfaces preserve their PBR maps and UV transforms in glTF. Exporting an asset with a library surface
+as USDA, USDZ or OBJ reports an error. Its material can also be exported separately with `material.export`.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
 `3D Assets.zip` when the document's title gives no file name.
 An object whose face has a hole that crosses the face's outline or another hole is refused, by `assets.add3D` and
