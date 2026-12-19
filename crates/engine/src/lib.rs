@@ -571,6 +571,10 @@ pub struct Session {
     /// applied before any other action of the tool, before a preview of another command, and when the
     /// samples end.
     pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
+    /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
+    /// an interaction opened since ([`Session::tool_drag_ended`]).
+    pub(crate) tool_drag: Option<u64>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
