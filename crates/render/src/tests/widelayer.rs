@@ -433,6 +433,34 @@ fn documents_of_different_resolutions_drawn_in_turn_keep_their_member_boxes() {
     assert!(looked_up[2..].iter().all(|&n| n <= 40), "cull bounds looked up per frame: {looked_up:?}");
 }
 
+#[test]
+fn two_resolutions_of_one_wide_layer_drawn_in_turn_keep_the_member_boxes_of_each() {
+    let _fonts = fonts_steady();
+    let (mut fine, ids) = wide_layer(1_600);
+    fine.raster_effects_ppi = 72.0;
+    add_rasterized(&mut fine);
+    let mut coarse = fine.clone();
+    coarse.raster_effects_ppi = 1.0;
+    assert!(Arc::ptr_eq(&fine.layers[0], &coarse.layers[0]));
+    let mut edited = fine.clone();
+    edited.node_mut(ids[0]).unwrap().appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+    let (black, white) = ([0, 0, 0, 255], [255; 4]);
+    let looked_up = with_bounds_kept(|| {
+        let mut r = Renderer::new();
+        // The edit takes the place of the version it was measured from, not of the same layer at
+        // the other resolution.
+        [(&fine, black), (&coarse, white), (&fine, black), (&coarse, white), (&fine, black), (&edited, black), (&coarse, white)].map(|(d, color)| {
+            let view = Affine::translate((-20.0, -20.0));
+            assert_eq!(r.render(d, 40, 40, view, &RenderOptions::default()).pixel(4, 4), color);
+            r.stats.bounds_looked_up
+        })
+    });
+    assert_eq!(looked_up.len(), 7);
+    // The two documents share the 25 members in view too, whose own bounds are measured again at
+    // each new resolution.
+    assert!(looked_up[2..].iter().all(|&n| n <= 100), "cull bounds looked up per frame: {looked_up:?}");
+}
+
 /// A frame culled by kept member boxes draws what a renderer that keeps no boxes draws, after any
 /// run of edits, undo, redo, new raster effects resolutions, switches between two documents, pans
 /// and layer modes, with room for the boxes of two of each document's three wide layers.

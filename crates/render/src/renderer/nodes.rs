@@ -1291,15 +1291,17 @@ impl Renderer {
     /// `raster_ppi` from those of the version of the layer at address `from`. Each layer id keeps the
     /// boxes of up to [`WIDE_LAYER_VERSIONS`] versions, letting go of those of `from` first and then
     /// of those used longest ago: a renderer that draws two documents, or two versions of one, in
-    /// turn keeps the boxes of each. All layers together keep up to [`WIDE_LAYER_BOXES`] boxes,
-    /// letting go of those used longest ago, and of `from`'s before others used as long ago. Boxes
-    /// used in this frame stay; when `boxes` do not fit beside them, `boxes` are not kept.
+    /// turn keeps the boxes of each. One layer at two resolutions counts as two versions. All layers
+    /// together keep up to [`WIDE_LAYER_BOXES`] boxes, letting go of those used longest ago, and of
+    /// `from`'s before others used as long ago. Boxes used in this frame stay; when `boxes` do not
+    /// fit beside them, `boxes` are not kept.
     fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>, raster_ppi: u64) {
         let kept = (layer.id, mode_bits());
         let stamp = self.stamp;
-        let is_source = |e: &WideLayerBoxes| Some(Arc::as_ptr(&e.layer) as usize) == from;
+        // Boxes are measured from others at the same resolution only ([`Self::wide_layer_boxes`]).
+        let is_source = |e: &WideLayerBoxes| Some(Arc::as_ptr(&e.layer) as usize) == from && e.raster_ppi == raster_ppi;
         if let Some(versions) = self.wide_layers.get_mut(&kept) {
-            versions.retain(|e| !Arc::ptr_eq(&e.layer, layer));
+            versions.retain(|e| !Arc::ptr_eq(&e.layer, layer) || e.raster_ppi != raster_ppi);
         }
         if !self.wide_layer_fits(layer) {
             return;
