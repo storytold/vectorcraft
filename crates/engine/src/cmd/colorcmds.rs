@@ -956,11 +956,13 @@ enum BlendOrder {
     Vertical,
 }
 
-/// Leaf objects with a solid fill, and gradient meshes, among the selection (paint order).
+/// Leaf objects with a solid fill, and gradient meshes, among the selection (paint order), those in
+/// groups and layers and the key objects of blends included. The hidden source paths of Live Paint
+/// groups are left out.
 fn filled_leaves(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     fn visit(n: &Node, out: &mut Vec<NodeId>) {
         match &n.kind {
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Blend { children, .. } => {
                 for c in children {
                     visit(c, out);
                 }
@@ -978,6 +980,8 @@ fn filled_leaves(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
             visit(n, &mut out);
         }
     }
+    let (_, _, hidden) = super::paint::live_paint_split(d, roots);
+    out.retain(|id| !hidden.contains(id));
     out
 }
 

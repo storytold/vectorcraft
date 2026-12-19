@@ -11,7 +11,7 @@
 //!
 //! **Object or contents.** The `appearance.*` and `effect.*` commands edit the stacks of the
 //! selected objects themselves (`target: "object"`, the default; with `ids`, layers too) or, with
-//! `target: "contents"`, of the painted objects inside the selected groups and layers. A group's or
+//! `target: "contents"`, of the painted objects inside the selected groups, layers and blends. A group's or
 //! layer's own fills and strokes paint its members' geometry and its effects apply to them as one
 //! piece; the Contents row (type: Characters) is the slot that says which of its fills and strokes
 //! paint below the members and which above ([`Appearance::contents_at`], moved by
@@ -493,7 +493,7 @@ impl ItemTarget {
 
     /// Returns the objects a fill or stroke edit changes: their own stacks when an item is
     /// targeted, else the painted leaves ([`paint_targets`]). With `target: "contents"`, plain
-    /// groups and layers expand, and directly selected members retain their own stacks.
+    /// groups, layers and blends expand, and directly selected members retain their own stacks.
     pub(crate) fn targets(self, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
         match self {
             ItemTarget::Top if targets_contents(p)? => appearance_targets(s, p),
@@ -760,7 +760,7 @@ pub(crate) fn rows_per_target(d: &Document, of: Option<NodeId>, ids: &[NodeId], 
     }
 }
 
-/// Whether the `target` param asks for the contents of groups and layers (see the module docs).
+/// Whether the `target` param asks for the contents of groups, layers and blends (see the module docs).
 pub(crate) fn targets_contents(p: &Value) -> Result<bool> {
     match p.get("target") {
         None | Some(Value::Null) => Ok(false),
@@ -784,7 +784,7 @@ pub(crate) fn subject_roots(s: &Session) -> Result<Vec<NodeId>> {
 
 /// Returns the objects whose own appearance stacks a command edits, using `ids`/`id` (including layers)
 /// or the [`subject_roots`], and dropping an id inside another given one.
-/// With `target: "contents"`, plain groups and layers expand without promotion to their appearance
+/// With `target: "contents"`, plain groups, layers and blends expand without promotion to their appearance
 /// owners ([`super::contents_targets`]), excluding the hidden source paths of Live Paint groups.
 /// A layer target circle limits Contents edits to its editable artwork.
 pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
@@ -1582,7 +1582,7 @@ fn top_row_kind(ap: &Appearance, at: usize) -> Option<bool> {
 }
 
 /// Clear Appearance on `n`: no fill, no stroke, and the object's Opacity row back to Default. A
-/// group keeps no fill or stroke rows of its own.
+/// group or blend keeps no fill or stroke rows of its own.
 fn clear(n: &mut Node) {
     n.appearance = if is_group(n) { Appearance::default().into() } else { Appearance::basic(Paint::None, Paint::None, 1.0).into() };
     n.opacity = 1.0;
@@ -1669,9 +1669,9 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "source": source.0, "target": target.0 }))
 }
 
-/// A group or layer (no fill or stroke rows of its own unless added).
+/// A group, layer or blend (no fill or stroke rows of its own unless added).
 fn is_group(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. })
 }
 
 fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {

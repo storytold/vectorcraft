@@ -18,6 +18,7 @@ mod bboxrotate;
 mod bevels;
 mod blendfidelity;
 mod blendopts;
+mod blendpaint;
 mod blendspine;
 mod brushlib;
 mod brushsym;

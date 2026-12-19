@@ -1727,7 +1727,7 @@ the active Appearance row in each editable object's stack. When both a group and
 row edit uses the group's stack.
 When a targeted layer's own row is active, the proxies and annotator show that row, which the edits change.
 Without an active row, a selected compound member shows the gradient that draws it, and a selected plain
-group, layer or Live Paint group shows no handles of its own gradient.
+group, layer, blend or Live Paint group shows no handles of its own gradient.
 
 The vector and freeform annotators read the selected type path's gradient. The Gradient tool's freeform point and
 line edits use the paint shown by the annotator. A frame edit requires a freeform gradient on the frame and leaves
@@ -1943,9 +1943,10 @@ to a fill row the image has. With New Art Has Basic Appearance off, the next sha
 appearance after any command, its opacity included (the compound's, when that object is in a compound path or
 compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
 of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
-keeps and never draws. A selected group with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
+keeps and never draws. With a blend selected, the paint and stroke commands change its key objects, as they change the objects in a
+group, and its steps follow. A selected group or blend with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
 `stroke.weightDown` and `stroke.setAdvanced` (without `brush`) on that row, which the Stroke panel shows; with
-`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. A stroke option of the wrong
+`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group or blend. A stroke option of the wrong
 type, such as `"cap": false` or `"flipProfile": 42`, is refused with an error that names it, in `stroke.set`,
 `stroke.setAdvanced` and the `strokeOptions` of `text.setRangeStyle`, and nothing changes; `null` is a value only for
 `dash`, `startArrow`, `endArrow` and the `brush` of `stroke.setAdvanced`. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
@@ -9937,7 +9938,7 @@ fills and strokes above it paint over the members (characters), those below unde
 `contents` to say where the row ends up in the same undo step; `document.node` shows the slot as
 `appearance.contents_index`. The `appearance.*`, `effect.*` and `graphicStyle.apply` commands edit the selected
 objects themselves (a group's own stack; layers through `ids`) or, with `target: "contents"`, the objects inside the
-groups and layers. A directly selected or named compound member keeps its own stack for a Contents edit.
+groups, layers and blends. A directly selected or named compound member keeps its own stack for a Contents edit.
 In a Live Paint group the Contents targets are its faces and edges. Hidden source paths are skipped.
 `appearance.addFill` adds a fill to the faces only, and `appearance.addStroke` adds a stroke to the edges only. On a
 selected group left with only its hidden source paths, either command changes nothing. A
