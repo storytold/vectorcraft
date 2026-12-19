@@ -1385,8 +1385,8 @@ impl Panels<'_> {
     /// The version of what `panel` shows, as [`DockPanels::content`] gives it.
     fn version(&self, panel: &str) -> Option<u64> {
         let app = &*self.app;
-        // A docked panel has a version: not the canvas or a tool rail, and not a panel in a floating window, whose body
-        // takes the keys its own window's pass leaves, in every pass.
+        // A docked panel has a version: not the canvas, and not a panel in a floating window, whose body takes the keys
+        // its own window's pass leaves, in every pass.
         if floating_window(layout_of(&app.ui), panel).is_some() {
             return None;
         }
@@ -1399,10 +1399,18 @@ impl Panels<'_> {
             let holds_flyout = app.ui.open_panel.as_ref().is_some_and(|open| column.panels().any(|held| held == open));
             return Some(if holds_flyout { crate::dock::every_pass(&self.ctx) } else { 0 });
         }
+        // A tool rail has a version of its own.
+        let rail = match rail_owner(&app.ui, panel) {
+            Some(owner) => Some(crate::toolbar::rail_version(app, &self.ctx, &owner)?),
+            None => None,
+        };
         // While a flyout is open or the user is at the dock, the expanded columns run in every pass and stay keyed, so
         // what they hold keeps its place and size.
-        if crate::dock::is_memoized(panel) && (flyout_open || dock_engaged(app, &self.ctx)) {
+        if (rail.is_some() || crate::dock::is_memoized(panel)) && (flyout_open || dock_engaged(app, &self.ctx)) {
             return Some(crate::dock::every_pass(&self.ctx));
+        }
+        if rail.is_some() {
+            return rail;
         }
         // An expanded column's panel has a version only where its body is memoized.
         crate::dock::is_memoized(panel).then(|| crate::dock::body_version(app, &self.ctx, panel))
