@@ -80,6 +80,8 @@ pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
 use model::{DocLayers, LayerRows, RowId, isolated_root};
 pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use rows::end_removed_sweep;
+#[cfg(test)]
+pub(crate) use thumbs::layer_thumbnails;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -266,7 +268,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .deletable(true)
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))
         .trailing(
-            |row, info| row.is_layer().then(|| cells::build(&tree, row.layer(), info)),
+            |row, info| match row {
+                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info)),
+                _ => None,
+            },
             |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
         )
         .row_menu(|target| controls::row_menu(&tree, target))

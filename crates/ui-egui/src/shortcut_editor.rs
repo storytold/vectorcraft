@@ -1160,8 +1160,7 @@ fn shown_bindings(keymap: &Keymap, key: &str) -> String {
     let holds = bindings
         .iter()
         .filter(|b| b.trigger.is_hold() && keymap.holds())
-        .filter_map(|b| b.trigger.chord())
-        .map(|c| format!("{} {}", tl!("Hold"), c.display(p)));
+        .filter_map(|b| b.trigger.chord().map(|chord| format!("{} {}", tl!("Hold"), chord.display(p))));
     singles.chain(holds).collect::<Vec<_>>().join(" · ")
 }
 
@@ -1274,7 +1273,7 @@ fn accept(def: &CommandDef, binding: &Binding) -> Result<(), String> {
     if t.is_click() {
         return Err(tl!("a shortcut can't be a mouse button").to_string());
     }
-    let one_key = t.single_chord().is_some_and(|c| !(c.mods.cmd || c.mods.ctrl || c.mods.alt));
+    let one_key = t.single_chord().is_some_and(|chord| !(chord.mods.cmd || chord.mods.ctrl || chord.mods.alt));
     let own_default = def.defaults.iter().any(|d| d.trigger == t);
     if is_tool(def) && !t.is_hold() && !one_key && !own_default {
         Err(tl!("tool shortcuts must be a single key (optionally with Shift)").to_string())
@@ -1643,7 +1642,7 @@ fn row_bindings(keymap: &Keymap, key: &str) -> (Option<String>, Option<String>) 
         None => keymap.overrides().get(&stored_key(key)).unwrap_or_default().iter().filter_map(|text| Binding::parse(text).ok()).collect(),
     };
     let shortcut = bindings.iter().find(|b| !b.trigger.is_hold()).map(|b| b.trigger.to_string());
-    let hold = bindings.iter().find(|b| b.trigger.is_hold()).and_then(|b| b.trigger.chord()).map(|c| c.to_string());
+    let hold = bindings.iter().find(|b| b.trigger.is_hold()).and_then(|b| b.trigger.chord()).map(|chord| chord.to_string());
     (shortcut, hold)
 }
 
@@ -1725,8 +1724,7 @@ fn set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     // The type editor's own commands (Commit on Cmd+Enter) give up a chord the user binds, as production's editor let
     // any bound command run instead. The Type tool's app commands there take their app command's chords.
-    for b in keymap.bindings(&command) {
-        let Some(chord) = b.trigger.single_chord() else { continue };
+    for (b, chord) in keymap.bindings(&command).into_iter().filter_map(|b| b.trigger.single_chord().map(|chord| (b, chord))) {
         let own = |h: &craft::keymap::CommandRef| TypeEditorCommand::from_ref(h).is_some_and(|c| c.app_command().is_none());
         for editor in keymap.holders(&chord).into_iter().filter(own) {
             let k = entry_key(&editor);

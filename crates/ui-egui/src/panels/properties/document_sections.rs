@@ -75,7 +75,7 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// Shows `section` in a `MemoView` with `id`, keyed on `props`. A section scrolled out of view still runs or replays, so
 /// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
 /// the memoized sections land with where direct ones do.
-fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+pub(super) fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
     #[cfg(test)]
     if tests::shown_directly() {
         let mut props = props;
@@ -142,7 +142,7 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
     Field::new(tl!("Units")).show(ui, |ui, _| {
-        let entries: Vec<Entry<Unit>> = Unit::ALL.iter().map(|u| Entry::new(*u, u.label())).collect();
+        let entries: Vec<Entry<Unit>> = Unit::ALL.iter().map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let out = Select::new(tl!("Units"), Bind::given(p.units), &entries).show(ui);
         if let Some(u) = out.events.committed() {
             p.picked.send(*u);
@@ -419,6 +419,27 @@ pub(super) mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(panel.app().session.active().unwrap().doc.units, next, "Enter applies the chosen document unit");
         assert_eq!(panel.app().session.general_unit(), next);
+    }
+
+    /// In a translated interface the Units menu shows the units in that language, and a unit picked from it is still
+    /// the document's unit.
+    #[test]
+    fn the_units_menu_shows_the_units_in_the_interface_language() {
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [points, units] = ["Points", "Units"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([points, units], ["Points", "Units"], "pt-br translates Points and Units");
+        crate::i18n::set_current(pt);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200, "units": "Points"})).unwrap();
+        let mut panel = Panel::new(app, document_sections);
+        panel.room(egui::vec2(400.0, 1000.0));
+        let shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!(panel.app().session.active().unwrap().doc.units, Unit::Picas);
     }
 
     /// Frames that change nothing the sections show replay them instead of laying them out again. A change one of

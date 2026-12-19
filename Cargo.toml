@@ -57,6 +57,8 @@ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "2e305
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
+# The craft-objects clipboard payload other Craft apps paste: objects, text, images and their resources.
+craft-objects = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
 # The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
 craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "2e305dca7a683df619a868c13ccb720244f51109" }
 # Booleans (Pathfinder), Shape Builder regions, Live Paint planar maps, offset, outline stroke and simplify.
@@ -177,7 +179,6 @@ egui = "0.37"
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
-arboard = { version = "3.6", default-features = false }
 clipboard-win = "5.4"
 
 [workspace.lints.rust]
