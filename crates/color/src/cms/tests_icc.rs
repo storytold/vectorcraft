@@ -619,7 +619,7 @@ fn a_cmyk_profile_from_bytes_converts_as_a_loaded_one_without_registering() {
 /// CMYK → RGB: the same blue separates with less ink when compensation is on.
 #[test]
 fn black_point_compensation_applies_to_rgb_separation_through_a_loaded_cmyk_profile() {
-    let bytes = icc_bytes(FOGRA52_CMYK).unwrap();
+    let bytes = craft_cms::Builtin::CoatedFogra39.profile().to_bytes();
     let load = |bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
     let (on, off) = (load(true), load(false));
     let separate = |c: &Cms| c.srgb_to_cmyk([0.0, 0.0, 1.0], Intent::RelativeColorimetric);
