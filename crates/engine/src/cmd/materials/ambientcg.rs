@@ -87,6 +87,9 @@ pub struct PreparedDownload {
 }
 
 pub fn prepare_download(material: &Material, selected: &Download, cancel: &AtomicBool) -> std::result::Result<PreparedDownload, String> {
+    if !material.downloads().contains(selected) {
+        return Err("The selected archive does not belong to this material".into());
+    }
     let data = Client::new(Https::default()).download(selected, cancel).map_err(|e| e.to_string())?;
     let imported = prepare_archive(material.id(), material.title(), data).map_err(|e| e.to_string())?;
     Ok(PreparedDownload { asset: material.id().into(), variant: variant(selected), imported })
