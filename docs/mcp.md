@@ -14051,6 +14051,11 @@ Guides change where a snapped point lands:
 - `spacingGuides` (on by default): a moved selection (Selection tool / `pointer_gesture` with `selection`) snaps so
   the gap to a neighbour matches the equal spacing among other objects nearby; off, only alignment and construction
   guides pull.
+- `drawingSpacingGuides` (off by default): with Smart Guides and `spacingGuides` on, a `pointer_gesture` with
+  the Rectangle or Ellipse tool snaps the moving corner of a new page-aligned shape to match nearby gaps, marking
+  the equal gaps. The press stays fixed during sizing, and point, path, alignment, pixel and grid snaps keep
+  priority. Targets come from the art present at the press. Shift, Alt, Space, a rotated Constrain Angle and
+  perspective suspend drawing spacing. Space repositions the shape at its current size.
 - `distanceGuides` (Invoke Distance Guides, on by default): with Smart Guides on, something selected and the Selection
   tool hovering with `mods.alt` (a `pointer` event of kind `move`), the canvas measures the selection's bounds to the
   object under the pointer (the gap between their facing edges on an axis on which they lie apart, else the offsets

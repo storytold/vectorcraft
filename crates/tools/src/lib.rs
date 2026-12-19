@@ -904,6 +904,7 @@ pub(crate) mod testutil {
             measurement_labels: true,
             transform_tools_guides: true,
             spacing_guides: true,
+            drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,
