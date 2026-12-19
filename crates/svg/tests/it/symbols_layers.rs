@@ -401,6 +401,31 @@ fn three_instances_give_one_symbol_and_three_uses() {
 }
 
 #[test]
+fn nested_instances_with_scaled_art_strokes_share_their_svg_symbol() {
+    let mut d = symbol_doc(4.0, &[]);
+    let children = [Affine::IDENTITY, Affine::translate((30.0, 0.0))]
+        .map(|xf| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf })));
+    let pair = Node::group(d.alloc_id(), children.into());
+    d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(pair) });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(nested) });
+    let outer = instance(&mut d, "Outer", Affine::translate((30.0, 60.0)));
+    d.node_mut(outer.id).unwrap().scale_art_strokes(2.0);
+
+    let svg = export(&d, &ExportOptions::default());
+    let tree = resvg::usvg::roxmltree::Document::parse(&svg).unwrap();
+    let mut child_defs = tree.descendants().filter(|n| n.has_tag_name("symbol") && n.descendants().any(|art| art.has_tag_name("rect")));
+    let child = child_defs.next().expect("scaled child definition");
+    assert!(child_defs.next().is_none(), "{svg}");
+    let id = child.attribute("id").unwrap();
+    let href = format!("#{id}");
+    let child_uses =
+        tree.descendants().filter(|n| n.has_tag_name("use") && n.attribute(("http://www.w3.org/1999/xlink", "href")) == Some(href.as_str()));
+    assert_eq!(child_uses.count(), 2, "{svg}");
+    assert!(child.descendants().any(|n| n.has_tag_name("rect") && n.attribute("stroke-width") == Some("8")), "{svg}");
+}
+
+#[test]
 fn copies_with_matching_sampled_colors_share_their_svg_symbol() {
     let mut d = symbol_doc(1.0, &[]);
     let same_ink = Color::lab(30.0, 12.0, -6.0);

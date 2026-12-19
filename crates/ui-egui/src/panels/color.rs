@@ -30,7 +30,7 @@ use craft::ui::runtime::commands::CommandStates;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 
 use super::{Live, active_paint, color_json, proxy_events, try_live_run};
 use crate::VectorcraftApp;
@@ -223,6 +223,52 @@ pub(crate) fn gamut_of(inks: std::sync::Arc<cms::Cms>) -> Gamut<'static> {
         let [r, g, b] = inks.display_rgb(&inks.convert(&color, cms::Model::Cmyk, inks.settings().intent));
         Srgba::new(r, g, b, c.a)
     })
+}
+
+/// Whether the active document is in CMYK colour mode.
+pub(crate) fn cmyk_document(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+}
+
+/// The nearest CMYK reproduction of `c` as a display colour for a colour indicator, or `c` itself
+/// when it is in gamut or not an RGB colour. This is display only: the colour stored in the document
+/// keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
+pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
+    if !cmyk_document(app) || !matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
+        return c;
+    }
+    let display = srgba(&c);
+    let Some(mapped) = gamut(app).nearest(display) else { return c };
+    // Keep this as Lab so `to_rgb` shows the mapped sRGB directly: converting it into a working RGB
+    // profile narrower than sRGB would clamp it before it reaches the indicator.
+    let lab = cms::lab::srgb_to_lab([mapped.r, mapped.g, mapped.b]);
+    Color::lab(lab.l, lab.a, lab.b)
+}
+
+/// A gradient shown in a CMYK document's colour indicators: each stop and freeform point shows
+/// the nearest CMYK reproduction, while the stored gradient keeps its colours.
+pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint) -> GradientPaint {
+    let mut gradient = gradient.clone();
+    for stop in &mut gradient.gradient.stops {
+        stop.color = indicator_color(app, stop.color);
+    }
+    if let Some(freeform) = &mut gradient.freeform {
+        for point in &mut freeform.points {
+            point.color = indicator_color(app, point.color);
+        }
+    }
+    gradient
+}
+
+/// The paint a Fill/Stroke colour indicator shows in `app`'s document: a solid RGB colour in a
+/// CMYK document shows its nearest CMYK reproduction, gradients map each stop or point, and the
+/// stored paint stays as it is.
+pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
+    match paint {
+        Paint::Solid { color, .. } => Paint::solid(indicator_color(app, *color)),
+        Paint::Gradient(gradient) => Paint::Gradient(Box::new(indicator_gradient(app, gradient))),
+        _ => paint.clone(),
+    }
 }
 
 /// Serde reader for [`crate::UiState::color_panel`]: junk gives the default, so an unknown value
@@ -778,7 +824,8 @@ pub(crate) fn show_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     let tgt = target(app, ui);
     let (fill, stroke) = super::current_paints(app);
-    let (fill_color, stroke_color) = (well_color(&fill), well_color(&stroke));
+    let (fill_shown, stroke_shown) = (indicator_paint(app, &fill), indicator_paint(app, &stroke));
+    let (fill_color, stroke_color) = (well_color(&fill_shown), well_color(&stroke_shown));
     // The same wells as the Tools panel's proxy, so the Stroke well is a ring here too.
     let wells = super::proxy_wells(app, ui.ctx());
     // The shared panel uses fixed slots for both the displayed colors and its edit targets.

@@ -737,7 +737,7 @@ fn moving_a_wrap_object_in_the_edit_gives_the_symbol_the_new_text_wrap() {
         let mut path = vectorcraft_doc::text::wrap_outline(shape);
         path.transform(text.xf.inverse());
         let actual = wrap_in(art);
-        assert_eq!(actual, [vectorcraft_doc::WrapShape { path, wrap }]);
+        assert_eq!(actual, [vectorcraft_doc::WrapShape { member_ends: Vec::new(), path, wrap }]);
         assert!(actual[0].path.bounds().unwrap().x0 > original_x + 100.0, "the wrap moved with the object");
         actual
     }
