@@ -62,7 +62,7 @@ impl Shown {
                 view.rect = rect;
             }
         }
-        self.draw(super::status_bar)
+        self.draw(status_bar_and_readouts)
     }
 
     /// The room every following frame shows the chrome in.
@@ -754,9 +754,15 @@ fn status_text<'a>(texts: &'a [StatusText], prefix: &str) -> &'a StatusText {
     texts.iter().find(|t| t.text.starts_with(prefix)).unwrap_or_else(|| panic!("missing {prefix:?}: {texts:?}"))
 }
 
+/// The status bar with its pointer position and timings, as the window fills them in after the bar.
+fn status_bar_and_readouts(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
+    super::status_bar(app, ui);
+    super::status_readouts(app, ui);
+}
+
 /// The status bar shown alone over `app`, in a window 1200 points wide.
 fn status_shown(app: crate::VectorcraftApp) -> Shown {
-    Shown::new(app, egui::vec2(1200.0, 300.0), super::status_bar)
+    Shown::new(app, egui::vec2(1200.0, 300.0), status_bar_and_readouts)
 }
 
 /// An English test document with a status message, its status bar shown in a window 1400 points wide.
