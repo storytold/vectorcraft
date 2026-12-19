@@ -2315,3 +2315,38 @@ fn a_passed_recently_added_deadline_runs_the_column_once() {
     assert!(passed[1] > 0, "the passed recheck time runs the Properties column: {passed:?}");
     assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again after that run");
 }
+
+/// How many times `frames` runs the body of the Properties panel, the panel in front of the default workspace.
+fn properties_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> u64 {
+    let before = crate::dock::tests::runs();
+    frames(h);
+    crate::dock::tests::runs() - before
+}
+
+/// Text typed on the canvas runs the docked Properties panel once for each character, in the frame that shows it: the
+/// frame after it replays the body.
+#[test]
+fn a_character_typed_on_the_canvas_runs_the_docked_properties_panel_once() {
+    let mut h = settled();
+    let text = h.app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+    let text = text["id"].as_u64().expect("text.create answers the new type's id");
+    h.app.run("select.set", json!({"ids": [text]})).unwrap();
+    h.app.select_tool("type");
+    h.app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    h.frames(12);
+    // The first character also publishes the states the menus have while typing.
+    h.frame(vec![Event::Text("x".into())]);
+    h.frames(5);
+    let (mut on_keys, mut after_keys) = (0, 0);
+    for _ in 0..20 {
+        on_keys += properties_runs_in(&mut h, |h| h.frame(vec![Event::Text("x".into())]));
+        after_keys += properties_runs_in(&mut h, |h| h.frames(1));
+    }
+    let typed = match &h.app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    assert_eq!(typed, format!("HHHH{}", "x".repeat(21)), "the canvas took the keys");
+    assert!(on_keys >= 20, "each character runs the Properties body: {on_keys}");
+    assert_eq!(after_keys, 0, "the frames after a character replay it");
+}
