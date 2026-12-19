@@ -896,6 +896,13 @@ mod tests {
         let back = CustomShape::from_live_shape(&live, serde_json::from_str(&text).ok());
         assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: None, star_ratio: Some(r), .. }) if r == 0.382), "{back:?}");
 
+        // Stored settings with both ratios are a star's, so the kept one is dropped.
+        let mut both = shape.clone();
+        let CustomShape::Polygon { spoke_ratio, .. } = &mut both else { panic!("a polygon") };
+        *spoke_ratio = Some(0.4);
+        let back = CustomShape::from_live_shape(&live, Some(both));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. }) if r == 0.4), "{back:?}");
+
         // A star keeps only its own ratio.
         let star = read_back(Some(0.4), 5);
         let live = star.to_live_shape().unwrap_or_else(|| panic!("a live star"));

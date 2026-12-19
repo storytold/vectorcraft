@@ -494,6 +494,12 @@ fn a_star_made_a_polygon_takes_its_own_ratio_back() {
     let n = s.doc().unwrap().doc.node(star).unwrap();
     assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Polygon { sides: 5, .. })));
 
+    // Made a polygon a second time, it is unchanged and still keeps its ratio.
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
     // Each star gets its own ratio back, not the default.
     s.execute("addon.shapes.configure", &json!({"ids": [star.0, other.0], "isStar": true})).unwrap();
     assert!((spoke_of(&s, star).unwrap() - 0.382).abs() < 1e-9, "{:?}", spoke_of(&s, star));

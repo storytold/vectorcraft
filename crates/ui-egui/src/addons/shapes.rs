@@ -783,7 +783,7 @@ mod cancel_tests {
         panel.frame();
         let back = spoke(&panel, node).unwrap();
         assert!((back - 0.382).abs() < 1e-9, "the former star's own ratio: {back}");
-        assert!(spoke(&panel, vectorcraft_doc::NodeId(plain)).is_some(), "the plain polygon is a star too");
+        assert_eq!(spoke(&panel, vectorcraft_doc::NodeId(plain)), Some(0.5), "the plain polygon is a star with the default ratio");
     }
 }
 
