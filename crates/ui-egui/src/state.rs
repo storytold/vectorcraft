@@ -1,6 +1,6 @@
 //! Serializable UI state (read and driven by the control channel).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use craft::behavior::canvas::{CanvasView, ZoomScheme};
 use craft::behavior::selection::Selection;
@@ -11,7 +11,17 @@ use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::panel_docking::FloatRect;
 use crate::theme::Brightness;
+
+/// Reads each floating panel record independently, drops those with no usable rect and treats a non-object field as empty.
+fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, FloatRect>, D::Error> {
+    let Value::Object(records) = Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    let usable = |record| serde_json::from_value(record).ok().filter(|saved: &FloatRect| saved.rect().is_some());
+    Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
+}
 
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
 #[derive(Clone, Debug, PartialEq)]
@@ -530,6 +540,9 @@ pub struct UiState {
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
     #[serde(rename = "dock")]
     pub dock_workspace: std::sync::Arc<craft::behavior::dock::Workspace<String>>,
+    /// Each panel's last floating rect in main-window points and its native placement if it floated in an OS window.
+    #[serde(default, deserialize_with = "deserialize_float_rects", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) float_rects: BTreeMap<String, FloatRect>,
     /// The tool each slot of the Tools panel showed last.
     pub tools_last_used: craft::ui::rails::LastUsed<String>,
     /// By a tool rail's panel: the strips torn off it that closed when it was hidden, which come
@@ -932,11 +945,11 @@ pub struct UiState {
     /// change the sets.
     #[serde(skip)]
     pub recording_base: Option<usize>,
-    /// The bytes that the steps recorded so far add to that file, at most, as last counted: (the
-    /// journal's rewrites, the recording's first entry, the journal's length, the bytes)
+    /// The steps recorded so far and the bytes they add to that file, at most, as last counted: (the
+    /// journal's rewrites, the recording's first entry, the journal's length, the steps, the bytes)
     /// ([`vectorcraft_engine::Journal::rewrites`]).
     #[serde(skip)]
-    pub recording_tail: Option<(u64, usize, usize, usize)>,
+    pub recording_tail: Option<(u64, usize, usize, usize, usize)>,
     /// The journal as the recording in progress last checked it against the limits of an action
     /// set file: (its rewrites, its length) ([`crate::panels::actions::after_journaled_edit`]).
     #[serde(skip)]
@@ -1676,6 +1689,7 @@ impl Default for UiState {
             legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
+            float_rects: Default::default(),
             tools_last_used: Default::default(),
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),

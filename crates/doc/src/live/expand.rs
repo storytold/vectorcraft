@@ -657,9 +657,22 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             }
             mesh_quad_nodes(m, SUBDIVISION)
         }
-        NodeKind::Repeat(r) if hooks.reserve.is_none() && !PlacementBudget::active() => r.expand(hooks.symbols),
-        // Both budgets are charged for every copy before any source art is cloned.
-        NodeKind::Repeat(r) => r.expand_bounded(hooks.symbols, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default(),
+        NodeKind::Repeat(r) => {
+            let mut art = if hooks.reserve.is_none() && !PlacementBudget::active() {
+                r.expand(hooks.symbols)
+            } else {
+                // Both budgets are charged for every copy before any source art is cloned.
+                r.expand_bounded(hooks.symbols, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default()
+            };
+            // The group carrying the boundary's distortion effects takes the Repeater's id, which
+            // seeds Random in a Transform effect, as it does once Expand makes it the Repeater.
+            if r.distorted()
+                && let [group] = art.as_mut_slice()
+            {
+                group.id = n.id;
+            }
+            art
+        }
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
@@ -739,11 +752,11 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let clipped = matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped));
+    let one_group = matches!(&n.kind, NodeKind::Repeat(r) if r.expands_to_one_group());
     if PlacementBudget::active() {
         let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
-        // A clipped Repeater's expansion already includes the group that becomes its root.
-        if !PlacementBudget::reserve(mask.saturating_add(usize::from(!clipped))) {
+        // A clipped or distorted Repeater's expansion already includes the group that becomes its root.
+        if !PlacementBudget::reserve(mask.saturating_add(usize::from(!one_group))) {
             return Node::group(n.id, vec![]);
         }
     }
@@ -751,15 +764,15 @@ pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
 }
 
 /// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
-/// and opacity mask. Its effects and other extras are left to the caller.
+/// and opacity mask. Its effects and other extras are left to the caller. A Repeater that expands
+/// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
+/// the boundary's distortion effects it carries.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
-    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
-        && expanded.len() == 1
-        && expanded[0].clips()
-    {
-        let mut clip = expanded.remove(0);
-        clip.id = n.id;
-        clip
+    let one_group = |r: &crate::RepeatSpec| r.expands_to_one_group() && (r.distorted() || expanded[0].clips());
+    let mut g = if expanded.len() == 1 && matches!(&n.kind, NodeKind::Repeat(r) if one_group(r)) {
+        let mut root = expanded.remove(0);
+        root.id = n.id;
+        root
     } else {
         Node::new(n.id, NodeKind::Group { children: expanded.into_iter().map(Arc::new).collect(), clip: false })
     };
