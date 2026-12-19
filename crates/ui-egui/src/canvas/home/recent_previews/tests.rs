@@ -90,8 +90,10 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     }
 
     panel.frame();
-    let before = panel.take_paint();
     let plain_row = panel.rect_role(&plain_row_name, Role::LIST_ITEM);
+    let mut before = panel.take_paint();
+    // No renderer applies texture updates in this test.
+    before.textures_delta.clear();
     let icon = row_images(&before, plain_row).next().expect("Home paints the file icon before the stamp probe");
 
     jobs.run_all(); // File stamps are collected on the next Home frame.
@@ -99,19 +101,18 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     jobs.run_all(); // The thumbnail jobs can now read the saved previews.
     panel.frame();
 
-    let after = panel.take_paint();
     let preview_row = panel.rect_role(&preview_row_name, Role::LIST_ITEM);
-    let color = egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
-    assert!(
-        row_images(&after, preview_row).any(|mesh| {
-            after.textures_delta.set.get(&mesh.texture_id).into_iter().flatten().any(|delta| {
-                let egui::ImageData::Color(image) = &delta.image;
-                !image.pixels.is_empty() && image.pixels.iter().all(|texel| *texel == color)
-            })
-        }),
-        "the recent-file row paints the embedded document color"
-    );
     let plain_row = panel.rect_role(&plain_row_name, Role::LIST_ITEM);
+    let mut after = panel.take_paint();
+    let color = egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
+    let paints_preview = row_images(&after, preview_row).any(|mesh| {
+        after.textures_delta.set.get(&mesh.texture_id).into_iter().flatten().any(|delta| {
+            let egui::ImageData::Color(image) = &delta.image;
+            !image.pixels.is_empty() && image.pixels.iter().all(|texel| *texel == color)
+        })
+    });
+    after.textures_delta.clear();
+    assert!(paints_preview, "the recent-file row paints the embedded document color");
     assert!(
         row_images(&after, plain_row)
             .any(|mesh| { mesh.texture_id == icon.texture_id && mesh.vertices.iter().map(|v| v.uv).eq(icon.vertices.iter().map(|v| v.uv)) }),
