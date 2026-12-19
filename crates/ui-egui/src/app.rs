@@ -757,6 +757,7 @@ impl VectorcraftApp {
         }
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
+            || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
@@ -1001,6 +1002,9 @@ impl VectorcraftApp {
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
+        // had there.
+        chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
