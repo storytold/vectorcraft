@@ -54,6 +54,8 @@ struct Host {
     windows: HashMap<ViewportId, Window>,
     /// The window with the keyboard.
     focus: ViewportId,
+    /// A control that takes the focus at the start of its native window's next frame.
+    focus_control: Option<(ViewportId, egui::Id)>,
     time: f64,
 }
 
@@ -140,7 +142,13 @@ impl Host {
                 ..Default::default()
             }
         };
-        let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        let control = host.borrow_mut().focus_control.take_if(|(window, _)| *window == id);
+        let mut full = ctx.run_ui(input, |ui| {
+            if let Some((_, control)) = control {
+                ui.memory_mut(|m| m.request_focus(control));
+            }
+            (viewport.viewport_ui_cb)(ui);
+        });
         full.textures_delta.clear();
         let shown: Vec<(String, Rect)> = crate::tests_labels::text_shapes(&full)
             .into_iter()
@@ -177,7 +185,7 @@ impl Harness {
     }
 
     fn with_app(app: VectorcraftApp) -> Self {
-        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
+        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, focus_control: None, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let ctx = crate::testing::ui_context();
@@ -221,6 +229,37 @@ impl Harness {
         assert!(self.host.borrow().windows.get(&viewport).is_some_and(|w| w.frames > 0), "{panel} opened an OS window");
         self.host.borrow_mut().focus = viewport;
         viewport
+    }
+
+    /// Float the current document into a native window and give that window the keyboard.
+    pub(crate) fn float_document(&mut self) -> ViewportId {
+        let before: Vec<ViewportId> = self.host.borrow().windows.keys().copied().collect();
+        self.app.run("window.arrange.floatInWindow", json!({})).unwrap();
+        self.frames(3);
+        let opened = self.host.borrow().windows.keys().copied().find(|id| !before.contains(id));
+        let viewport = opened.expect("the document opened an OS window");
+        self.host.borrow_mut().focus = viewport;
+        viewport
+    }
+
+    /// The app's context, outside its frames.
+    pub(crate) fn ctx(&self) -> egui::Context {
+        self.ctx.clone()
+    }
+
+    /// One frame with `events` sent to the native window `viewport`.
+    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) {
+        frame_in(self, viewport, events);
+    }
+
+    /// One frame with the focus on `control` in the window `viewport`.
+    pub(crate) fn focus_in(&mut self, viewport: ViewportId, control: egui::Id) {
+        if viewport == ViewportId::ROOT {
+            self.ctx.memory_mut(|m| m.request_focus(control));
+        } else {
+            self.host.borrow_mut().focus_control = Some((viewport, control));
+        }
+        self.frame(vec![]);
     }
 
     /// Press and release `key` in the window `viewport`, with the text a letter types, then let
