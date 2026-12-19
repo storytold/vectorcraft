@@ -967,15 +967,16 @@ struct DatasetOutput {
 /// exports with multiple artboards. Per-artboard names count for vectorcraft, template, AI and AIT
 /// saves unless the step gives `separateArtboards: false`, EPS saves of two or more artboards unless
 /// it gives `useArtboards: false`, and SVG, SVGZ, EPS, raster, DXF, EMF, WMF and AI exports unless
-/// the step gives `useArtboards: false`. A JPEG export whose `imageMap` is `client` or `server` also
-/// reserves the `.html` or `.map` file beside each image, when the document has an object with a
-/// URL and an Image Map shape ([`super::imagemap::has_areas`]). An Export for Screens or Export Assets step
-/// reserves the folder `{stem}` ([`rewrite_paths`]). A step without a format and the Folder
-/// destination write `default_ext` (`vectorcraft` when it is empty). The Folder destination saves
-/// without options, so the save takes the options the document remembers (`saved`): its artboard
-/// files count when the document remembers `separateArtboards` on (for EPS `useArtboards`, or
-/// artboards named without `useArtboards: false`), or when the last save step in that format that
-/// gives options (or `useRememberedOptions: false`) turns it on.
+/// the step gives `useArtboards: false`. A legacy AI save counts them for two or more artboards
+/// whatever `separateArtboards` says ([`writes_legacy_ai`]). A JPEG export whose `imageMap` is
+/// `client` or `server` also reserves the `.html` or `.map` file beside each image, when the
+/// document has an object with a URL and an Image Map shape ([`super::imagemap::has_areas`]). An
+/// Export for Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). A step
+/// without a format and the Folder destination write `default_ext` (`vectorcraft` when it is
+/// empty). The Folder destination saves without options, so the save takes the options the document
+/// remembers (`saved`): its artboard files count when the document remembers `separateArtboards` on
+/// (for EPS `useArtboards`, or artboards named without `useArtboards: false`), or when the last save
+/// step in that format that gives options (or `useRememberedOptions: false`) turns it on.
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_extensions(
     run: &Run<'_>,
@@ -1049,9 +1050,10 @@ fn dataset_output_extensions(
             if safe_extension(&ext) {
                 let format_id = super::format(format.unwrap_or(default_ext)).map(|f| f.id).unwrap_or("vectorcraft");
                 let is_save = matches!(id, "document.save" | "file.saveAs");
-                let params = step.get("params");
-                let given = |key: &str| step_option(step, key);
-                let artboards = if is_save {
+                let given = |key: &str| step_value(step, key).and_then(Value::as_bool);
+                let artboards = if is_save && writes_legacy_ai(id, format_id, step_value(step, "aiVersion")) {
+                    doc.artboards.len() > 1
+                } else if is_save {
                     // An EPS save with Use Artboards writes `<name>_<artboard>.eps` for two or more
                     // artboards; a step that turns the option off writes no artboard files.
                     match format_id {
@@ -1089,7 +1091,7 @@ fn dataset_output_extensions(
                 // A JPEG export with an image map also writes `{image stem}.html` or `.map` when the
                 // document has an object the map makes an area of.
                 let map = (!is_save && format_id == "jpg" && super::imagemap::has_areas(doc))
-                    .then(|| params.and_then(|p| p.get("imageMap").or_else(|| p.get("options").and_then(|o| o.get("imageMap")))))
+                    .then(|| step_value(step, "imageMap"))
                     .flatten()
                     .and_then(Value::as_str)
                     .and_then(super::imagemap::MapKind::from_id)
@@ -1110,17 +1112,20 @@ fn remembered_options(st: &crate::DocState, ext: &str) -> serde_json::Map<String
     if format == Some(st.format) { st.save_options.clone() } else { serde_json::Map::new() }
 }
 
-/// The value of `key` a step gives, beside the path or in its `options`.
+/// The value of `key` a step gives, beside the path or, when there is none or null there, in its
+/// `options`, as a save reads it ([`super::save::save_plan`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn step_value<'a>(step: &'a Value, key: &str) -> Option<&'a Value> {
     let params = step.get("params")?;
-    params.get(key).or_else(|| params.get("options").and_then(|o| o.get(key)))
+    params.get(key).filter(|v| !v.is_null()).or_else(|| params.get("options").and_then(|o| o.get(key)))
 }
 
-/// The switch `key` a step gives ([`step_value`]).
+/// Whether a save (`command`) in the format `format_id` with `version` as its `aiVersion` writes
+/// legacy `.ai` files, which hold one artboard each: with two or more artboards it writes a file
+/// for each, whatever `separateArtboards` says.
 #[cfg(not(target_arch = "wasm32"))]
-fn step_option(step: &Value, key: &str) -> Option<bool> {
-    step_value(step, key).and_then(Value::as_bool)
+fn writes_legacy_ai(command: &str, format_id: &str, version: Option<&Value>) -> bool {
+    super::format(format_id).is_some_and(|f| super::save::legacy_file(command, f, &json!({"aiVersion": version})))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2247,6 +2252,25 @@ mod tests {
             ["a-2-Artboard-1.vectorcraft", "a-2-Artboard-2.vectorcraft", "a-2.vectorcraft", "a-Artboard-1.vectorcraft"],
             "{r}"
         );
+    }
+
+    /// A legacy `.ai` save writes a file for each artboard whatever `separateArtboards` says, so an
+    /// artboard file already in the destination folder numbers the name. A null beside the path
+    /// leaves the version its `options` give.
+    #[test]
+    fn batch_counts_the_artboard_files_of_a_legacy_ai_save() {
+        let src = native_source("keep-legacy-ai-src", 2);
+        for (tag, params) in [
+            ("beside", json!({"format": "ai", "aiVersion": "7", "separateArtboards": false})),
+            ("nested", json!({"format": "ai", "aiVersion": null, "options": {"aiVersion": "7", "separateArtboards": false}})),
+        ] {
+            let dest = tmp(&format!("keep-legacy-ai-{tag}"));
+            std::fs::write(dest.join("a-Artboard-1.ai"), b"keep").unwrap();
+            let r = batch_into(&src, &dest, json!({}), json!([{"command": "document.save", "params": params}]));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a-Artboard-1.ai")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), ["a-2-Artboard-1.ai", "a-2-Artboard-2.ai", "a-Artboard-1.ai"], "{tag}: {r}");
+        }
     }
 
     /// A hard link in the destination folder to the source file is a file of its own there: Batch
