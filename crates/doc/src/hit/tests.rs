@@ -4028,11 +4028,23 @@ fn a_symbol_part_follows_the_region_its_clipping_layers_effects_give_it() {
     assert!(symbol_part_outline(&d, n, &[0, 1]).unwrap().elements().is_empty(), "nothing is drawn, so nothing is outlined");
 }
 
+fn assert_preview_off_symbol_contours(d: &mut Document, g: NodeId, inst: NodeId, opt: HitOptions, edge: Rect, past: Rect) {
+    let at = |d: &Document, x: f64, y: f64, opt: HitOptions| hit_test(d, Point::new(x, y), opt).map(|h| h.leaf);
+    if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
+        *preview = false;
+    }
+    assert_eq!(at(d, 150.0, 50.0, opt), None, "Preview off");
+    assert_eq!(at(d, 150.0, 0.0, opt), Some(inst), "Preview off exposes the contour");
+    assert_eq!(marquee(d, edge, None, false), [g], "Preview off");
+    assert_eq!(marquee_in_view(d, edge, None, true, false, false), [inst]);
+    assert!(marquee(d, past, None, false).is_empty());
+}
+
 /// A symbol instance whose art holds a clip group or a clipping layer with a live effect that moves
 /// its clipping path is clicked, and touched by a marquee, where the moved region shows the art past
-/// the art's box: inside a group, nested in another symbol's art, moved and scaled. In Outline view,
-/// below a layer whose Preview is off, where the art is hidden and where no region is left, only the
-/// box counts.
+/// the art's box: inside a group, nested in another symbol's art, moved and scaled. In Outline view
+/// and below a layer whose Preview is off, queries follow the drawn contours. Where the art is
+/// hidden or no region is left, only the box counts.
 #[test]
 fn a_symbol_instance_is_hit_where_a_moved_clipping_path_in_its_art_shows_the_art() {
     use craft_geom::Affine;
@@ -4093,14 +4105,7 @@ fn a_symbol_instance_is_hit_where_a_moved_clipping_path_in_its_art_shows_the_art
     }
     // Preview off for the layer the instance is on.
     let (mut d, g, inst) = build("test.move", Affine::IDENTITY, false, true, false);
-    if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
-        *preview = false;
-    }
-    assert_eq!(at(&d, 150.0, 50.0, opt), None, "Preview off");
-    assert_eq!(at(&d, 150.0, 0.0, opt), Some(inst), "Preview off exposes the contour");
-    assert_eq!(marquee(&d, edge, None, false), [g], "Preview off");
-    assert_eq!(marquee_in_view(&d, edge, None, true, false, false), [inst]);
-    assert!(marquee(&d, past, None, false).is_empty());
+    assert_preview_off_symbol_contours(&mut d, g, inst, opt, edge, past);
     // Moved, scaled (the region moves 100 pt from the placed clipping path) and nested.
     let (d, _, inst) = build("test.move", Affine::translate((10.0, 20.0)), false, true, false);
     assert_eq!(at(&d, 160.0, 70.0, opt), Some(inst), "moved");
