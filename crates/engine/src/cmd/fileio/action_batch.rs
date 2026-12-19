@@ -1093,8 +1093,8 @@ fn dataset_output_extensions(
                         )
                 };
                 // A JPEG export with an image map also writes `{image stem}.html` or `.map` when the
-                // document has an object the map makes an area of.
-                let map = (!is_save && format_id == "jpg" && super::imagemap::has_areas(doc))
+                // document has an object the map makes an area of. Export Selection writes no map.
+                let map = (id == "document.export" && format_id == "jpg" && super::imagemap::has_areas(doc))
                     .then(|| step_value(step, "imageMap"))
                     .flatten()
                     .and_then(Value::as_str)
@@ -2120,6 +2120,33 @@ mod tests {
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
         assert_eq!(file_names(&dest), ["a-2.html", "a-2.jpg", "a.html"], "{r}");
+        // Export Selection writes the image alone (it refuses art with a map area), so the `a.html`
+        // does not number the name of an object without one.
+        let dest = tmp("keep-map-selection-out");
+        std::fs::write(dest.join("a.html"), b"keep").unwrap();
+        let commands = json!([
+            {"command": "shape.rectangle", "params": {"x": 4, "y": 4, "width": 5, "height": 5}},
+            {"command": "document.exportSelection", "params": {"format": "jpg", "imageMap": "client"}}
+        ]);
+        let r = batch_into(&src, &dest, json!({}), commands);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["a.html", "a.jpg"], "{r}");
+    }
+
+    /// A destination folder the batch may write but not read still keeps its files: the write
+    /// access alone decides whether a name there is taken.
+    #[test]
+    fn batch_keeps_a_file_in_a_destination_folder_it_may_only_write() {
+        let src = tmp("write-only-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("write-only-out");
+        std::fs::write(dest.join("a.svg"), b"keep").unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[src.as_path()], &[dest.as_path()]).unwrap();
+        let commands = json!([{"command": "document.export", "params": {"format": "svg"}}]);
+        let r = crate::file_access::confine(roots.as_ref(), || batch_into(&src, &dest, json!({}), commands));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a.svg")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
     }
 
     /// An export step that gives `useArtboards: false` writes one file, so an artboard file already
