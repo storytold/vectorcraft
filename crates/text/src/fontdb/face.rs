@@ -525,6 +525,30 @@ impl FontFace {
             .map(|a| a as f64)
             .unwrap_or(self.upem * 0.5)
     }
+    /// Advance width of glyph `gid` in font units with its variation delta unrounded: at a variable
+    /// font's non-default location, the `hmtx` advance plus the `HVAR` delta, or, without `HVAR`, the
+    /// `gvar` delta of the advance phantom point. [`advance`](Self::advance) rounds that delta to a
+    /// whole unit. The same as [`advance`](Self::advance) at the default location and when the font
+    /// has neither table.
+    pub fn unrounded_advance(&self, gid: u32) -> f64 {
+        use skrifa::raw::TableProvider;
+        let coords = self.location.coords();
+        if coords.iter().all(|c| c.to_f32() == 0.0) {
+            return self.advance(gid);
+        }
+        let Some(f) = self.skrifa() else { return self.advance(gid) };
+        let g = GlyphId::new(gid);
+        let Some(base) = f.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(g) else { return self.advance(gid) };
+        let delta = if let Ok(hvar) = f.hvar() {
+            hvar.advance_delta(g, coords).map_or(0.0, |d| d.to_f64())
+        } else if let (Ok(gvar), Ok(glyf), Ok(loca)) = (f.gvar(), f.glyf(), f.loca(None)) {
+            // The phantom points are the left side bearing's, the advance's, the top's and the bottom's.
+            gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().flatten().map_or(0.0, |d| (d[1].x - d[0].x).to_f64())
+        } else {
+            return self.advance(gid);
+        };
+        f64::from(base) + delta
+    }
     /// The coordinates of the carets inside ligature glyph `gid`, in font units, in the order the
     /// font lists them: the font's ligature caret list (`GDEF` `LigCaretList`,
     /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gdef>), one between each two
@@ -583,12 +607,18 @@ impl FontFace {
     /// The caret positions inside ligature glyph `gid` set across, in font units from its left
     /// edge, left to right: the x coordinates of the font's ligature caret list. `None` when the
     /// font lists no carets for the glyph, lists a number other than `count`, or gives positions
-    /// that are not increasing inside the glyph's advance.
+    /// that are not increasing inside the glyph's advance with its variation delta unrounded
+    /// ([`unrounded_advance`](Self::unrounded_advance)).
     pub fn ligature_carets(&self, gid: u32, count: usize) -> Option<Vec<f64>> {
+        self.ligature_carets_and_advance(gid, count).map(|(carets, _)| carets)
+    }
+    /// [`ligature_carets`](Self::ligature_carets) with the [`unrounded_advance`](Self::unrounded_advance)
+    /// they were checked against.
+    pub(crate) fn ligature_carets_and_advance(&self, gid: u32, count: usize) -> Option<(Vec<f64>, f64)> {
         let carets = self.ligature_caret_coordinates(gid, count, false)?;
-        let advance = self.advance(gid);
+        let advance = self.unrounded_advance(gid);
         let inside = carets.iter().all(|x| *x > 0.0 && *x < advance) && carets.windows(2).all(|w| w[0] < w[1]);
-        inside.then_some(carets)
+        inside.then_some((carets, advance))
     }
     /// The caret positions inside ligature glyph `gid` standing upright in vertical type, in font
     /// units down from the top of its cell, top to bottom: the y coordinates of the font's ligature
@@ -864,6 +894,15 @@ impl FontFace {
                 format!("{prefix}-{}", squeeze(&self.style))
             }
         }
+    }
+    /// The other PostScript names of a font built from several of a file's fonts
+    /// ([`crate::build_merged_file_font`]); none for a font built from one.
+    pub fn merged_postscript_names(&self) -> Vec<String> {
+        let Some(f) = self.skrifa() else { return vec![] };
+        (crate::file_font::MERGED_NAME_ID..)
+            .take(crate::file_font::MAX_MERGED_NAMES)
+            .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
+            .collect()
     }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {

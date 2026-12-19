@@ -759,6 +759,7 @@ fn flatten_for(
     });
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
+    o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;

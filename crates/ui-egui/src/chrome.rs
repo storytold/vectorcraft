@@ -34,7 +34,7 @@ use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
 pub(crate) use status_bar::status_version;
-pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar};
+pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
 #[cfg(test)]
@@ -99,7 +99,7 @@ impl Trailing {
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
         let image = || (*brand::image()).clone();
-        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, &image).show(ui);
+        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
     }
     let mut home = menus::home_showing(app);
     let before = home;
@@ -232,7 +232,10 @@ mod slot_tests {
 
     use serde_json::json;
 
-    use super::{HINT_SLOT, StatusBarShow, app_bar, control_bar, control_version, hint_bar, hint_version, status_bar, status_version, title_version};
+    use super::{
+        HINT_SLOT, StatusBarShow, app_bar, control_bar, control_version, hint_bar, hint_version, status_bar, status_readouts, status_version,
+        title_version,
+    };
     use crate::tests::panel_harness::Panel;
     use crate::{VectorcraftApp, menus};
 
@@ -245,6 +248,7 @@ mod slot_tests {
             .bottom(Slot::new(HINT_SLOT), |app| hint_version(app, &ctx), |ui, _, app| hint_bar(app, ui))
             .body(|_, _, _| {})
             .show(ui, app);
+        status_readouts(app, ui);
     }
 
     #[test]
@@ -408,6 +412,7 @@ mod slot_tests {
             .bottom(Slot::new(HINT_SLOT), |_| None, |ui, _, app| hint_bar(app, ui))
             .body(|_, _, _| {})
             .show(ui, app);
+        status_readouts(app, ui);
     }
 
     /// Both histories use their own app and layout caches from their first frame. The original

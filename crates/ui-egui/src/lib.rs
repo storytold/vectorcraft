@@ -28,6 +28,7 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
@@ -278,6 +279,8 @@ pub struct VectorcraftApp {
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// Save Changes to File Automatically's timer ([`autosave`]).
+    pub autosave: autosave::Timer,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
@@ -359,6 +362,8 @@ pub struct VectorcraftApp {
     pub(crate) para_style_preview: dialogs::char_style_options::Preview,
     /// The Justification dialog, while it is open.
     pub(crate) justification: Option<dialogs::justification::Open>,
+    /// The Warichu Settings dialog, while it is open.
+    pub(crate) warichu: Option<dialogs::warichu::Open>,
     /// The Bullets and Numbering dialog's live preview.
     pub(crate) bullets_preview: Option<dialogs::bullets_numbering::Preview>,
     /// The paste that waits for the answer to its colour profile question.

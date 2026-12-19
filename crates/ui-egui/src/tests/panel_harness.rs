@@ -150,6 +150,22 @@ impl Panel {
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
 
+    /// What screen readers read in the latest frame, in reading order: each node's depth, role and name.
+    pub(crate) fn read_out(&self) -> Vec<String> {
+        fn walk(tree: &craft::ui::testing::access::AccessTree, key: craft::ui::testing::access::NodeKey, depth: usize, out: &mut Vec<String>) {
+            for child in tree.seen_children_of(key) {
+                out.push(format!("{depth} {:?} {}", tree.role_of(child), tree.name_of(child).unwrap_or_default()));
+                walk(tree, child, depth + 1, out);
+            }
+        }
+        let tree = self.fixture.tree();
+        let mut out = Vec::new();
+        if let Some(root) = tree.root_key() {
+            walk(tree, root, 0, &mut out);
+        }
+        out
+    }
+
     /// The control named `name` in the latest frame.
     fn look(&self, name: &str) -> Target {
         self.fixture.by_label(name).unwrap_or_else(|| panic!("no {name:?} in {:?}", self.names()))
@@ -400,6 +416,20 @@ impl Panel {
             target_tree: egui::accesskit::TreeId::ROOT,
             target_node: egui::accesskit::NodeId(target.node.raw()),
             data: None,
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        self.after();
+    }
+
+    /// A screen reader's `SetValue` carrying `text` for the control named `name`, which keeps the keyboard focus where
+    /// it is.
+    pub(crate) fn set_text(&mut self, name: &str, text: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: Some(egui::accesskit::ActionData::Value(text.into())),
         };
         self.frame_with(vec![Event::AccessKitActionRequest(request)]);
         self.after();

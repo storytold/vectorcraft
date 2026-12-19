@@ -82,7 +82,7 @@ fn has_thread_selection(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// The text object `id` when it can be a frame of a thread: area type or type on a path.
-fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
+pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
     match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point) => Some(t),
         _ => None,
@@ -97,6 +97,12 @@ thread_local! {
     static MARK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many lookups and insertions [`Ids`] made on this thread.
     static ID_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many nodes [`restart_unthreaded_counts`] looked at on this thread.
+    static COUNT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many nodes [`walk_changed`] indexed by id on this thread.
+    static COUNT_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`walk_changed`] looked at a node its look-ahead passed over on this thread.
+    static COUNT_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A set of node ids, for the threaded-text commands to test whether a frame is selected, already
@@ -132,6 +138,16 @@ fn continued_marks(frames: &[&TextObject]) -> Vec<bool> {
     vectorcraft_text::thread::continued(frames)
 }
 
+/// Is a node of `thread` in `doc` not the same node as in `before` (changed, added or removed)?
+/// [`reflow`] flows such a thread again.
+pub(crate) fn frames_changed(before: &Document, doc: &Document, thread: &[NodeId]) -> bool {
+    thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
+        (Some(a), Some(b)) => !std::ptr::eq(a, b),
+        (None, None) => false,
+        _ => true,
+    })
+}
+
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
 /// frame that is now point type leaves its thread with the text it holds.
@@ -153,12 +169,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         .collect();
     let mut kept = vec![];
     for (thread, lost) in threads {
-        let changed = lost
-            || thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
-                (Some(a), Some(b)) => !std::ptr::eq(a, b),
-                (None, None) => false,
-                _ => true,
-            });
+        let changed = lost || frames_changed(before, doc, &thread);
         // When no frame changed, the thread keeps its area-type frames and their text is not copied.
         if !changed {
             let live: Vec<NodeId> = thread.into_iter().filter(|id| text_of(doc, *id).is_some()).collect();
@@ -303,7 +314,37 @@ pub(super) fn fitted_frame(
 /// [`TextObject::list_level_counts`] (a copy of a frame, a frame taken out of its thread, a frame
 /// converted to point type, which [`reflow`] takes out of its thread) gets 0 at every level and is
 /// laid out again.
-pub(crate) fn restart_unthreaded_counts(doc: &mut std::sync::Arc<Document>) {
+///
+/// Runs after [`reflow`]. When the edit left the thread lists as they were in `before`, only the
+/// nodes that changed between `before` and `doc` can hold such counts, and only they are looked at;
+/// otherwise every node is.
+pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::Arc<Document>) {
+    let mut stale = vec![];
+    let mut visit = |n: &Node| {
+        #[cfg(test)]
+        COUNT_VISITS.with(|c| c.set(c.get() + 1));
+        if let NodeKind::Text(t) = &n.kind
+            && (t.list_count != 0 || !t.list_level_counts.is_empty())
+        {
+            stale.push(n.id);
+        }
+    };
+    if before.text_threads == doc.text_threads {
+        walk_changed(&before.layers, &doc.layers, &mut visit);
+    } else {
+        doc.walk(visit);
+    }
+    let stale = unthreaded(stale, doc);
+    if !stale.is_empty() {
+        restart_counts(&stale, std::sync::Arc::make_mut(doc));
+    }
+}
+
+/// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
+/// checked yet (one that was just opened). Each type object it restarts is left unmeasured (no
+/// cached bounds), for the measuring that follows opening to lay it out and refresh the wrap
+/// shapes it gives.
+pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind
@@ -315,13 +356,121 @@ pub(crate) fn restart_unthreaded_counts(doc: &mut std::sync::Arc<Document>) {
     if stale.is_empty() {
         return;
     }
+    // As in [`reflow`]: a frame counts in its thread's first place only, and a thread with fewer
+    // than two area or path frames left is no thread.
+    let mut seen = std::collections::HashSet::new();
+    let mut threaded = std::collections::HashSet::new();
+    for thread in &doc.text_threads {
+        let live: Vec<NodeId> = thread.iter().copied().filter(|id| seen.insert(*id)).filter(|id| text_of(doc, *id).is_some()).collect();
+        if live.len() >= 2 {
+            threaded.extend(live);
+        }
+    }
+    stale.retain(|id| !threaded.contains(id));
+    for id in stale {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.list_count = 0;
+            t.list_level_counts.clear();
+            t.first_para_continues = false;
+            t.first_para_lead = None;
+            t.cached_bounds = None;
+            t.cached_baselines.clear();
+        }
+    }
+}
+
+/// How many nodes of `before` [`walk_changed`] looks past for the next node of `after` (deleted
+/// or moved nodes) before it indexes `before` by id.
+const LOOKAHEAD: usize = 8;
+
+/// Visit the nodes of `after` that are not in `before` (the same list before an edit) as the same
+/// nodes. The nodes the lists share at their start and at their end are skipped by pointer, and
+/// between them the lists are compared in order: a node of `after` is skipped when it is the next
+/// node of `before`, or one of the [`LOOKAHEAD`] nodes after it (the ones passed over were deleted
+/// or moved later). Otherwise its counterpart is the next node of `before` when that has its id,
+/// the first or last node of `before` when that is the same node, a node the look-ahead passed over
+/// with its id, or else the node of `before` with its id, found by an index of `before` built once.
+/// The comparison carries on after the counterpart when the next nodes of both lists match there.
+/// A node that is not its counterpart is visited with the nodes below it that changed, or with
+/// every node below it when it has no counterpart (it is new or moved in from another list).
+fn walk_changed<'a>(before: &'a [std::sync::Arc<Node>], after: &'a [std::sync::Arc<Node>], f: &mut impl FnMut(&'a Node)) {
+    let same = |b: Option<&std::sync::Arc<Node>>, a: &std::sync::Arc<Node>| b.is_some_and(|b| std::sync::Arc::ptr_eq(b, a));
+    let start = before.iter().zip(after).take_while(|(b, a)| std::sync::Arc::ptr_eq(b, a)).count();
+    let (before, after) = (&before[start..], &after[start..]);
+    let end = before.iter().rev().zip(after.iter().rev()).take_while(|(b, a)| std::sync::Arc::ptr_eq(b, a)).count();
+    let (before, after) = (&before[..before.len() - end], &after[..after.len() - end]);
+    let mut by_id: Option<std::collections::HashMap<NodeId, usize>> = None;
+    // The nodes of `before` the look-ahead passed over, by id, for a node moved later in the list to
+    // find.
+    let mut passed: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
+    let mut j = 0;
+    for (i, node) in after.iter().enumerate() {
+        if same(before.get(j), node) {
+            j += 1;
+            continue;
+        }
+        if let Some(k) = (j + 1..before.len().min(j + 1 + LOOKAHEAD)).find(|&k| same(before.get(k), node)) {
+            for (p, b) in (j..).zip(&before[j..k]) {
+                passed.entry(b.id).or_insert(p);
+            }
+            j = k + 1;
+            continue;
+        }
+        let passed_over = || {
+            #[cfg(test)]
+            COUNT_PASSED.with(|c| c.set(c.get() + 1));
+            passed.get(&node.id).copied()
+        };
+        let at = match before.get(j) {
+            Some(b) if b.id == node.id => Some(j),
+            _ if before.is_empty() => None,
+            // Bring to Front and Send to Back move one node from one end of the list to the other.
+            _ if same(before.first(), node) => Some(0),
+            _ if same(before.last(), node) => Some(before.len() - 1),
+            _ => passed_over().or_else(|| {
+                by_id
+                    .get_or_insert_with(|| {
+                        #[cfg(test)]
+                        COUNT_INDEXED.with(|c| c.set(c.get() + before.len()));
+                        before.iter().enumerate().map(|(k, b)| (b.id, k)).collect()
+                    })
+                    .get(&node.id)
+                    .copied()
+            }),
+        };
+        let Some(at) = at else {
+            node.walk(f);
+            continue;
+        };
+        // Carry on from the counterpart when the list goes on from there (the nodes passed over
+        // were deleted); a node moved from elsewhere in the list leaves the place as it is.
+        if at == j || (at > j && after.get(i + 1).is_some_and(|next| same(before.get(at + 1), next))) {
+            j = at + 1;
+        }
+        let old = &before[at];
+        if std::sync::Arc::ptr_eq(old, node) {
+            continue;
+        }
+        f(node);
+        if let Some(children) = node.children() {
+            walk_changed(old.children().map_or(&[][..], Vec::as_slice), children, f);
+        }
+    }
+}
+
+/// The ids of `stale` that are not frames of a thread in `doc`.
+fn unthreaded(mut stale: Vec<NodeId>, doc: &Document) -> Vec<NodeId> {
+    if stale.is_empty() {
+        return stale;
+    }
     let threaded: std::collections::HashSet<NodeId> = doc.text_threads.iter().flatten().copied().filter(|id| text_of(doc, *id).is_some()).collect();
     stale.retain(|id| !threaded.contains(id));
-    if stale.is_empty() {
-        return;
-    }
-    let doc = std::sync::Arc::make_mut(doc);
-    for id in stale {
+    stale
+}
+
+/// Give each type object of `stale` 0 at every list level, and lay it out again.
+fn restart_counts(stale: &[NodeId], doc: &mut Document) {
+    for &id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             t.list_count = 0;
             t.list_level_counts.clear();
