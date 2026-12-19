@@ -918,9 +918,33 @@ impl Placing {
         Self { most: std::array::from_fn(|i| self.most[i].max(o.most[i])), keeps_x: self.keeps_x && o.keeps_x, keeps_y: self.keeps_y && o.keeps_y }
     }
 
-    /// These placements, each followed by a flip along the axes.
-    fn flipped(self) -> Self {
-        Self { keeps_x: false, keeps_y: false, ..self }
+    /// These placements, some of them followed by a flip across (`x`) or down (`y`).
+    fn flipped(self, x: bool, y: bool) -> Self {
+        Self { keeps_x: self.keeps_x && !x, keeps_y: self.keeps_y && !y, ..self }
+    }
+
+    /// These placements, some of them followed by a reflection across a line at `angle` degrees.
+    fn reflected(self, angle: f64) -> Self {
+        if angle.rem_euclid(90.0) == 0.0 { self.flipped(true, true) } else { self.turned(1.0) }
+    }
+
+    /// Whether every placement only moves and uniformly scales.
+    fn keeps_layout(&self) -> bool {
+        self.keeps_x && self.keeps_y
+    }
+
+    /// How a Grid layout Repeater places its copies, each scaled by up to `stretch`. The grid's
+    /// angle alone moves the cells, not the artwork in them. In a turned grid a flip reflects the
+    /// artwork across a turned line.
+    fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
+        let f = &grid.flips;
+        let (flips_x, flips_y) = (f.rows_horizontal || f.columns_horizontal, f.rows_vertical || f.columns_vertical);
+        let scaled = Self::of(Affine::scale(stretch));
+        if tone_turns(grid) || ((flips_x || flips_y) && grid.angle.rem_euclid(360.0) != 0.0) {
+            scaled.turned(1.0)
+        } else {
+            scaled.flipped(flips_x, flips_y)
+        }
     }
 
     /// These placements, each followed by a turn or flip and a scale of up to `k`.
@@ -971,11 +995,21 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             continue;
         }
         let (x, y) = match &n.kind {
+            // Copies that only move and uniformly scale a Repeat keep its own copies in their
+            // measured places. What each of those draws past its measured box still counts.
+            NodeKind::Repeat(r) if placing.keeps_layout() => {
+                let copies = match &r.kind {
+                    RepeatKind::Grid { flip_rows, flip_cols, .. } => Some(placing.flipped(*flip_cols, *flip_rows)),
+                    RepeatKind::Mirror { angle, .. } => Some(placing.reflected(*angle)),
+                    RepeatKind::Radial { .. } => Some(placing.turned(1.0)),
+                    RepeatKind::Repeater(g) => r.fitted_copies(g, count).map(|(stretch, _)| Placing::of_copies(g, stretch * placing.stretch())),
+                };
+                copies.map_or((0.0, 0.0), |copies| turned_grid_excess(r.repeated(), copies, count))
+            }
             NodeKind::Repeat(r) => match &r.kind {
                 RepeatKind::Grid { h_spacing, v_spacing, cols, grid_type, flip_rows, flip_cols, .. } => {
+                    let (ix, iy) = turned_grid_excess(r.repeated(), placing.flipped(*flip_cols, *flip_rows), count);
                     let Some(tile) = measure(r.repeated()) else { continue };
-                    let tiles = if *flip_rows || *flip_cols { placing.flipped() } else { placing };
-                    let (ix, iy) = turned_grid_excess(r.repeated(), tiles, count);
                     let kept = r.kept(count, count.nodes(r.repeated())).min(r.kind.count()).max(1);
                     // The steps from the first tile to the farthest kept one ([`tile_offset`]),
                     // counting a brick or hex shift as a whole step.
@@ -996,10 +1030,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                     let y = if placing.keeps_y { 2.0 * iy * steps_y } else { steps_y * step(hy, iy, *v_spacing) };
                     (ix + x, iy + y)
                 }
-                RepeatKind::Mirror { angle, .. } => {
-                    let reflected = if angle.rem_euclid(90.0) == 0.0 { placing.flipped() } else { placing.turned(1.0) };
-                    turned_grid_excess(r.repeated(), reflected, count)
-                }
+                RepeatKind::Mirror { angle, .. } => turned_grid_excess(r.repeated(), placing.reflected(*angle), count),
                 RepeatKind::Radial { radius, .. } => {
                     let turned = placing.turned(1.0);
                     let (x, y) = turned_grid_excess(r.repeated(), turned, count);
@@ -1026,6 +1057,13 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                     None => (0.0, 0.0),
                 },
             },
+            // A clipping group measures as its clipping path. Hidden layer members count, since
+            // visual bounds measure them.
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+                if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            {
+                turned_grid_excess(&children[..1], placing, count)
+            }
             NodeKind::Group { children, .. }
             | NodeKind::Layer { children, .. }
             | NodeKind::Compound { children, .. }
@@ -1934,23 +1972,23 @@ impl RepeatSpec {
     }
 
     /// [`Self::placed_boxes`] for an estimate: a copy that turns or flips the source lays its
-    /// nested Grids out again ([`turned_grid_excess`], measured with `count`), so its box grows
-    /// by how far they can reach in any turned or flipped copy.
+    /// nested Grids out again, and so do the flips and turns inside the source, so each box grows
+    /// by how far they can reach ([`turned_grid_excess`], measured with `count`). Copies that turn
+    /// or flip the source are bounded apart from those that only move and scale it.
     fn estimated_boxes(&self, source: Rect, transforms: &[Affine], count: &NestedCount) -> Option<Rect> {
         if matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped) {
             return self.placed_boxes(source, transforms);
         }
-        let turned = |m: &Affine| {
-            let [a, b, c, d, _, _] = m.as_coeffs();
-            b != 0.0 || c != 0.0 || a != d || a <= 0.0
+        let excess = |keeps: bool| {
+            let placing = transforms.iter().map(|m| Placing::of(*m)).filter(|p| p.keeps_layout() == keeps).reduce(Placing::or);
+            placing.map_or((0.0, 0.0), |placing| finite_excess(self.repeated(), placing, count))
         };
-        let placing = transforms.iter().filter(|m| turned(m)).map(|m| Placing::of(*m)).reduce(Placing::or);
-        let (x, y) = placing.map_or((0.0, 0.0), |placing| finite_excess(self.repeated(), placing, count));
+        let (kept, turned) = (excess(true), excess(false));
         transforms
             .iter()
             .map(|m| {
-                let placed = m.transform_rect_bbox(source);
-                if turned(m) { placed.inflate(x, y) } else { placed }
+                let (x, y) = if Placing::of(*m).keeps_layout() { kept } else { turned };
+                m.transform_rect_bbox(source).inflate(x, y)
             })
             .reduce(|a, b| a.union(b))
     }
@@ -1981,8 +2019,12 @@ impl RepeatSpec {
             let (least, most) = (scales.clone().fold(f64::INFINITY, f64::min), scales.fold(0.0, f64::max));
             let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
             let reach = if clipped { 0.0 } else { clamped_grid_reach(self.repeated(), least, most, &count, &mut ReachMemo::default()) };
+            let in_frame = |b: Rect| to_frame.transform_rect_bbox(b.inflate(reach, reach)).inflate(pad, pad);
+            // Coordinates that overflow with the nested Grids' reach keep the estimate without it.
             self.estimated_boxes(source, transforms, count.geometry())
-                .map(|b| to_frame.transform_rect_bbox(b.inflate(reach, reach)).inflate(pad, pad))
+                .map(in_frame)
+                .filter(Rect::is_finite)
+                .or_else(|| self.placed_boxes(source, transforms).map(in_frame))
         };
         let kept = self.kept(&count, count.nodes(self.repeated()));
         let Some(RepeatPlacements { kept: transforms, .. }) = self.laid_out_in(source, interrupted, count.geometry(), kept) else {
@@ -2039,7 +2081,7 @@ impl RepeatSpec {
     fn interrupted_repeater_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64, count: &NestedCount) -> Option<Rect> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let (x, y) = self.turned_copy_excess(grid, count.geometry());
-        let bounds = self.boundary()?.geometric_bounds()?.inflate(x, y);
+        let bounds = self.boundary()?.geometric_bounds()?;
         let pad = if grid.clipped {
             0.0
         } else {
@@ -2047,28 +2089,14 @@ impl RepeatSpec {
                 + clamped_grid_reach(self.repeated(), 0.0, 1.0, count, &mut ReachMemo::default())
                 + outset()
         };
-        let estimate = to_frame.transform_rect_bbox(bounds.inflate(pad, pad));
-        estimate.is_finite().then_some(estimate)
+        // Coordinates that overflow with the nested Grids' reach keep the estimate without it.
+        [bounds.inflate(x, y), bounds].into_iter().map(|b| to_frame.transform_rect_bbox(b.inflate(pad, pad))).find(|estimate| estimate.is_finite())
     }
 
-    /// How far an unclipped Grid layout's turned or flipped copies can draw past their fitted
-    /// cells ([`turned_grid_excess`], measured with `count`).
+    /// How far an unclipped Grid layout's copies can draw past their fitted cells
+    /// ([`turned_grid_excess`], measured with `count`).
     fn turned_copy_excess(&self, grid: &RepeaterGrid, count: &NestedCount) -> (f64, f64) {
-        // The grid's angle alone moves the cells, not the artwork in them. In a turned grid a
-        // flip reflects the artwork across a turned line.
-        let f = &grid.flips;
-        let (flips_x, flips_y) = (f.rows_horizontal || f.columns_horizontal, f.rows_vertical || f.columns_vertical);
-        if !(flips_x || flips_y || tone_turns(grid)) {
-            return (0.0, 0.0);
-        }
-        let Some((stretch, _)) = self.fitted_copies(grid, count) else { return (0.0, 0.0) };
-        let scaled = Placing::of(Affine::scale(stretch));
-        let placing = if grid.angle.rem_euclid(360.0) == 0.0 && !tone_turns(grid) {
-            Placing { keeps_x: !flips_x, keeps_y: !flips_y, ..scaled }
-        } else {
-            scaled.turned(1.0)
-        };
-        finite_excess(self.repeated(), placing, count)
+        self.fitted_copies(grid, count).map_or((0.0, 0.0), |(stretch, _)| finite_excess(self.repeated(), Placing::of_copies(grid, stretch), count))
     }
 
     /// For an unclipped Grid layout, the most a copy stretches its source and how far a copy can
@@ -2619,7 +2647,124 @@ mod tests {
             // So does the estimate made before the copies are laid out.
             let interrupted = outer.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
             assert!(interrupted.inflate(1e-9, 1e-9).contains_rect(drawn), "flips={flips:?} angle={angle}: {interrupted:?} {drawn:?}");
+
+            // And the estimate made after they are laid out.
+            let laid_out = estimate_after_layout(&doc, &outer);
+            assert!(laid_out.inflate(1e-9, 1e-9).contains_rect(drawn), "flips={flips:?} angle={angle}: {laid_out:?} {drawn:?}");
         }
+    }
+
+    /// The bounds of a Repeater when the measurement allowance runs out once its copies are laid out.
+    fn estimate_after_layout(doc: &Document, repeat: &RepeatSpec) -> Rect {
+        let work = std::cell::Cell::new(0);
+        let charge = |amount| {
+            work.set(work.get() + amount);
+            Some(())
+        };
+        let meter = NestedCount::with_charge(None, Some(&charge));
+        let (source, interrupted) = repeat.budget_source_bounds(&meter);
+        let kept = repeat.kept(&meter, meter.nodes(repeat.repeated()));
+        assert!(repeat.laid_out_in(source, interrupted, &meter, kept).is_some_and(|placements| !placements.kept.is_empty()));
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - work.get()).unwrap();
+        let laid_out = repeat.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+        assert!(limited.geometric_work_limit_hit());
+        let interrupted = repeat.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(doc)));
+        assert_ne!(Some(laid_out), interrupted, "the copies were laid out");
+        laid_out
+    }
+
+    /// A one-row Grid Repeat of `source` with `cols` columns.
+    fn row_of(source: Arc<Node>, cols: u32, flip: bool) -> RepeatSpec {
+        let mut row = RepeatSpec::grid(vec![source], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols: columns, flip_cols, .. } = &mut row.kind else { panic!("expected a grid") };
+        (*rows, *columns, *flip_cols) = (1, cols, flip);
+        row
+    }
+
+    #[test]
+    fn estimates_cover_flips_inside_copies_that_only_move() {
+        // A row that flips its second copy of a three-tile Grid draws to x = 80, past its measured
+        // box, which ends at 60. The copies of that row are not flipped themselves.
+        let doc = Document::new(200.0, 200.0);
+        let inner = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        let flipping = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(row_of(inner, 2, true))));
+        // The centers of the Repeater's outer columns are half a unit inside its boundary.
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 121.0, 10.0)), Appearance::default_art());
+        let mut repeater = RepeatSpec::repeater(vec![flipping.clone()], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("expected a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y, grid.content, grid.clipped) = (60.0, 10.0, 0.0, 0.0, 100.0, false);
+        for outer in [row_of(flipping, 1, false), repeater] {
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let drawn = outer.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+            assert!(!exact.geometric_work_limit_hit());
+
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 10).unwrap();
+            let mut estimates = vec![outer.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap()];
+            assert!(limited.geometric_work_limit_hit());
+            if matches!(outer.kind, RepeatKind::Repeater(_)) {
+                estimates.push(estimate_after_layout(&doc, &outer));
+            }
+            for estimate in estimates {
+                assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn), "{:?}: {estimate:?} {drawn:?}", outer.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn the_reach_of_a_nested_repeater_covers_its_flipped_copies() {
+        let doc = Document::new(200.0, 200.0);
+        let inner = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 61.0, 10.0)), Appearance::default_art());
+        let mut nested = RepeatSpec::repeater(vec![inner], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut nested.kind else { panic!("expected a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y, grid.content, grid.clipped) = (30.0, 10.0, 0.0, 0.0, 100.0, false);
+        grid.flips.columns_horizontal = true;
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let drawn = nested.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+        let count = NestedCount::new(None);
+        let measured = nested.measured_layout(&count).bounds.unwrap();
+        assert!(!measured.inflate(1e-9, 1e-9).contains_rect(drawn), "{measured:?} {drawn:?}");
+        let node = [Arc::new(Node::new(NodeId(4), NodeKind::Repeat(nested)))];
+        let (x, y) = turned_grid_excess(&node, Placing::of(Affine::IDENTITY), &count);
+        assert!(measured.inflate(x + 1e-9, y + 1e-9).contains_rect(drawn), "{measured:?} {x} {y} {drawn:?}");
+    }
+
+    #[test]
+    fn estimates_follow_only_the_clipping_path_of_a_clipping_group() {
+        let doc = Document::new(200.0, 200.0);
+        let inner = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        let flipping = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(row_of(inner, 2, true))));
+        let children = vec![sq(0.0, 0.0, 20.0), flipping];
+        let clipped = Arc::new(Node::new(NodeId(5), NodeKind::Group { children, clip: true }));
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+        let estimate = row_of(clipped, 2, true).bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+        let drawn = Rect::new(0.0, 0.0, 40.0, 20.0);
+        assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(estimate), "{estimate:?}");
+    }
+
+    #[test]
+    fn estimates_whose_grid_reach_overflows_keep_the_placed_boxes() {
+        let doc = Document::new(200.0, 200.0);
+        let mut wide = row_of(sq(0.0, 0.0, 1.0), 2, false);
+        let RepeatKind::Grid { h_spacing, .. } = &mut wide.kind else { panic!("expected a grid") };
+        *h_spacing = 1e308;
+        let wide = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(wide)));
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::ZERO }, source: vec![wide.clone()] };
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+        let estimate = mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+        assert!(estimate.is_finite() && estimate.x0 <= -1e308 && estimate.x1 >= 1e308, "{estimate:?}");
+
+        // The estimate made before a Repeater's copies are laid out.
+        let boundary = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 1e308, 10.0)), Appearance::default_art());
+        let mut repeat = RepeatSpec::repeater(vec![wide], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.content, grid.clipped, grid.flips.columns_horizontal) = (1e308, 1.0, 40.0, false, true);
+        let interrupted = repeat.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+        assert!(interrupted.x0 <= 0.0 && interrupted.x1 >= 1e308, "{interrupted:?}");
     }
 
     #[test]
