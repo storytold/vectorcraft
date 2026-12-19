@@ -178,7 +178,7 @@ impl WidthProfile {
         (p.1 == q.1 && p.2 == q.2).then_some((p.1, p.2))
     }
     /// Whether the seam pair ([`Self::seam`]) has the stroke's own weight on both sides of both
-    /// points: the points a profile starts with when its first width point is added.
+    /// points, as on a path whose seam is not smooth when its first width point is added.
     pub fn seam_is_weight(&self) -> bool {
         self.seam().is_some_and(|(a, b)| [self.points[a], self.points[b]].iter().all(|q| q.1 == 1.0 && q.2 == 1.0))
     }
@@ -221,7 +221,7 @@ impl WidthProfile {
         let (Some((l, r)), Some(ends)) = (Self::matched_seam(points), seam_of(points).filter(|(a, b)| a + 1 < *b)) else { return };
         let [(x, y), before, after] = [0.0, 1.0 - step, step].map(|t| loop_at(points, ends, t));
         let near = |seam: f64, width: f64, change: f64| (seam - width).abs() <= step + change.abs().min(0.01 * seam.max(width).max(1.0));
-        if near(l, x,before.0 - after.0) && near(r, y, before.1 - after.1) {
+        if near(l, x, before.0 - after.0) && near(r, y, before.1 - after.1) {
             Self::snap_seam(points);
         }
     }

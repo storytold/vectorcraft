@@ -14522,14 +14522,13 @@ and the width and its slope run on across the start. Later edits, copies and del
 A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjustAdjoining` takes the nearest point
 on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
 uniform stroke. A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
-the stroke's weight; the seam is then no longer smooth. Profiles applied from the Profile list, open paths, closed
-paths that start at a corner, and strokes whose seam is still at the stroke's weight from an earlier edit keep their
-widths at the start.
+the stroke's weight; the seam is then no longer smooth. Built-in profiles, open paths, closed paths that start at a
+corner, and strokes whose seam is still at the stroke's weight from an earlier edit keep their widths at the start.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
-adjusts its neighboring matched seam once. The command and Width Point Edit reject an adjustment that produces a
-non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes matched or unmatched while
-the dialog is open.
+adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
+adjustment that produces a non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes
+matched or unmatched while the dialog is open.
 `document.inspect` reports a path's `strokeOptions.widthPoints` (`[t, left, right]`, factors of half the weight; null
 for a uniform stroke) and `strokeOptions.profileStart` (`0..1`, where the width profile starts on closed subpaths; `0`
 when uniform). `stroke.widthPoint.remove {id, index | indices}` deletes points; `stroke.widthProfile.set {ids,

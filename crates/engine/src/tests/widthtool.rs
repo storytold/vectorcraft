@@ -391,6 +391,26 @@ fn overflowing_combined_seam_adjustment_leaves_the_stroke_unchanged() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// An overflowing adjoining adjustment across a smooth seam leaves the document and undo history unchanged.
+#[test]
+fn overflowing_smooth_seam_adjustment_leaves_the_stroke_unchanged() {
+    let (mut s, id, _) = circle();
+    let mut points = vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.75, 1e305, 1e305), (1.0, 1.0, 1.0)];
+    WidthProfile::snap_seam(&mut points);
+    assert!(points.iter().all(|p| p.1.is_finite() && p.2.is_finite()));
+    assert!(WidthProfile::has_smooth_seam(&points));
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": points})).unwrap();
+    assert!(WidthProfile::has_smooth_seam(&profile(&s, id).unwrap()));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s
+        .execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "index": 1, "left": 100000, "right": 100000, "adjustAdjoining": true}))
+        .unwrap_err();
+    assert!(err.to_string().contains("width factors must be finite"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 /// With the seam point and another point Shift-selected, a double-click on either one opens
 /// Width Point Edit on both, the seam as both of its points.
 #[test]
