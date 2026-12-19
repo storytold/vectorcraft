@@ -14257,8 +14257,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   and are dimmed, and Cmd+Shift+= zooms in, as Cmd+= does. In general, when the command a Shift+= chord is bound to is
   dimmed, the press runs what the same chord without Shift is bound to.
 - `missingGlyphProtection` (on by default): `text.setStyle` and `text.setRangeStyle` changing the font leave the
-  characters the new font has no glyph for in the font that had one. All Caps type and the lowercase letters of Small
-  Caps type are checked as the capitals they are drawn in.
+  characters the new font has no glyph for in the font that had one. A letter and its marks stay in one font. All Caps
+  type and the lowercase letters of Small Caps type are checked as the capitals they are drawn in.
 - `keepPointTypeInPlace` (off by default): Preferences › Type › Keep Point Type in Place When Changing Alignment. On,
   the alignment buttons of the Paragraph panel, the Control bar and the Properties panel, the alignment shortcuts
   (`type.alignLeft`, `type.alignCenter`, `type.alignRight`, `type.justifyLeft` and `type.justifyAll`) and Reset Panel
@@ -19324,8 +19324,8 @@ SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the 
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
 name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the
-parts its characters are drawn in, and `missingGlyphs` counts the characters drawn that their part's font lacks (in any
-font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in).
+parts its characters are drawn in, and `missingGlyphs` counts the different characters drawn that their part's font lacks (in
+any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in).
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
 
@@ -19614,8 +19614,8 @@ panel offers both automatic modes.
 position}` (a range) set what the Character panel's Small Caps, Superscript and Subscript buttons and menu items set.
 `smallCaps: true` draws lowercase letters as capitals at Document Setup's small caps size (70% of the font size by
 default); capitals keep their size, and with All Caps on every letter is a full-size capital. A letter drawn as a
-capital is set in the type's font when the font has the capital, even if it lacks the letter as typed, and in a fallback
-font when it lacks the capital. `position: "superscript"`
+capital is set in the type's font when the font has the capital and the letter's marks, even if it lacks the letter as
+typed, and in a fallback font otherwise. `position: "superscript"`
 or `"subscript"` draws the characters at Document Setup's superscript or subscript size, raised or lowered by its
 position (by default 58.3% of the font size, moved by 33.3% of it), and `"normal"` puts them back on the baseline.
 A file whose characters, character styles or graph label styles hold a superscript or subscript size outside 1 to

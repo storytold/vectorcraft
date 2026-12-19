@@ -2175,6 +2175,41 @@ fn missing_glyph_protection_checks_the_capitals_drawn() {
     assert_eq!(style_at(&s, id, 0).font_family, "Cased Protection Other");
 }
 
+/// Missing Glyph Protection keeps a letter and its mark in one font, as layout draws them: both keep
+/// the old font when the new one has the letter but not the mark, in the case they are drawn in.
+#[test]
+fn missing_glyph_protection_keeps_a_letter_and_its_mark_together() {
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let add = |family: &str, chars: &[char]| {
+        let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).collect();
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    };
+    const OLD: &str = "Cluster Protection Old";
+    const NEW: &str = "Cluster Protection New";
+    // U+0345 is drawn as the capital iota U+0399 in Small Caps.
+    add(OLD, &[' ', 'e', '\u{301}', 'H', '\u{399}', 'x']);
+    add(NEW, &['e', 'H', 'x']);
+    for (text, small_caps) in [("e\u{301}x", false), ("h\u{345}", true)] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": OLD})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setFormat", &json!({"ids": [id.0], "smallCaps": small_caps})).unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "font": NEW})).unwrap();
+        assert_eq!([0, 1].map(|b| style_at(&s, id, b).font_family), [OLD, OLD], "{text:?}");
+        if text.ends_with('x') {
+            assert_eq!(style_at(&s, id, 3).font_family, NEW);
+        }
+    }
+    // A mark on a space is kept with it. When the old font lacks the mark, the letter keeps it alone.
+    for (text, fonts) in [(" \u{301}", [OLD, OLD]), ("\u{399}\u{300}", [OLD, NEW])] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": OLD})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "font": NEW})).unwrap();
+        let mark = text.len() - '\u{300}'.len_utf8();
+        assert_eq!([0, mark].map(|b| style_at(&s, id, b).font_family), fonts, "{text:?}");
+    }
+}
+
 /// A character that keeps its font through Missing Glyph Protection keeps that font's Variable
 /// Font settings too; the characters that take the new font lose them.
 #[test]

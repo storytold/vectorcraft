@@ -1434,17 +1434,15 @@ fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
     pieces
 }
 
-/// Whether each character of `runs` is drawn as its capital: in All Caps, and in synthesized Small
-/// Caps when its grapheme cluster starts with a lowercase letter.
-pub fn drawn_in_capitals(runs: &[TextRun]) -> Vec<bool> {
-    let mut capitals = vec![];
+/// The grapheme clusters `runs` are shaped in, in order: how many characters each holds, and whether
+/// they are drawn as capitals: in All Caps, and in synthesized Small Caps when the cluster starts
+/// with a lowercase letter.
+pub fn drawn_clusters(runs: &[TextRun]) -> Vec<(usize, bool)> {
+    let mut clusters = vec![];
     for Piece { st, text, .. } in shaped_pieces(runs) {
-        for cluster in text.graphemes(true) {
-            let upper = st.all_caps || small_capital(cluster, st);
-            capitals.extend(cluster.chars().map(|_| upper));
-        }
+        clusters.extend(text.graphemes(true).map(|cluster| (cluster.chars().count(), st.all_caps || small_capital(cluster, st))));
     }
-    capitals
+    clusters
 }
 
 /// [`cased_chars`] of one grapheme cluster, which is drawn in capitals or as typed as a whole.

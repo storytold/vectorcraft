@@ -137,13 +137,13 @@ fn a_mark_in_the_next_run_is_drawn_in_its_letters_case() {
     let mut t = TextObject::point(Point::ZERO, "H\u{345}h\u{345}", CharStyle { small_caps: Some(70.0), ..Default::default() });
     let whole = t.runs[0].clone();
     let run = |text: &str, st: CharStyle| TextRun { text: text.into(), style: st, ..whole.clone() };
-    assert_eq!(drawn_in_capitals(&t.runs), [false, false, true, true]);
+    assert_eq!(drawn_clusters(&t.runs), [(2, false), (2, true)]);
     let unfilled = CharStyle { fill: vectorcraft_doc::color::Paint::None, ..whole.style.clone() };
     t.runs = vec![run("H", whole.style.clone()), run("\u{345}h\u{345}", unfilled)];
     assert_eq!(shaped_texts(&t.runs).iter().map(|(_, text)| text.as_ref()).collect::<Vec<_>>(), ["H\u{345}h\u{345}"]);
-    assert_eq!(drawn_in_capitals(&t.runs), [false, false, true, true]);
+    assert_eq!(drawn_clusters(&t.runs), [(2, false), (2, true)]);
     let larger = CharStyle { size: 99.0, ..whole.style.clone() };
     t.runs = vec![run("h", whole.style.clone()), run("\u{345}", larger)];
     assert_eq!(shaped_texts(&t.runs).len(), 2);
-    assert_eq!(drawn_in_capitals(&t.runs), [true, false]);
+    assert_eq!(drawn_clusters(&t.runs), [(1, true), (1, false)]);
 }
