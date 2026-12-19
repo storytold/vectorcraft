@@ -762,6 +762,62 @@ fn top_stroke_source(ap: &Appearance) -> Paint {
     ap.stroke().map_or(Paint::None, |s| source_paint(s).clone())
 }
 
+/// The paint of `ap`'s top fill as [`fill_source`] reads it, or no paint without a fill.
+fn top_fill_source(ap: &Appearance) -> Paint {
+    ap.fill().map_or(Paint::None, |f| fill_source(f).clone())
+}
+
+/// Put each fill or stroke that step `out` at `t` copies from one key ([`lerp_appearance`]) on
+/// the side of the contents it has on that key. The other rows stay on their side, and the rows
+/// of each side keep their order.
+fn keep_contents_sides(out: &mut Appearance, a: &Appearance, b: &Appearance, t: f64) {
+    let at = out.contents_at();
+    let mut below: Vec<bool> = (0..out.items.len()).map(|i| i < at).collect();
+    // A back key's stroke is hidden instead of copied.
+    let stroke_side = |x: &Paint, y: &Paint| painted_against_none(x, y, t).filter(|side| *side == Side::B);
+    if appearance_stacks_match(a, b) {
+        for (i, (slot, (x, y))) in below.iter_mut().zip(a.items.iter().zip(&b.items)).enumerate() {
+            let side = match (x, y) {
+                (AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => painted_against_none(fill_source(x), fill_source(y), t),
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => stroke_side(source_paint(x), source_paint(y)),
+                _ => None,
+            };
+            match side {
+                Some(Side::A) => *slot = i < a.contents_at(),
+                Some(Side::B) => *slot = i < b.contents_at(),
+                None => {}
+            }
+        }
+    } else {
+        let sides = [
+            (true, painted_against_none(&top_fill_source(a), &top_fill_source(b), t)),
+            (false, stroke_side(&top_stroke_source(a), &top_stroke_source(b))),
+        ];
+        for (is_fill, side) in sides {
+            let Some(side) = side else { continue };
+            let source = if side == Side::A { a } else { b };
+            let top = |ap: &Appearance| ap.items.iter().rposition(|item| item.is_fill() == is_fill);
+            if let (Some(row), Some(from)) = (top(out), top(source))
+                && let Some(slot) = below.get_mut(row)
+            {
+                *slot = from < source.contents_at();
+            }
+        }
+    }
+    let count = below.iter().filter(|b| **b).count();
+    if count == at && below.iter().take(at).all(|b| *b) {
+        return;
+    }
+    let (mut items, mut above) = (Vec::with_capacity(below.len()), vec![]);
+    for (item, below) in std::mem::take(&mut out.items).into_iter().zip(below) {
+        let side = if below { &mut items } else { &mut above };
+        side.push(item);
+    }
+    items.append(&mut above);
+    out.items = items;
+    out.set_contents_at(count);
+}
+
 /// Set `o` to the front key's stroke `y` against a back key's stroke with no paint: every step
 /// draws `y` (paint, caps, joins, dashes, arrowheads, brush and profile) at `t` of its weight.
 /// `closure` is whether `y`'s key runs on open, mixed or closed subpaths.
@@ -850,9 +906,13 @@ fn lerp_profile_start(a: f64, b: f64, t: f64) -> f64 {
 }
 
 fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
-    lerp_appearance_prepared(a, b, t, closure, &[])
+    let mut out = lerp_appearance_prepared(a, b, t, closure, &[]);
+    keep_contents_sides(&mut out, a, b, t);
+    out
 }
 
+/// [`lerp_appearance`] with the keys' prepared `profiles`, before [`keep_contents_sides`] moves
+/// any row: matching stacks keep their row order.
 fn lerp_appearance_prepared(
     a: &Appearance,
     b: &Appearance,
@@ -894,9 +954,7 @@ fn lerp_appearance_prepared(
         return out;
     }
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
-    let fa_source = a.fill().and_then(|f| f.plate_source.as_deref()).unwrap_or(&fa);
-    let fb_source = b.fill().and_then(|f| f.plate_source.as_deref()).unwrap_or(&fb);
-    match painted_against_none(fa_source, fb_source, t) {
+    match painted_against_none(&top_fill_source(a), &top_fill_source(b), t) {
         Some(side) => {
             let painted = if side == Side::A { a } else { b };
             if let Some(src) = painted.fill().cloned() {
@@ -2589,7 +2647,7 @@ impl Lerp {
     pub fn at_eased(&self, t: f64, tc: f64) -> Node {
         let (a, b) = (&self.a, &self.b);
         let base = if t < 0.5 { a } else { b };
-        let appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles);
+        let mut appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles);
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let mut g =
@@ -2712,6 +2770,10 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
+        // The rows of a step with no contents row (a path) stay in order.
+        if n.contents_label().is_some() {
+            keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
+        }
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
@@ -4920,6 +4982,76 @@ mod tests {
             let step = lerp_appearance(a, b, t);
             let fill_index = step.items.iter().rposition(|item| matches!(item, AppearanceItem::Fill(_))).expect("the step has the fill row");
             assert!(fill_index < step.contents_at(), "the copied fill paints below the contents at {t}");
+        }
+    }
+
+    /// A fill or stroke copied over a row with no paint goes to the side of the contents it has
+    /// on its own key, from above to below and back, whether or not the keys' stacks match. The
+    /// other rows keep their side and their order.
+    #[test]
+    fn a_copied_row_that_replaces_another_keeps_its_side_of_the_contents() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let fill = |p: &Paint| AppearanceItem::Fill(crate::appearance::FillLayer::new(p.clone()));
+        let stroke = |p: &Paint| AppearanceItem::Stroke(StrokeLayer::new(p.clone(), 4.0));
+        let none = Paint::None;
+        let rows = |items: &[AppearanceItem], below: usize| {
+            let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
+            ap.set_contents_at(below);
+            ap
+        };
+        // Each step's paints below the contents and above them.
+        let sides = |a: &Appearance, b: &Appearance, t: f64| {
+            let step = lerp_appearance(a, b, t);
+            let (below, above) = step.split_contents();
+            let paints = |items: &[AppearanceItem]| items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>();
+            (paints(below), paints(above))
+        };
+        // Matching stacks.
+        let empty = rows(&[fill(&none), stroke(&none)], 0);
+        let filled = rows(&[fill(&red), stroke(&none)], 1);
+        assert_eq!(sides(&empty, &filled, 0.25), (vec![red.clone()], vec![none.clone()]));
+        assert_eq!(sides(&filled, &empty, 0.75), (vec![red.clone()], vec![none.clone()]));
+        let stroked = rows(&[fill(&none), stroke(&blue)], 2);
+        assert_eq!(sides(&empty, &stroked, 0.25), (vec![blue.clone()], vec![none.clone()]), "only the copied stroke moves");
+        let empty_below = rows(&[fill(&none), stroke(&none)], 2);
+        let filled_above = rows(&[fill(&red), stroke(&none)], 0);
+        assert_eq!(sides(&empty_below, &filled_above, 0.25), (vec![none.clone()], vec![red.clone()]), "from below to above");
+        // Different stacks: the nearer key has one more stroke on top of its fill.
+        let empty = rows(&[stroke(&none), fill(&none), stroke(&none)], 0);
+        assert_eq!(sides(&empty, &filled, 0.25), (vec![red.clone()], vec![none.clone(), none.clone()]));
+        assert_eq!(sides(&filled, &empty, 0.75), (vec![red], vec![none.clone(), none.clone()]));
+        assert_eq!(sides(&empty, &stroked, 0.25), (vec![blue.clone()], vec![none.clone(), none.clone()]));
+        let empty_below = rows(&[stroke(&none), fill(&none), stroke(&none)], 3);
+        let stroked_above = rows(&[fill(&none), stroke(&blue)], 0);
+        assert_eq!(sides(&empty_below, &stroked_above, 0.25), (vec![none.clone(), none], vec![blue]));
+    }
+
+    /// The steps between two groups keep a copied stroke below the members, as the front group
+    /// paints it. Paths have no contents row, so steps that are paths keep their rows in order,
+    /// toward a group too.
+    #[test]
+    fn group_steps_keep_a_copied_stroke_below_the_members() {
+        let blue = Paint::solid(Color::rgb8(0, 0, 255));
+        let member = || Node::path(NodeId(3), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), Appearance::default());
+        let empty = Appearance::basic(Paint::None, Paint::None, 4.0);
+        let mut stroked = Appearance::basic(Paint::None, blue.clone(), 4.0);
+        stroked.set_contents_at(2);
+        let step = |back_group: bool, front_group: bool| {
+            let key = |id, ap: &Appearance, group: bool| {
+                let mut n = if group { Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(member())], clip: false }) } else { member() };
+                n.appearance = ap.clone().into();
+                n
+            };
+            Lerp::new(&key(1, &empty, back_group), &key(2, &stroked, front_group), (None, None)).at(0.25)
+        };
+        let group = step(true, true);
+        let (below, above) = group.appearance.split_contents();
+        assert_eq!((below.len(), above.len()), (1, 1));
+        assert_eq!(below[0].paint(), &blue);
+        for front_group in [false, true] {
+            let path = step(false, front_group);
+            assert!(matches!(path.kind, NodeKind::Path { .. }));
+            assert_eq!(path.appearance.items[1].paint(), &blue, "a path's rows keep their order (front group: {front_group})");
         }
     }
 

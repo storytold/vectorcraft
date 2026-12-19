@@ -21331,9 +21331,12 @@ compared paint is a gradient or a pattern, the count is the largest distance bet
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. A fill with a color or gradient against a key with no fill keeps its paint at
-every step. A stroke on the front key against a back key's stroke with no paint is drawn at every step with its own
-style, its weight growing from 0 at the back key; a back key's stroke against a front key's stroke with no paint is
-not drawn on the steps, so Reverse Front to Back adds or removes it. `starts` gives, per object, the anchor the blend starts from (as the Blend
+every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
+every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
+gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or
+removes it. A pattern fill or stroke against no paint switches halfway instead. When one of two path keys is a single
+point, the point takes the other key's fills and strokes first (see below), so the steps show the other key's stroke
+whichever key is in front, and a filled point adds no fill to steps toward an unfilled path. `starts` gives, per object, the anchor the blend starts from (as the Blend
 tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
 in a group, in order; an index past the last anchor or an interior anchor on an open path is an error.
 A closed subpath starts at the chosen anchor; an open path's last anchor runs it the other way. Steps
@@ -21453,9 +21456,11 @@ after reversal, including when floating-point rounding makes those offsets disag
 lengths that differ by whole dash periods allow turning when their computed offsets agree; dashes fitted to
 corners allow turning too. An explicitly picked end still sets its key's direction.
 A turned key's contours all reverse. A step takes its arrowheads from the first key until
-halfway through the color transition and from the second after it, and lists its contours so that each head stays
+halfway through the color transition and from the second after it, except that a front key's stroke against a stroke
+with no paint brings its own arrowheads to every step, and lists its contours so that each head stays
 on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
+When both heads belong to a key's only contour, the start head stays on it.
 When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
