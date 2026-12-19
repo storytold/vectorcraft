@@ -417,7 +417,8 @@ fn has_threaded_words(words: &Placed, near: &[(usize, &String)], content: &[Cont
     }
     // The original comparison charges per search; the shared counted matcher also charges its
     // exact spelling and repaint work against the threaded layout budget.
-    checks.0 = checks.0.checked_sub(remaining.len().checked_mul(near.len())?)?;
+    let counted = near.iter().filter(|(slot, _)| thread.matches.takes.contains_key(slot)).count();
+    checks.0 = checks.0.checked_sub(remaining.len().checked_mul(counted)?)?;
     let holders = fallback_page_holders(near.iter().map(|(slot, _)| *slot), content, spelled, thread.known, &mut thread.matches.holders, thread.budget)?;
     let by: Vec<_> = holders.iter().collect();
     match match_page_object(remaining.into_iter(), &by, &mut thread.matches.takes, thread.unknown, thread.budget)? {
