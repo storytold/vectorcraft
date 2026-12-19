@@ -432,6 +432,33 @@ fn the_engines_document_save_lets_a_refused_document_save_automatically_again() 
 }
 
 #[test]
+fn a_batchs_document_save_lets_a_refused_document_save_automatically_again() {
+    saves_again_after("batch-save", |app| app.run("command.batch", json!({"commands": [{"command": "document.save", "params": {}}]})));
+}
+
+/// Another app replaces the file after the engine wrote it and before the app takes the save in: the
+/// next round asks about that version and does not write over it.
+#[test]
+fn a_file_replaced_right_after_an_engine_save_is_asked_about() {
+    let d = dir("engine-save-replaced");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    // The session's own call: the app takes the save in at its next command or frame.
+    app.session.execute("document.save", &json!({})).unwrap();
+    std::fs::write(&path, b"another app's version").unwrap();
+    rect(&mut app);
+    tick(&mut app, 60.0);
+    let after = std::fs::read(&path).unwrap();
+    let asked = super::picks::open_dialogs(&app).len();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(after, b"another app's version", "the other app's version is not written over");
+    assert_eq!(asked, 1, "the round asks about the changed file");
+    assert!(dirty(&app), "the document keeps its changes for the answer");
+}
+
+#[test]
 fn an_engine_save_whose_reply_leaves_out_the_path_lets_a_refused_document_save_automatically_again() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine};
     saves_again_after("engine-save-unnamed", |app| {

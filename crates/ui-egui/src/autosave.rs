@@ -93,7 +93,7 @@ pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed:
 /// writes ends here, so this covers the ones that do not start through [`hand_over`]: an agent's
 /// `file.save`, a save to a given path, and the saves of Close, Quit and Package. A copy written to
 /// another file leaves the refusal in place. The engine's `document.save` ends at
-/// [`io::save::engine_wrote`].
+/// [`io::save::engine_saves`].
 pub(crate) fn save_written(app: &mut VectorcraftApp, uid: u64, path: &str) {
     app.autosave.refused.retain(|(u, f)| *u != uid || !same_file(f, path));
 }
@@ -142,6 +142,7 @@ const RETRY: f64 = 1.0;
 /// passed and it can be saved without asking → in how many seconds the timer wants the next frame
 /// (none while the preference is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
+    io::save::engine_saves(app);
     let pending = std::mem::take(&mut app.autosave.started);
     for uid in pending {
         if !io::save::checking(app, uid) {

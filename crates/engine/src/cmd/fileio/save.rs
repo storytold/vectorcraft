@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -700,6 +701,36 @@ impl<W: std::io::Write> std::io::Write for Counted<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A file a save command of the engine wrote as a document's own ([`Session::take_saved_files`]).
+#[derive(Clone, Debug)]
+pub struct SavedFile {
+    /// The document's uid.
+    pub uid: u64,
+    pub path: String,
+    /// The file's metadata, read as soon as the file was written.
+    pub metadata: std::fs::Metadata,
+    /// The SHA-256 of the bytes written.
+    pub digest: [u8; 32],
+}
+
+/// A writer that hashes the bytes its inner writer takes.
+struct Hashed<'a> {
+    inner: &'a mut dyn std::io::Write,
+    hash: &'a mut Sha256,
+}
+
+impl std::io::Write for Hashed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(buf.get(..n).unwrap_or(buf));
         Ok(n)
     }
 
@@ -1451,12 +1482,27 @@ pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> 
     let given = job.plan.path_given;
     let job = if given { job } else { job.naming_refusals() };
     let uid = s.doc()?.uid;
+    let target = job.plan.path.clone();
+    let mut wrote = None;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
-        super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })
+        let mut hash = Sha256::new();
+        let mut hashed = |w: &mut dyn std::io::Write| {
+            hash = Sha256::new();
+            fill(&mut Hashed { inner: w, hash: &mut hash })
+        };
+        super::write_save_file_with(path, &mut hashed).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })?;
+        if target.as_deref() == Some(path) {
+            // Read before the files beside it are written, which can take a while.
+            wrote = std::fs::metadata(path).ok().map(|metadata| (metadata, hash.finalize().into()));
+        }
+        Ok(())
     };
     let mut out = job.write_streamed(&mut write)?;
     job.complete(s, uid);
+    if let (Some(path), Some((metadata, digest))) = (target, wrote) {
+        s.note_saved_file(SavedFile { uid, path, metadata, digest });
+    }
     leave_out_unreadable_save_paths(&mut out, str_param(p, "path"));
     Ok(out)
 }

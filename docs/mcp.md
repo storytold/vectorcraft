@@ -16422,7 +16422,7 @@ saved, as by File › Save. As with File › Save, a file another app changed si
 about before it is replaced. A location that refuses the write is reported once, without File › Save's Save As offer, and that document
 is not saved automatically to that file again until a save the user or an agent asks for writes that file. File › Save
 and the saves that ask with a save panel resume it as they start; an agent's `file.save` or `document.save` that fails, or its
-`file.saveCopy` to another path, leaves the document skipped, and so does a `document.save` step of a `command.batch`. A
+`file.saveCopy` to another path, leaves the document skipped. A
 save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
 of those begins, or the preference is turned off; the next round compares the file again. The web version
 makes no automatic saves, and agents save with `file.save`. A `file.save` the user or an agent asks for takes over an

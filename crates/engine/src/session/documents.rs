@@ -97,6 +97,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
             tool_set_since_reset: false,

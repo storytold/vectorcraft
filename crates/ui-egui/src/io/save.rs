@@ -499,6 +499,8 @@ fn finish(
     out: &Result<Value, String>,
     (id, wrote): (Option<WriteId>, Option<Wrote>),
 ) {
+    // An engine save not taken in yet is older than the version recorded here.
+    engine_saves(app);
     let stamp = wrote.map(|(stamp, _)| stamp);
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -546,26 +548,31 @@ fn finish(
     }
 }
 
-/// The engine's `document.save`, which does not run through [`write_plan`], wrote document `uid` to
-/// `path`. When that is the document's own file, the next save compares the file with the version just
-/// written, and an automatic save that was pending or refused is the timer's to start again. A save
+/// Takes in the saves the engine wrote itself (`document.save`, on its own or as a step of a batch, an
+/// action or a script), which do not run through [`write_plan`]. The next save of each document
+/// compares its file with the version the engine wrote, so a change another app made since is asked
+/// about, and an automatic save that was pending or refused is the timer's to start again. A save
 /// panel or question open for the document stays.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn engine_wrote(app: &mut VectorcraftApp, uid: u64, path: &str) {
-    let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
-    let Some(own) = own.filter(|own| same_file(Path::new(path), Path::new(own))) else { return };
-    crate::autosave::hand_over(app, uid);
-    let own = Path::new(&own);
-    if may_read(ScopeHandle::capture(), own) {
-        app.saves.watch.known_now(save_key(uid), own);
-    } else {
-        app.saves.watch.known_stamp_only(save_key(uid), own);
+pub(crate) fn engine_saves(app: &mut VectorcraftApp) {
+    for saved in app.session.take_saved_files() {
+        // Moved to another file since: that file's version is recorded by what moved it.
+        if !app.session.documents().iter().any(|d| d.uid == saved.uid && d.path.as_deref() == Some(saved.path.as_str())) {
+            continue;
+        }
+        crate::autosave::hand_over(app, saved.uid);
+        let (key, path, stamp) = (save_key(saved.uid), Path::new(&saved.path), Some(FileStamp::of(&saved.metadata)));
+        if may_read(ScopeHandle::capture(), path) {
+            app.saves.watch.known_as_digest(key, path, stamp, saved.digest);
+        } else {
+            app.saves.watch.known_stamp_only_as(key, path, stamp);
+        }
     }
 }
 
 /// The web has no automatic saves and no file comparisons.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn engine_wrote(_: &mut VectorcraftApp, _: u64, _: &str) {}
+pub(crate) fn engine_saves(_: &mut VectorcraftApp) {}
 
 /// Whether `a` and `b` name the same file: equal paths, or paths with the same file name that
 /// resolve to the same file (a relative path, `..` or a link). Paths whose file names differ in more
