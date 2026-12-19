@@ -1477,7 +1477,7 @@ impl<'a> Reader<'a> {
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
-        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size) {
+        if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).

@@ -1499,6 +1499,11 @@ impl Story {
         self.text.len()
     }
 
+    /// How many frames the story flows through.
+    pub(super) fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {

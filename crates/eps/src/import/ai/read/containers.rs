@@ -511,8 +511,14 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// An operator the reader doesn't know is scoped to its top-level object when possible.
+    /// An operator the reader doesn't know is scoped to its top-level object when possible. `An`
+    /// inside a text object is not counted.
     pub(super) fn note_unknown(&mut self, w: &str, hidden: bool) {
+        // `An` sets no geometry in a text object's frame or path, which
+        // [`crate::import::ai::text_frames`] reads from its `/Art` block.
+        if w == "An" && self.frames.iter().any(|f| matches!(&f.kind, Kind::Obj(o) if o.ty == "AI11Text")) {
+            return;
+        }
         let op: String = w.chars().take(24).collect();
         // A pattern definition or an owning mask can be on `%_` lines while still
         // determining visible art. Unknown operators there must remain unread.

@@ -91,7 +91,6 @@ impl<'a> Reader<'a> {
         if self.pattern.is_some() {
             self.unreadable("type in a pattern", false);
         }
-        self.left_out_of_symbol();
         // `1 /FreeUndo`: type in a drawn look. Its story is one of another text document
         // (`/AI11UndoFreeTextDocument`), which counts its stories on its own, so its slot has none.
         // In the look of a text object that has an appearance, the object itself follows the look,
@@ -100,6 +99,14 @@ impl<'a> Reader<'a> {
         let look = o.nums("FreeUndo").first() == Some(&1.0);
         let index = |key: &str| o.nums(key).first().copied().filter(|v| (0.0..f64::from(u32::MAX)).contains(v)).map(|v| v as u32);
         let (story, frame) = (index("StoryIndex").filter(|_| !look), index("FrameIndex").unwrap_or(0));
+        // Type in a symbol's art is kept as a slot that the import fills from the text document
+        // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
+        // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
+        // is moved off the canvas's space (an envelope's) or one without a template box to place it
+        // is left out.
+        if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+            self.left_out_of_symbol();
+        }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
         n.name = Some(match story {

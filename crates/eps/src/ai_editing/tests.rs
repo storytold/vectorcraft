@@ -8086,8 +8086,8 @@ fn generated_instance_matrices_come_back() {
     }
 }
 
-/// Type in a symbol's art is written as its outlines (the reader reads no type there), so the
-/// symbol and its instance come back; type on the layers stays type.
+/// Type in a symbol's art is written as its outlines, so the symbol and its instance come back;
+/// type on the layers stays type.
 #[test]
 fn type_in_a_symbols_art_is_written_as_its_outlines() {
     let mut doc = Document::new(200.0, 100.0);
