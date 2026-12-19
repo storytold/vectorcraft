@@ -21931,7 +21931,15 @@ type and evening out horizontal scales are not there yet.
 `addon.pathtools.centerline {tolerance?: 0.5, minimumBranchLength?: 1, keepOriginal?: false, variableWidth?: false, ids?: [id…]}`
 approximates the medial skeleton of closed filled paths and compound paths. Tolerance is in points, from 0.01 to 10;
 minimum branch length is in points, from 0 to 1,000,000. The command samples a binary mask at half the tolerance,
-prunes shorter terminal branches and fits curves. Results have no fill and use the source fill as their stroke.
+prunes short terminal branches shortest first, rejoining runs as side branches are removed, then fits curves.
+Only branches that end at a line end of the skeleton are removed; a run that ends where removed branches met, or
+that takes in a branch between two junctions, is kept.
+Skeleton spurs that narrow into an outline corner are removed. A short arm that holds its width, is at least half
+as wide as its junction, and runs at least its tip radius along the skeleton can be kept, such as a crossbar end or
+the stem under a letter's bowl.
+The two junctions of an H stay separate when each joins exactly two stem runs and the bar,
+the stems run straight and roughly parallel, and the bar runs across both.
+Results have no fill and use the source fill as their stroke.
 Strokes have round caps and joins. Width is the mean sampled diameter, or sampled diameters along an open
 variable-width stroke when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
