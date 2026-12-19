@@ -491,9 +491,11 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
+        let before = self.active().filter(|st| st.doc.type_measured.get() != cmd::fonts::generation()).and_then(|_| cmd::font_reflow_selection(self));
         let (active_changed, waits) = self.poll_fonts_quietly();
         if active_changed {
             self.notify_text_tool("text.relayout");
+            cmd::restore_font_reflow_selection(self, before);
             self.after_command(None);
         }
         waits

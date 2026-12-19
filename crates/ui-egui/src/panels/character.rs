@@ -1055,12 +1055,9 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
         app.session.poll_fonts();
         return Ok(());
     };
-    let o = app.session.tool_options();
-    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
     app.session.poll_fonts();
     let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
     let at_story = crate::menus::story_start(&before, text) + start;
-    crate::menus::select_in_story(app, text, at_story, end - start, backward);
     let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
     if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
 }
@@ -2458,7 +2455,9 @@ fn run_action(app: &mut VectorcraftApp, action: &str, params: &Value) -> Result<
         #[cfg(not(target_arch = "wasm32"))]
         "refreshFonts" => {
             let r = app.run("text.rescanFonts", json!({}))?;
-            app.status(format!("{} font families available", r["families"]));
+            if r["warning"].is_null() {
+                app.status(format!("{} font families available", r["families"]));
+            }
             Ok(r)
         }
         other => Err(format!("unknown command ui.character.{other}")),
