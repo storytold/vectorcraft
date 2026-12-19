@@ -6890,6 +6890,17 @@ fn type_in_a_symbols_art_is_kept_as_its_storys_slot() {
     assert_eq!(stories, [Some(3)]);
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    // Of type written plainly and on `%_` lines, the plain copy stays; a story only on `%_` lines stays.
+    let commented = |story: u32| -> String {
+        typed(&format!("0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n")).lines().map(|l| format!("%_{l}\n")).collect()
+    };
+    for copies in [typed(story) + &commented(3) + &commented(4), commented(3) + &typed(story) + &commented(4)] {
+        let defs = symbols(&symbol("Typed", &(dot() + &copies), 5));
+        let r = read_ok(&format!("{template}{defs}{}", layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]))));
+        assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+        let stories: Vec<_> = r.doc.symbols[0].art.children().unwrap().iter().filter_map(|n| slot_of(n.name.as_deref())).collect();
+        assert_eq!(stories, [Some(3), Some(4)], "{copies}");
+    }
     // The reader skips the frame's `An` on a layer too.
     let r = read_ok(&format!("{template}{}", layer(&typed(story))));
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);

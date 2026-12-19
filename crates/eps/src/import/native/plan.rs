@@ -1,12 +1,49 @@
+use std::collections::BTreeMap;
+
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, drawn_box, extent, join_pieces, letters,
     same_type, word_pieces, words,
 };
-use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
+use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
 /// A slot's type made from the file's text document, and roughly where it lies on the document.
 pub(super) type Made = (Box<Node>, Option<Rect>);
+
+/// The stories of a file's text document as its text objects name them, each decoded once however
+/// many name it, with their sizes known before they are decoded.
+pub(super) struct StoryReads<'a> {
+    texts: Option<&'a Texts>,
+    sizes: BTreeMap<u32, Option<(usize, usize)>>,
+    read: BTreeMap<u32, Option<Arc<Story>>>,
+}
+
+impl<'a> StoryReads<'a> {
+    /// The stories of `texts`: none without a text document.
+    pub(super) fn of(texts: Option<&'a Texts>) -> Self {
+        Self { texts, sizes: BTreeMap::new(), read: BTreeMap::new() }
+    }
+
+    /// The frames and size of the story slot `info` names ([`Texts::story_size`]).
+    pub(super) fn size(&mut self, info: &SlotInfo) -> Option<(usize, usize)> {
+        let n = info.story?;
+        *self.sizes.entry(n).or_insert_with(|| self.texts?.story_size(n as usize))
+    }
+
+    /// The sizes of the stories `infos` name, added up for each slot.
+    pub(super) fn size_of_all(&mut self, infos: &[SlotInfo]) -> usize {
+        infos.iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
+    }
+
+    /// The story each of `infos` names, where the text document makes it.
+    pub(super) fn stories(&mut self, infos: &[SlotInfo]) -> Vec<Option<Arc<Story>>> {
+        let story = |i: &SlotInfo| {
+            let n = i.story?;
+            self.read.entry(n).or_insert_with(|| self.texts?.story(n as usize).map(Arc::new)).clone()
+        };
+        infos.iter().map(story).collect()
+    }
+}
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
 /// whose story describes them, including hidden slots.

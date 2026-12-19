@@ -765,6 +765,8 @@ impl DocFont {
 thread_local! {
     /// How many times [`Texts::read`] has read a text document on this thread.
     pub(super) static TEXTS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many stories [`Texts::story`] was asked for on this thread.
+    pub(super) static STORIES_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The text document of an editing copy.
@@ -1032,8 +1034,26 @@ impl Texts {
         orientation.and_then(Val::num) == Some(2.0)
     }
 
+    /// How many frames story `i` flows through, and its size: its bytes of text and the path segments
+    /// of those frames, a frame named again counted again. They are counted without decoding the
+    /// story, so that its size can be held to a limit first. `None` for a story [`Self::story`]
+    /// doesn't read for want of text or frames, or for too much text.
+    pub(super) fn story_size(&self, i: usize) -> Option<(usize, usize)> {
+        let s = self.stories.get(i)?;
+        let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?;
+        let view = s.get("1")?.get("0")?.list();
+        let segments = |f: &Val| {
+            let frame = f.get("0").and_then(Val::num).and_then(|n| self.frames.get(n as usize));
+            frame.and_then(|f| f.get("0")?.get("1")?.get("0")).map_or(0, |n| n.list().len() / 8)
+        };
+        let frames = view.len().min(MAX_FRAMES);
+        (frames > 0).then(|| (frames, view.iter().take(MAX_FRAMES).map(segments).fold(text.len(), usize::saturating_add)))
+    }
+
     /// Story `i`, if its frames are of kinds this reads.
     pub(super) fn story(&self, i: usize) -> Option<Story> {
+        #[cfg(test)]
+        STORIES_DECODED.set(STORIES_DECODED.get() + 1);
         let s = self.stories.get(i)?;
         let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?.to_string();
         let view = s.get("1")?;
@@ -1494,16 +1514,6 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
-    /// How many bytes of text the story has.
-    pub(super) fn len(&self) -> usize {
-        self.text.len()
-    }
-
-    /// How many frames the story flows through.
-    pub(super) fn frame_count(&self) -> usize {
-        self.frames.len()
-    }
-
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {

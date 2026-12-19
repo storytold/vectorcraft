@@ -1112,9 +1112,9 @@ fn envelope_text_slots(node: &Node, out: &mut Vec<Node>) {
     }
 }
 
-/// The text objects written twice, plainly and on `%_` lines: the commented copy (`hidden`) of a
-/// story that also has a plain one goes.
-pub(super) fn drop_commented_copies(layers: &mut [Arc<Node>], hidden: &HashSet<NodeId>) {
+/// The text objects written twice in `nodes` (a file's layers, or a symbol's art), plainly and on
+/// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes.
+pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>) {
     fn plain(nodes: &[Arc<Node>], hidden: &HashSet<NodeId>, out: &mut HashSet<u32>) {
         for n in nodes {
             match slot_of(n.name.as_deref()) {
@@ -1140,14 +1140,9 @@ pub(super) fn drop_commented_copies(layers: &mut [Arc<Node>], hidden: &HashSet<N
         }
     }
     let mut stories = HashSet::new();
-    plain(layers, hidden, &mut stories);
-    if stories.is_empty() {
-        return;
-    }
-    for l in layers.iter_mut() {
-        if let Some(c) = Arc::make_mut(l).children_mut() {
-            drop(c, hidden, &stories);
-        }
+    plain(nodes, hidden, &mut stories);
+    if !stories.is_empty() {
+        drop(nodes, hidden, &stories);
     }
 }
 

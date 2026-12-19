@@ -1896,7 +1896,7 @@ fn a_file_whose_layers_cant_be_used_keeps_its_graphic_styles() {
 
 /// A symbol named `name` whose art is `art` (in the symbol's space, y down), with the registration
 /// point `registration` (1 to 9 from the top left, row by row), as the editing data defines it.
-fn symbol_def(name: &str, art: &str, registration: u32) -> String {
+pub(super) fn symbol_def(name: &str, art: &str, registration: u32) -> String {
     format!(
         "%AI14_BeginSymbol\n({name})\n0 A\n0 Xw\n0 Ae\nu\n{art}U\n%_/ArtDictionary :\n%_{registration} /Int (AI13PatternRegistrationType) ,\n%_;\n%_\n9 () XW\n%AI10_EndSymbol\n"
     )
@@ -1977,7 +1977,7 @@ fn an_eps_without_layers_keeps_its_symbols() {
 
 /// A text object of story `story` in an area frame, the rectangle `x0 y0 x1 y1` of a symbol's space,
 /// its frame's art ending with `An`, which sets no geometry.
-fn symbol_area_object(story: u32, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> String {
+pub(super) fn symbol_area_object(story: u32, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> String {
     format!(
         "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{x0} {y0} m\n{x1} {y0} L\n{x1} {y1} L\n{x0} {y1} L\n{x0} {y0} L\nn\n1 An\nX+\n; /ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
     )
@@ -2206,6 +2206,54 @@ fn symbols_that_repeat_a_story_past_the_limit_leave_the_layers_unread() {
     let layers = layer("Spare", false, "/SymbolInstance :\n(Long) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
     let r = import(&eps(&page_square(10, 10), &native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{:?}", r.warnings);
+}
+
+/// A frame of area type whose path has `segments` segments.
+fn many_segment_frame(segments: usize) -> String {
+    format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {}] >> /2 << /0 1 >> >> >>", "0 0 0 0 9 9 9 9 ".repeat(segments))
+}
+
+/// The stories of a file whose type is too much to import, or doesn't come in, are turned down by
+/// their frames and sizes, before any is decoded: a symbol's story through more than one frame, a
+/// symbol's stories past the text limit by the path segments of their frame, and a layer's story
+/// past it by one frame it names again and again.
+#[test]
+fn type_past_the_limits_is_turned_down_before_its_stories_are_decoded() {
+    let symbol = |objects: &str| format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", objects, 5));
+    let instance = layer("Spare", false, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let again = vec![0; 4096];
+    for (what, why, art, segments, frames) in [
+        ("frames of a symbol's story", "symbol holds type", symbol(&text_object(0)) + &instance, 4, &again[..2]),
+        ("segments of a symbol's stories", "too much text", symbol(&text_object(0).repeat(1025)) + &instance, 1 << 14, &again[..1]),
+        ("segments of a layer's story", "too much text", layer("Art", true, &text_object(0)), 1 << 12, &again[..]),
+    ] {
+        let doc = document_of(&[many_segment_frame(segments)], &[story("Hi\\r", frames, "/0 0", "/1 8.0")]);
+        let file = eps(&page_square(10, 10), &native_with_text(&art, &doc));
+        crate::import::ate::STORIES_DECODED.set(0);
+        let r = import(&file).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains(why)), "{what}: {:?}", r.warnings);
+        assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
+    }
+}
+
+/// A story that the type of several symbols and of a layer names is decoded once.
+#[test]
+fn a_story_of_several_symbols_and_a_layer_is_decoded_once() {
+    let symbols: String = ["One", "Two", "Three"].map(|name| symbol_def(name, &text_object(0), 5)).concat();
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0));
+    let art = native_with_text(&format!("%AI5_Begin_NonPrinting\n{symbols}%AI5_End_NonPrinting--\n{layers}"), &symbol_text_document(false));
+    let file = eps(&page_square(10, 10), &art);
+    crate::import::ate::STORIES_DECODED.set(0);
+    let r = import(&file).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(crate::import::ate::STORIES_DECODED.get(), 1);
+    assert_eq!(text_of(&r.document.layers[1]).len(), 1);
+    for s in &r.document.symbols {
+        let mut texts = vec![];
+        symbol_texts(&s.art, &mut texts);
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{}", s.name);
+    }
+    assert_eq!(r.document.symbols.len(), 3);
 }
 
 /// A file whose symbols' type its text document doesn't make (here it has none) isn't read from its

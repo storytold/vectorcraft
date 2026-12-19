@@ -3,13 +3,15 @@
 //! file's text document makes of its story, placed in the symbol's space. Instances of the symbol
 //! then draw the type wherever they are, as the page draws it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kurbo::BezPath;
+use vectorcraft_doc::TextObject;
 
-use super::plan::{Made, blank_frame, make_slots};
+use super::build::SlotFonts;
+use super::plan::{Made, StoryReads, blank_frame, make_slots};
 use super::slots::{Content, MAX_PAIRS, MAX_TEXT, SlotInfo, collect_slots, fill_slots, private_use, words};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, Story, Texts, ai};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
 const MAX_NESTING: usize = 16;
@@ -35,6 +37,9 @@ const SYMBOL_TYPE_PLACES: &str = "its symbols' type is placed too many times, or
 
 /// Why layer slots that need page type can't be filled when symbol instances also draw it.
 pub(super) const SYMBOL_TYPE_SHARED_PAGE: &str = "its symbols' type and its layers' type that isn't made share its page";
+
+/// The paths of text frames, by the story and the frame's place in it.
+type Frames = HashMap<(u32, usize), BezPath>;
 
 /// Where a symbol's type draws, whether it shows, and its spelling shared by every instance.
 pub(super) struct Region {
@@ -129,7 +134,7 @@ fn node_spelling(n: &Node, out: &mut Spelling, depth: usize) {
 
 /// Copies the `/Art` frames from [`ai::text_frames`] referenced by text slots in `doc`'s symbols
 /// for [`fill_symbol_type`], cloning each available `(story, frame)` key's path once.
-pub(super) fn symbol_frames(doc: &Document, frames: &HashMap<(u32, usize), BezPath>) -> HashMap<(u32, usize), BezPath> {
+pub(super) fn symbol_frames(doc: &Document, frames: &Frames) -> Frames {
     let mut infos = vec![];
     for s in &doc.symbols {
         collect_slots(std::slice::from_ref(&s.art), true, &mut infos);
@@ -148,16 +153,19 @@ pub(super) fn symbol_frames(doc: &Document, frames: &HashMap<(u32, usize), BezPa
 /// What each text slot in `art` (a symbol's) takes: the type the text document `texts` makes of
 /// its story in the symbol's space, an empty frame for a blank story in an area frame or on a path,
 /// and nothing for a blank story of point type. `frames` has the text objects' own frames, in the
-/// symbol's space as the file writes them. With the slots' regions in the symbol's space. Each
-/// slot's story length and frame's path elements count against `budget` before any frame path or
-/// type is made. An error when the text document doesn't make one of the stories, when a story
-/// flows through more than one frame, or when the slots would take more than `budget`.
+/// symbol's space as the file writes them, and `bind` sets type in the fonts the file's PDF part
+/// carries for it. With the slots' regions in the symbol's space. Each slot's story size
+/// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
+/// decoded and any frame path or type is made. An error when the text document doesn't make one of
+/// the stories, when a story flows through more than one frame, or when the slots would take more
+/// than `budget`.
 fn symbol_content(
     art: &Arc<Node>,
-    texts: &Texts,
-    frames: &HashMap<(u32, usize), BezPath>,
+    read: &mut StoryReads<'_>,
+    frames: &Frames,
     template: (f64, f64),
     budget: &mut usize,
+    bind: &mut dyn FnMut(&mut TextObject) -> bool,
     notes: &mut Vec<String>,
 ) -> Result<(Vec<Content>, Vec<Region>), &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
@@ -165,21 +173,22 @@ fn symbol_content(
     if infos.iter().any(|i| i.look.is_some() || i.story.is_none() || i.frame > 0) {
         return Err(SYMBOL_TYPE_UNREAD);
     }
-    let mut read: BTreeMap<u32, Option<Arc<Story>>> = BTreeMap::new();
-    let stories: Vec<Option<Arc<Story>>> =
-        infos.iter().map(|i| i.story.and_then(|n| read.entry(n).or_insert_with(|| texts.story(n as usize).map(Arc::new)).clone())).collect();
     let mut length = 0usize;
-    for (info, story) in infos.iter().zip(&stories) {
-        let story = story.as_ref().filter(|s| s.frame_count() == 1).ok_or(SYMBOL_TYPE_UNREAD)?;
+    for info in &infos {
+        let (_, size) = read.size(info).filter(|(frames, _)| *frames == 1).ok_or(SYMBOL_TYPE_UNREAD)?;
         let frame_len = info.story.and_then(|s| frames.get(&(s, info.frame))).map_or(0, |p| p.elements().len());
-        length = length.saturating_add(story.len()).saturating_add(frame_len);
+        length = length.saturating_add(size).saturating_add(frame_len);
     }
     *budget = budget.checked_sub(length).ok_or(SYMBOL_TYPE_TOO_LONG)?;
+    let stories = read.stories(&infos);
+    if stories.iter().any(Option::is_none) {
+        return Err(SYMBOL_TYPE_UNREAD);
+    }
     for info in &mut infos {
         info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);
-    let made = make_slots(&infos, &stories, Some(template), to, notes, |_| false);
+    let made = make_slots(&infos, &stories, Some(template), to, notes, bind);
     let mut regions = vec![];
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
@@ -201,42 +210,37 @@ fn symbol_content(
     Ok((content, regions))
 }
 
-/// Gives the total story length and frame path elements the symbols' slots take, as
+/// Gives the total story sizes and frame path elements the symbols' slots take, as
 /// [`fill_symbol_type`] counts them. Gives `None` when any slot's type isn't made or the total
 /// exceeds [`MAX_TEXT`].
-pub(super) fn symbol_type_made(
-    doc: &Document,
-    texts: &Texts,
-    frames: &HashMap<(u32, usize), BezPath>,
-    template: Option<(f64, f64)>,
-) -> Option<usize> {
+pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames: &Frames, template: Option<(f64, f64)>) -> Option<usize> {
     let mut budget = MAX_TEXT;
     for symbol in doc.symbols.iter().filter(|s| holds_slot(&s.art, 0)) {
-        symbol_content(&symbol.art, texts, frames, template?, &mut budget, &mut vec![]).ok()?;
+        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false, &mut vec![]).ok()?;
     }
     Some(MAX_TEXT - budget)
 }
 
-/// Fills the text slots in the art of `doc`'s symbols with the type that the text document `texts`
-/// makes of their stories (see [`symbol_content`]), with `frames` from [`symbol_frames`] and the
-/// center `template` of the file's template box. Gives the regions of the type in each symbol's
-/// space, by the symbol's name, and the total story length and frame path elements its slots take.
-/// An error when a symbol holds type that isn't made, or when the slots take more than [`MAX_TEXT`]
-/// in all: the file then isn't read from its layers.
+/// Fills the text slots in the art of `doc`'s symbols with the type that the text document makes of
+/// their stories, taken from `read` (see [`symbol_content`]), with `frames` from [`symbol_frames`]
+/// and the center `template` of the file's template box, set in the fonts `fonts` has for it. Gives
+/// the regions of the type in each symbol's space, by the symbol's name, and the total story sizes
+/// and frame path elements its slots take. An error when a symbol holds type that isn't made, or
+/// when the slots take more than [`MAX_TEXT`] in all: the file then isn't read from its layers.
 fn fill_symbol_type(
     doc: &mut Document,
-    texts: Option<&Texts>,
-    frames: &HashMap<(u32, usize), BezPath>,
-    template: Option<(f64, f64)>,
+    read: &mut StoryReads<'_>,
+    (frames, template): (&Frames, Option<(f64, f64)>),
     names: &HashMap<NodeId, String>,
+    fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
 ) -> Result<(HashMap<String, Vec<Region>>, usize), String> {
     let mut regions = HashMap::new();
     let mut budget = MAX_TEXT;
     for i in 0..doc.symbols.len() {
         let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
-        let (Some(texts), Some(template)) = (texts, template) else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (content, boxes) = symbol_content(&art, texts, frames, template, &mut budget, notes)?;
+        let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
+        let (content, boxes) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
         let mut nodes = vec![art];
         let (mut empty, mut made, mut filled) = (0, vec![], HashMap::new());
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;
@@ -287,23 +291,23 @@ impl InstanceType {
 
 /// Fills the type of `doc`'s symbols ([`fill_symbol_type`], with `frames` from [`symbol_frames`]).
 /// Takes the page type their instances draw from the shown and hidden lists selected for filtering.
-/// Returns the total story length and frame path elements the symbols' slots take, the regions
+/// Returns the total story sizes and frame path elements the symbols' slots take, the regions
 /// for lists that weren't filtered, and the objects removed from the shown list. With no page text,
 /// skips placing and matching the regions. If the walk, comparisons, or substring searches exceed
 /// their limits, returns an error before taking any page type.
 pub(super) fn take_symbol_type(
     doc: &mut Document,
-    texts: Option<&Texts>,
-    frames: &HashMap<(u32, usize), BezPath>,
-    template: Option<(f64, f64)>,
+    read: &mut StoryReads<'_>,
+    frames: (&Frames, Option<(f64, f64)>),
     names: &HashMap<NodeId, String>,
     [(shown, filter_shown), (hidden, filter_hidden)]: [(&mut TextObjects, bool); 2],
+    fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
 ) -> Result<(usize, InstanceType, TextObjects), String> {
     if !symbols_hold_type(doc) {
         return Ok((0, InstanceType::default(), vec![]));
     }
-    let (regions, length) = fill_symbol_type(doc, texts, frames, template, names, notes)?;
+    let (regions, length) = fill_symbol_type(doc, read, frames, names, fonts, notes)?;
     let (instances, removed) = take_page_type(doc, &regions, [shown, hidden], [filter_shown, filter_hidden])?;
     Ok((length, instances, removed))
 }
@@ -384,15 +388,15 @@ fn take_instance_type(boxes: &[Region], page: PageType<'_>) -> Result<TextObject
 
 /// Where the type of `doc`'s symbols draws on the document: `regions` (each symbol's type's
 /// regions in its space, by its name) placed by every instance on the layers, and by instances
-/// inside the art of the symbols they show. It visits at most [`MAX_VISITS`] objects and finds at
-/// most [`MAX_PLACES`] places. Also reports whether a visit, placement, group depth, or instance
+/// inside the art of the symbols they show. Art whose instances reach no such type isn't walked
+/// ([`art_to_walk`]). It visits at most [`MAX_VISITS`] objects and finds at most [`MAX_PLACES`]
+/// places. Also reports whether a visit, placement, group depth, or instance
 /// nesting limit cut the walk short. Without regions the walk is skipped.
 fn instance_type_boxes(doc: &Document, regions: &HashMap<String, Vec<Region>>) -> (Vec<Region>, bool) {
     if regions.values().all(Vec::is_empty) {
         return (vec![], false);
     }
-    let mut walk =
-        Placing { symbols: doc.symbols.iter().map(|s| (s.name.as_str(), &s.art)).collect(), regions, visits: 0, out: vec![], cut_short: false };
+    let mut walk = Placing { symbols: art_to_walk(doc, regions), regions, visits: 0, out: vec![], cut_short: false };
     for l in &doc.layers {
         walk.place(l, Affine::IDENTITY, true, 0, 0);
         if walk.cut_short {
@@ -402,8 +406,46 @@ fn instance_type_boxes(doc: &Document, regions: &HashMap<String, Vec<Region>>) -
     (walk.out, walk.cut_short)
 }
 
+/// The art of `doc`'s symbols that shows an instance of a symbol with type in `regions`, directly or
+/// through other symbols, by the symbols' names. Each symbol's art is searched once. Art grouped
+/// deeper than the walk goes counts as such.
+fn art_to_walk<'a>(doc: &'a Document, regions: &'a HashMap<String, Vec<Region>>) -> HashMap<&'a str, &'a Arc<Node>> {
+    let mut open: Vec<&str> = regions.iter().filter(|(_, r)| !r.is_empty()).map(|(name, _)| name.as_str()).collect();
+    let mut walked: HashSet<&str> = HashSet::new();
+    let mut shown_in: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for s in &doc.symbols {
+        let name = s.name.as_str();
+        let mut instances = HashSet::new();
+        if !instances_in(&s.art, 0, &mut instances) {
+            walked.insert(name);
+            open.push(name);
+        }
+        for shown in instances {
+            shown_in.entry(shown).or_default().insert(name);
+        }
+    }
+    while let Some(name) = open.pop() {
+        open.extend(shown_in.get(name).into_iter().flatten().copied().filter(|by| walked.insert(by)));
+    }
+    doc.symbols.iter().map(|s| (s.name.as_str(), &s.art)).filter(|(name, _)| walked.contains(name)).collect()
+}
+
+/// Adds the names of the symbols whose instances are in `n`, at `depth` groups, to `out`. Whether
+/// `n` is grouped no deeper than [`MAX_GROUP_DEPTH`].
+fn instances_in<'a>(n: &'a Node, depth: usize, out: &mut HashSet<&'a str>) -> bool {
+    if depth > MAX_GROUP_DEPTH {
+        return false;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        out.insert(symbol.as_str());
+        return true;
+    }
+    n.children().into_iter().flatten().all(|c| instances_in(c, depth + 1, out))
+}
+
 /// The walk of [`instance_type_boxes`].
 struct Placing<'a> {
+    /// [`art_to_walk`].
     symbols: HashMap<&'a str, &'a Arc<Node>>,
     regions: &'a HashMap<String, Vec<Region>>,
     visits: usize,
@@ -416,7 +458,7 @@ impl Placing<'_> {
     /// whether its ancestors show. `depth` counts its groups and instances, and `nesting` counts its
     /// instances. Records when a visit, placement, depth, or nesting limit cuts the walk short.
     fn place(&mut self, n: &Node, xf: Affine, visible: bool, depth: usize, nesting: usize) {
-        if depth > MAX_GROUP_DEPTH || self.visits >= MAX_VISITS || self.out.len() >= MAX_PLACES {
+        if depth > MAX_GROUP_DEPTH || self.visits >= MAX_VISITS {
             self.cut_short = true;
             return;
         }
@@ -667,21 +709,51 @@ mod tests {
         assert!(matches!(take_page_type(&doc, &regions, [&mut shown, &mut hidden], [true, true]), Err(SYMBOL_TYPE_PLACES)));
     }
 
-    /// The walk reports when the number of places cuts it short.
+    /// Instances of symbols whose art shows no other symbol's type take one visit each, however many
+    /// objects their art holds; the type of the symbols they are next to is still placed.
     #[test]
-    fn too_many_instance_places_cut_the_walk_short() {
+    fn art_that_shows_no_symbols_type_is_not_walked() {
+        let mut doc = Document::new(100.0, 100.0);
+        let nested = instance(&mut doc, "Tag", Affine::IDENTITY);
+        for name in ["Plain", "Tag"] {
+            let art = (0..MAX_VISITS / 100).flat_map(|_| page_object(&mut doc, Rect::new(0.0, 0.0, 1.0, 1.0))).collect();
+            let art = Arc::new(Node::group(doc.alloc_id(), art));
+            doc.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+        }
+        let outer = Arc::new(Node::group(doc.alloc_id(), vec![nested]));
+        doc.symbols.push(Symbol { name: "Outer".into(), art: outer, dynamic: false });
+        let layer = doc.layers[0].id;
+        for name in std::iter::repeat_n("Plain", 101).chain(std::iter::repeat_n("Tag", 101)).chain(["Outer"]) {
+            let next = instance(&mut doc, name, Affine::IDENTITY);
+            doc.children_mut(Some(layer)).unwrap().push(next);
+        }
+        let regions = HashMap::from([("Tag".into(), vec![region(Rect::new(0.0, 0.0, 1.0, 1.0), "")]), ("Plain".into(), vec![])]);
+        assert_eq!(art_to_walk(&doc, &regions).into_keys().collect::<Vec<_>>(), ["Outer"]);
+        let (boxes, cut_short) = instance_type_boxes(&doc, &regions);
+        assert_eq!((boxes.len(), cut_short), (102, false));
+    }
+
+    /// The walk finds `MAX_PLACES` places, past which it reports that the limit cut it short. The
+    /// objects after the last place are walked.
+    #[test]
+    fn instance_places_past_the_limit_cut_the_walk_short() {
         let mut doc = Document::new(100.0, 100.0);
         let art = Arc::new(Node::group(doc.alloc_id(), vec![]));
         doc.symbols.push(Symbol { name: "Tag".into(), art, dynamic: false });
         let regions = HashMap::from([("Tag".into(), vec![region(Rect::new(0.0, 0.0, 1.0, 1.0), "")])]);
         let layer = doc.layers[0].id;
-        let first = instance(&mut doc, "Tag", Affine::IDENTITY);
-        doc.children_mut(Some(layer)).unwrap().push(first);
-        assert!(!instance_type_boxes(&doc, &regions).1);
         for _ in 0..MAX_PLACES {
             let next = instance(&mut doc, "Tag", Affine::IDENTITY);
             doc.children_mut(Some(layer)).unwrap().push(next);
         }
-        assert!(instance_type_boxes(&doc, &regions).1);
+        // Art that places no type can still follow the last place.
+        let plain = page_object(&mut doc, Rect::new(0.0, 0.0, 1.0, 1.0)).remove(0);
+        doc.children_mut(Some(layer)).unwrap().push(plain);
+        let (boxes, cut_short) = instance_type_boxes(&doc, &regions);
+        assert_eq!((boxes.len(), cut_short), (MAX_PLACES, false));
+        let past = instance(&mut doc, "Tag", Affine::IDENTITY);
+        doc.children_mut(Some(layer)).unwrap().push(past);
+        let (boxes, cut_short) = instance_type_boxes(&doc, &regions);
+        assert_eq!((boxes.len(), cut_short), (MAX_PLACES, true));
     }
 }

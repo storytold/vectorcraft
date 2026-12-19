@@ -2,7 +2,7 @@ use super::compare::{
     MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, pixels_compared,
 };
-use super::plan::{made_only, make_slots, plan, readable_all};
+use super::plan::{StoryReads, made_only, make_slots, plan, readable_all};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
@@ -15,7 +15,7 @@ use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{PlacedDocument, Symbol};
+use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -243,22 +243,17 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     }
     let symbol_frames = symbol_frames(&structure.doc, frames);
     let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
+    let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too: the page isn't there to draw it.
-    let Some(symbol_text) = symbol_type_made(&structure.doc, texts, &symbol_frames, template) else { return false };
-    let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
-    let stories: Vec<Option<Arc<Story>>> = infos
-        .iter()
-        .map(|i| {
-            let n = i.story?;
-            read.entry(n).or_insert_with(|| texts.story(n as usize).map(Arc::new)).clone()
-        })
-        .collect();
+    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &symbol_frames, template) else { return false };
     // Each slot needs its story, and the layers and symbols share the text limit.
-    if stories.iter().any(Option::is_none) || stories.iter().flatten().map(|s| s.len()).sum::<usize>().saturating_add(symbol_text) > MAX_TEXT {
+    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
         return false;
     }
-    make_slots(&infos, &stories, template, structure.to_doc, &mut vec![], |_| false).iter().all(Option::is_some)
+    let stories = read.stories(&infos);
+    stories.iter().all(Option::is_some)
+        && make_slots(&infos, &stories, template, structure.to_doc, &mut vec![], |_| false).iter().all(Option::is_some)
 }
 
 /// The scale at which the artboards of `structure` are the pages `pages` (each its width and height
@@ -349,12 +344,16 @@ fn page_size_mismatch(rect: Rect, page_rect: Rect, points_per_unit: f64) -> Stri
 
 /// The fonts a `.ai`'s PDF part carries for the type its editing data reads ([`PageFonts`]), and
 /// those stored in the document so far.
-struct SlotFonts<'a> {
+pub(super) struct SlotFonts<'a> {
     fonts: &'a PageFonts,
     bindings: PageFontBindings,
 }
 
 impl<'a> SlotFonts<'a> {
+    fn new(fonts: &'a PageFonts) -> Self {
+        Self { fonts, bindings: PageFontBindings::default() }
+    }
+
     /// `given`, or else the fonts the page `page` carries ([`PageFonts::of`]), kept in `derived`.
     fn of(given: Option<&'a PageFonts>, page: Option<&Document>, derived: &'a mut Option<PageFonts>) -> &'a PageFonts {
         match given {
@@ -363,18 +362,22 @@ impl<'a> SlotFonts<'a> {
         }
     }
 
+    /// Set `t` in the fonts the PDF part carries for it, stored among `images`, and say whether it
+    /// took any.
+    pub(super) fn bind(&mut self, t: &mut vectorcraft_doc::TextObject, images: &mut std::collections::BTreeMap<String, ImageBlob>) -> bool {
+        self.fonts.bind_text(t, images, &mut self.bindings)
+    }
+
     /// Make each slot's type and fit it in the fonts the PDF part carries for it.
     fn make(
+        &mut self,
         doc: &mut Document,
-        fonts: &'a PageFonts,
         infos: &[SlotInfo],
         stories: &[Option<Arc<Story>>],
         (template, to_doc): (Option<(f64, f64)>, Affine),
         notes: &mut Vec<String>,
-    ) -> (Self, Vec<Option<super::plan::Made>>) {
-        let mut bindings = PageFontBindings::default();
-        let made = make_slots(infos, stories, template, to_doc, notes, |t| fonts.bind_text(t, &mut doc.images, &mut bindings));
-        (Self { fonts, bindings }, made)
+    ) -> Vec<Option<super::plan::Made>> {
+        make_slots(infos, stories, template, to_doc, notes, |t| self.bind(t, &mut doc.images))
     }
 
     /// [`PageFonts::keep_in`] for the rest of `doc`'s type.
@@ -583,13 +586,17 @@ pub(super) fn build_weighing(
     // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
     // to instances when the layers have no slots.
     let none_shown = !infos.iter().any(|i| i.shown);
+    // Each story is read once, however many text objects name it.
+    let mut read = StoryReads::of(texts);
+    let mut derived = None;
+    let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
     let (symbol_text, instances, symbol_shown) = take_symbol_type(
         &mut doc,
-        texts,
-        &symbol_frames,
-        center,
+        &mut read,
+        (&symbol_frames, center),
         &slot_names,
         [(&mut shown, none_shown), (&mut hidden, infos.is_empty())],
+        &mut page_fonts,
         &mut warnings,
     )?;
     // The page's type inside an unread object's box comes in with the page's art that replaces the
@@ -599,26 +606,20 @@ pub(super) fn build_weighing(
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
     take_type_proportions(&mut doc.setup, texts);
-    // Each story is read once, however many text objects name it.
-    let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
-    let stories: Vec<Option<Arc<Story>>> = infos
-        .iter()
-        .map(|i| {
-            let n = i.story?;
-            read.entry(n).or_insert_with(|| texts.and_then(|t| t.story(n as usize)).map(Arc::new)).clone()
-        })
-        .collect();
-    if stories.iter().flatten().map(|s| s.len()).sum::<usize>().saturating_add(symbol_text) > MAX_TEXT {
+    // The stories' sizes are held to the limit before any is decoded.
+    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
         return Err("it has too much text".into());
     }
+    let stories = read.stories(&infos);
     let template = center;
     let mut notes = warnings;
-    let mut derived = None;
-    let fonts = SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived);
-    let (mut page_fonts, made) = SlotFonts::make(&mut doc, fonts, &infos, &stories, (template, to_doc), &mut notes);
+    let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
     let (content, reflow) = slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
+    // Where the symbols' instances draw the page's type and no layer slot shows, the page's type is
+    // all laid out again too (`symbol_shown` is empty while a layer slot shows).
+    let reflow = reflow || !symbol_shown.is_empty();
     // The glyphs left out with the rest of the page's art, and how many text objects take type of
     // the page right next to them (not counted past `MAX_PAIRS` comparisons).
     let compared = lone.len().saturating_mul(shown.iter().chain(&hidden).map(Vec::len).sum());
@@ -2586,7 +2587,7 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
 mod candidate_tests {
     use super::*;
 
-    use vectorcraft_doc::{ImageBlob, ImageObject};
+    use vectorcraft_doc::ImageObject;
 
     /// The pages compared stop where their drawings would take more than the pixels allowed.
     #[test]

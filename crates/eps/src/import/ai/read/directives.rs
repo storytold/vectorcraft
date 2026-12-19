@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use super::super::brush;
 use super::art::{four, sane, two};
+use super::containers::drop_commented_copies;
 use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
 use super::types::{
@@ -659,7 +660,10 @@ impl<'a> Reader<'a> {
         let (registration, dynamic) = (head.registration, head.dynamic);
         let measured = read.is_ok() && !open && sub.unsupported.is_empty() && sub.unknown.is_empty() && sub.frames.len() == 1;
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
-        let mut kids = frame.children;
+        // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
+        let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
+        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
         // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
