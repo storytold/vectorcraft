@@ -19,7 +19,8 @@ use craft::ui::runtime::env::LengthUnits;
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
+use vectorcraft_doc::repeater::{GuideShape, MIN_FIXED_SEGMENT_GAP, RepeaterGeometry, RepeaterGrid};
+use vectorcraft_doc::{NodeKind, RepeatKind};
 
 use super::attributes::side_name;
 use super::selection_len;
@@ -63,6 +64,52 @@ fn selected(app: &mut VectorcraftApp) -> Option<Value> {
 /// Whether a Repeater is selected.
 pub(crate) fn any_selected(app: &mut VectorcraftApp) -> bool {
     selected(app).is_some()
+}
+
+/// The options of Repeater Options in a dialog, in the panel's order: the Grid layout's own, then those of every
+/// layout. The layouts' option objects (`pathOptions` and the others) stay in the panel.
+pub(crate) const DIALOG_KEYS: &[&str] = &[
+    "extentW",
+    "extentH",
+    "spaceX",
+    "spaceY",
+    "shiftX",
+    "shiftY",
+    "content",
+    "angle",
+    "fixedTileCount",
+    "verticalFirst",
+    "flipRowsHorizontal",
+    "flipRowsVertical",
+    "flipColumnsHorizontal",
+    "flipColumnsVertical",
+    "clipped",
+    "colorizer",
+    "scaling",
+    "scaleMin",
+    "scaleMax",
+    "rotateByTone",
+    "toneRotation",
+];
+
+/// The keys of [`DIALOG_KEYS`] that every layout reads; Rotation (`angle`) aside, the rest are the Grid layout's.
+const EVERY_LAYOUT_KEYS: &[&str] = &["clipped", "colorizer", "scaling", "scaleMin", "scaleMax", "rotateByTone", "toneRotation"];
+
+/// The fields Repeater Options shows for this layout, in dialog order.
+pub(crate) fn dialog_keys(layout: &RepeaterGrid) -> impl Iterator<Item = &'static str> {
+    let grid = layout.geometry == RepeaterGeometry::Grid;
+    let rotation = layout.geometry != RepeaterGeometry::AlongPath || layout.path_options.shape != GuideShape::Default;
+    DIALOG_KEYS.iter().copied().filter(move |key| if *key == "angle" { rotation } else { grid || EVERY_LAYOUT_KEYS.contains(key) })
+}
+
+/// The selected Repeater's values for the fields its layout reads, when it is the only repeat target.
+pub(crate) fn dialog_fields(app: &mut VectorcraftApp) -> Option<serde_json::Map<String, Value>> {
+    let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
+    let [id] = targets.as_slice() else { return None };
+    let options = selected(app)?;
+    let NodeKind::Repeat(spec) = &app.session.active()?.doc.node(*id)?.kind else { return None };
+    let RepeatKind::Repeater(layout) = &spec.kind else { return None };
+    Some(dialog_keys(layout).map(|key| (key.to_owned(), options[key].clone())).collect())
 }
 
 /// Runs an engine command of the panel; its error shows in the status bar.

@@ -66,6 +66,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "openPathfinderOptions",
                 ],
             ),
+            section("Repeat", &["repeatOptionsOnMake", "repeatPreviewRadialMirror", "repeaterOptionsDialog"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),

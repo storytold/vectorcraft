@@ -124,7 +124,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if crate::dialogs::plugin::open_command(app, id, &p) {
         return;
     }
-    if open_view_dialog(app, id, &p) || open_object_dialog(app, id, &p) {
+    if open_view_dialog(app, id, &p) || open_repeat_dialog(app, id, &p) || open_object_dialog(app, id, &p) {
         return;
     }
     // Help links: the command returns the URL; a menu click opens it (agents just get the URL).
@@ -224,7 +224,7 @@ fn keep_case_selection(app: &mut VectorcraftApp, (text, start): (vectorcraft_doc
     app.session.set_tool_option("select", &json!({"start": anchor, "end": caret}));
 }
 
-/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, Repeat, type, graph and View commands open when called without
+/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands open when called without
 /// params; whether `id` was one of them.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
@@ -247,21 +247,6 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Pixel Snapping Options: a dialog with the current options.
     if id == "view.snapToPixel.options" && p.as_object().is_none_or(|o| o.is_empty()) {
         crate::dialogs::pixel_snap_options::open(app);
-        return true;
-    }
-    // Repeat Options on a Repeater: the Repeater panel holds its options.
-    if id == "object.repeat.options" && p.as_object().is_none_or(|o| o.is_empty()) && crate::panels::repeater::any_selected(app) {
-        if let Err(e) = crate::panel_docking::reveal_panel(app, crate::panels::repeater::ID) {
-            app.status(e);
-        }
-        return true;
-    }
-    // Repeat Options: a dialog with the selected repeat's current values.
-    if id == "object.repeat.options"
-        && p.as_object().is_none_or(|o| o.is_empty())
-        && let Some(fields) = crate::panels::pattern_options::repeat_fields(app)
-    {
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Repeat Options", "params": fields}));
         return true;
     }
     // Area Type Options and Type on a Path Options: dialogs with the selected type's current
@@ -373,6 +358,72 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     false
 }
 
+/// The Repeat dialogs and the Repeater panel the Repeat commands open when called without params; whether `id` was
+/// one of them. Repeat Options checks its opening selection in the dialog and applies through the selection-based
+/// command.
+fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
+    if p.as_object().is_some_and(|o| !o.is_empty()) {
+        return false;
+    }
+    // Radial, Grid and Mirror with Preferences › General › Repeat › Open Repeat Options After Making
+    // a Repeat: the repeat is made, then Repeat Options opens on it. Cancel undoes a standalone make.
+    if matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror") && app.session.prefs.repeat_options_on_make {
+        let before = crate::dialogs::command::standalone_undo_step(app);
+        let journal_start = app.session.journal.len();
+        let made = match app.run(id, json!({})) {
+            Ok(result) => result["id"].as_u64(),
+            Err(e) => {
+                app.status(e);
+                return true;
+            }
+        };
+        let after = crate::dialogs::command::standalone_undo_step(app);
+        let make_journal = journal_start..app.session.journal.len();
+        if let Some(repeat) = made
+            && let Some(uid) = app.session.active().map(|st| st.uid)
+            && let Some(mut fields) = crate::panels::pattern_options::repeat_fields_for(app, vectorcraft_doc::NodeId(repeat))
+        {
+            fields["__doc"] = json!(uid);
+            match app.run("ui.paramDialog", json!({"command": "object.repeat.options", "label": "Repeat Options", "params": fields})) {
+                Ok(_) => crate::dialogs::command::cancel_undoes(app, before, after, make_journal, id),
+                Err(e) => app.status(e),
+            }
+        }
+        return true;
+    }
+    if id != "object.repeat.options" {
+        return false;
+    }
+    // Repeat Options with a Repeater target shows the Repeater panel. With Repeater Options in a
+    // Dialog on, a single Repeater target opens the dialog for its layout.
+    if crate::panels::repeater::any_selected(app) {
+        if app.session.prefs.repeater_options_dialog
+            && let Some(uid) = app.session.active().map(|st| st.uid)
+            && let Some(mut fields) = crate::panels::repeater::dialog_fields(app)
+        {
+            fields.insert("__doc".into(), json!(uid));
+            let params = json!({"command": "object.repeater.options", "label": "Repeater Options", "params": fields});
+            if let Err(e) = app.run("ui.paramDialog", params) {
+                app.status(e);
+            }
+            return true;
+        }
+        if let Err(e) = crate::panel_docking::reveal_panel(app, crate::panels::repeater::ID) {
+            app.status(e);
+        }
+        return true;
+    }
+    // Repeat Options opens with the first repeat's values and checks that the selected targets stay the same.
+    if let Some(uid) = app.session.active().map(|st| st.uid)
+        && let Some((_, mut fields)) = crate::panels::pattern_options::repeat_fields(app)
+    {
+        fields["__doc"] = json!(uid);
+        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Repeat Options", "params": fields}));
+        return true;
+    }
+    false
+}
+
 /// The dialogs the selection, raster, wrap, blend and Expand commands open, and the panel the Asset Export commands
 /// open, when called without params; whether `id` was one of them.
 fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
@@ -456,6 +507,45 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The labels of Object › Repeat's Radial, Grid and Mirror end in "…" only while they open Repeat Options after
+    /// the make.
+    #[test]
+    fn repeat_make_labels_end_in_an_ellipsis_only_while_they_open_options() {
+        let labels = |on: bool| -> Vec<String> {
+            let listed = crate::menus::Listed { repeat_options_on_make: on, ..Default::default() };
+            let tree = crate::menus::menu_tree_named(true, &listed);
+            let repeat = tree
+                .iter()
+                .filter(|(title, _)| *title == "Object")
+                .flat_map(|(_, nodes)| nodes)
+                .find_map(|n| match n {
+                    crate::menus::Node::Submenu { label, children, .. } if label.as_str() == "Repeat" => Some(children),
+                    _ => None,
+                })
+                .expect("Object › Repeat");
+            repeat
+                .iter()
+                .filter_map(|n| match n {
+                    crate::menus::Node::Item(item) if item.command.id.starts_with("object.repeat") => Some(item.label.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(labels(false)[..3], ["Radial", "Grid", "Mirror"]);
+        assert_eq!(labels(true)[..3], ["Radial…", "Grid…", "Mirror…"]);
+        assert_eq!(labels(true)[3..], labels(false)[3..], "the other items keep their labels");
+
+        // In another language each shows its plain label's translation followed by "…".
+        use crate::i18n::LangExt as _;
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fr").unwrap());
+        let shown = |label: &str| crate::menus::shown_label(&app, "object.repeat.grid", &Value::Null, label);
+        let (plain, dotted) = (shown("Grid"), shown("Grid…"));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_ne!(plain, "Grid", "French translates Grid");
+        assert_eq!(dotted, format!("{plain}…"));
+    }
 
     #[test]
     fn repeat_options_opens_the_repeater_panel_only_without_params() {

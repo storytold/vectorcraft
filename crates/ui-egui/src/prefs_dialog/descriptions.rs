@@ -74,6 +74,15 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
+        "repeatOptionsOnMake",
+        "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog removes the repeat again while it is still the last edit. When off, the repeat is made with its default options.",
+    ),
+    ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
+    (
+        "repeaterOptionsDialog",
+        "Object › Repeat › Options… opens a dialog with a Preview checkbox when the only repeat target is a Repeater. If the selection includes a Repeater and this preference is off or there are multiple repeat targets, Options… shows the Repeater panel.",
+    ),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),

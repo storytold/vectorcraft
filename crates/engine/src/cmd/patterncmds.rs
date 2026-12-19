@@ -226,7 +226,7 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 
 /// The repeats of the selection: selected ones, and those around a selected object. None while
 /// an object of a dynamic symbol instance's art is selected.
-pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
+pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
