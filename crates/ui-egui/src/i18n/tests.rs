@@ -344,8 +344,8 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
     assert!(has_face_for("lo", &[&["Laoo"]]));
 }
 
-/// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
-/// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
+/// The web build embeds only its Japanese interface face and serves the rest (the `startup`,
+/// `demand` and `background+interface` lines of `crates/text/web-fonts.txt`). It offers every language the
 /// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao and Hebrew where the
 /// checkout has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
@@ -355,7 +355,7 @@ fn web_serves_a_face_for_every_offered_language() {
         eprintln!("skipped: built without craft-fonts");
         return;
     }
-    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.interface).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
     for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr")] {
         if has(script) {
@@ -454,7 +454,7 @@ fn web_offers_arabic_with_the_served_arabic_face() {
         eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
         return;
     }
-    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.interface).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
     assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
     assert!(offered_codes(true, &web).contains(&"ar"));

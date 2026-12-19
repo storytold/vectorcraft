@@ -8,8 +8,11 @@ pub struct Listed<'a> {
     /// `startup` (fetched before the app starts).
     pub startup: bool,
     /// `demand` (fetched when the interface needs a character of one of the face's scripts).
-    /// Neither this nor `startup`: `background`.
+    /// Neither this nor `startup`: fetched in the background.
     pub demand: bool,
+    /// Include in the browser's interface font stack. Background+interface faces are loaded both
+    /// for document fallback and on demand if the interface needs their script.
+    pub interface: bool,
     pub family: &'a str,
     pub style: &'a str,
 }
@@ -26,18 +29,25 @@ pub fn parse_list(text: &str) -> Result<Vec<Listed<'_>>, String> {
         let [when, family, style] = fields.as_slice() else {
             return Err(format!("web-fonts.txt line {}: expected `when | family | style`", i + 1));
         };
-        let (startup, demand) = match *when {
-            "startup" => (true, false),
-            "background" => (false, false),
-            "demand" => (false, true),
-            other => return Err(format!("web-fonts.txt line {}: `{other}` is not startup, background or demand", i + 1)),
+        let (startup, demand, interface) = match *when {
+            "startup" => (true, false, true),
+            "background" => (false, false, false),
+            "background+interface" => (false, false, true),
+            "demand" => (false, true, true),
+            other => return Err(format!("web-fonts.txt line {}: `{other}` is not startup, background, background+interface or demand", i + 1)),
         };
         if family.is_empty() || style.is_empty() {
             return Err(format!("web-fonts.txt line {}: empty family or style", i + 1));
         }
-        out.push(Listed { startup, demand, family, style });
+        out.push(Listed { startup, demand, interface, family, style });
     }
     Ok(out)
+}
+
+/// The faces the web build serves to the interface: startup, demand, or background+interface.
+/// Background-only faces are not part of its stack.
+pub fn interface_faces(text: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(parse_list(text)?.into_iter().filter(|face| face.interface).map(|face| (face.family.to_owned(), face.style.to_owned())).collect())
 }
 
 /// Standard base64 (RFC 4648, with padding).
@@ -78,6 +88,30 @@ pub fn url(sha256: &str, file: &str) -> String {
     format!("fonts/{}/{name}", sha256.get(..16).unwrap_or(sha256))
 }
 
+/// The provider-generated interface URL before rebinding to [`url`]. Its `Embed::serve` call uses
+/// this fixed prefix followed by the manifest path below `fonts/`.
+pub fn interface_url(file: &str) -> String {
+    format!("fonts/ui/{}", file.strip_prefix("fonts/").unwrap_or(file))
+}
+
+/// Rebind the provider-generated interface table's URL fields to the same content-addressed URLs
+/// emitted in `WEB_FONTS`.
+pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> Result<String, String> {
+    let mut table = src.to_owned();
+    for (served, shared) in rewrites {
+        let old = format!("url: {:?},", served);
+        let matches = table.match_indices(&old).count();
+        if matches != 1 {
+            return Err(format!("expected one {old:?} in the generated interface table, found {matches}"));
+        }
+        table = table.replacen(&old, &format!("url: {:?},", shared), 1);
+    }
+    if table.contains("\"fonts/ui/") {
+        return Err("generated interface table still contains a fonts/ui URL".into());
+    }
+    Ok(table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,15 +142,50 @@ mod tests {
     }
 
     #[test]
+    fn interface_faces_share_their_content_addressed_url() {
+        let list = "background+interface | NanumGothic | Regular\ndemand | Noto Sans Devanagari | Regular\nbackground | Amiri | Bold\n";
+        let interface_faces = interface_faces(list).unwrap();
+        assert_eq!(interface_faces, [("NanumGothic".to_owned(), "Regular".to_owned()), ("Noto Sans Devanagari".to_owned(), "Regular".to_owned())]);
+
+        let entries = [
+            ("NanumGothic", "fonts/nanum/NanumGothic.ttf", "63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e"),
+            ("Noto Sans Devanagari", "fonts/noto/NotoSansDevanagari.ttf", "bdb350398b4b530216cadcc79117304e9eacd4d151950d0193277e18a0c0d01c"),
+        ];
+        let rewrites: Vec<_> = entries.iter().map(|(_, file, sha)| (interface_url(file), url(sha, file))).collect();
+        let provider_table =
+            entries.iter().map(|(_, file, _)| format!("ServedFace {{ url: {:?}, }}", interface_url(file))).collect::<Vec<_>>().join("\n");
+        let shared_table = shared_served_urls(&provider_table, &rewrites).unwrap();
+        for (_, file, sha) in entries {
+            let shared = url(sha, file);
+            assert!(shared_table.contains(&format!("url: {shared:?}")), "provider URL was not rebound to {shared}");
+        }
+        assert!(!shared_table.contains("\"fonts/ui/"), "the second URL namespace is eliminated");
+    }
+
+    #[test]
+    fn shared_served_urls_rejects_missing_duplicate_and_residual_urls() {
+        let mapping = [("fonts/ui/a.ttf".to_owned(), "fonts/1234567890abcdef/a.ttf".to_owned())];
+        assert!(shared_served_urls("ServedFace { url: \"fonts/ui/b.ttf\", }", &mapping).is_err(), "zero matches");
+        assert!(
+            shared_served_urls("ServedFace { url: \"fonts/ui/a.ttf\", }\nServedFace { url: \"fonts/ui/a.ttf\", }", &mapping).is_err(),
+            "duplicate matches"
+        );
+        assert!(
+            shared_served_urls("ServedFace { url: \"fonts/ui/a.ttf\", }\nServedFace { url: \"fonts/ui/leftover.ttf\", }", &mapping).is_err(),
+            "leftover URL"
+        );
+    }
+
+    #[test]
     fn list_parsing() {
         let l =
             parse_list("# c\n\nstartup | Noto Sans Arabic | Regular\nbackground | Amiri | Bold Italic\ndemand | NanumGothic | Regular\n").unwrap();
         assert_eq!(
             l,
             [
-                Listed { startup: true, demand: false, family: "Noto Sans Arabic", style: "Regular" },
-                Listed { startup: false, demand: false, family: "Amiri", style: "Bold Italic" },
-                Listed { startup: false, demand: true, family: "NanumGothic", style: "Regular" }
+                Listed { startup: true, demand: false, interface: true, family: "Noto Sans Arabic", style: "Regular" },
+                Listed { startup: false, demand: false, interface: false, family: "Amiri", style: "Bold Italic" },
+                Listed { startup: false, demand: true, interface: true, family: "NanumGothic", style: "Regular" }
             ]
         );
         assert!(parse_list("soon | A | B").unwrap_err().contains("line 1"));
