@@ -1,0 +1,1 @@
+DXF and DWG import draw a block's dashes and wide polylines at each insert's scale, with one symbol per scale for such blocks, and keep a block's art apart where the nesting limit or a block placing one of its own ancestors changes what it draws (#10930). Headline numbers unchanged.

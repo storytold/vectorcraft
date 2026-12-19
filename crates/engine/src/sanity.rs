@@ -10,9 +10,7 @@ pub(crate) fn is_guide_path(d: &Document, id: NodeId) -> bool {
 pub(crate) fn deselect_guides(d: &Document, sel: &mut Selection) -> bool {
     let paths: Vec<NodeId> = sel.objects.iter().copied().filter(|id| is_guide_path(d, *id)).collect();
     let any = !paths.is_empty() || !sel.guides.is_empty();
-    for id in paths {
-        sel.remove(id);
-    }
+    sel.remove_all(paths);
     sel.guides.clear();
     sel.key_guide = None;
     // A key object kept only for the guides to line up on goes with them.
@@ -45,12 +43,12 @@ pub(crate) fn doc_sane(d: &Document, sel: &Selection) -> bool {
         && d.ruler_origin.x.abs() <= MAX_COORD
         && d.ruler_origin.y.abs() <= MAX_COORD
         && d.artboards.iter().all(|a| rect_in_range(a.rect))
-        && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= MAX_COORD)
+        && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= MAX_COORD && g.angle.is_finite())
         && objects_in_range(d, &sel.objects)
 }
 
 /// Is every edge of `r` finite and within [`MAX_COORD`] of the origin?
-pub(crate) fn rect_in_range(r: vectorcraft_geom::Rect) -> bool {
+pub(crate) fn rect_in_range(r: craft_geom::Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
 }
 
@@ -86,7 +84,7 @@ const POINTS_LIMIT: f64 = MAX_COORD * (1.0 - 1e-9);
 /// Whether every anchor and handle of path `n`, or of each path of compound path `n`, is finite and
 /// within [`POINTS_LIMIT`]. `false` for any other object.
 fn points_in_range(n: &vectorcraft_doc::Node) -> bool {
-    let near = |p: vectorcraft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= POINTS_LIMIT && p.y.abs() <= POINTS_LIMIT;
+    let near = |p: craft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= POINTS_LIMIT && p.y.abs() <= POINTS_LIMIT;
     match &n.kind {
         NodeKind::Path { path, .. } => path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| near(a.p) && near(a.h_in) && near(a.h_out)),
         NodeKind::Compound { .. } => n.editing_children().iter().all(|c| points_in_range(c)),

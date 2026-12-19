@@ -200,9 +200,13 @@ fn invalid_values_keep_the_dialog_open() {
         ("word_min", "120"),
     ] {
         open(&mut app, "Body");
-        // The hyphenation rows take input while Hyphenation is on.
+        // The hyphenation rows take input while Hyphenation is on, and Hyphenation Zone also with a
+        // single-line composer.
         if HYPHENATION_COUNTS.contains(&key) {
             set(&app, "hyphenate", json!(true));
+        }
+        if key == "hyphenation_zone" {
+            set(&app, "composer", json!("singleLine"));
         }
         set(&app, key, json!(value));
         assert!(!ok(&mut app), "{key} = {value}");
@@ -219,6 +223,70 @@ fn invalid_values_keep_the_dialog_open() {
     set(&app, "auto_leading", json!("150"));
     assert!(ok(&mut app));
     assert_eq!(def(&app, "Body")["justification"]["auto_leading"], json!(150.0));
+}
+
+/// Hyphenation Zone takes input only while Hyphenation is on and Composition is unset or a
+/// single-line composer.
+#[test]
+fn the_hyphenation_zone_is_disabled_for_every_line_composers_or_with_hyphenation_off() {
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    for composer in [None, Some("singleLine"), Some("standardSingleLine"), Some("everyLine"), Some("standardEveryLine")] {
+        for hyphenate in [false, true] {
+            open(&mut app, "Body");
+            if let Some(composer) = composer {
+                set(&app, "composer", json!(composer));
+            }
+            set(&app, "hyphenate", json!(hyphenate));
+            let ctx = app.ui_ctx.clone().unwrap();
+            let changed = with_dialog(&app, |host, id| host.set_json_field(&ctx, id, "hyphenation_zone", json!("18")));
+            let takes_zone = matches!(composer, None | Some("singleLine" | "standardSingleLine"));
+            assert_eq!(changed.is_ok(), takes_zone && hyphenate, "composer {composer:?}, hyphenation {hyphenate}: {changed:?}");
+            cancel(&mut app);
+        }
+    }
+}
+
+/// An invalid zone left in the field does not block OK once an every-line composer disables it,
+/// and the style keeps its stored zone.
+#[test]
+fn an_invalid_zone_does_not_block_a_change_to_an_every_line_composer() {
+    let mut app = app();
+    let attrs = json!({"composer": "singleLine", "hyphenate": true, "hyphenation": {"zone": 18.0}});
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": attrs})).unwrap();
+    open(&mut app, "Body");
+    set(&app, "hyphenation_zone", json!("-1"));
+    assert!(!ok(&mut app), "the zone takes input and its value is invalid");
+    set(&app, "composer", json!("standardEveryLine"));
+    pump(&mut app);
+    assert!(ok(&mut app), "the disabled zone does not block OK");
+    let attrs = def(&app, "Body");
+    assert_eq!(attrs["composer"], json!("standardEveryLine"));
+    assert_eq!(attrs["hyphenation"]["zone"], json!(18.0));
+}
+
+/// An invalid value left in a Hyphenation option does not block OK once Hyphenation is turned off,
+/// and the style keeps its stored options.
+#[test]
+fn invalid_hyphenation_options_do_not_block_turning_hyphenation_off() {
+    let mut app = app();
+    let hyphenation = json!({"words_longer_than": 5, "after_first": 3, "before_last": 3, "hyphen_limit": 2, "zone": 18.0, "capitalized": false});
+    for (key, value) in
+        [("words_longer_than", "26"), ("after_first", "16"), ("before_last", "1.5"), ("hyphen_limit", "-1"), ("hyphenation_zone", "-1")]
+    {
+        let attrs = json!({"composer": "singleLine", "hyphenate": true, "hyphenation": hyphenation});
+        app.run("paraStyle.new", json!({"name": key, "attrs": attrs})).unwrap();
+        let stored = def(&app, key);
+        open(&mut app, key);
+        set(&app, key, json!(value));
+        assert!(!ok(&mut app), "{key} = {value} takes input and is invalid");
+        set(&app, "hyphenate", json!(false));
+        pump(&mut app);
+        assert!(ok(&mut app), "{key} = {value} is disabled and does not block OK");
+        let attrs = def(&app, key);
+        assert_eq!(attrs["hyphenate"], json!(false), "{key}");
+        assert_eq!(attrs["hyphenation"], stored["hyphenation"], "{key} keeps the stored options");
+    }
 }
 
 /// Reset Panel clears only the section shown, and General has none.

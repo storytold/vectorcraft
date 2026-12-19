@@ -1,6 +1,9 @@
 //! ScriptUI dialogs (`new Window("dialog")`, [`vectorcraft_js::scriptui`]): the description a run
 //! gives when it shows one, checked and laid out here before the app draws it, and the events the
-//! person or `script.run`'s `answers` give back.
+//! person or `script.run`'s `answers` give back. A palette (`new Window("palette")`) is described
+//! and laid out the same way; [`super::palettes`] keeps it and its events, and the host functions
+//! `palette`, `paletteShow`, `paletteUpdate`, `paletteHide`, `paletteClose` and `paletteEvent` here
+//! act for a run in a named engine, and throw [`PALETTE_NEEDS_ENGINE`] in any other.
 //!
 //! A description lists the dialog first and each control after the container that holds it. It is
 //! refused with an error thrown at `show()` when a control's container comes after it or is not a
@@ -36,6 +39,7 @@ use vectorcraft_js::{Data, HostError, HostItem, Realm, RunError};
 pub use vectorcraft_js::scriptui::{MAX_CONTROLS, MAX_DEPTH, MAX_ITEMS, MAX_TEXT_BYTES};
 
 use super::Host;
+use super::palettes::Queued;
 
 /// The largest size or place, in pixels, of a dialog or a control in it.
 pub const MAX_EXTENT: f32 = 8192.0;
@@ -143,6 +147,9 @@ pub struct UiNode {
     /// list from one that holds the same texts again.
     pub items_revision: u64,
     pub selection: Option<usize>,
+    /// How many times a list's items were added or removed, which a palette's waiting change of
+    /// the list is checked against.
+    pub revision: f64,
     pub multiline: bool,
     pub readonly: bool,
     pub rect: UiRect,
@@ -207,6 +214,12 @@ impl ScriptUiDialog {
             self.nodes.iter().enumerate().skip(1).find(|(_, n)| hit(n)).map(|(i, _)| i)
         };
         by(true).or_else(|| by(false))
+    }
+
+    /// The index in [`Self::nodes`] of the control whose id ([`UiNode::id`]) is `id`, if the dialog
+    /// has one.
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id).filter(|i| *i > 0)
     }
 }
 
@@ -516,6 +529,7 @@ pub fn parse(d: &Data) -> Result<ScriptUiDialog, HostError> {
             items,
             items_revision: number(field(f, "itemsRevision")).map_or(0, |n| n as u64),
             selection,
+            revision: number(field(f, "revision")).unwrap_or(0.0),
             multiline: flag("multiline"),
             readonly: flag("readonly"),
             rect: UiRect::default(),
@@ -709,7 +723,132 @@ fn function(link: &super::Link, f: fn(&Host, &[Data]) -> Result<Data, HostError>
 
 /// Adds `Window` to the realm, for the run `link` holds.
 pub(super) fn install(realm: &mut Realm, link: &super::Link) -> Result<(), RunError> {
-    realm.define_script_ui(vec![("open".into(), function(link, open)), ("wait".into(), function(link, wait)), ("end".into(), function(link, end))])
+    realm.define_script_ui(vec![
+        ("open".into(), function(link, open)),
+        ("wait".into(), function(link, wait)),
+        ("end".into(), function(link, end)),
+        ("palette".into(), function(link, palette)),
+        ("paletteShow".into(), function(link, palette_show)),
+        ("paletteUpdate".into(), function(link, palette_update)),
+        ("paletteHide".into(), function(link, palette_hide)),
+        ("paletteClose".into(), function(link, palette_close)),
+        ("paletteEvent".into(), function(link, palette_event)),
+        ("paletteTake".into(), function(link, palette_take)),
+        ("palettePending".into(), function(link, palette_pending)),
+        ("paletteDraw".into(), function(link, palette_draw)),
+    ])
+}
+
+/// The error of `new Window("palette")` in a run without a named engine.
+pub const PALETTE_NEEDS_ENGINE: &str = "Window: a palette needs a named engine, which keeps its controls and handlers after the script ends; put a #targetengine line with a name other than main at the top of the script";
+
+/// The named engine of the run, for a palette.
+fn palette_engine(host: &Host) -> Result<&str, HostError> {
+    host.engine.as_deref().ok_or_else(|| HostError::Error(PALETTE_NEEDS_ENGINE.into()))
+}
+
+/// A palette's id as a script holds it: a whole number from 1, or none.
+fn palette_id(d: Option<&Data>) -> Option<u64> {
+    match d {
+        Some(Data::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n < 9.0e15 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+/// `new Window("palette")`: refused in a run without a named engine.
+fn palette(host: &Host, _: &[Data]) -> Result<Data, HostError> {
+    palette_engine(host)?;
+    Ok(Data::Undefined)
+}
+
+/// A palette's `show()`, with its description and its id (none the first time). → its id.
+fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
+    let engine = palette_engine(host)?.to_string();
+    let dialog = described(host, args)?;
+    let id = palette_id(args.get(1));
+    let grants = host.disk.borrow().own().to_string();
+    let shown = host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants, &host.actions), dialog);
+    shown.map(|id| Data::Number(id as f64)).map_err(HostError::Range)
+}
+
+/// The palette `id`'s controls as a handler, `add()` or `update()` left them.
+fn palette_update(host: &Host, args: &[Data]) -> Result<Data, HostError> {
+    let engine = palette_engine(host)?.to_string();
+    let dialog = described(host, args)?;
+    if let Some(id) = palette_id(args.get(1)) {
+        host.session.borrow_mut().script_palettes.update(id, &engine, dialog);
+    }
+    Ok(Data::Undefined)
+}
+
+/// A palette's `update()` in the script's own code asks whether the app draws the palette now
+/// ([`Host::update_drawn`]). → `true` when it does, and the script then gives the palette's
+/// controls through `paletteUpdate`.
+fn palette_draw(host: &Host, _: &[Data]) -> Result<Data, HostError> {
+    palette_engine(host)?;
+    Ok(Data::Bool(host.update_drawn()))
+}
+
+/// A palette's `update()` takes the oldest event the person gave a palette of the run's engine,
+/// which no run has handled yet, as `paletteEvent` gives it; `null` when none waits. Until the next
+/// `palettePending`, `app.doScript` plays the actions of the run that showed the event's palette.
+fn palette_take(host: &Host, _: &[Data]) -> Result<Data, HostError> {
+    let engine = palette_engine(host)?.to_string();
+    let taken = host.session.borrow_mut().script_palettes.take_for(&engine);
+    let (data, actions) = match taken {
+        Some((queued, actions)) => (event_data(queued), Some(actions)),
+        None => (Data::Null, None),
+    };
+    *host.palette_actions.borrow_mut() = actions;
+    Ok(data)
+}
+
+/// Whether an event waits for a palette of the run's engine, which a palette's `update()` asks
+/// before it gives the palettes' controls and takes the event with `paletteTake`, and once more
+/// after the event's handlers end. `app.doScript` then plays the run's own actions again.
+fn palette_pending(host: &Host, _: &[Data]) -> Result<Data, HostError> {
+    *host.palette_actions.borrow_mut() = None;
+    let engine = palette_engine(host)?.to_string();
+    Ok(Data::Bool(host.session.borrow().script_palettes.waits_for(&engine)))
+}
+
+fn palette_hide(host: &Host, args: &[Data]) -> Result<Data, HostError> {
+    let engine = palette_engine(host)?.to_string();
+    if let Some(id) = palette_id(args.first()) {
+        host.session.borrow_mut().script_palettes.hide(id, &engine);
+    }
+    Ok(Data::Undefined)
+}
+
+fn palette_close(host: &Host, args: &[Data]) -> Result<Data, HostError> {
+    let engine = palette_engine(host)?.to_string();
+    if let Some(id) = palette_id(args.first()) {
+        host.session.borrow_mut().script_palettes.close(id, &engine);
+    }
+    Ok(Data::Undefined)
+}
+
+/// The event a palette handler's run is for, once: `{palette, event, id, value, element, items}`,
+/// as `show()` takes a dialog's event with the palette's id added, the id of a click's or a
+/// change's control (`element`, [`UiNode::id`]), which the run finds the control by, and for a
+/// list's change the items the palette showed; `null` for any other run, and after the first call.
+fn palette_event(host: &Host, _: &[Data]) -> Result<Data, HostError> {
+    let Some(queued) = host.palette_event.borrow_mut().take() else { return Ok(Data::Null) };
+    Ok(event_data(queued))
+}
+
+/// The waiting event `queued` as a script takes it ([`palette_event`]).
+fn event_data(queued: Queued) -> Data {
+    let Data::Object(mut fields) = queued.event.data() else { return Data::Null };
+    fields.push(("palette".into(), Data::Number(queued.palette as f64)));
+    if let Some(element) = queued.element {
+        fields.push(("element".into(), Data::Number(element as f64)));
+    }
+    if let Some((items, revision)) = queued.list {
+        fields.push(("items".into(), Data::Array(items.into_iter().map(Data::String).collect())));
+        fields.push(("revision".into(), Data::Number(revision)));
+    }
+    Data::Object(fields)
 }
 
 fn described(host: &Host, args: &[Data]) -> Result<ScriptUiDialog, HostError> {

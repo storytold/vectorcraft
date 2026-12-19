@@ -1,13 +1,26 @@
-use super::exporter::{MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, color, ctm, in_range, norm, q, to_path, writable, xf};
+use vectorcraft_effects::contour::ContourRaster;
+
+use super::exporter::{MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
+use super::nodes::PaintOverprint;
 use super::{
-    Affine, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace, Shape, Size,
-    SpreadMethod, Stop, Surface, SweepGradient, Vec2, cmyk, krilla, rgb,
+    Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
+    Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, Vec2, cmyk, krilla, rgb,
 };
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
 /// of them (its calculator function tests the stops one inside another, and viewers limit how
 /// deep), so such a gradient is drawn as an image instead ([`Exporter::area_paint`]).
 pub(super) const MAX_SWEEP_STOPS: usize = 97;
+
+#[cfg(test)]
+thread_local! {
+    /// Components allocated for DeviceN point/stop coverage on this thread.
+    pub(crate) static INK_COVERAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) -> bool {
+    opacity <= 0.0 || g.has_only_transparent_stops()
+}
 
 impl Exporter<'_> {
     /// A colour for the page, as the Output settings write it ([`ColorOut::color`]): without
@@ -87,6 +100,40 @@ impl Exporter<'_> {
         }
     }
 
+    /// The colors of the points of a gradient mesh that prints spot inks, as [`Self::spot_stops`]
+    /// writes the stops of a gradient: tints of one ink, or with other inks in a DeviceN space. A
+    /// mesh of Registration tints and paper white is written on every plate. If a mesh mixes a
+    /// positive Registration tint with other colors, the exporter warns that Registration will be
+    /// omitted from spot plates. `None` when no point prints a spot ink, and, with a warning, when
+    /// the points can't share such a space: their colors are then written as they show.
+    pub(super) fn mesh_spots(&mut self, m: &vectorcraft_doc::live::GradientMesh) -> Option<Vec<krilla::color::Color>> {
+        use vectorcraft_color::{Gradient, GradientStop, swatch::REGISTRATION};
+        if m.points.iter().all(|p| p.swatch.is_none()) {
+            return None;
+        }
+        // Paper white points print 0% of Registration.
+        let registration = |p: &vectorcraft_doc::live::MeshPoint| match &p.swatch {
+            Some(name) => (name == REGISTRATION).then_some(p.tint),
+            None => paper(&p.color).then_some(0.0),
+        };
+        if let Some(tints) = m.points.iter().map(registration).collect::<Option<Vec<f32>>>() {
+            return Some(tints.into_iter().map(|t| self.solid(&Color::BLACK, Some(REGISTRATION), t)).collect());
+        }
+        if m.points.iter().any(|p| p.swatch.as_deref() == Some(REGISTRATION) && p.tint > 0.0) {
+            self.warn("gradient meshes that mix Registration with other colors are exported without it on the spot plates");
+        }
+        // One stop per point, apart so every stop draws. The default midpoint (0.5)
+        // adds no intermediate stops, keeping output colors aligned with mesh vertices.
+        let stops = m
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| GradientStop { swatch: p.swatch.clone(), tint: p.tint, ..GradientStop::new(i as f32, p.color) })
+            .collect();
+        let stops = self.spot_stops(&Gradient { stops, ..Default::default() })?;
+        Some(stops.into_iter().map(|(_, color, _)| color).collect())
+    }
+
     /// The stops of a gradient whose every stop is a tint of one spot ink (or paper white, 0% of
     /// it) as tints of that ink — a Separation shading — with midpoints as explicit stops (the
     /// tint and opacity there are halfway). A gradient that mixes a spot ink with other colors
@@ -151,17 +198,14 @@ impl Exporter<'_> {
                 spots.push((n, self.spot_ink(n)?));
             }
         }
-        // Each stop's ink coverage: the four process inks, then one tint per spot ink.
-        let mut inks: Vec<Vec<f32>> = Vec::with_capacity(g.stops.len());
+        // Determine process inks with fixed-size storage. Validate the colorant set before
+        // allocating coverage that grows with its size, especially for large meshes.
+        let mut inks: Vec<[f32; 4]> = Vec::with_capacity(g.stops.len());
         for (s, &d) in g.stops.iter().zip(&drawn) {
-            let mut v = vec![0.0; 4 + spots.len()];
+            let mut v = [0.0; 4];
             match spot_of(doc, s) {
                 _ if !d => {}
-                Some(n) => {
-                    // A spot ink that no drawn stop prints ([`Self::printed_spot`]) has no colorant.
-                    if let Some(i) = spots.iter().position(|(m, _)| *m == n) {
-                        v[4 + i] = s.tint;
-                    }
+                Some(_) => {
                     if let Some(p) = s.plates {
                         v[..4].copy_from_slice(&p.map(|t| t.clamp(0.0, 1.0)));
                     }
@@ -187,30 +231,41 @@ impl Exporter<'_> {
             self.warn("gradients whose spot inks can't share a DeviceN color space are exported without the spot inks");
             return None;
         };
-        let color = |v: &[f32]| -> Option<krilla::color::Color> {
-            let tints = process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect();
-            Some(DnColor::new_f32(tints, space.clone())?.into())
+        // Make coverage only as its shading color is produced. Undrawn stops and
+        // zero tints contribute nothing, even when another stop names their ink.
+        let coverage = |i: usize| -> Vec<f32> {
+            let s = &g.stops[i];
+            let spot = spot_of(doc, s);
+            #[cfg(test)]
+            INK_COVERAGE.with(|n| n.set(n.get() + process.len() + spots.len()));
+            process
+                .iter()
+                .map(|&k| inks[i][k])
+                .chain(spots.iter().map(|(name, _)| if drawn[i] && spot == Some(*name) { s.tint } else { 0.0 }))
+                .collect()
         };
+        let color = |v: Vec<f32>| -> Option<krilla::color::Color> { Some(DnColor::new_f32(v, space.clone())?.into()) };
         // A Perceptual gradient: the stops on its curve, each a mix of two stops' inks.
         if let Some(curve) = g.ink_mixes() {
             return curve
                 .into_iter()
                 .map(|(o, i, w, opacity)| {
-                    let next = inks.get(i + 1).unwrap_or(&inks[i]);
-                    let mixed: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| a + (b - a) * w).collect();
-                    Some((o, color(&mixed)?, opacity))
+                    let a = coverage(i);
+                    let b = coverage((i + 1).min(g.stops.len() - 1));
+                    let mixed = a.into_iter().zip(b).map(|(a, b)| a + (b - a) * w).collect();
+                    Some((o, color(mixed)?, opacity))
                 })
                 .collect();
         }
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
-            out.push((s.offset, color(&inks[i])?, s.opacity));
+            out.push((s.offset, color(coverage(i))?, s.opacity));
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
                 let at = s.offset + (n.offset - s.offset) * s.midpoint;
-                let half: Vec<f32> = inks[i].iter().zip(&inks[i + 1]).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((at, color(&half)?, (s.opacity + n.opacity) / 2.0));
+                let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
+                out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
             }
         }
         Some(out)
@@ -375,11 +430,11 @@ impl Exporter<'_> {
                     }
                     // Painted areas get an image of the field, or a diamond's four linear gradients
                     // ([`Self::area`]); elsewhere (gradient slices) the average color stands in.
-                    GradientKind::Freeform | GradientKind::Diamond => {
-                        self.warn(if g.gradient.kind == GradientKind::Diamond {
-                            "diamond gradients in gradient slices are exported as their average color"
-                        } else {
-                            "freeform gradients are exported as their average colour"
+                    GradientKind::Freeform | GradientKind::Diamond | GradientKind::Contour => {
+                        self.warn(match g.gradient.kind {
+                            GradientKind::Diamond => "diamond gradients in gradient slices are exported as their average color",
+                            GradientKind::Contour => "contour paints without an outline are exported as their average color",
+                            _ => "freeform gradients are exported as their average colour",
                         });
                         let n = g.gradient.stops.len().max(1) as f32;
                         let mut acc = [0.0f32; 3];
@@ -425,11 +480,13 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
+        let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
         self.pattern_depth += 1;
         for t in &tiles {
             self.node(&mut cs, t, cell, true);
         }
         self.pattern_depth -= 1;
+        self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
             cs.pop();
@@ -498,7 +555,7 @@ impl Exporter<'_> {
         // Not one mixed around the hue wheel: its colors between two stops are not tints or
         // mixes of the stops' inks, so it stays an image.
         gr.method == vectorcraft_color::GradientMethod::Perceptual
-            && gr.kind != GradientKind::Freeform
+            && !matches!(gr.kind, GradientKind::Freeform | GradientKind::Contour)
             && !(fill && gr.dither)
             && (self.one_spot_ink(gr).is_some() || self.device_n_inks_only(gr))
             && gr.fits_ink_tints()
@@ -631,6 +688,135 @@ impl Exporter<'_> {
                 vectorcraft_color::gradient::MAX_SPREAD_STOPS
             ));
         }
+    }
+
+    /// Draw a contour in its path's space, using the first stop when the image cannot be written.
+    /// In an opacity mask, a failed image makes the mask art incomplete.
+    pub(super) fn contour_image(
+        &mut self,
+        s: &mut Surface,
+        paint: &Paint,
+        (path, geometry): (&krilla::geom::Path, &craft_geom::BezPath),
+        rule: krilla::paint::FillRule,
+        fill: bool,
+        style: (f32, BlendMode, PaintOverprint),
+    ) {
+        let Paint::Gradient(g) = paint else { return };
+        let stops = &g.gradient.stops;
+        if clear_contour(g, style.0) {
+            return;
+        }
+        let [a, b, c, d, _, _] = ctm(s).as_coeffs();
+        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let raster = ContourRaster::new(g, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
+        if matches!(raster, Ok(None)) {
+            return;
+        }
+        if let Ok(Some(raster)) = raster
+            && self.write_contour_image(s, paint, g, style, raster).is_some()
+        {
+            return;
+        }
+        if let Some(incomplete) = &mut self.image_left_out {
+            *incomplete = true;
+            self.warn("a contour gradient could not be rasterized in an opacity mask");
+        } else if let Some(stop) = stops.first().filter(|stop| stop.opacity > 0.0) {
+            if self.pdf13 && stop.opacity < 1.0 {
+                self.translucent_contour = true;
+                return;
+            }
+            self.warn("a contour gradient could not be rasterized and uses its first color stop");
+            if stop.plates.is_some() {
+                self.warn("a contour gradient's first-stop fallback cannot preserve mixed inks");
+            }
+            let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+            self.draw_contour(s, &paint, style, |ex, s| {
+                let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
+                s.set_stroke(None);
+                s.set_fill(Some(krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }));
+                s.draw_path(path);
+                s.set_fill(None);
+            });
+        } else {
+            self.warn("a contour gradient could not be rasterized and was left out");
+        }
+    }
+
+    fn draw_contour(
+        &mut self,
+        s: &mut Surface,
+        paint: &Paint,
+        (opacity, mode, overprint): (f32, BlendMode, PaintOverprint),
+        draw: impl FnOnce(&mut Self, &mut Surface),
+    ) {
+        overprint.draw(self, s, paint, |ex, s| {
+            let blended = mode != BlendMode::Normal;
+            let translucent = opacity < 1.0;
+            if blended {
+                s.push_blend_mode(blend(mode));
+            }
+            if translucent {
+                s.push_opacity(norm(opacity));
+            }
+            draw(ex, s);
+            if translucent {
+                s.pop();
+            }
+            if blended {
+                s.pop();
+            }
+        });
+    }
+
+    fn write_contour_image(
+        &mut self,
+        s: &mut Surface,
+        paint: &Paint,
+        g: &vectorcraft_color::GradientPaint,
+        style: (f32, BlendMode, PaintOverprint),
+        mut raster: ContourRaster,
+    ) -> Option<()> {
+        if !raster.has_visible_samples {
+            return Some(());
+        }
+        if self.pdf13 && raster.has_stop_transparency {
+            self.translucent_contour = true;
+            return Some(());
+        }
+        let bounds = raster.bounds;
+        if !super::exporter::writable(s, Affine::IDENTITY, bounds) {
+            return None;
+        }
+        let clip = if self.pdf13 {
+            let mask = raster.coverage_path(128, 65_000)?;
+            let clip = super::exporter::to_path(s, &mask)?;
+            for pixel in raster.rgba.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            Some(clip)
+        } else {
+            None
+        };
+        let pixels = if self.convert { self.out.pixels() } else { None };
+        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels)?;
+        let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
+        if clip.is_some() {
+            self.warn("contour gradients have hard raster edges in PDF 1.3");
+        }
+        self.warn("contour gradients are exported as raster images");
+        self.warn_spot_image(g);
+        self.draw_contour(s, paint, style, |_, s| {
+            if let Some(clip) = &clip {
+                s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
+            }
+            s.push_transform(&xf(Affine::translate(bounds.origin().to_vec2())));
+            s.draw_image(image, size);
+            s.pop();
+            if clip.is_some() {
+                s.pop();
+            }
+        });
+        Some(())
     }
 
     /// Draw gradient `g`, placed on `bounds`, as an image over `area`, sampled at the document's

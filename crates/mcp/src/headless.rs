@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::rasterfx::with_render_warnings;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
-use vectorcraft_geom::Point;
 use vectorcraft_render::Renderer;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
@@ -163,13 +164,11 @@ impl Headless {
             }
             None if KEYBOARD_ONLY.contains(&id) => {
                 return Err(format!(
-                    "`{id}` opens another app: only the person at the keyboard can run it in the desktop app; control and MCP requests are refused, `--connect` included"
+                    "`{id}` opens another app: only the person at the keyboard can run it in the desktop app; control and MCP requests are refused, in the open window too"
                 ));
             }
             None if crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| *cid == id) => {
-                return Err(format!(
-                    "`{id}` is a desktop UI command (`ui: true`); start `vectorcraft --control 7979` and use `vectorcraft-cli mcp --connect`"
-                ));
+                return Err(format!("`{id}` is a desktop UI command (`ui: true`): it {}", crate::agents::NEEDS_WINDOW));
             }
             None => self.session.check_params(id, params).map_err(|e| e.to_string())?,
         }
@@ -241,6 +240,8 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                // Headless has no status bar to clear.
+                UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
                 UiRequest::Place(p) => {
                     self.session.execute("file.place", &p).map_err(|e| e.to_string())?;
@@ -301,6 +302,28 @@ impl Headless {
         let key = s(p, "key").ok_or("missing `key`")?;
         let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
         let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
+        // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
+        // or punctuation key produces a different character when shifted and stays out.
+        let text = if mods.shift { key.to_ascii_uppercase() } else { key.to_string() };
+        if key.chars().count() == 1
+            && !(mods.cmd || mods.ctrl || mods.alt)
+            && (!mods.shift || key.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+            && self.session.tool_value_box_takes(&text)
+        {
+            let mut out = vec![];
+            let reqs = self.session.tool_typed_text(&text, self.view).map_err(|e| e.to_string())?;
+            self.apply_ui_requests(reqs, &mut out)?;
+            return Ok(json!({"handledBy": "tool", "requests": out}));
+        }
+        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app. Automation
+        // without the app has no system clipboard, so the key fails instead of pasting objects.
+        if self.session.tool_value_box_open()
+            && let Some(c) = vectorcraft_engine::command_specs().iter().find(|c| c.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods)))
+            && matches!(c.id, "edit.paste" | "edit.pasteWithoutFormatting")
+        {
+            return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+        }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.
         let mut tk = tool_key(key);
@@ -309,10 +332,12 @@ impl Headless {
         {
             tk = None;
         }
-        // A busy tool (pen path in progress, shape being dragged) gets its keys first, as do keys
-        // the tool claims (the Gradient tool's selected stop takes Delete and the arrows).
+        // An active text edit keeps Backspace and Delete after the pointer has been released.
+        // A busy tool and a tool that claims a specific key also take it before commands.
         if let Some(k) = tk
-            && (self.session.tool_busy() || self.session.tool_claims_key(k, self.view))
+            && (self.session.tool_busy()
+                || self.session.tool_claims_key(k, self.view)
+                || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
@@ -354,11 +379,16 @@ impl Headless {
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
         let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
         opts.trace_views = trace_views;
-        let img = self.renderer.render_region_with(&doc, r, scale, &opts);
+        let (img, warnings) = with_render_warnings(|| self.renderer.render_region_with(&doc, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
         let mut out = json!({"width": img.width, "height": img.height});
+        // As a PNG export says: an image that couldn't be decoded is missing from the picture, and a
+        // Rasterize image was made at the resolution of the drawing around it.
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
         match s(p, "path") {
             Some(path) => {
                 file_access::check_write(path)?;
@@ -435,7 +465,7 @@ impl Headless {
                 };
                 self.exec(&id, &params)
             }
-            "engine.commands" => Ok(self.commands()),
+            "engine.commands" => Ok(vectorcraft_engine::cmd::filter_command_catalog(self.commands(), p)),
             "document.inspect" => self.exec("document.inspect", p),
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),
@@ -451,9 +481,8 @@ impl Headless {
             "app.save" => self.save(p),
             "app.export" => self.export(p),
             "app.quit" => Ok(Value::Null),
-            m if m.starts_with("ui.") => {
-                Err(format!("`{m}` needs the desktop app (start `vectorcraft --control 7979` and use `vectorcraft-cli mcp --connect`)"))
-            }
+            crate::agents::FOLDERS_METHOD => Ok(crate::agents::headless_folders(self.roots.as_deref())),
+            m if m.starts_with("ui.") => Err(format!("`{m}` {}", crate::agents::NEEDS_WINDOW)),
             other => Err(format!("unknown method `{other}`")),
         }
     }

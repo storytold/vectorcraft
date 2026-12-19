@@ -1,9 +1,9 @@
 //! Knockout groups, the knockout shape and the page group (Transparency panel).
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
 use vectorcraft_doc::{Appearance, Knockout, Node};
-use vectorcraft_geom::shapes;
 
 /// A 50% opaque rectangle: red at 10..60, blue at 40..90 (they overlap at 40..60).
 fn half(d: &mut Document, x: f64, rgb: (f32, f32, f32)) -> Node {

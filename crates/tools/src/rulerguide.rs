@@ -12,9 +12,9 @@
 //! or locked layer, can't be picked. The rulers' origin, dragged out of their corner
 //! ([`OriginDrag`]), snaps as a drawn point does.
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Guide, NodeId};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::guides::{PointSnap, Targets};
 use crate::{Action, Cursor, Overlay, PixelOp, PointerEvent, PointerKind, ToolContext};
@@ -31,13 +31,12 @@ fn guide_under(cx: &ToolContext, p: Point) -> Option<(usize, Guide)> {
         return None;
     }
     let tol = cx.pick_tol();
-    let off = |pos: f64, vertical: bool| (if vertical { p.x } else { p.y } - pos).abs();
     cx.doc
         .ruler_guides()
         .into_iter()
         .enumerate()
         .filter(|(_, g)| cx.doc.guide_editable(g) && cx.doc.guide_passes(g, p, tol))
-        .map(|(i, g)| (i, off(g.pos, g.vertical), g))
+        .map(|(i, g)| (i, g.offset(p).abs(), g))
         .filter(|(_, d, _)| *d <= tol)
         .min_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
         .map(|(i, _, g)| (i, g))
@@ -67,27 +66,30 @@ fn guides_in_rect(cx: &ToolContext, r: Rect) -> Vec<(usize, Guide)> {
         .enumerate()
         .filter(|(_, g)| cx.doc.guide_editable(g))
         .filter(|(_, g)| {
-            if g.vertical {
-                r.min_x() <= g.pos && g.pos <= r.max_x() && cx.doc.guide_span(g).is_none_or(|(y0, y1)| r.max_y() >= y0 && r.min_y() <= y1)
-            } else {
-                r.min_y() <= g.pos && g.pos <= r.max_y() && cx.doc.guide_span(g).is_none_or(|(x0, x1)| r.max_x() >= x0 && r.min_x() <= x1)
-            }
+            // An empty span (an angled artboard guide that misses its artboard) meets no marquee.
+            g.within(r).is_some_and(|(lo, hi)| cx.doc.guide_span(g).is_none_or(|(a, b)| a <= b && hi >= a && lo <= b))
         })
         .collect()
 }
 
 /// Does ruler guide `g`, crossed by marquee `r`, run along its line within the marquee? An artboard
-/// guide does when the marquee spans its artboard; a canvas guide runs across the whole canvas and
-/// never does.
+/// guide does when the marquee spans its stretch of the artboard; a canvas guide runs across the
+/// whole canvas and never does.
 fn guide_inside(cx: &ToolContext, r: Rect, g: &Guide) -> bool {
     let Some((a, b)) = cx.doc.guide_span(g) else { return false };
-    let (lo, hi) = if g.vertical { (r.min_y(), r.max_y()) } else { (r.min_x(), r.max_x()) };
-    lo <= a.min(b) && a.max(b) <= hi
+    g.within(r).is_some_and(|(lo, hi)| lo <= a.min(b) && a.max(b) <= hi)
 }
 
-/// The pointer for a guide: it moves sideways if vertical, up and down if horizontal.
-fn guide_cursor(vertical: bool) -> Cursor {
-    if vertical { Cursor::ResizeH } else { Cursor::ResizeV }
+/// The pointer for a guide: it moves sideways if vertical, up and down if horizontal, and square
+/// to its line if angled, turned with the view.
+fn guide_cursor(cx: &ToolContext, vertical: bool, slant: Option<f64>) -> Cursor {
+    // `turned` turns clockwise; a guide's angle is counter-clockwise.
+    let view = cx.view_angle();
+    match slant {
+        Some(angle) => Cursor::ResizeV.turned(view - angle),
+        None if vertical => Cursor::ResizeH.turned(view),
+        None => Cursor::ResizeV.turned(view),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,7 +98,12 @@ struct Drag {
     /// The guide's node.
     id: NodeId,
     vertical: bool,
-    /// Where the guide was, and where it is now (x of a vertical guide, y of a horizontal one).
+    /// The angle of an angled guide ([`Guide::slant`]), which moves square to its line along
+    /// `normal` and does not snap.
+    slant: Option<f64>,
+    normal: Vec2,
+    /// Where the guide was, and where it is now (x of a vertical guide, y of a horizontal one, the
+    /// `pos` of an angled one).
     from: f64,
     at: f64,
     start: Point,
@@ -149,7 +156,7 @@ impl GuideSnap {
             return v.round();
         }
         if cx.snap_to_grid {
-            return vectorcraft_geom::snap::snap_to_grid(v, cx.grid_step(), 0.0);
+            return cx.snap_grid_axis(v);
         }
         let Some((t, tol)) = &self.targets else { return v };
         let (at, snapped) = t.snap_guide(vertical, v, cx.tol(*tol));
@@ -313,6 +320,8 @@ impl GuideEdit {
             index,
             id,
             vertical: g.vertical,
+            slant: g.slant(),
+            normal: g.normal(),
             from: g.pos,
             at: g.pos,
             start: ev.pos,
@@ -341,7 +350,7 @@ impl GuideEdit {
             PointerKind::Up => {
                 self.drag = None;
                 self.snap = GuideSnap::default();
-                if d.began && on_ruler(cx, d.vertical, ev.pos) {
+                if d.began && d.slant.is_none() && on_ruler(cx, d.vertical, ev.pos) {
                     // Dropped on its ruler: the guide goes (a copy is just not made).
                     let mut out = vec![Action::Cancel];
                     if !ev.mods.alt {
@@ -381,6 +390,13 @@ impl GuideEdit {
             self.snap = GuideSnap::new(cx);
         }
         let moved = p - d.start;
+        if d.slant.is_some() {
+            // An angled guide follows the pointer square to its line, and the other selected
+            // guides follow the pointer.
+            (d.at, d.pointer) = (d.from + d.normal.dot(moved), p);
+            out.push(Action::Preview("guide.move".into(), json!({ "dx": moved.x, "dy": moved.y, "copy": ev.mods.alt })));
+            return out;
+        }
         let at = self.snap.snap(cx, d.vertical, d.from + if d.vertical { moved.x } else { moved.y }, ev.mods.shift);
         (d.at, d.pointer) = (at, p);
         // The other selected guides follow the pointer: vertical ones across, horizontal ones down.
@@ -392,14 +408,15 @@ impl GuideEdit {
     /// The pointer over a guide, or while one is dragged, turned with the view.
     pub fn cursor(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
         if let Some(d) = &self.drag {
-            return Some(guide_cursor(d.vertical).turned(cx.view_angle()));
+            return Some(guide_cursor(cx, d.vertical, d.slant));
         }
-        guide_under(cx, p).map(|(_, g)| guide_cursor(g.vertical).turned(cx.view_angle()))
+        guide_under(cx, p).map(|(_, g)| guide_cursor(cx, g.vertical, g.slant()))
     }
 
-    /// While a guide is dragged: the smart guide it snapped to and its position by the pointer.
+    /// While a guide is dragged: the smart guide it snapped to and its position by the pointer
+    /// (nothing for an angled guide).
     pub fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let Some(d) = self.drag.filter(|d| d.began) else { return vec![] };
+        let Some(d) = self.drag.filter(|d| d.began && d.slant.is_none()) else { return vec![] };
         self.snap.overlays(cx, d.vertical, d.at, d.pointer)
     }
 }

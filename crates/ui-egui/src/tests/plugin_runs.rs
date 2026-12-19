@@ -556,6 +556,90 @@ fn web_app() -> (VectorcraftApp, Fake) {
     (app, fake)
 }
 
+/// A [`web_app`], set up by `prepare`, whose filter run, which calls commands, then holds the documents while it waits
+/// for its worker: every command except its Cancel is refused with `PluginBusy`, and no interaction can begin.
+pub(crate) fn held_by_a_run(prepare: impl FnOnce(&mut VectorcraftApp)) -> VectorcraftApp {
+    let (mut app, _) = web_app();
+    prepare(&mut app);
+    hold(&mut app);
+    app
+}
+
+/// Starts a filter run in `app`, a [`web_app`], that calls commands, so it holds the documents while it waits for its
+/// worker, the first the app starts.
+fn hold(app: &mut VectorcraftApp) {
+    // Its own id: the plug-in registry is shared by the tests of a process, and another test installs a different
+    // module as `test.ui.web.holds`.
+    let id = "test.ui.web.holds.documents";
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "select.all")
+  (data (i32.const 0x2100) "{}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 10) (i32.const 0x2100) (i32.const 2)))";
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    assert!(plugin_runs::holds_documents(app), "the run holds the documents");
+}
+
+/// A refusal the status line shows while a run holds the documents, as a paint control's, is cleared once the run
+/// ends.
+#[test]
+fn on_the_web_a_refusal_shown_while_a_run_holds_the_documents_clears_when_it_ends() {
+    let (mut app, fake) = web_app();
+    hold(&mut app);
+    let busy = app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap_err();
+    assert_eq!(busy, vectorcraft_engine::EngineError::PluginBusy.to_string());
+    app.status(busy.clone());
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, busy, "the run still holds the documents");
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty() && !app.session.plugin_calls_open(), "the run ended");
+    assert_eq!(app.ui.status, "", "the refusal no longer applies");
+}
+
+/// A picture or an SVG file pasted into the page while a run holds the documents is refused, and a later Paste in
+/// another document takes what was copied in the app instead of it.
+#[test]
+fn on_the_web_a_paste_refused_while_a_run_holds_the_documents_is_not_pasted_later() {
+    use crate::tests_sysclip::{blue_png, host_paste, pasted};
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_engine::cmd::clipboard::{Flavour, PNG, SVG};
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/><circle cx="20" r="5"/></svg>"#;
+    let mut kept = vec![];
+    for (mime, data) in [(PNG, blue_png()), (SVG, svg.to_vec())] {
+        let (mut app, fake) = web_app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        hold(&mut app);
+        let before = app.session.doc().unwrap().doc.clone();
+        let ctx = app.ui_ctx.clone().unwrap();
+        host_paste(&mut app, &ctx, Flavour { mime, data }, egui::Modifiers::COMMAND);
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{mime}");
+        assert_eq!(app.session.doc().unwrap().doc, before, "{mime}: the refused paste changes nothing");
+        fake.ready(0);
+        for _ in 0..2 {
+            plugin_runs::poll(&mut app);
+            fake.serve(0);
+        }
+        plugin_runs::poll(&mut app);
+        assert!(!plugin_runs::holds_documents(&app), "{mime}: the run ended");
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        let objects = pasted(&app);
+        if !matches!(&objects[..], [rectangle] if matches!(rectangle.kind, NodeKind::Path { .. })) {
+            kept.push((mime, objects.len()));
+        }
+    }
+    assert!(kept.is_empty(), "a later Paste pasted the refused content: {kept:?}");
+}
+
 /// The frame's pump of the dialogs' answers, for a [`web_app`].
 fn pump(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap();
@@ -568,6 +652,10 @@ fn answer_open(app: &mut VectorcraftApp, ok: bool) {
     let id = open_id(app).unwrap();
     app.dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
     pump(app);
+    if ok && app.dialogs().unwrap().with(|host| host.held_state(id)) == Some(craft::ui::dialog::HeldOk::Accepted) {
+        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)));
+        pump(app);
+    }
 }
 
 /// On the web a filter without a progress report runs in a worker too: nothing runs on the page,
@@ -754,6 +842,49 @@ fn on_the_web_a_command_dialog_automation_confirms_runs_on_the_page() {
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "it applied at once");
 }
 
+#[test]
+fn web_control_confirmation_reports_the_command_error_and_keeps_the_dialog() {
+    let (mut app, _fake) = web_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app = app.with_control(rx);
+    let id = "test.ui.web.controlconfirmation";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"commands":[{{"id":"same","label":"Same","params":{{"size":{{"type":"number","min":1,"max":9,"default":3}}}}}}]}}"#
+    );
+    let module = tpl::when_given_else(&manifest, tpl::Given::Params, r#""size":3"#, r#"{"error":"Choose another size"}"#, TRIANGLE);
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(module).unwrap());
+    app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
+    assert!(dialogs::plugin::open_command(&mut app, &format!("plugin.{id}.same"), &serde_json::Value::Null));
+    pump(&mut app);
+    let dialog = open_id(&app).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let confirm = |app: &mut VectorcraftApp, method: &str, params| {
+        let (request, reply) = craft::automation::ControlRequest::new(method, params);
+        tx.send(request).unwrap();
+        app.run_control(&ctx);
+        assert!(!app.ui.answering_control);
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        pump(app);
+        app.poll_held();
+        reply.try_recv().unwrap()
+    };
+
+    let error = confirm(&mut app, "ui.dialog.confirm", json!({"dialog": "top"}));
+    assert_eq!(error["ok"], false, "{error}");
+    assert!(error.to_string().contains("Choose another size"), "{error}");
+    assert_eq!(open_id(&app), Some(dialog));
+    let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
+    assert_eq!(dialogs.as_array().unwrap().last().unwrap()["fields"]["size"].as_f64(), Some(3.0));
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+
+    let success = confirm(&mut app, "ui.dialog.set", json!({"dialog": "top", "fields": [{"field": "size", "value": 4}], "action": "confirm"}));
+    assert_eq!(success["ok"], true, "{success}");
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
 /// While a dialog is open a worker still gets its run, and Cancel and the time budget still end it;
 /// only an output waits for the dialog to close.
 #[test]
@@ -934,6 +1065,25 @@ fn on_the_web_a_module_is_checked_in_a_worker_before_it_installs() {
     registry::remove(id);
 }
 
+/// On the web, a module checked in a worker while a panel shows in its icon column's flyout installs once the check
+/// ends: the flyout is not a dialog, and the install does not wait for it to close.
+#[test]
+fn on_the_web_a_checked_module_installs_while_a_panel_shows_in_its_flyout() {
+    let (app, fake) = web_app();
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+    let id = "test.ui.web.flyoutinstall";
+    let good = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
+    let r = app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
+    assert_eq!(r, json!({"pending": true}));
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(id).is_some(), "the checked module installs");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    registry::remove(id);
+}
+
 /// A plug-in file opened on the web whose check in a worker fails is reported as File › Open
 /// reports a file it can't open: in a dialog, as well as in the status bar.
 #[test]
@@ -978,6 +1128,32 @@ fn on_the_web_checked_installs_ask_one_at_a_time() {
     answer_open(&mut app, false);
     plugin_runs::poll(&mut app);
     assert!(asks(&app).contains(second), "{}", asks(&app));
+}
+
+/// Plug-in files picked together in File › Open on the web are checked one at a time: the second
+/// file's check starts once the first one has been checked and installed (#11373).
+#[test]
+fn on_the_web_plugin_files_picked_together_are_checked_in_turn() {
+    let (mut app, fake) = web_app();
+    let module = |id: &str| wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
+    let (first, second) = ("test.ui.web.pickedfirst", "test.ui.web.pickedsecond");
+    crate::opening::queue(&mut app, [("first.wasm".to_string(), Some(module(first))), ("second.wasm".to_string(), Some(module(second)))]);
+    assert_eq!(fake.started.borrow().len(), 1, "the second file waits while the first is checked");
+    assert_eq!(app.opening.queued.len(), 1);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(first).is_some());
+    crate::opening::poll(&mut app);
+    assert_eq!(fake.started.borrow().len(), 2, "the second file's check starts once the first installed");
+    fake.ready(1);
+    plugin_runs::poll(&mut app);
+    fake.serve(1);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(second).is_some());
+    registry::remove(first);
+    registry::remove(second);
 }
 
 /// A worker's inbox keeps its latest progress report and a few other messages; one more, a message

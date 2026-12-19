@@ -1,4 +1,6 @@
-use super::{Arc, Document, Selection};
+use vectorcraft_doc::{Node, NodeKind, RepeatSpec};
+
+use super::{Arc, Document, NodeId, Selection};
 
 #[cfg(test)]
 thread_local! {
@@ -9,14 +11,20 @@ thread_local! {
 /// One undo step.
 #[derive(Debug)]
 pub struct HistoryEntry {
+    /// Whether this redo step reapplies an edit from the open undo group.
+    pub(crate) group_redo: bool,
     pub label: String,
+    /// Forward identity edits committed by this step, shared by Undo and Redo.
+    pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
+    /// Identity stamps for SVG Source objects this step restores after Undo frees their numeric IDs.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document as it was. It keeps no lookup cache ([`Document::drop_lookup_cache`]): a
     /// table per step would add up, and undoing builds it again once.
     pub doc: Arc<Document>,
     /// The selection as it was, shared with the neighbouring steps that have the same one.
     pub selection: Arc<Selection>,
     /// Roughly the memory this step keeps of its own: the unshared document data
-    /// ([`Document::retained_bytes`]) plus owned color-mode paint snapshots.
+    /// ([`Document::retained_bytes`]) plus owned paint snapshots and identity edits.
     pub bytes: usize,
     /// The same the other way round: what that next state keeps that `doc` doesn't share. Undoing
     /// (redoing) this step makes a step that keeps the next state: this is its `bytes`.
@@ -28,16 +36,118 @@ pub struct HistoryEntry {
     /// The built-in effect the step applied or edited, when the step is named after it
     /// ([`Session::edit_effect`]).
     pub(crate) effect: Option<&'static str>,
+    /// The step name, its objects, and how the step acted on them ([`step_subject`]).
+    pub(crate) subject: Option<(&'static str, StepSubject, Acted)>,
     /// A number no other step takes ([`History::step`]).
     serial: u64,
     /// Original and changed new-art paints, only for steps that change them: a document color mode
     /// change, and a pattern Cancel, Delete or rename that clears or renames a pattern paint.
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
-    /// Owned new-art snapshots included in both directional estimates.
-    color_mode_bytes: usize,
+    /// Owned new-art snapshots and identity edits included in both directional estimates.
+    metadata_bytes: usize,
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
     pub(crate) unrecorded: Arc<crate::cmd::Unrecorded>,
+    /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
+    /// step that keeps them as they are when it is undone or redone.
+    pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+    /// Active Appearance row restored with this step; the outer `None` leaves session state alone.
+    /// Subject IDs share their immutable allocation with the panel and neighboring snapshots.
+    pub(crate) appearance_item: Option<Option<crate::cmd::appearance::ActiveItem>>,
+    /// The step remapped rows; ordinary paint edits leave gradient-mark restoration in charge.
+    pub(crate) appearance_item_changed: bool,
+    /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
+    pub(crate) appearance_item_remaps: u64,
+    /// What Transform Again repeated on this step's `doc` side: put back by Undo and Redo while
+    /// General › Transform Again Follows Undo History is on.
+    pub(crate) transform_again: TransformAgain,
+}
+
+/// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
+/// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
+/// share one snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TransformAgain(Option<Arc<RepeatSnapshot>>);
+
+#[derive(Debug, PartialEq)]
+struct RepeatSnapshot {
+    transform: Option<crate::LastTransform>,
+    perspective: Option<serde_json::Value>,
+}
+
+impl TransformAgain {
+    /// What Transform Again repeated at the current undo history state. Use the saved value
+    /// ([`crate::DocState::history_transform_again`]) when present, otherwise use the live value.
+    pub(crate) fn at(st: &mut crate::DocState) -> Self {
+        st.history_transform_again.clone().unwrap_or_else(|| st.live_transform_again())
+    }
+
+    /// Capture the live repeat, reusing the cached allocation while the values match.
+    pub(crate) fn capture(&self, transform: &Option<crate::LastTransform>, perspective: &Option<serde_json::Value>) -> Self {
+        if transform.is_none() && perspective.is_none() {
+            return Self::default();
+        }
+        if self.0.as_ref().is_some_and(|saved| saved.transform == *transform && saved.perspective == *perspective) {
+            return self.clone();
+        }
+        Self(Some(Arc::new(RepeatSnapshot { transform: transform.clone(), perspective: perspective.clone() })))
+    }
+
+    /// Whether `self` and `other` are the same snapshot, not only equal ones.
+    #[cfg(test)]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        matches!((&self.0, &other.0), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    /// Update the live repeat state. A plain transform replaces both values, and a perspective
+    /// transform alone leaves the plain transform intact. When the edit adds or extends a history
+    /// step, that state now repeats the new transform. Otherwise, keep its previous repeat value.
+    pub(crate) fn record(st: &mut crate::DocState, edited: bool, transform: Option<crate::LastTransform>, perspective: Option<serde_json::Value>) {
+        st.history_transform_again = (!edited).then(|| Self::at(st));
+        if transform.is_some() {
+            st.last_transform = transform;
+        }
+        st.last_perspective = perspective;
+    }
+
+    /// `st` goes to a history state at which Transform Again repeated this. With `follow`
+    /// (General › Transform Again Follows Undo History) on, Transform Again repeats it from now on;
+    /// off, Transform Again repeats what it did, and `st` keeps this for the steps it records next.
+    pub(crate) fn go_to(self, st: &mut crate::DocState, follow: bool) {
+        if follow {
+            match &self.0 {
+                Some(saved) => {
+                    if st.last_transform != saved.transform {
+                        st.last_transform.clone_from(&saved.transform);
+                    }
+                    if st.last_perspective != saved.perspective {
+                        st.last_perspective.clone_from(&saved.perspective);
+                    }
+                }
+                None => {
+                    st.last_transform = None;
+                    st.last_perspective = None;
+                }
+            }
+            st.cache_transform_again(self);
+            st.history_transform_again = None;
+        } else {
+            st.history_transform_again = Some(self);
+        }
+    }
+
+    /// Go back to a history state, as a canceled undo group or scope does, where Transform Again
+    /// repeated `live` and the state's own value ([`crate::DocState::history_transform_again`]) was
+    /// `history`. With `follow` on, both are put back as they were. Off, Transform Again repeats what
+    /// it does now, and the state keeps its value for the steps recorded next.
+    pub(crate) fn restore(st: &mut crate::DocState, live: Self, history: Option<Self>, follow: bool) {
+        if follow {
+            live.go_to(st, true);
+            st.history_transform_again = history;
+        } else {
+            history.unwrap_or(live).go_to(st, false);
+        }
+    }
 }
 
 impl Clone for HistoryEntry {
@@ -45,7 +155,10 @@ impl Clone for HistoryEntry {
         #[cfg(test)]
         ENTRY_CLONES.with(|n| n.set(n.get() + 1));
         HistoryEntry {
+            group_redo: self.group_redo,
             label: self.label.clone(),
+            swatch_edits: self.swatch_edits.clone(),
+            svg_source_targets: self.svg_source_targets.clone(),
             doc: self.doc.clone(),
             selection: self.selection.clone(),
             bytes: self.bytes,
@@ -53,10 +166,16 @@ impl Clone for HistoryEntry {
             next: self.next,
             named: self.named.clone(),
             effect: self.effect,
+            subject: self.subject.clone(),
             serial: self.serial,
             color_mode_paints: self.color_mode_paints.clone(),
-            color_mode_bytes: self.color_mode_bytes,
+            metadata_bytes: self.metadata_bytes,
             unrecorded: self.unrecorded.clone(),
+            gradient_marks: self.gradient_marks,
+            appearance_item: self.appearance_item.clone(),
+            appearance_item_changed: self.appearance_item_changed,
+            appearance_item_remaps: self.appearance_item_remaps,
+            transform_again: self.transform_again.clone(),
         }
     }
 }
@@ -92,6 +211,298 @@ impl NamedStep {
     }
 }
 
+/// The objects a step acted on, as its name in History and Edit › Undo and Redo says them
+/// ([`HistoryEntry::subject`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepSubject {
+    /// One object: its name as the Layers panel holds it, or its kind (`Rectangle`).
+    One {
+        /// The object's name, at most [`SUBJECT_NAME_CHARS`] characters, else its kind.
+        name: String,
+        /// `name` is the object's kind, which VectorCraft gives, not a name the user typed.
+        built_in: bool,
+    },
+    /// Two or more objects, by count.
+    Many(usize),
+}
+
+/// The most characters of an object's own name a step name shows; a longer name ends in `…`.
+pub const SUBJECT_NAME_CHARS: usize = 32;
+
+impl StepSubject {
+    /// The English step name for step `step` acting on these objects: `Nudge Rectangle`,
+    /// `Move “Logo”`, `Move 3 Objects`.
+    pub fn label(&self, step: &str) -> String {
+        match self {
+            StepSubject::One { name, built_in: true } => format!("{step} {name}"),
+            StepSubject::One { name, built_in: false } => format!("{step} “{name}”"),
+            StepSubject::Many(n) => format!("{step} {n} Objects"),
+        }
+    }
+}
+
+/// Where the objects a step names are found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Acted {
+    /// Selected before the step, and changed by it.
+    Changed,
+    /// Selected before the step, and gone after it.
+    Removed,
+    /// Selected after the step, and made by it.
+    Added,
+}
+
+/// The step names that also name the objects they acted on, and where those objects are.
+const SUBJECT_STEPS: [(&str, Acted); 17] = [
+    ("Nudge", Acted::Changed),
+    ("Move", Acted::Changed),
+    ("Transform", Acted::Changed),
+    ("Rotate", Acted::Changed),
+    ("Scale", Acted::Changed),
+    ("Reflect", Acted::Changed),
+    ("Shear", Acted::Changed),
+    ("Fill Color", Acted::Changed),
+    ("Stroke Color", Acted::Changed),
+    ("Clear", Acted::Removed),
+    ("Copy", Acted::Added),
+    ("Duplicate", Acted::Added),
+    ("Paste", Acted::Added),
+    ("Paste in Front", Acted::Added),
+    ("Paste in Back", Acted::Added),
+    ("Paste in Place", Acted::Added),
+    ("Paste on All Artboards", Acted::Added),
+];
+
+/// Whether the step names objects it added.
+pub(crate) fn names_added_objects(label: &str) -> bool {
+    SUBJECT_STEPS.contains(&(label, Acted::Added))
+}
+
+/// The most selected objects whose step is checked for [`step_subject`]: a step on more is named
+/// by its label alone, so that a large selection costs no lookups.
+pub(crate) const SUBJECT_CHECK_LIMIT: usize = 16;
+
+/// The objects step `label` acted on, with the step name they were found for, when the step is
+/// one of [`SUBJECT_STEPS`] and acted on whole selected objects: each object selected before a
+/// step that changes or removes art was changed or removed by it, and each object selected after a
+/// step that adds art is new and the selection covers all added nodes. A change step can also name
+/// newly selected copies when the originals are untouched. A container counts as changed when its
+/// own fields differ or every member changed.
+/// Returns `None` for other steps, steps that add artboards, partial-object selections, selections
+/// that include both a container and its descendant, and selections of more than
+/// [`SUBJECT_CHECK_LIMIT`] objects.
+pub(crate) fn step_subject(
+    label: &str,
+    before: &Document,
+    before_sel: &Selection,
+    after: &Document,
+    after_sel: &Selection,
+) -> Option<(&'static str, StepSubject, Acted)> {
+    if after.artboards.len() > before.artboards.len() {
+        return None;
+    }
+    let &(step, mut acted) = SUBJECT_STEPS.iter().find(|(s, _)| *s == label)?;
+    let mut sel = match acted {
+        Acted::Added => after_sel,
+        Acted::Changed | Acted::Removed => before_sel,
+    };
+    let path_doc = if matches!(acted, Acted::Removed) { before } else { after };
+    // Fresh IDs establish that the copies are new without searching for them in the old tree.
+    let copy_candidate =
+        matches!(acted, Acted::Changed) && valid_subject_selection(after_sel) && after_sel.objects.iter().all(|id| id.0 >= before.peek_next_id());
+    let mut paths = subject_paths(sel, |id| path_doc.index_path(id))?;
+    let mut shown = None;
+    if let Acted::Removed = acted {
+        for (&id, path) in sel.objects.iter().zip(&paths) {
+            if !removed(before, after, path, id) {
+                return None;
+            }
+            shown = before.node_at(path);
+        }
+    } else {
+        let mut was = before_nodes(before, &sel.objects, &paths);
+        if copy_candidate {
+            // Shared originals establish that no member of a selected container changed either.
+            if !paths.iter().zip(&was).all(|(p, was)| matches!((*was, after.node_at(p)), (Some(a), Some(b)) if std::ptr::eq(a, b))) {
+                return None;
+            }
+            acted = Acted::Added;
+            sel = after_sel;
+            paths = subject_paths(sel, |id| after.index_path(id))?;
+            was = before_nodes(before, &sel.objects, &paths);
+        }
+        let mut added_nodes = 0;
+        for (path, was) in paths.iter().zip(was) {
+            let now = after.node_at(path)?;
+            let fits = match acted {
+                Acted::Added => was.is_none(),
+                _ => was.is_some_and(|was| changed(was, now)),
+            };
+            if !fits {
+                return None;
+            }
+            if acted == Acted::Added {
+                added_nodes += subtree_node_count(now);
+            }
+            shown = Some(now);
+        }
+        if acted == Acted::Added && after.peek_next_id().checked_sub(before.peek_next_id()) != Some(added_nodes) {
+            return None;
+        }
+    }
+    let subject = match sel.objects.len() {
+        1 => {
+            let node = shown?;
+            match node.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) if name.chars().count() > SUBJECT_NAME_CHARS => {
+                    StepSubject::One { name: format!("{}…", name.chars().take(SUBJECT_NAME_CHARS - 1).collect::<String>()), built_in: false }
+                }
+                Some(name) => StepSubject::One { name: name.to_string(), built_in: false },
+                None => StepSubject::One { name: node.kind_label().to_string(), built_in: true },
+            }
+        }
+        n => StepSubject::Many(n),
+    };
+    Some((step, subject, acted))
+}
+
+/// Count the nodes given fresh IDs when a subtree is copied, including its opacity masks.
+fn subtree_node_count(node: &Node) -> u64 {
+    let mut count = 0;
+    node.walk(&mut |n| {
+        count += 1;
+        if let Some(mask) = &n.extras().mask {
+            count += subtree_node_count(&mask.art);
+        }
+    });
+    count
+}
+
+/// Whether the selection contains a bounded number of whole objects.
+fn valid_subject_selection(sel: &Selection) -> bool {
+    !sel.objects.is_empty() && sel.objects.len() <= SUBJECT_CHECK_LIMIT && !has_partial_picks(sel)
+}
+
+/// Paths to the selected objects when none contains another selected object.
+fn subject_paths(sel: &Selection, index_path: impl FnMut(NodeId) -> Option<Vec<usize>>) -> Option<Vec<Vec<usize>>> {
+    if !valid_subject_selection(sel) {
+        return None;
+    }
+    let paths: Vec<_> = sel.objects.iter().copied().map(index_path).collect::<Option<_>>()?;
+    for (i, path) in paths.iter().enumerate() {
+        if paths[..i].iter().any(|other| path.starts_with(other) || other.starts_with(path)) {
+            return None;
+        }
+    }
+    Some(paths)
+}
+
+/// Whether the object `id`, which `before` holds at `path`, is gone after the step: the group or
+/// layer that held it is gone, or no longer holds it. The holder is looked up rather than the
+/// object, since a lookup table finds an object that is gone only by walking the whole tree. A
+/// layer (a path one long) is never counted as removed.
+fn removed(before: &Document, after: &Document, path: &[usize], id: NodeId) -> bool {
+    let Some((_, parent)) = path.split_last() else { return false };
+    if parent.is_empty() {
+        return false;
+    }
+    let Some(parent) = before.node_at(parent) else { return false };
+    after.node(parent.id).is_none_or(|p| !p.children().is_some_and(|members| members.iter().any(|m| m.id == id)))
+}
+
+/// Whether the selection includes picks that a whole-object subject would not describe.
+pub(crate) fn has_partial_picks(sel: &Selection) -> bool {
+    !sel.anchors.is_empty()
+        || !sel.segments.is_empty()
+        || sel.symbol_part.is_some()
+        || sel.on_path_member.is_some()
+        || !sel.type_paths.is_empty()
+        || !sel.guides.is_empty()
+        || !sel.slices.is_empty()
+}
+
+/// Whether a node's own fields changed, or every member of a container changed in place.
+fn changed(a: &Node, b: &Node) -> bool {
+    if std::ptr::eq(a, b) || a.id != b.id {
+        return false;
+    }
+    match (a.children(), b.children()) {
+        // Comparing two masks can walk their art even when the snapshots share it.
+        (None, None) => (a.extras().mask.is_none() || b.extras().mask.is_none()) && a != b,
+        (Some(was), Some(now)) => {
+            container_fields_changed(a, b) || (!was.is_empty() && was.len() == now.len() && was.iter().zip(now).all(|(x, y)| changed(x, y)))
+        }
+        _ => true,
+    }
+}
+
+/// Whether extras can be compared without comparing two pieces of detached artwork.
+fn can_compare_extras(a: &Node, b: &Node) -> bool {
+    let (a, b) = (a.extras(), b.extras());
+    (a.mask.is_none() || b.mask.is_none()) && (a.mounted_live_source.is_none() || b.mounted_live_source.is_none())
+}
+
+/// Whether a container's fields other than its members changed.
+fn container_fields_changed(a: &Node, b: &Node) -> bool {
+    let Node { id: _, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
+    if *name != b.name
+        || *visible != b.visible
+        || *locked != b.locked
+        || *opacity != b.opacity
+        || *blend != b.blend
+        || *isolate != b.isolate
+        || *knockout != b.knockout
+        || *knockout_shape != b.knockout_shape
+        || *appearance != b.appearance
+        || *bbox_angle != b.bbox_angle
+        || (can_compare_extras(a, b) && *extras != b.extras)
+    {
+        return true;
+    }
+    match (kind, &b.kind) {
+        (
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pr, dim_images: d },
+        ) => (color, template, printable, clip, preview, dim_images) != (c, t, p, cl, pr, d),
+        (NodeKind::Group { children: _, clip: a }, NodeKind::Group { children: _, clip: b }) => a != b,
+        (NodeKind::Compound { children: _, rule: a }, NodeKind::Compound { children: _, rule: b }) => a != b,
+        (NodeKind::Blend { children: _, spec: a }, NodeKind::Blend { children: _, spec: b }) => a != b,
+        (
+            NodeKind::Envelope { content: _, kind, fidelity, editing, options, frame },
+            NodeKind::Envelope { content: _, kind: k, fidelity: f, editing: e, options: o, frame: fr },
+        ) => (kind, fidelity, editing, options, frame) != (k, f, e, o, fr),
+        (NodeKind::Repeat(RepeatSpec { kind: a, source: _ }), NodeKind::Repeat(RepeatSpec { kind: b, source: _ })) => a != b,
+        _ => std::mem::discriminant(kind) != std::mem::discriminant(&b.kind),
+    }
+}
+
+/// The nodes `ids` in `before`, `None` for each one it doesn't hold; the document after the step
+/// holds them at `paths`. Each is looked for first at that path, then by id without building a
+/// lookup table for `before`. IDs at or above the old allocation counter skip the lookup, and
+/// older IDs missing at their expected paths are looked up in one batch.
+fn before_nodes<'a>(before: &'a Document, ids: &[NodeId], paths: &[Vec<usize>]) -> Vec<Option<&'a Node>> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    for (&id, path) in ids.iter().zip(paths) {
+        let node = before.node_at(path).filter(|n| n.id == id);
+        if node.is_none() && id.0 < before.peek_next_id() {
+            missing.push(id);
+        }
+        out.push(node);
+    }
+    if !missing.is_empty() {
+        let paths = before.index_paths(missing);
+        for (slot, id) in out.iter_mut().zip(ids) {
+            if slot.is_none()
+                && let Some(p) = paths.get(id)
+            {
+                *slot = before.node_at(p);
+            }
+        }
+    }
+    out
+}
+
 impl HistoryEntry {
     /// A step keeping `doc` and `selection`, as they were before the edit that made `next`.
     pub(crate) fn kept(label: String, doc: Arc<Document>, selection: Arc<Selection>, next: &Document) -> Self {
@@ -99,6 +510,8 @@ impl HistoryEntry {
         let (bytes, next_bytes) = doc.retained_bytes_each(next);
         HistoryEntry {
             label,
+            swatch_edits: vec![],
+            svg_source_targets: vec![],
             doc,
             selection,
             bytes,
@@ -106,10 +519,17 @@ impl HistoryEntry {
             next: std::ptr::from_ref(next) as usize,
             named: None,
             effect: None,
+            subject: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
-            color_mode_bytes: 0,
+            metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
+            gradient_marks: None,
+            appearance_item: None,
+            appearance_item_changed: false,
+            appearance_item_remaps: 0,
+            transform_again: TransformAgain::default(),
         }
     }
 
@@ -125,6 +545,19 @@ impl HistoryEntry {
     /// was recorded.
     pub fn effect(&self) -> Option<&'static str> {
         self.effect.filter(|id| effect_step_label(id) == Some(self.label.as_str()))
+    }
+
+    /// The objects the step acted on ([`step_subject`]), while the step's label is still the one
+    /// they were found for: `None` for any other step, and for one whose label was changed since
+    /// it was recorded.
+    pub fn subject(&self) -> Option<&StepSubject> {
+        self.subject.as_ref().filter(|(step, _, _)| *step == self.label).map(|(_, s, _)| s)
+    }
+
+    /// The step's English name: its label, with the objects it acted on when it names them
+    /// ([`HistoryEntry::subject`], `Nudge Rectangle`).
+    pub fn described(&self) -> String {
+        self.subject().map_or_else(|| self.label.clone(), |s| s.label(&self.label))
     }
 
     /// A number no other step takes ([`History::step`]). Undo and Redo make the step they move
@@ -146,6 +579,8 @@ impl HistoryEntry {
         doc.drop_lookup_cache();
         HistoryEntry {
             label,
+            swatch_edits: vec![],
+            svg_source_targets: vec![],
             doc,
             selection,
             bytes: costs.next_bytes,
@@ -153,14 +588,21 @@ impl HistoryEntry {
             next: Arc::as_ptr(now) as usize,
             named: None,
             effect: None,
+            subject: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
-            color_mode_bytes: 0,
+            metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
+            gradient_marks: None,
+            appearance_item: None,
+            appearance_item_changed: false,
+            appearance_item_remaps: 0,
+            transform_again: TransformAgain::default(),
         }
     }
 
-    /// Recount the separately owned paints after a color-mode step or group changes them.
+    /// Recount separately owned paint snapshots and identity edits.
     pub(crate) fn recost_paints(&mut self) {
         let owned = |p: &vectorcraft_tools::PaintDefaults| {
             std::mem::size_of::<vectorcraft_tools::PaintDefaults>()
@@ -170,17 +612,21 @@ impl HistoryEntry {
                 + p.style.as_ref().map_or(0, String::capacity)
         };
         let bytes = self.color_mode_paints.as_ref().map_or(0, |(before, after)| owned(before).saturating_add(owned(after)));
-        self.bytes = self.bytes.saturating_sub(self.color_mode_bytes).saturating_add(bytes);
-        self.next_bytes = self.next_bytes.saturating_sub(self.color_mode_bytes).saturating_add(bytes);
-        self.color_mode_bytes = bytes;
+        let bytes = bytes
+            + self.swatch_edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>()
+            + self.svg_source_targets.capacity() * std::mem::size_of::<(NodeId, u64)>()
+            + self.swatch_edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+        self.bytes = self.bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
+        self.next_bytes = self.next_bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
+        self.metadata_bytes = bytes;
     }
 
-    /// The document-only figures [`HistoryEntry::turned`] reuses. Its paint snapshots are
+    /// The document-only figures [`HistoryEntry::turned`] reuses. Its owned metadata is
     /// attached and counted separately, so swapping direction never doubles their cost.
     pub(crate) fn costs(&self) -> StepCosts {
         StepCosts {
-            bytes: self.bytes.saturating_sub(self.color_mode_bytes),
-            next_bytes: self.next_bytes.saturating_sub(self.color_mode_bytes),
+            bytes: self.bytes.saturating_sub(self.metadata_bytes),
+            next_bytes: self.next_bytes.saturating_sub(self.metadata_bytes),
             next: self.next,
         }
     }
@@ -212,11 +658,50 @@ pub struct History {
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
     pub(crate) set_aside: Option<Vec<HistoryEntry>>,
+    /// Applied identity edits from trimmed working undo steps, oldest first. Only script
+    /// histories keep this prefix for consolidation; ordinary histories drop unreachable edits.
+    pub(crate) swatch_prefix: Option<SwatchPrefix>,
+}
+
+/// Prefix edits and their cached heap cost travel together through history clones and restores.
+#[derive(Debug, Default)]
+pub(crate) struct SwatchPrefix {
+    edits: Vec<crate::swatch_state::SwatchEdit>,
+    heap_bytes: usize,
+}
+
+impl Clone for SwatchPrefix {
+    fn clone(&self) -> Self {
+        // Cloning the strings may shrink their allocations, so count the copies' heap.
+        let edits = self.edits.clone();
+        let heap_bytes = edits.iter().map(|e| e.heap_bytes()).sum();
+        Self { edits, heap_bytes }
+    }
+}
+
+impl SwatchPrefix {
+    fn append(&mut self, edits: &mut Vec<crate::swatch_state::SwatchEdit>) {
+        self.heap_bytes += edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+        self.edits.append(edits);
+    }
+
+    fn bytes(&self) -> usize {
+        self.edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + self.heap_bytes
+    }
 }
 
 impl Default for History {
     fn default() -> Self {
-        History { undo: vec![], redo: vec![], limit: 0, byte_budget: default_history_budget(), rewrites: 0, held: false, set_aside: None }
+        History {
+            undo: vec![],
+            redo: vec![],
+            limit: 0,
+            byte_budget: default_history_budget(),
+            rewrites: 0,
+            held: false,
+            set_aside: None,
+            swatch_prefix: None,
+        }
     }
 }
 
@@ -229,6 +714,15 @@ pub(crate) struct HistoryMark {
     limit: usize,
     byte_budget: usize,
     rewrites: u64,
+    /// Taken while an enclosing mark held the history: the enclosing mark keeps the hold, its
+    /// limits and the redo steps it set aside.
+    nested: Option<Nested>,
+}
+
+/// The state of the enclosing hold when a nested [`HistoryMark`] was taken.
+struct Nested {
+    /// Whether the enclosing hold had already set the redo steps aside.
+    set_aside: bool,
 }
 
 /// One stack of a [`HistoryMark`].
@@ -259,9 +753,40 @@ impl History {
     /// Undo (and redo) steps kept whatever memory they take.
     pub const MIN_STEPS: usize = 8;
 
-    /// Roughly the memory the steps keep of their own ([`HistoryEntry::bytes`]).
+    /// An interaction with no preview keeps its document without making a step. Update both
+    /// edges of the current state: Undo reverses these edits, while Redo first reverses them
+    /// before applying its own edits. Either direction then keeps the exact opposite edge.
+    pub(crate) fn join_swatch_edits(&mut self, edits: Vec<crate::swatch_state::SwatchEdit>) {
+        if edits.is_empty() {
+            return;
+        }
+        if let Some(e) = self.redo.last_mut() {
+            e.swatch_edits.splice(..0, edits.iter().rev().map(|e| e.reversed()));
+            e.serial = next_serial();
+            e.recost_paints();
+        }
+        if let Some(e) = self.undo.last_mut() {
+            e.swatch_edits.extend(edits);
+            e.serial = next_serial();
+            e.recost_paints();
+        }
+    }
+
+    /// Roughly the memory the steps keep of their own ([`HistoryEntry::bytes`]), plus any
+    /// identity prefix kept for script consolidation.
     pub fn bytes(&self) -> usize {
-        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum()
+        let prefix = self.swatch_prefix.as_ref().map_or(0, SwatchPrefix::bytes);
+        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>().saturating_add(prefix)
+    }
+
+    /// Start collecting trimmed script edits with an empty allocation and byte count.
+    pub(crate) fn start_swatch_prefix(&mut self) {
+        self.swatch_prefix = Some(SwatchPrefix::default());
+    }
+
+    /// Finish collecting trimmed script edits, removing their cached cost with them.
+    pub(crate) fn take_swatch_prefix(&mut self) -> Vec<crate::swatch_state::SwatchEdit> {
+        self.swatch_prefix.take().map_or_else(Vec::new, |prefix| prefix.edits)
     }
 
     /// Which step the document is at: the newest undo step and the next redo step, by numbers no
@@ -287,7 +812,7 @@ impl History {
     pub fn trim(&mut self) {
         let over = self.undo.len().saturating_sub(self.limit);
         if over > 0 {
-            self.undo.drain(..over);
+            self.trim_undo(over);
         }
         let mut total = self.bytes();
         if total <= self.byte_budget {
@@ -295,10 +820,11 @@ impl History {
         }
         let mut n = 0;
         while total > self.byte_budget && self.undo.len() - n > Self::MIN_STEPS {
-            total -= self.undo.get(n).map_or(0, |e| e.bytes);
+            total -= self.undo.get(n).map_or(0, |e| self.trimmed_bytes(e, false));
             n += 1;
         }
-        self.undo.drain(..n);
+        self.trim_undo(n);
+        total = self.bytes();
         let mut n = 0;
         while total > self.byte_budget && self.redo.len() - n > Self::MIN_STEPS {
             total -= self.redo.get(n).map_or(0, |e| e.bytes);
@@ -307,17 +833,41 @@ impl History {
         self.redo.drain(..n);
     }
 
+    /// Dropped undo steps have already been applied. A working script keeps only their
+    /// identity edits, separate from the surviving steps so Undo cannot reverse the prefix.
+    fn trim_undo(&mut self, n: usize) {
+        let dropped = self.undo.drain(..n);
+        if let Some(prefix) = &mut self.swatch_prefix {
+            for mut e in dropped {
+                prefix.append(&mut e.swatch_edits);
+            }
+        }
+    }
+
+    /// Working undo steps retain identity metadata. Conservatively count all their owned
+    /// metadata as retained while choosing steps to drop; recount after the prefix is extended.
+    fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool) -> usize {
+        if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes }
+    }
+
     /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
     /// [`History::trim`] lets no step go, so the steps under the newest one stay where they are, and
     /// [`History::clear_redo`] sets the redo steps aside.
+    /// While the history is already held, the mark is nested: releasing it leaves the enclosing
+    /// hold in place, and putting it back restores the stacks and keeps that hold.
     pub(crate) fn mark(&mut self) -> HistoryMark {
-        let mark = HistoryMark {
+        let mut mark = HistoryMark {
             undo: StackMark::of(&self.undo),
             redo: StackMark::of(&self.redo),
             limit: self.limit,
             byte_budget: self.byte_budget,
             rewrites: self.rewrites,
+            nested: None,
         };
+        if self.held {
+            mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
+            return mark;
+        }
         self.limit = usize::MAX;
         self.byte_budget = usize::MAX;
         self.held = true;
@@ -325,10 +875,15 @@ impl History {
         mark
     }
 
-    /// Removes the redo steps, as a new step does. While held ([`History::mark`]) the first call
-    /// keeps them for [`History::put_back`].
-    pub(crate) fn clear_redo(&mut self) {
-        if self.held && self.set_aside.is_none() {
+    /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
+    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`].
+    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
+        if let Some(group_redo) = group_redo {
+            *group_redo = std::mem::take(&mut self.redo);
+            if self.held && self.set_aside.is_none() {
+                self.set_aside = Some(group_redo.clone());
+            }
+        } else if self.held && self.set_aside.is_none() {
             self.set_aside = Some(std::mem::take(&mut self.redo));
         } else {
             self.redo.clear();
@@ -337,6 +892,9 @@ impl History {
 
     /// Keeps the history as it is now: the limits `mark` held back apply again.
     pub(crate) fn release(&mut self, mark: &HistoryMark) {
+        if mark.nested.is_some() {
+            return;
+        }
         self.held = false;
         self.set_aside = None;
         self.limit = mark.limit;
@@ -347,12 +905,18 @@ impl History {
     /// Gives the history back as it was at `mark`. → `false` when that is not possible: an undo or
     /// redo step under the newest one was removed or changed in place since.
     pub(crate) fn put_back(&mut self, mark: HistoryMark) -> bool {
-        if let Some(redo) = self.set_aside.take() {
+        // A nested mark gives back only the redo steps set aside after it was taken.
+        if mark.nested.as_ref().is_none_or(|n| !n.set_aside)
+            && let Some(redo) = self.set_aside.take()
+        {
             self.redo = redo;
         }
         let undo = mark.undo.put_back(&mut self.undo);
         let redo = mark.redo.put_back(&mut self.redo);
         let intact = self.rewrites == mark.rewrites && undo && redo;
+        if mark.nested.is_some() {
+            return intact;
+        }
         self.held = false;
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;
@@ -364,8 +928,8 @@ impl History {
     pub(crate) fn recost_last(&mut self, now: &Document) {
         if let Some(e) = self.undo.last_mut() {
             let (before, after) = e.doc.retained_bytes_each(now);
-            e.bytes = before.saturating_add(e.color_mode_bytes);
-            e.next_bytes = after.saturating_add(e.color_mode_bytes);
+            e.bytes = before.saturating_add(e.metadata_bytes);
+            e.next_bytes = after.saturating_add(e.metadata_bytes);
             e.next = std::ptr::from_ref(now) as usize;
             e.serial = next_serial();
             e.unrecorded = Arc::new(crate::cmd::Unrecorded::of(now));
@@ -397,7 +961,7 @@ pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = &'a mut Hist
                 .zip(&gone)
                 .enumerate()
                 .filter(|(_, (h, n))| steps(h, redo).len().saturating_sub(**n) > History::MIN_STEPS)
-                .filter_map(|(i, (h, n))| steps(h, redo).get(*n).map(|e| (e.serial, i, e.bytes)))
+                .filter_map(|(i, (h, n))| steps(h, redo).get(*n).map(|e| (e.serial, i, h.trimmed_bytes(e, redo))))
                 .min();
             let Some((_, i, bytes)) = next else { break };
             total = total.saturating_sub(bytes);
@@ -406,8 +970,11 @@ pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = &'a mut Hist
             }
         }
         for (h, n) in free.iter_mut().zip(gone) {
-            let steps = if redo { &mut h.redo } else { &mut h.undo };
-            steps.drain(..n.min(steps.len()));
+            if redo {
+                h.redo.drain(..n.min(h.redo.len()));
+            } else {
+                h.trim_undo(n.min(h.undo.len()));
+            }
         }
     }
 }
@@ -462,4 +1029,69 @@ pub fn default_history_budget() -> usize {
 /// reading is `None` or 0.
 pub(crate) fn history_budget_for(memory: Option<u64>) -> usize {
     memory.filter(|&m| m > 0).map_or(1 << 30, |m| usize::try_from(m / 4).unwrap_or(usize::MAX).clamp(64 << 20, usize::MAX / 4))
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn swatch_prefix_reuse_clears_the_previous_scripts_bytes() {
+        let mut h = History::default();
+        for run in 0..2 {
+            h.start_swatch_prefix();
+            assert_eq!(h.bytes(), 0, "script {run} starts with an empty prefix");
+            for step in 0..12 {
+                let doc = Arc::new(Document::new(100.0, 100.0));
+                let mut entry = HistoryEntry::kept("Rename".into(), doc.clone(), Arc::new(Selection::default()), &doc);
+                entry
+                    .swatch_edits
+                    .push(crate::swatch_state::SwatchEdit::Rename { from: format!("Ink {run} {step}"), to: format!("Ink {run} {}", step + 1) });
+                h.undo.push(entry);
+                h.trim();
+            }
+            assert!(h.bytes() > 0);
+            let edits = h.take_swatch_prefix();
+            assert_eq!(edits.len(), 12);
+            assert_eq!(h.bytes(), 0, "script {run} no longer retains the prefix");
+        }
+    }
+
+    #[test]
+    fn swatch_prefix_accounts_for_appended_edits_without_rescanning() {
+        let mut h = History::default();
+        h.start_swatch_prefix();
+        assert_eq!(h.bytes(), 0);
+        for n in 0..12 {
+            let doc = Arc::new(Document::new(100.0, 100.0));
+            let mut entry = HistoryEntry::kept("Rename".into(), doc.clone(), Arc::new(Selection::default()), &doc);
+            let mut from = format!("Ink {n}");
+            from.reserve(64);
+            entry.swatch_edits.push(crate::swatch_state::SwatchEdit::Rename { from, to: format!("Ink {}", n + 1) });
+            h.undo.push(entry);
+            h.trim();
+            let prefix = &h.swatch_prefix.as_ref().unwrap().edits;
+            assert_eq!(prefix.len(), n + 1);
+            let heap = prefix.iter().map(|e| e.heap_bytes()).sum::<usize>();
+            assert!(heap > 0);
+            assert_eq!(h.swatch_prefix.as_ref().unwrap().heap_bytes, heap);
+            let reads = crate::swatch_state::HEAP_BYTE_READS.with(|n| n.get());
+            assert_eq!(h.bytes(), prefix.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + heap);
+            assert_eq!(crate::swatch_state::HEAP_BYTE_READS.with(|n| n.get()), reads, "accounting must not rescan retained edits");
+            let cloned = h.clone();
+            let edits = &cloned.swatch_prefix.as_ref().unwrap().edits;
+            let heap = edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+            assert_eq!(cloned.bytes(), edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + heap);
+            assert!(cloned.bytes() < h.bytes(), "cloning shrinks the reserved strings");
+        }
+        let mut ordinary = History::default();
+        ordinary.undo.push(HistoryEntry::kept(
+            "Empty".into(),
+            Arc::new(Document::new(100.0, 100.0)),
+            Arc::new(Selection::default()),
+            &Document::new(100.0, 100.0),
+        ));
+        ordinary.trim();
+        assert_eq!(ordinary.bytes(), 0);
+    }
 }

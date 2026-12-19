@@ -3,8 +3,7 @@
 //! Segments keep the positive side on their left (x right, y down), so a region's outer boundary
 //! and its holes wind in opposite directions and need no point-in-polygon test to tell apart.
 
-use std::collections::HashMap;
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 /// Edge ids: `(y * w + x) * 2` is the horizontal edge from `(x, y)` to `(x + 1, y)`, `+ 1` the
 /// vertical edge from `(x, y)` to `(x, y + 1)`.
@@ -29,73 +28,85 @@ pub(crate) fn contours(f: &[f32], w: usize, h: usize) -> Vec<Vec<Point>> {
     if w < 2 || h < 2 || f.len() < w * h {
         return Vec::new();
     }
-    let mut next: HashMap<usize, usize> = HashMap::new();
-    for y in 0..h - 1 {
-        for x in 0..w - 1 {
-            let v = |xx: usize, yy: usize| f.get(yy * w + xx).copied().unwrap_or(-1.0);
-            let (tl, tr, br, bl) = (v(x, y), v(x + 1, y), v(x + 1, y + 1), v(x, y + 1));
-            let case = usize::from(tl > 0.0) | usize::from(tr > 0.0) << 1 | usize::from(br > 0.0) << 2 | usize::from(bl > 0.0) << 3;
-            if case == 0 || case == 15 {
-                continue;
-            }
-            let c = y * w + x;
-            let (t, r, b, l) = (c * 2, (c + 1) * 2 + 1, (c + w) * 2, c * 2 + 1);
-            let centre = (tl + tr + br + bl) * 0.25 > 0.0;
-            let segs: &[(usize, usize)] = match case {
-                1 => &[(l, t)],
-                2 => &[(t, r)],
-                3 => &[(l, r)],
-                4 => &[(r, b)],
-                5 => {
-                    if centre {
-                        &[(r, t), (l, b)]
-                    } else {
-                        &[(l, t), (r, b)]
-                    }
-                }
-                6 => &[(t, b)],
-                7 => &[(l, b)],
-                8 => &[(b, l)],
-                9 => &[(b, t)],
-                10 => {
-                    if centre {
-                        &[(t, l), (b, r)]
-                    } else {
-                        &[(t, r), (b, l)]
-                    }
-                }
-                11 => &[(b, r)],
-                12 => &[(r, l)],
-                13 => &[(r, t)],
-                14 => &[(t, l)],
-                _ => &[],
-            };
-            for &(from, to) in segs {
-                next.insert(from, to);
-            }
-        }
-    }
-    let mut loops = Vec::new();
-    let mut starts: Vec<usize> = next.keys().copied().collect();
-    starts.sort_unstable();
-    for s in starts {
-        if !next.contains_key(&s) {
+    let squares = (0..h - 1).flat_map(|y| (0..w - 1).map(move |x| (x, y)));
+    let v = |x: usize, y: usize| f.get(y * w + x).copied().unwrap_or(-1.0);
+    link(w, squares, v, |x, y| (v(x, y) + v(x + 1, y) + v(x + 1, y + 1) + v(x, y + 1)) * 0.25 > 0.0)
+        .into_iter()
+        .map(|edges| edges.into_iter().map(|e| edge_point(f, w, e)).collect())
+        .collect()
+}
+
+/// The closed loops of edges ([`edge_point`]'s ids, on a grid `w` samples wide) around the region
+/// where `v(x, y) > 0`, followed through `squares` (each by its top left sample). A loop that
+/// leaves `squares` is left out. In a square whose two positive corners face each other,
+/// `centre(x, y)` tells whether its middle is in the region, which joins them.
+pub(crate) fn link(
+    w: usize,
+    squares: impl Iterator<Item = (usize, usize)>,
+    v: impl Fn(usize, usize) -> f32,
+    centre: impl Fn(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
+    // Each edge of an outline with the one after it.
+    let mut steps: Vec<(usize, usize)> = Vec::new();
+    for (x, y) in squares {
+        let (tl, tr, br, bl) = (v(x, y), v(x + 1, y), v(x + 1, y + 1), v(x, y + 1));
+        let case = usize::from(tl > 0.0) | usize::from(tr > 0.0) << 1 | usize::from(br > 0.0) << 2 | usize::from(bl > 0.0) << 3;
+        if case == 0 || case == 15 {
             continue;
         }
-        let mut pts = Vec::new();
-        let mut cur = s;
+        let c = y * w + x;
+        let (t, r, b, l) = (c * 2, (c + 1) * 2 + 1, (c + w) * 2, c * 2 + 1);
+        let segs: &[(usize, usize)] = match case {
+            1 => &[(l, t)],
+            2 => &[(t, r)],
+            3 => &[(l, r)],
+            4 => &[(r, b)],
+            5 => {
+                if centre(x, y) {
+                    &[(r, t), (l, b)]
+                } else {
+                    &[(l, t), (r, b)]
+                }
+            }
+            6 => &[(t, b)],
+            7 => &[(l, b)],
+            8 => &[(b, l)],
+            9 => &[(b, t)],
+            10 => {
+                if centre(x, y) {
+                    &[(t, l), (b, r)]
+                } else {
+                    &[(t, r), (b, l)]
+                }
+            }
+            11 => &[(b, r)],
+            12 => &[(r, l)],
+            13 => &[(r, t)],
+            14 => &[(t, l)],
+            _ => &[],
+        };
+        steps.extend_from_slice(segs);
+    }
+    steps.sort_unstable();
+    let mut loops = Vec::new();
+    let mut followed = vec![false; steps.len()];
+    for first in 0..steps.len() {
+        let mut edges = Vec::new();
         let mut closed = false;
-        for _ in 0..next.len() + 1 {
-            let Some(n) = next.remove(&cur) else { break };
-            pts.push(edge_point(f, w, cur));
-            cur = n;
-            if cur == s {
+        let mut at = Some(first);
+        // (The order of the loops is that of their lowest edges.)
+        while let Some(i) = at.filter(|&i| !followed[i]) {
+            followed[i] = true;
+            let (edge, next) = steps[i];
+            edges.push(edge);
+            if next == steps[first].0 {
                 closed = true;
                 break;
             }
+            at = steps.binary_search_by_key(&next, |s| s.0).ok();
         }
-        if closed && pts.len() >= 3 {
-            loops.push(pts);
+        if closed && edges.len() >= 3 {
+            loops.push(edges);
         }
     }
     loops

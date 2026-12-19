@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{Backend, Headless, PROTOCOL_VERSION, Remote, Server, tool_definitions};
 
+mod agents;
 mod batchdraw;
 mod concurrency;
 mod conventions;
@@ -46,6 +47,27 @@ fn call(s: &mut Server, id: u64, name: &str, args: Value) -> Value {
 
 fn text_of(result: &Value) -> String {
     result["content"].as_array().unwrap().iter().filter(|c| c["type"] == "text").map(|c| c["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn font_folder_warnings_appear_once_as_they_arrive() {
+    let mut server = server();
+    let mut warnings = vec!["Folder ID differs".to_owned(), "First font file is missing".to_owned()];
+    let original = crate::ToolResult::text("Tool output");
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[0], original.content[0]);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nFolder ID differs\nFirst font file is missing"}));
+
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content, original.content);
+
+    warnings.push("Second font file is missing".to_owned());
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nSecond font file is missing"}));
 }
 
 /// A test's own folder under the temp dir, `vectorcraft-mcp-<tag>-<pid>`, made empty when created
@@ -228,10 +250,12 @@ fn initialize_negotiates_version() {
 #[test]
 fn tool_schemas_are_valid() {
     let tools = tool_definitions();
+    assert!(!tools.is_empty(), "no tools defined");
     let mut names = std::collections::HashSet::new();
     for t in &tools {
         let name = t["name"].as_str().expect("name");
-        assert!(!name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
+        assert!(!name.is_empty(), "empty tool name");
+        assert!(name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
         assert!(names.insert(name), "duplicate tool {name}");
         assert!(t["description"].as_str().is_some_and(|d| d.len() > 10), "{name} description");
         let schema = &t["inputSchema"];
@@ -279,10 +303,11 @@ fn tool_schemas_are_valid() {
         "transform",
         "create_graph",
         "text_wrap",
+        "agent_folders",
     ] {
         assert!(names.contains(want), "missing tool {want}");
     }
-    assert_eq!(tools.len(), 33, "parity docs and #6460 expect 33 MCP tools");
+    assert_eq!(tools.len(), 34, "parity docs and #6460 expect 34 MCP tools (agent_folders: #10621)");
 }
 
 /// Headless `command_list` must expose engine commands that a stale release CLI used to omit (#6460).
@@ -335,7 +360,7 @@ fn headless_command_list_includes_ui_commands() {
     }
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("--connect"), "{r}");
+    assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
 }
 
 /// Desktop commands that the app refuses for every automated request are not offered through
@@ -896,7 +921,7 @@ fn errors_are_tool_results_not_crashes() {
         ("type_text", json!({"text": "hi"})),
         ("screenshot", json!({"window": true})),
         ("open_file", json!({"path": "/definitely/not/here.svg"})),
-        ("export", json!({"path": "/tmp/out.dwg"})),
+        ("export", json!({"path": "/tmp/out.pmd"})),
         ("redo", json!({})),
         ("press_key", json!({"key": "F13"})),
     ];
@@ -1102,7 +1127,7 @@ fn answer_dialog_needs_the_desktop_app() {
     let mut s = server();
     let r = call(&mut s, 1, "answer_dialog", json!({"action": "confirm"}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("needs the desktop app"), "{r}");
+    assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
 }
 
 /// How long a fake app waits for [`Remote`] to connect or to send, and how long a test waits for
@@ -1500,13 +1525,27 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
     })
 }
 
-/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for.
+/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for:
+/// another thread checks the connection until it is unusable and then reports it, and the test
+/// fails when no report comes within [`WAIT`].
 fn wait_until_unusable(remote: &Remote) {
-    let deadline = std::time::Instant::now() + WAIT;
-    while remote.is_usable() {
-        assert!(std::time::Instant::now() < deadline, "the connection stayed usable");
-        std::thread::yield_now();
-    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let give_up = AtomicBool::new(false);
+    let (unusable, seen) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !give_up.load(Ordering::Relaxed) {
+                if !remote.is_usable() {
+                    let _ = unusable.send(());
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let reported = seen.recv_timeout(WAIT);
+        give_up.store(true, Ordering::Relaxed);
+        reported.expect("the connection stayed usable");
+    });
 }
 
 #[test]
@@ -1740,6 +1779,60 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
+/// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+}
+
+/// `ui.render`, `screenshot` and `render_preview` warn as a PNG export does when an image couldn't
+/// be decoded and when a Rasterize image was made at the resolution of the drawing around it, and
+/// say nothing when neither happened.
+#[test]
+fn headless_render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 1100, "height": 80}})).unwrap();
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render.get("warnings"), None, "{render}");
+    place_undecodable_png(&mut h.session);
+    h.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    h.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    h.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    h.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render["warnings"], warnings, "ui.render warns as a PNG export does");
+    let mut s = Server::new(Box::new(h));
+    for (id, (name, args)) in (1..).zip([("screenshot", json!({})), ("render_preview", json!({}))]) {
+        let r = call(&mut s, id, name, args);
+        let info: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(info["warnings"], warnings, "{name}: {info}");
+    }
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {
@@ -1955,10 +2048,11 @@ fn selection_preferences_apply_to_pointer_gestures() {
     assert_eq!(click(&mut s, 7, 250.0, json!({})), json!([front]), "the path does");
 }
 
-/// A Selection tool click inside a closed shape with no fill selects it (#9175), and with Object
-/// Selection by Path Only on it selects nothing.
+/// A Selection tool click inside a closed shape with no fill selects nothing by default; with
+/// Select Inside Unfilled Shapes on it selects the shape (#9175), unless Object Selection by Path
+/// Only is on too.
 #[test]
-fn a_click_inside_an_unfilled_shape_selects_it_unless_by_path_only() {
+fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
     let mut s = server();
     let r = call(
         &mut s,
@@ -1975,10 +2069,13 @@ fn a_click_inside_an_unfilled_shape_selects_it_unless_by_path_only() {
         assert_eq!(r["isError"], false, "{r}");
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
     };
-    assert_eq!(click(&mut s, 2), json!([id]));
-    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(click(&mut s, 2), json!([]), "off by default");
+    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "selectInsideUnfilledShapes", "value": true}}));
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(click(&mut s, 5), json!([]), "path only");
+    assert_eq!(click(&mut s, 5), json!([id]));
+    let r = call(&mut s, 7, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(click(&mut s, 8), json!([]), "path only");
 }
 
 #[test]
@@ -2286,6 +2383,33 @@ fn highlight_alternate_glyphs_pref_round_trips_for_agents() {
     let r = call(&mut s, 3, "run_command", json!({"command": "prefs.get", "params": {"key": "highlightAlternateGlyphs"}}));
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap(), json!(true));
+}
+
+/// After a Type click has finished, deletion keys still edit the text at the caret.
+#[test]
+fn headless_type_delete_keys_preserve_the_edited_object() {
+    for (key, from_end, expected) in [("Backspace", true, "HELL"), ("Delete", false, "ELLO")] {
+        let mut s = server();
+        let create = call(&mut s, 1, "run_command", json!({"command": "text.create", "params": {"x": 100, "y": 100, "text": "HELLO", "size": 48}}));
+        assert_eq!(create["isError"], false, "{create}");
+        let made: Value = serde_json::from_str(&text_of(&create)).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        let bounds = &made["bounds"];
+        let left = bounds["x"].as_f64().unwrap();
+        let x = if from_end { left + bounds["width"].as_f64().unwrap() - 1.0 } else { left + 1.0 };
+        let point = json!([{"kind": "down", "x": x, "y": 80}, {"kind": "up", "x": x, "y": 80}]);
+        let press = call(&mut s, 2, "pointer_gesture", json!({"tool": "type", "events": point}));
+        assert_eq!(press["isError"], false, "{press}");
+        let active: Value = serde_json::from_str(&text_of(&press)).unwrap();
+        assert_eq!(active["selection"], json!([id]));
+        assert_eq!(active["tool"], "type");
+
+        let r = call(&mut s, 3, "press_key", json!({"key": key}));
+        assert_eq!(r["isError"], false, "{r}");
+        let text = call(&mut s, 4, "run_command", json!({"command": "text.getRange", "params": {"id": id}}));
+        assert_eq!(text["isError"], false, "{key} must preserve the edited text object: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&text)).unwrap()["text"], expected, "{key} edits the text");
+    }
 }
 
 /// Type preferences reach agents (#394): type the Type tool places starts with placeholder text,

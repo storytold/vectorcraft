@@ -225,20 +225,32 @@ fn recording_target_steps(app: &VectorcraftApp) -> usize {
     recording_target(app).and_then(|(_, at)| app.ui.actions.action(at?)).map_or(0, |a| a.steps.len())
 }
 
-/// The bytes that the journal entries from `start` on add to an action set file after a step
-/// ([`files::step_bytes`]), at least as many as the steps recorded from them add. Only the entries
-/// journaled since the last count are counted, unless the journal rewrote entries since
+/// The number of steps the journal entries from `start` on record
+/// ([`vectorcraft_engine::Session::action_records`]), and the bytes they add to an action set file
+/// after a step ([`files::step_bytes`]), at least as many as the steps recorded from them add. Only
+/// the entries journaled since the last count are counted, unless the journal rewrote entries since
 /// ([`crate::UiState::recording_tail`]).
-fn recorded_bytes(app: &mut VectorcraftApp, start: usize) -> usize {
+fn recorded_tally(app: &mut VectorcraftApp, start: usize) -> (usize, usize) {
     let journal = &app.session.journal;
     let (rewrites, len) = (journal.rewrites(), journal.len());
-    let (from, counted) = match app.ui.recording_tail {
-        Some((r, s, counted_len, bytes)) if r == rewrites && s == start && counted_len <= len => (counted_len, bytes),
-        _ => (start, 0),
+    let (from, steps, bytes) = match app.ui.recording_tail {
+        Some((r, s, counted_len, steps, bytes)) if r == rewrites && s == start && counted_len <= len => (counted_len, steps, bytes),
+        _ => (start, 0, 0),
     };
-    let bytes = counted + journal.since(from).iter().map(|(c, p)| files::step_bytes(c, p)).sum::<usize>();
-    app.ui.recording_tail = Some((rewrites, start, len, bytes));
-    bytes
+    let recorded = journal.since(from).iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params));
+    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + files::step_bytes(c, p)));
+    app.ui.recording_tail = Some((rewrites, start, len, steps, bytes));
+    (steps, bytes)
+}
+
+/// The number of steps the journal entries from `start` on record ([`recorded_tally`]).
+fn recorded_count(app: &mut VectorcraftApp, start: usize) -> usize {
+    recorded_tally(app, start).0
+}
+
+/// The bytes that the journal entries from `start` on add to an action set file ([`recorded_tally`]).
+fn recorded_bytes(app: &mut VectorcraftApp, start: usize) -> usize {
+    recorded_tally(app, start).1
 }
 
 /// The length of the action set file that Stop Playing/Recording would leave without the steps
@@ -265,19 +277,31 @@ fn recording_base(app: &mut VectorcraftApp) -> usize {
 /// [`recorded_bytes`] to it. Only when that sum is past the limit is the whole file written out to
 /// measure it.
 pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &Value) -> Result<(), String> {
+    recording_room_for(app, &[(command, params)])
+}
+
+/// Checks all proposed steps together before any of their file writes can commit.
+pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &Value)]) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Err("no such action".into()) };
+    // Only the steps the action records count.
+    let proposed: Vec<_> =
+        proposed.iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params)).copied().collect();
+    // Steps the action leaves out add nothing to it, however full it is.
+    if proposed.is_empty() {
+        return Ok(());
+    }
     let Some((holder, _)) = recording_target(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    if stored + app.session.journal.since(start).len() >= files::MAX_ACTION_STEPS {
+    if stored + recorded_count(app, start) + proposed.len() > files::MAX_ACTION_STEPS {
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
-    let added = recorded_bytes(app, start) + files::step_bytes(command, params) + first;
+    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| files::step_bytes(command, params)).sum::<usize>() + first;
     if recording_base(app) + added <= files::MAX_SET_FILE {
         return Ok(());
     }
     let mut steps = recorded_steps(app, start);
-    steps.push(ActionStep::new(command, params.clone()));
+    steps.extend(proposed.iter().map(|(command, params)| ActionStep::new(*command, (*params).clone())));
     let stored = stored_actions(&app.ui.actions, &holder);
     if set_with_recorded(app, &holder, &stored, steps).is_some_and(|(with, _)| files::write_set(&holder, &with).len() > files::MAX_SET_FILE) {
         return Err("the action set would be larger than 8 MiB".into());
@@ -292,7 +316,7 @@ pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &V
 pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    let recorded = app.session.journal.since(start).len();
+    let recorded = recorded_count(app, start);
     let first = if stored == 0 && recorded > 0 { files::FIRST_STEP_BYTES } else { 0 };
     if stored + recorded <= files::MAX_ACTION_STEPS && recording_base(app) + recorded_bytes(app, start) + first <= files::MAX_SET_FILE {
         return Ok(());
@@ -347,9 +371,29 @@ pub mod prefs {
         Value::Array(sets).serialize(s)
     }
 
+    /// Rewrites the steps of the sets [`serialize`] wrote for a file that has no null (the
+    /// preferences' TOML): a step without params becomes `[command]`, and one whose params hold a
+    /// null becomes `[command, {}, "<params as JSON>"]`. [`step_of`] reads both back as they were.
+    pub fn without_nulls(sets: &mut Value) {
+        let actions = sets.as_array_mut().into_iter().flatten().filter_map(|set| set.get_mut("actions")?.as_array_mut()).flatten();
+        let steps = actions.filter_map(|action| action.get_mut("steps")?.as_array_mut()).flatten();
+        for step in steps.filter_map(Value::as_array_mut) {
+            match step.get(1) {
+                Some(Value::Null) => step.truncate(1),
+                Some(params) if crate::settings::holds_null(params) => {
+                    let text = params.to_string();
+                    step.truncate(1);
+                    step.extend([json!({}), Value::String(text)]);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn step_of(value: &Value) -> Option<ActionStep> {
         let pair = value.as_array()?;
-        Some(ActionStep::new(pair.first()?.as_str()?, pair.get(1).cloned().unwrap_or(Value::Null)))
+        let encoded = pair.get(2).and_then(Value::as_str).and_then(|text| serde_json::from_str(text).ok());
+        Some(ActionStep::new(pair.first()?.as_str()?, encoded.or_else(|| pair.get(1).cloned()).unwrap_or(Value::Null)))
     }
 
     /// The action a saved value holds; damaged options read as none, none and false.

@@ -3,8 +3,8 @@
 //! the clipping paths, opacity masks, effects, opacity and blend modes of the layers and groups that
 //! hold them.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_geom::Rect;
 
 use super::*;
 

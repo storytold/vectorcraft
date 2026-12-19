@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use craft::pdf::interpret::pattern::ShadingPattern;
 use craft::pdf::interpret::shading::{ShadingFunction, ShadingType};
+use craft_geom::PathData;
 use kurbo::{BezPath, Circle, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::live::{GradientMesh, lerp_color};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, OpacityMask};
-use vectorcraft_geom::PathData;
 
 use crate::import::{closed_subpaths, round3};
 use crate::import_color::{Colors, Native, Space};

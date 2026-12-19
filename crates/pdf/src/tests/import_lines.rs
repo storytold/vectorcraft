@@ -2,11 +2,11 @@
 //! to, layers ordered as the pages mark them, a stroke written as stroked glyph outlines, spaces
 //! read from wide gaps, and lines wrapped in a frame rebuilt as area type.
 
+use craft_geom::{Affine, Rect, shapes};
 use kurbo::{BezPath, PathEl, Point, Shape};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::{Affine, Rect, shapes};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
 
 use crate::*;

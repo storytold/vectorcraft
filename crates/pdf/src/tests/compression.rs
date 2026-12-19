@@ -6,10 +6,10 @@
 use std::io::Cursor;
 
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft_geom::{Affine, Point};
 use image::{DynamicImage, ImageFormat};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Point};
 
 use crate::*;
 
@@ -27,23 +27,20 @@ fn colour() -> DynamicImage {
 /// A document with image `bytes` (600 × 600 pixels) placed one inch wide: 600 ppi.
 fn doc(bytes: Vec<u8>, mime: &str) -> Document {
     let mut d = Document::new(100.0, 100.0);
-    d.images.insert("img".into(), ImageBlob::new(mime, bytes));
-    let xf = Affine::scale(72.0 / 600.0);
+    place_image(&mut d, "img", ImageBlob::new(mime, bytes), (600, 600));
+    d
+}
+
+fn place_image(d: &mut Document, key: &str, blob: ImageBlob, (width, height): (u32, u32)) {
+    d.images.insert(key.into(), blob);
+    let xf = Affine::scale(72.0 / f64::from(width));
     let n = Node::new(
         d.alloc_id(),
-        NodeKind::Image(Box::new(ImageObject {
-            key: "img".into(),
-            width: 600,
-            height: 600,
-            xf,
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        })),
+        NodeKind::Image(Box::new(ImageObject { key: key.into(), width, height, xf, link: None, placement: Default::default(), pixels: None })),
     );
     let l = d.layers[0].id;
-    d.insert(Some(l), 0, n).unwrap();
-    d
+    let index = d.layers[0].children().unwrap().len();
+    d.insert(Some(l), index, n).unwrap();
 }
 
 /// The PDF of `d` with Compression options `compression` (content streams left readable) and its
@@ -334,8 +331,1237 @@ fn images_declaring_more_than_the_allowance_are_not_decoded() {
     assert_eq!(crate::images::mask_alpha(&blob, 60_000, 60_000, false), None);
     assert_eq!(crate::images::mask_alpha(&blob, 2, 2, false), None, "another size is not decoded at all");
     let c: CompressionSettings = serde_json::from_value(json!({"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}})).unwrap();
-    let r = crate::images::recode(&png, (10.0, 10.0), &c, false, None, crate::images::SourceProfiles::Keep, None);
-    assert!(r.image.is_none(), "kept as it is");
+    let r = crate::images::recode(
+        &png,
+        (10.0, 10.0),
+        &c,
+        false,
+        None,
+        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true },
+    );
+    assert!(r.image.is_none() && r.budget_refused.is_some(), "the declared raster exceeds the budget");
+}
+
+fn export_with_image_limits(d: &Document, settings: Value, pixels: u64, bytes: u64) -> ExportReport {
+    use crate::images::{TEST_MAX_EMBED_PIXELS, TEST_RECODE_BYTES};
+    let mut settings: PdfSettings = serde_json::from_value(settings).unwrap();
+    settings.compression.compress_text = false;
+    let old_pixels = TEST_MAX_EMBED_PIXELS.replace(pixels);
+    let old_bytes = TEST_RECODE_BYTES.replace(bytes);
+    let report = export_with_report(d, &PdfOptions { settings, ..Default::default() });
+    TEST_RECODE_BYTES.set(old_bytes);
+    TEST_MAX_EMBED_PIXELS.set(old_pixels);
+    report.unwrap()
+}
+
+fn rgb_image(side: u32, format: ImageFormat) -> Vec<u8> {
+    encoded(image::RgbImage::from_pixel(side, side, image::Rgb([60, 120, 200])).into(), format)
+}
+
+fn image_doc(bytes: Vec<u8>, mime: &str, dims: (u32, u32)) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    place_image(&mut d, "img", ImageBlob::new(mime, bytes), dims);
+    d
+}
+
+fn has_budget_warning(report: &ExportReport, size: &str) -> bool {
+    report.warnings.iter().any(|w| w.contains(size) && w.contains("memory budget") && w.contains("missing from the picture"))
+}
+
+#[test]
+fn fitting_checks_the_combined_source_and_resize_allocation() {
+    let source = (64, 64);
+    let fitted = (32, 32);
+    let budget = 14_000;
+    let bpp = u64::from(image::ColorType::Rgb8.bytes_per_pixel());
+    let decoded = crate::images::raster_bytes(source, bpp).unwrap();
+    let output = crate::images::raster_bytes(fitted, bpp).unwrap();
+    assert!(decoded <= budget && output <= budget && decoded + output > budget);
+    let d = image_doc(rgb_image(source.0, ImageFormat::Jpeg), "image/jpeg", source);
+    let decodes = crate::images::TEST_RECODE_DECODES.get();
+    let report = export_with_image_limits(&d, json!({}), 1024, budget);
+    assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
+    assert!(image_sizes(&report.bytes).is_empty());
+    assert!(has_budget_warning(&report, "64 × 64"), "{:?}", report.warnings);
+    // The decoded source exceeds half this budget, but source plus fitted output fits.
+    let written = export_with_image_limits(&d, json!({}), 1024, 20_000);
+    assert_eq!(image_sizes(&written.bytes), [(32, 32)], "{:?}", written.warnings);
+}
+
+#[test]
+fn budget_refusal_does_not_embed_the_original() {
+    let d = image_doc(rgb_image(12, ImageFormat::Png), "image/png", (12, 12));
+    let settings = json!({"compression": {"color": {"compression": "jpeg"}}});
+    // The PNG is within the PDF pixel limit, so the original would be written if retried.
+    let report = export_with_image_limits(&d, settings, 144, 600);
+    assert!(image_sizes(&report.bytes).is_empty());
+    assert!(has_budget_warning(&report, "12 × 12"), "{:?}", report.warnings);
+}
+
+#[test]
+fn a_grey_image_with_clear_pixels_scaled_down_to_fit_stays_grey() {
+    let gray = image::GrayAlphaImage::from_fn(8, 8, |_, y| image::LumaA([90, if y < 4 { 0 } else { 255 }]));
+    let png = tagged(&gray.into(), &gray_profile(&[0x01CD]), ImageFormat::Png);
+    let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB}});
+    let d = image_doc(png, "image/png", (8, 8));
+    let report = export_with_image_limits(&d, settings, 16, 1 << 20);
+    let images = image_spaces(&report.bytes);
+    assert!(images.len() == 1 && images[0].space == "DeviceGray" && images[0].smask, "{images:?}, {:?}", report.warnings);
+    let profile = vectorcraft_color::cms::IccProfile::from_bytes(None, &gray_profile(&[0x01CD])).unwrap();
+    let mut expected = [0.0f32; 3];
+    profile.to_srgb_pixels(&[90.0 / 255.0], &mut expected, vectorcraft_color::cms::Intent::RelativeColorimetric).unwrap();
+    let expected = (expected.iter().sum::<f32>() / 3.0 * 255.0).round() as u8;
+    assert!(expected.abs_diff(90) > 2);
+    let samples = image_samples(&report.bytes);
+    assert_eq!(samples.len(), 1);
+    assert!(samples[0][12..].iter().all(|v| v.abs_diff(expected) <= 1), "{:?}, expected {expected}", samples[0]);
+    let sizes = image_sizes(&report.bytes);
+    assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (4, 4)), "{sizes:?}");
+}
+
+#[test]
+fn a_fitted_image_survives_a_profile_transform_failure() {
+    use vectorcraft_color::cms::{DISPLAY_P3, IccProfile, Intent, SRGB, icc_bytes};
+    let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([90])));
+    let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    for (pixels, mut profile) in [(gray, gray_profile(&[0x01CD])), (rgb, icc_bytes(DISPLAY_P3).unwrap().to_vec())] {
+        // A profile with no transform tags can be parsed, but cannot convert samples.
+        profile[128..132].copy_from_slice(&0u32.to_be_bytes());
+        let parsed = IccProfile::from_bytes(None, &profile).unwrap();
+        let source = if pixels.color().has_color() { vec![60.0 / 255.0, 120.0 / 255.0, 200.0 / 255.0] } else { vec![90.0 / 255.0] };
+        assert!(parsed.to_srgb_pixels(&source, &mut [0.0; 3], Intent::RelativeColorimetric).is_none());
+        let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (8, 8));
+        for profiles in ["none", "all"] {
+            let settings = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": profiles}});
+            let written = export_with_image_limits(&d, settings.clone(), 16, 1 << 20);
+            assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+            let spaces = image_spaces(&written.bytes);
+            assert!(spaces.len() == 1 && spaces[0].icc.as_deref() != Some(profile.as_slice()), "{spaces:?}");
+            if profiles == "none" {
+                assert!(spaces[0].icc.is_none(), "{spaces:?}");
+            }
+            let expected: Vec<u8> = source.iter().map(|v| (v * 255.0).round() as u8).cycle().take(16 * source.len()).collect();
+            assert_eq!(image_samples(&written.bytes), [expected]);
+            assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+            assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+            assert!(written.warnings.iter().all(|w| !w.contains("missing from the picture") && !w.contains("keeps it")));
+            // At the pixel limit the existing fallback keeps the original pixels and profile policy.
+            let kept = export_with_image_limits(&d, settings.clone(), 64, 1 << 20);
+            assert_eq!(image_sizes(&kept.bytes), [(8, 8)]);
+            assert!(kept.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+            assert!(kept.warnings.iter().all(|w| !w.contains("scaled down")));
+            let refused = export_with_image_limits(&d, settings, 16, 600);
+            assert!(image_sizes(&refused.bytes).is_empty());
+            assert!(has_budget_warning(&refused, "8 × 8"));
+        }
+        let mut cut = tagged(&pixels, &profile, ImageFormat::Png);
+        let at = cut.windows(4).position(|w| w == b"IDAT").unwrap();
+        cut.truncate(at + 10);
+        let broken = export_with_image_limits(
+            &image_doc(cut, "image/png", (8, 8)),
+            json!({"output": {"conversion": "destination", "destination": SRGB}}),
+            16,
+            1 << 20,
+        );
+        assert!(image_sizes(&broken.bytes).is_empty());
+        assert!(broken.warnings.iter().any(|w| w.contains("missing from the picture")));
+        assert!(broken.warnings.iter().all(|w| !w.contains("scaled down")));
+    }
+}
+
+#[test]
+fn oversize_png_and_jpeg_are_fitted_and_images_at_the_limit_are_kept() {
+    for (format, mime, filter) in [(ImageFormat::Png, "image/png", "FlateDecode"), (ImageFormat::Jpeg, "image/jpeg", "DCTDecode")] {
+        let d = image_doc(rgb_image(12, format), mime, (12, 12));
+        // A JPEG at the limit is written with its data unchanged, without a decoder or a budget.
+        // The writer decodes a PNG's pixels, so a PNG kept as it is is decoded within the budget.
+        let at_limit = export_with_image_limits(&d, json!({}), 144, 1);
+        if format == ImageFormat::Png {
+            assert!(image_sizes(&at_limit.bytes).is_empty(), "{mime}");
+            assert!(has_budget_warning(&at_limit, "12 × 12"), "{mime}: {:?}", at_limit.warnings);
+            assert!(at_limit.warnings.iter().all(|w| !w.contains("couldn't be decoded")), "{mime}: {:?}", at_limit.warnings);
+            let at_limit = export_with_image_limits(&d, json!({}), 144, 1 << 20);
+            assert_eq!(image_sizes(&at_limit.bytes), [(12, 12)], "{mime}");
+            assert!(at_limit.warnings.is_empty(), "{mime}: {:?}", at_limit.warnings);
+        } else {
+            assert_eq!(image_sizes(&at_limit.bytes), [(12, 12)], "{mime}");
+            assert!(at_limit.warnings.is_empty(), "{mime}: {:?}", at_limit.warnings);
+        }
+
+        let fitted = export_with_image_limits(&d, json!({}), 64, 1 << 20);
+        assert_eq!(image_sizes(&fitted.bytes), [(8, 8)], "{mime}");
+        let images = image_spaces(&fitted.bytes);
+        assert!(images.len() == 1 && images[0].filter == filter, "{mime}: {images:?}");
+        assert!(
+            fitted.warnings.iter().any(|w| w.contains("scaled down") && w.contains("12 × 12") && w.contains("8 × 8")),
+            "{mime}: {:?}",
+            fitted.warnings
+        );
+    }
+}
+
+#[test]
+fn a_sixteen_bit_png_kept_as_it_is_is_decoded_within_the_budget() {
+    let pixels = image::ImageBuffer::from_fn(8, 8, |x, y| image::Rgba([x as u16 * 8000, y as u16 * 8000, 30_000, if x == 0 { 0 } else { 65_535 }]));
+    let d = image_doc(encoded(DynamicImage::ImageRgba16(pixels), ImageFormat::Png), "image/png", (8, 8));
+    let settings = json!({"compatibility": "1.7"});
+    // The decoded raster alone is 512 bytes, so this budget refuses it before the writer decodes it.
+    let refused = export_with_image_limits(&d, settings.clone(), 1 << 20, 256);
+    assert!(image_sizes(&refused.bytes).is_empty());
+    assert!(has_budget_warning(&refused, "8 × 8"), "{:?}", refused.warnings);
+    assert!(refused.warnings.iter().all(|w| !w.contains("couldn't be decoded")), "{:?}", refused.warnings);
+    let written = export_with_image_limits(&d, settings, 1 << 20, 1 << 20);
+    // The color samples and their soft mask.
+    assert_eq!(image_sizes(&written.bytes), [(8, 8), (8, 8)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.iter().any(|s| s.bits == 16 && s.smask), "{spaces:?}");
+}
+
+#[test]
+fn converted_pixels_that_are_resampled_reserve_no_native_packing() {
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB, icc_bytes};
+    let pixels = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(512, 512, |x, y| {
+        image::Rgba([x as u16 * 100, y as u16 * 100, 30_000, if y == 0 { 0 } else { 65_535 }])
+    }));
+    let d = image_doc(tagged(&pixels, &icc_bytes(DISPLAY_P3).unwrap(), ImageFormat::Png), "image/png", (512, 512));
+    let output = json!({"conversion": "destination", "destination": SRGB});
+    // Converted, resampled to 150 pixels and written: the 16-bit raster is never packed at its own
+    // size, so the 4 MiB that packing would hold isn't reserved.
+    let resampled =
+        json!({"compatibility": "1.7", "output": output, "compression": {"color": {"downsample": "bicubic", "ppi": 150, "abovePpi": 225}}});
+    let budget = 3_600_000;
+    let written = export_with_image_limits(&d, resampled, 1 << 20, budget);
+    assert_eq!(image_sizes(&written.bytes), [(150, 150), (150, 150)], "{:?}", written.warnings);
+    // Kept at its size and depth, the converted raster is packed, and the same budget refuses it.
+    let kept = json!({"compatibility": "1.7", "output": output, "compression": {"color": {"downsample": "none", "compression": "zip"}}});
+    let refused = export_with_image_limits(&d, kept.clone(), 1 << 20, budget);
+    assert!(has_budget_warning(&refused, "512 × 512"), "{:?}", refused.warnings);
+    let written = export_with_image_limits(&d, kept, 1 << 20, 8 << 20);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512), (512, 512)], "{:?}", written.warnings);
+}
+
+#[test]
+fn fitting_an_extreme_aspect_ratio_keeps_one_pixel_on_the_short_side() {
+    use crate::images::fit_size;
+    assert_eq!(fit_size((100_000, 1), 90_000), (65_535, 1));
+    assert_eq!(fit_size((1, 100_000), 16), (1, 16));
+}
+
+#[test]
+fn decoded_byte_count_rejects_overflow() {
+    let side = 1 << 31;
+    assert_eq!(crate::images::raster_bytes((side, side), 4), None);
+}
+
+#[test]
+fn budget_refusal_releases_the_source_reservation_for_the_next_image() {
+    let mut d = image_doc(rgb_image(512, ImageFormat::Png), "image/png", (512, 512));
+    place_image(&mut d, "small", ImageBlob::png(rgb_image(10, ImageFormat::Png)), (10, 10));
+    // The raster fits, but its reservation leaves too little room for the PNG decoder.
+    // If that reservation leaks, the following small image cannot reserve its decoder either.
+    let report = export_with_image_limits(&d, json!({}), 64, 900 << 10);
+    assert!(has_budget_warning(&report, "512 × 512"), "{:?}", report.warnings);
+    assert_eq!(image_sizes(&report.bytes), [(8, 8)]);
+    assert!(report.warnings.iter().any(|w| w.contains("10 × 10") && w.contains("scaled down")), "{:?}", report.warnings);
+}
+
+#[test]
+fn compressed_jpeg_output_is_charged_to_the_same_budget() {
+    let d = image_doc(rgb_image(512, ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({"compression": {"color": {"compression": "jpeg"}}});
+    let report = export_with_image_limits(&d, settings, 512 * 512, 512 * 512 * 7 + 500);
+    assert!(image_sizes(&report.bytes).is_empty());
+    assert!(has_budget_warning(&report, "512 × 512"), "{:?}", report.warnings);
+}
+
+#[test]
+fn a_progressive_jpeg_is_charged_for_its_decoder_coefficients() {
+    let jpeg = |progressive: bool| {
+        let pixels: Vec<u8> = (0..16 * 16).flat_map(|i| [60, (i % 256) as u8, 200]).collect();
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+        encoder.set_progressive(progressive);
+        encoder.encode(&pixels, 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+        out
+    };
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    // The baseline frame fits; the progressive one's coefficients (32 × 32 × 3 × 2 bytes) don't.
+    let baseline = export_with_image_limits(&image_doc(jpeg(false), "image/jpeg", (16, 16)), settings.clone(), 1 << 20, 4096);
+    assert_eq!(image_sizes(&baseline.bytes), [(16, 16)], "{:?}", baseline.warnings);
+    let decodes = crate::images::TEST_RECODE_DECODES.get();
+    let progressive = export_with_image_limits(&image_doc(jpeg(true), "image/jpeg", (16, 16)), settings, 1 << 20, 4096);
+    assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
+    assert!(image_sizes(&progressive.bytes).is_empty());
+    assert!(has_budget_warning(&progressive, "16 × 16"), "{:?}", progressive.warnings);
+}
+
+#[test]
+fn compatibility_decodes_share_the_budget_and_keep_depth_and_alpha() {
+    let deep =
+        DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(512, 512, |_, y| image::Rgba([12000, 24000, 40000, if y == 0 { 0 } else { 65535 }])));
+    let png = encoded(deep.clone(), ImageFormat::Png);
+    let tagged = tagged(&deep, &vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::DISPLAY_P3).unwrap(), ImageFormat::Png);
+    let cases = [
+        (png, json!({"compatibility": "1.4"}), 8, 3_000_000, 4 << 20),
+        (tagged, json!({"compatibility": "1.7", "output": {"profiles": "none"}}), 16, 3_600_000, 5 << 20),
+    ];
+    for (png, settings, bits, short, budget) in cases {
+        let d = image_doc(png.clone(), "image/png", (512, 512));
+        let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 512 * 512, short);
+        assert!(has_budget_warning(&refused, "512 × 512"));
+        assert!(image_sizes(&refused.bytes).is_empty());
+        assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+        let written = export_with_image_limits(&d, settings.clone(), 512 * 512, budget);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.len() == 1 && spaces[0].bits == bits && spaces[0].smask && spaces[0].icc.is_none(), "{spaces:?}");
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+        // Kept as it is at 16 bits, the PNG is still decoded for the writer within the budget.
+        let retained = export_with_image_limits(&d, json!({"compatibility": "1.5"}), 512 * 512, 1);
+        assert!(has_budget_warning(&retained, "512 × 512"), "{:?}", retained.warnings);
+        assert!(image_sizes(&retained.bytes).is_empty());
+        let retained = export_with_image_limits(&d, json!({"compatibility": "1.5"}), 512 * 512, 6 << 20);
+        let spaces = image_spaces(&retained.bytes);
+        assert!(spaces.len() == 1 && spaces[0].bits == 16 && spaces[0].smask, "{spaces:?}");
+        let mut cut = png;
+        let at = cut.windows(4).position(|w| w == b"IDAT").unwrap();
+        cut.truncate(at + 10);
+        let broken = export_with_image_limits(&image_doc(cut, "image/png", (512, 512)), settings, 512 * 512, budget);
+        assert!(image_sizes(&broken.bytes).is_empty());
+        assert!(broken.warnings.iter().any(|w| w.contains("couldn't be decoded")));
+    }
+}
+
+#[test]
+fn tiff_decoder_storage_shares_the_budget_while_fitting() {
+    let pixels = image::RgbImage::from_pixel(256, 256, image::Rgb([60, 120, 200])).into_raw();
+    let raster = pixels.len() as u64;
+    for compression in [Some(1), None] {
+        let bytes = rgb_tiff_strip(compression, &pixels);
+        assert_eq!(vectorcraft_doc::cmyk::tiff_uncompressed_chunk_bytes(&bytes), Some(raster));
+        let d = image_doc(bytes, "image/tiff", (256, 256));
+        // TIFF holds its private output and the destination raster, plus the fitted output.
+        let refused = export_with_image_limits(&d, json!({}), 64, 2 * raster - 1);
+        assert!(has_budget_warning(&refused, "256 × 256"));
+        assert!(image_sizes(&refused.bytes).is_empty());
+        let written = export_with_image_limits(&d, json!({}), 64, 2 * raster + 1_024);
+        assert_eq!(image_sizes(&written.bytes), [(8, 8)], "{:?}", written.warnings);
+        assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+    }
+}
+
+/// A 256 × 256 RGB TIFF with one strip and sample depths immediately after the directory.
+fn rgb_tiff_strip(compression: Option<u16>, data: &[u8]) -> Vec<u8> {
+    rgb_tiff_strip_with_tables(compression, data, &[])
+}
+
+/// [`rgb_tiff_strip`] with JPEGTables `tables` (when there are any) between the depths and the strip.
+fn rgb_tiff_strip_with_tables(compression: Option<u16>, data: &[u8], tables: &[u8]) -> Vec<u8> {
+    let entries = 9 + u32::from(compression.is_some()) + u32::from(!tables.is_empty());
+    let depths = 8 + 2 + entries * 12 + 4;
+    let table_at = depths + 6;
+    let strip = table_at + tables.len() as u32;
+    let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
+    bytes.extend((entries as u16).to_le_bytes());
+    for (tag, kind, count, value) in [
+        (256u16, 4u16, 1u32, 256u32),
+        (257, 4, 1, 256),
+        (258, 3, 3, depths),
+        (259, 3, 1, u32::from(compression.unwrap_or(1))),
+        (262, 3, 1, 2),
+        (273, 4, 1, strip),
+        (277, 3, 1, 3),
+        (278, 4, 1, u32::MAX), // One strip, however many rows the image has.
+        (279, 4, 1, data.len() as u32),
+        (284, 3, 1, 1),
+        (347, 7, tables.len() as u32, table_at),
+    ]
+    .into_iter()
+    .filter(|(tag, ..)| (*tag != 259 || compression.is_some()) && (*tag != 347 || !tables.is_empty()))
+    {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend([8, 0, 8, 0, 8, 0]);
+    bytes.extend_from_slice(tables);
+    bytes.extend_from_slice(data);
+    bytes
+}
+
+#[test]
+fn tiff_jpeg_strip_storage_shares_the_budget_while_fitting() {
+    let jpeg = rgb_image(256, ImageFormat::Jpeg);
+    let mut bytes = rgb_tiff_strip(Some(7), &jpeg);
+    assert!(image::load_from_memory(&bytes).is_ok());
+    let raster = 256 * 256 * 3;
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&bytes), Some((raster, jpeg.len() as u64)));
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_image(256, ImageFormat::Tiff)), Some((0, 0)));
+    // A progressive strip, and one whose first scan carries fewer components than its frame, also
+    // hold two bytes a coefficient for each of the three components of the whole strip.
+    let segment = |marker: u8| {
+        let mut at = 2;
+        while jpeg[at + 1] != marker {
+            at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        }
+        at
+    };
+    let coefficients = 256 * 256 * 2 * 3;
+    let mut progressive = jpeg.clone();
+    progressive[segment(0xc0) + 1] = 0xc2;
+    let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &progressive));
+    assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
+    let mut separate = jpeg.clone();
+    let scan = segment(0xda);
+    assert_eq!(separate[scan + 4], 3);
+    separate[scan + 4] = 1;
+    let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &separate));
+    assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
+    // With JPEGTables holding the headers before the scan, the frame read from the tables counts.
+    let split = |jpeg: &[u8]| {
+        let scan = segment(0xda);
+        let tables: Vec<u8> = jpeg[..scan].iter().copied().chain([0xff, 0xd9]).collect();
+        let strip: Vec<u8> = [0xff, 0xd8].into_iter().chain(jpeg[scan..].iter().copied()).collect();
+        let len = (tables.len() + strip.len()) as u64;
+        (rgb_tiff_strip_with_tables(Some(7), &strip, &tables), len)
+    };
+    let (baseline, len) = split(&jpeg);
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&baseline), Some((raster, len)));
+    let (mut shared, len) = split(&progressive);
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&shared), Some((raster + coefficients, len)));
+    // Tables that run past the end of the file can't be read.
+    let tables_count = 8 + 2 + 10 * 12 + 4;
+    let past = shared.len() as u32;
+    shared[tables_count..tables_count + 4].copy_from_slice(&past.to_le_bytes());
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&shared), None);
+    let d = image_doc(bytes.clone(), "image/tiff", (256, 256));
+    // image 0.25.10 reserves a private raster before giving tiff 0.11.3 the intermediate limit.
+    // The plain TIFF needs two rasters and its fitted output; JPEG adds decoded and compressed chunks.
+    let refusal_budget = 2 * raster + 1_024;
+    assert!(refusal_budget < 2 * raster + jpeg.len() as u64);
+    let plain = image_doc(rgb_image(256, ImageFormat::Tiff), "image/tiff", (256, 256));
+    let control = export_with_image_limits(&plain, json!({}), 64, refusal_budget);
+    assert_eq!(image_sizes(&control.bytes), [(8, 8)], "{:?}", control.warnings);
+    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+    let refused = export_with_image_limits(&d, json!({}), 64, refusal_budget);
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    assert!(has_budget_warning(&refused, "256 × 256"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+    let written = export_with_image_limits(&d, json!({}), 64, 1_000_000);
+    assert_eq!(image_sizes(&written.bytes), [(8, 8)], "{:?}", written.warnings);
+    assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+
+    // Padding after the JPEG end marker is part of the compressed strip's declared length;
+    // its retained doubling buffer needs twice that length in the budget.
+    let compressed = jpeg.len() as u32 + 200_000;
+    let count_offset = 8 + 2 + 8 * 12 + 8;
+    bytes[count_offset..count_offset + 4].copy_from_slice(&compressed.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0, 200_000));
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&bytes), Some((raster, u64::from(compressed))));
+    let budget = 2 * raster + raster + 2 * u64::from(compressed) + 1_024;
+    assert!(budget < 3 * raster + 3 * u64::from(compressed));
+    let padded = image_doc(bytes, "image/tiff", (256, 256));
+    let refused = export_with_image_limits(&padded, json!({}), 64, budget - u64::from(compressed));
+    assert!(has_budget_warning(&refused, "256 × 256"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+    let written = export_with_image_limits(&padded, json!({}), 64, budget);
+    assert_eq!(image_sizes(&written.bytes), [(8, 8)], "{:?}", written.warnings);
+    assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+}
+
+#[test]
+fn gray_zip_uses_one_sample_and_no_alpha_in_its_budget() {
+    let gray = image::GrayImage::from_pixel(64, 64, image::Luma([90]));
+    let d = image_doc(encoded(gray.into(), ImageFormat::Jpeg), "image/jpeg", (64, 64));
+    let settings = json!({"compression": {"gray": {"compression": "zip"}}});
+    let written = export_with_image_limits(&d, settings.clone(), 4096, 4096 * 5);
+    assert_eq!(image_sizes(&written.bytes), [(64, 64)], "{:?}", written.warnings);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.len() == 1 && spaces[0].space == "DeviceGray" && !spaces[0].smask, "{spaces:?}");
+    let refused = export_with_image_limits(&d, settings, 4096, 4096 * 5 - 1);
+    assert!(has_budget_warning(&refused, "64 × 64"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+}
+
+// Destination setup and real 16-bit PNG/PDF serialization exercise retained profiles and masks.
+#[test]
+fn gray_pass_through_applies_the_destination_policy_before_probing_profiles() {
+    use vectorcraft_color::cms::{GENERIC_CMYK, SRGB, WIDE_GAMUT_RGB};
+    let pixels = DynamicImage::ImageLumaA16(image::ImageBuffer::from_pixel(64, 64, image::LumaA([23_000u16, 40_000])));
+    let bytes = tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png);
+    let d = image_doc(bytes, "image/png", (64, 64));
+    let settings = json!({"output": {"conversion": "preserveNumbers", "destination": WIDE_GAMUT_RGB}});
+    // Kept as it is, the PNG is decoded once, for the writer, within a budget that holds its
+    // decoder's inflate scratch; the profile is read from its chunk without a decoder.
+    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+    let written = export_with_image_limits(&d, settings.clone(), 4096, 1 << 20);
+    assert_eq!(image_sizes(&written.bytes), [(64, 64), (64, 64)]);
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before + 1);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.iter().any(|s| s.bits == 16 && s.smask && s.icc.is_some()), "{spaces:?}");
+    let mut cmyk = settings.clone();
+    cmyk["output"]["destination"] = json!(GENERIC_CMYK);
+    let written = export_with_image_limits(&d, cmyk, 4096, 1 << 20);
+    assert_eq!(image_sizes(&written.bytes), [(64, 64), (64, 64)]);
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    for change in ["conversion", "compression", "compatibility"] {
+        let mut settings = settings.clone();
+        match change {
+            "conversion" => settings["output"]["destination"] = json!(SRGB),
+            "compression" => settings["compression"] = json!({"gray": {"compression": "jpeg"}}),
+            _ => settings["compatibility"] = json!("1.3"),
+        }
+        let refused = export_with_image_limits(&d, settings, 4096, 100_000);
+        assert!(has_budget_warning(&refused, "64 × 64"), "{change}: {:?}", refused.warnings);
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+}
+
+// Real JPEG encoding and PDF serialization distinguish retained data from ZIP output and bad scans.
+#[test]
+fn gray_jpeg_classification_reserves_only_the_selected_encoding_path() {
+    let settings =
+        json!({"compression": {"gray": {"compression": "auto", "downsample": "none"}, "mono": {"compression": "zip", "downsample": "none"}}});
+    for level in [90, 0] {
+        let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(64, 64, image::Luma([level])));
+        let bytes = encoded(pixels, ImageFormat::Jpeg);
+        let d = image_doc(bytes.clone(), "image/jpeg", (64, 64));
+        let report = export_with_image_limits(&d, settings.clone(), 4096, 18_000);
+        if level == 90 {
+            assert_eq!(image_sizes(&report.bytes), [(64, 64)], "{:?}", report.warnings);
+            assert_eq!(image_data(&report.bytes), [bytes]);
+            assert_eq!(image_spaces(&report.bytes)[0].filter, "DCTDecode");
+            assert!(report.warnings.is_empty());
+        } else {
+            assert!(has_budget_warning(&report, "64 × 64"), "{:?}", report.warnings);
+            assert!(image_sizes(&report.bytes).is_empty());
+            let fits = export_with_image_limits(&d, settings.clone(), 4096, 30_000);
+            assert_eq!(image_sizes(&fits.bytes), [(64, 64)]);
+            assert_eq!(image_spaces(&fits.bytes)[0].filter, "FlateDecode");
+        }
+        let refused = export_with_image_limits(&d, settings.clone(), 4096, 10_000);
+        assert!(has_budget_warning(&refused, "64 × 64"));
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+    // A bad scan reaches the decoder after classification storage was reserved.
+    let mut broken = encoded(image::GrayImage::from_pixel(64, 64, image::Luma([90])).into(), ImageFormat::Jpeg);
+    let scan = broken.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    broken[scan + 5] = 2; // The scan refers to a component absent from the gray frame.
+    assert!(image::load_from_memory(&broken).is_err());
+    let settings: PdfSettings = serde_json::from_value(settings).unwrap();
+    let old_budget = crate::images::TEST_RECODE_BYTES.replace(18_000);
+    let result = crate::images::recode(
+        &broken,
+        (64.0, 64.0),
+        &settings.compression,
+        false,
+        None,
+        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true },
+    );
+    let remaining = crate::images::TEST_RECODE_BYTES.replace(old_budget);
+    assert!(result.image.is_none() && result.budget_refused.is_none());
+    assert_eq!(remaining, 18_000, "failed decoding releases the classification reservation");
+}
+
+// A 512 × 512 tagged raster makes the competing resize workspace exceed native conversion storage.
+#[test]
+fn converted_gray_pixels_do_not_reserve_the_unused_monochrome_resize() {
+    use vectorcraft_color::cms::SRGB;
+    let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([90])));
+    let d = image_doc(tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({
+        "output": {"conversion": "destination", "destination": SRGB},
+        "compression": {"mono": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}}
+    });
+    let written = export_with_image_limits(&d, settings.clone(), 512 * 512, 1_000_000);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty());
+    let samples = image_samples(&written.bytes);
+    assert!(samples.len() == 1 && samples[0].len() == 512 * 512 && samples[0].iter().all(|&sample| sample != 90));
+    let refused = export_with_image_limits(&d, settings, 512 * 512, 800_000);
+    assert!(has_budget_warning(&refused, "512 × 512"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+}
+
+// A tagged JPEG exercises profile conversion followed by encoding, rather than native packing.
+#[test]
+fn profile_conversion_does_not_charge_a_moved_rgba_buffer_twice() {
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB, icc_bytes};
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(512, 512, image::Rgb([60, 120, 200])));
+    let source = tagged(&pixels, &icc_bytes(DISPLAY_P3).unwrap(), ImageFormat::Jpeg);
+    let d = image_doc(source.clone(), "image/jpeg", (512, 512));
+    let settings = json!({"output": {"conversion": "destination", "destination": SRGB}});
+    let written = export_with_image_limits(&d, settings.clone(), 512 * 512, 2_000_000);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty());
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.len() == 1 && spaces[0].space == "DeviceRGB" && spaces[0].filter == "DCTDecode", "{spaces:?}");
+    assert_ne!(image_data(&written.bytes), [source]);
+    let refused = export_with_image_limits(&d, settings, 512 * 512, 1_800_000);
+    assert!(has_budget_warning(&refused, "512 × 512"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+}
+
+#[test]
+fn bicubic_resize_does_not_charge_an_rgba_copy_for_opaque_or_rgba8_pixels() {
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB, icc_bytes};
+    // Input RGBA8, vertical float scratch, output RGBA8 and filter weights at 150 ppi.
+    let peak = 512 * 512 * 4 + 512 * 150 * 16 + 150 * 150 * 4 + 512 * 12;
+    for opaque in [true, false] {
+        let pixels = if opaque {
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(512, 512, image::Rgb([60, 120, 200])))
+        } else {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_fn(512, 512, |x, _| {
+                image::Rgba(if x < 256 { [60, 120, 200, 255] } else { [0, 0, 0, 0] })
+            }))
+        };
+        let source = if opaque { tagged(&pixels, &icc_bytes(DISPLAY_P3).unwrap(), ImageFormat::Png) } else { encoded(pixels, ImageFormat::Png) };
+        let d = image_doc(source, "image/png", (512, 512));
+        let mut settings = json!({"compression": {"color": {"downsample": "bicubic", "ppi": 150, "abovePpi": 225, "compression": "zip"}}});
+        if opaque {
+            settings["output"] = json!({"conversion": "destination", "destination": SRGB});
+        }
+        // Leave room for profile storage, but not another full RGBA8 source buffer.
+        let written = export_with_image_limits(&d, settings.clone(), 512 * 512, peak + (128 << 10));
+        assert!(written.warnings.is_empty(), "{opaque}: {:?}", written.warnings);
+        assert_eq!(image_sizes(&written.bytes), vec![(150, 150); if opaque { 1 } else { 2 }]);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.iter().any(|s| s.space == "DeviceRGB" && s.smask == !opaque), "{spaces:?}");
+        let refused = export_with_image_limits(&d, settings, 512 * 512, peak - (64 << 10));
+        assert!(has_budget_warning(&refused, "512 × 512"), "{opaque}: {:?}", refused.warnings);
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+}
+
+// A full tagged raster makes an unused gray resize cost more than the selected native output.
+#[test]
+fn profiled_monochrome_that_stays_monochrome_does_not_reserve_gray_resize() {
+    let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([0])));
+    let d = image_doc(tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB},
+        "compression": {"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}}
+    });
+    let written = export_with_image_limits(&d, settings, 512 * 512, 1_200_000);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty());
+    let samples = image_samples(&written.bytes);
+    assert!(samples.len() == 1 && samples[0].len() == 512 * 512 && samples[0].iter().all(|&sample| sample == 0));
+}
+
+// The profile moves black into gray, selecting a resize whose workspace exceeds native packing.
+#[test]
+fn converted_monochrome_levels_reserve_the_selected_gray_resize() {
+    let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([0])));
+    let profile = gray_profile(&[16_384, 49_151]);
+    let parsed = vectorcraft_color::cms::IccProfile::from_bytes(None, &profile).unwrap();
+    let mut converted = [0.0; 3];
+    parsed.to_srgb_pixels(&[0.0], &mut converted, vectorcraft_color::cms::Intent::RelativeColorimetric).unwrap();
+    assert!(converted.iter().all(|&v| v > 0.0 && v < 1.0), "{converted:?}");
+    let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB},
+        "compression": {"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}}
+    });
+    let refused = export_with_image_limits(&d, settings.clone(), 512 * 512, 1_100_000);
+    assert!(has_budget_warning(&refused, "512 × 512"), "{:?}", refused.warnings);
+    assert!(!refused.warnings.iter().any(|w| w.contains("couldn't be decoded")), "{:?}", refused.warnings);
+    assert!(image_sizes(&refused.bytes).is_empty());
+    let written = export_with_image_limits(&d, settings, 512 * 512, 4_000_000);
+    let sizes = image_sizes(&written.bytes);
+    assert!(sizes.len() == 1 && sizes[0].0 < 512 && sizes[0].1 < 512, "{sizes:?}");
+    let expected = (converted.iter().sum::<f32>() / 3.0 * 255.0).round() as u8;
+    let samples = image_samples(&written.bytes);
+    assert!(samples.len() == 1 && samples[0].len() == (sizes[0].0 * sizes[0].1) as usize && samples[0].iter().all(|v| v.abs_diff(expected) <= 1));
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+}
+
+#[test]
+fn native_profile_output_does_not_reserve_rgba_encoding() {
+    let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([90])));
+    let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(512, 512, image::Rgb([60, 120, 200])));
+    let cases = [
+        (gray, gray_profile(&[0x01CD]), "DeviceGray", 1_200_000, 800_000),
+        (rgb, vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::DISPLAY_P3).unwrap().to_vec(), "DeviceRGB", 2_000_000, 1_500_000),
+    ];
+    for (pixels, profile, space, budget, short) in cases {
+        let original = if space == "DeviceGray" { pixels.to_luma8().into_raw() } else { pixels.to_rgb8().into_raw() };
+        let png = tagged(&pixels, &profile, ImageFormat::Png);
+        let d = image_doc(png.clone(), "image/png", (512, 512));
+        let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB}});
+        let written = export_with_image_limits(&d, settings.clone(), 512 * 512, budget);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.len() == 1 && spaces[0].space == space && spaces[0].bits == 8 && !spaces[0].smask, "{spaces:?}");
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+        let samples = image_samples(&written.bytes);
+        assert!(samples.len() == 1 && samples[0].len() == original.len());
+        assert_ne!(samples[0], original);
+        let refused = export_with_image_limits(&d, settings.clone(), 512 * 512, short);
+        assert!(has_budget_warning(&refused, "512 × 512"));
+        assert!(image_sizes(&refused.bytes).is_empty());
+        let mut cut = png;
+        let at = cut.windows(4).position(|w| w == b"IDAT").unwrap();
+        cut.truncate(at + 10);
+        let broken = export_with_image_limits(&image_doc(cut, "image/png", (512, 512)), settings, 512 * 512, budget);
+        assert!(image_sizes(&broken.bytes).is_empty());
+        assert!(broken.warnings.iter().any(|w| w.contains("couldn't be decoded")));
+    }
+}
+
+#[test]
+fn jpeg_copy_is_reserved_before_decoder_construction() {
+    for profile in [false, true] {
+        let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([60, 120, 200])));
+        let mut jpeg = if profile {
+            tagged(&pixels, &vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap(), ImageFormat::Jpeg)
+        } else {
+            encoded(pixels, ImageFormat::Jpeg)
+        };
+        jpeg.extend_from_slice(&[0; 8192]);
+        let settings = json!({"compression": {"color": {"compression": "zip"}}, "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB}});
+        let d = image_doc(jpeg.clone(), "image/jpeg", (16, 16));
+        let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 256, 4096);
+        assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+        assert!(has_budget_warning(&refused, "16 × 16"));
+        let written = export_with_image_limits(&d, settings, 256, 256 << 10);
+        assert_eq!(image_sizes(&written.bytes), [(16, 16)], "{:?}", written.warnings);
+        let kept = export_with_image_limits(&d, json!({}), 256, 1);
+        assert!(kept.warnings.is_empty());
+        assert_eq!(image_data(&kept.bytes), [jpeg]);
+    }
+}
+
+// Profile extraction is observed separately from pixel decoding so a late refusal cannot pass.
+#[test]
+fn tiff_profile_storage_is_reserved_before_extraction() {
+    use crate::images::{SourceProfiles, TEST_RECODE_BYTES, TEST_RECODE_PROFILE_READS, decoded_image};
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([60, 120, 200])));
+    for len in [600, 1 << 20] {
+        let profile = icc_profile(b"RGB ", len);
+        let bytes = tagged(&pixels, &profile, ImageFormat::Tiff);
+        assert_eq!(vectorcraft_doc::cmyk::tiff_icc_profile_len(&bytes), Some(len as u64));
+        let d = image_doc(bytes.clone(), "image/tiff", (16, 16));
+        let before = TEST_RECODE_PROFILE_READS.get();
+        let report = export_with_image_limits(&d, json!({}), 256, 512 << 10);
+        if len > 512 << 10 {
+            assert!(has_budget_warning(&report, "16 × 16"));
+            assert_eq!(TEST_RECODE_PROFILE_READS.get(), before);
+        } else {
+            assert_eq!(image_spaces(&report.bytes)[0].icc.as_deref(), Some(profile.as_slice()));
+        }
+        let before = TEST_RECODE_PROFILE_READS.get();
+        let old = TEST_RECODE_BYTES.replace(512 << 10);
+        let fallback = decoded_image(&bytes, false, true, SourceProfiles::Keep);
+        let remaining = TEST_RECODE_BYTES.replace(old);
+        assert_eq!(remaining, 512 << 10);
+        assert_eq!(fallback.is_some(), len < 512 << 10);
+        if len > 512 << 10 {
+            assert_eq!(TEST_RECODE_PROFILE_READS.get(), before);
+        }
+    }
+    // Missing and malformed profiles leave the pixels writable without retaining a profile.
+    for bytes in [encoded(pixels.clone(), ImageFormat::Tiff), tagged(&pixels, &[0; 32], ImageFormat::Tiff)] {
+        let report = export_with_image_limits(&image_doc(bytes, "image/tiff", (16, 16)), json!({}), 256, 512 << 10);
+        assert_eq!(image_sizes(&report.bytes), [(16, 16)]);
+        assert!(image_spaces(&report.bytes)[0].icc.is_none());
+    }
+}
+
+#[test]
+fn discarded_profiles_are_not_extracted_unless_conversion_needs_them() {
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([60, 120, 200])));
+    let profile = icc_profile(b"RGB ", 1 << 20);
+    let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (16, 16));
+    for output in [
+        json!({"profiles": "none"}),
+        json!({"profiles": "none", "conversion": "destination", "destination": vectorcraft_color::cms::SRGB}),
+        json!({}),
+    ] {
+        let converts = output.get("conversion").is_some();
+        let retains = output.get("profiles").is_none();
+        let settings = json!({"output": output, "compression": {"color": {"compression": "zip"}}});
+        let report = export_with_image_limits(&d, settings.clone(), 64, 600 << 10);
+        if converts || retains {
+            assert!(has_budget_warning(&report, "16 × 16"));
+        } else {
+            assert_eq!(image_sizes(&report.bytes), [(8, 8)]);
+            assert_eq!(image_samples(&report.bytes), [[60, 120, 200].repeat(8 * 8)]);
+            assert!(image_spaces(&report.bytes)[0].icc.is_none());
+        }
+        let fits = export_with_image_limits(&d, settings, 64, 16 << 20);
+        assert_eq!(image_sizes(&fits.bytes), [(8, 8)]);
+    }
+}
+
+#[test]
+fn destination_conversion_does_not_reserve_native_packing() {
+    let pixels = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(512, 512, image::Rgb([16000, 32000, 50000])));
+    let d = image_doc(tagged(&pixels, &icc_profile(b"GRAY", 600), ImageFormat::Png), "image/png", (512, 512));
+    let settings = |conversion: bool| json!({"compatibility": "1.7", "output": {"profiles": "none", "conversion": if conversion { "destination" } else { "none" }, "destination": vectorcraft_color::cms::WIDE_GAMUT_RGB}, "compression": {"color": {"compression": "zip", "downsample": "none"}}});
+    let converted = export_with_image_limits(&d, settings(true), 512 * 512, 3_000_000);
+    assert_eq!(image_sizes(&converted.bytes), [(512, 512)], "{:?}", converted.warnings);
+    assert_eq!(image_spaces(&converted.bytes)[0].bits, 8);
+    let native = export_with_image_limits(&d, settings(false), 512 * 512, 3_000_000);
+    assert!(has_budget_warning(&native, "512 × 512"));
+    let fits = export_with_image_limits(&d, settings(false), 512 * 512, 5_000_000);
+    assert_eq!(image_spaces(&fits.bytes)[0].bits, 16);
+    let refused = export_with_image_limits(&d, settings(true), 512 * 512, 2_000_000);
+    assert!(has_budget_warning(&refused, "512 × 512"));
+}
+
+#[test]
+fn jpeg_metadata_is_reserved_before_decoder_construction() {
+    use crate::images::{SourceProfiles, TEST_RECODE_BYTES, TEST_RECODE_CONSTRUCTS, decoded_image};
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([60, 120, 200])));
+    for prefix in [b"Exif\0\0".as_slice(), b"http://ns.adobe.com/xap/1.0/\0".as_slice()] {
+        let plain = encoded(pixels.clone(), ImageFormat::Jpeg);
+        let mut bytes = plain[..2].to_vec();
+        let mut payload = prefix.to_vec();
+        payload.resize(60 << 10, 0);
+        bytes.extend_from_slice(&[0xff, 0xe1]);
+        bytes.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(&plain[2..]);
+        let d = image_doc(bytes.clone(), "image/jpeg", (16, 16));
+        let settings = json!({"compression": {"color": {"compression": "zip"}}});
+        let before = TEST_RECODE_CONSTRUCTS.get();
+        let budget = bytes.len() as u64 + 4096;
+        let refused = export_with_image_limits(&d, settings.clone(), 256, budget);
+        assert!(has_budget_warning(&refused, "16 × 16"));
+        assert_eq!(TEST_RECODE_CONSTRUCTS.get(), before);
+        let old = TEST_RECODE_BYTES.replace(budget);
+        assert!(decoded_image(&bytes, false, true, SourceProfiles::Keep).is_none());
+        assert_eq!(TEST_RECODE_BYTES.replace(old), budget);
+        assert_eq!(TEST_RECODE_CONSTRUCTS.get(), before);
+        let fits = export_with_image_limits(&d, settings, 256, 512 << 10);
+        assert_eq!(image_sizes(&fits.bytes), [(16, 16)]);
+        let kept = export_with_image_limits(&d, json!({}), 256, 1);
+        assert_eq!(image_data(&kept.bytes), [bytes.clone()]);
+        // A valid metadata payload does not turn a bad scan into a successful decode.
+        let scan = bytes.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        bytes[scan + 5] = 9;
+        assert!(image::load_from_memory(&bytes).is_err());
+        let old = TEST_RECODE_BYTES.replace(512 << 10);
+        assert!(decoded_image(&bytes, false, true, SourceProfiles::Keep).is_none());
+        assert_eq!(TEST_RECODE_BYTES.replace(old), 512 << 10);
+    }
+}
+
+#[test]
+fn jpeg_metadata_between_progressive_scans_shares_the_budget() {
+    use crate::images::TEST_RECODE_CONSTRUCTS;
+    let pixels = [60, 120, 200].repeat(16 * 16);
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+    encoder.set_progressive(true);
+    encoder.encode(&pixels, 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+    let second_scan = jpeg.windows(2).enumerate().filter(|(_, w)| *w == [0xff, 0xda]).nth(1).unwrap().0;
+    let mut metadata = vec![0xff, 0xe1];
+    metadata.extend_from_slice(&(60u16 << 10).to_be_bytes());
+    metadata.extend_from_slice(b"Exif\0\0");
+    metadata.resize(2 + (60 << 10), 0);
+    jpeg.splice(second_scan..second_scan, metadata);
+    assert!(image::load_from_memory(&jpeg).is_ok());
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    let d = image_doc(jpeg.clone(), "image/jpeg", (16, 16));
+    let before = TEST_RECODE_CONSTRUCTS.get();
+    let refused = export_with_image_limits(&d, settings.clone(), 256, jpeg.len() as u64 + 16_000);
+    assert!(has_budget_warning(&refused, "16 × 16"));
+    assert_eq!(TEST_RECODE_CONSTRUCTS.get(), before);
+    let fits = export_with_image_limits(&d, settings.clone(), 256, 512 << 10);
+    assert_eq!(image_sizes(&fits.bytes), [(16, 16)]);
+    // A truncated later segment cannot produce an image or retain a reservation.
+    jpeg.truncate(second_scan + 8);
+    let broken = export_with_image_limits(&image_doc(jpeg, "image/jpeg", (16, 16)), settings, 64, 512 << 10);
+    assert!(image_sizes(&broken.bytes).is_empty());
+}
+
+#[test]
+fn png_scanline_storage_is_reserved_before_decoder_construction() {
+    let mut png = declared_png(400_000_000, 1);
+    png[25] = 2;
+    let mut crc = flate2::Crc::new();
+    crc.update(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+    let d = image_doc(png, "image/png", (400_000_000, 1));
+    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+    let refused = export_with_image_limits(&d, json!({}), 64, 2 << 30);
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    assert!(has_budget_warning(&refused, "400000000 × 1"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+    let small = image_doc(rgb_image(16, ImageFormat::Png), "image/png", (16, 16));
+    let written = export_with_image_limits(&small, json!({}), 64, 1 << 20);
+    assert_eq!(image_sizes(&written.bytes), [(8, 8)], "{:?}", written.warnings);
+}
+
+#[test]
+fn corrupt_optional_png_profiles_do_not_skip_image_processing() {
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([60, 120, 200])));
+    let plain = encoded(pixels.clone(), ImageFormat::Png);
+    for corruption in ["header", "zlib checksum", "chunk CRC"] {
+        let mut png = tagged(&pixels, &icc_profile(b"RGB ", 600), ImageFormat::Png);
+        let kind = png.windows(4).position(|w| w == b"iCCP").unwrap();
+        let len = u32::from_be_bytes(png[kind - 4..kind].try_into().unwrap()) as usize;
+        let end = kind + 4 + len;
+        let name = png[kind + 4..end].iter().position(|&b| b == 0).unwrap();
+        if corruption == "zlib checksum" {
+            png[end - 1] ^= 1; // A bad zlib checksum after otherwise valid profile bytes.
+        } else if corruption == "header" {
+            png[kind + 4 + name + 2] = 0; // An invalid zlib header.
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&png[kind..end]);
+        png[end..end + 4].copy_from_slice(&crc.sum().to_be_bytes());
+        if corruption == "chunk CRC" {
+            png[end] ^= 1;
+        }
+        assert!(image::load_from_memory(&png).is_ok(), "pixels remain decodable");
+        assert!(crate::images::decoded_image(&png, false, true, crate::images::SourceProfiles::Keep).is_some(), "fallback decoding");
+        let corrupt = image_doc(png, "image/png", (16, 16));
+        let untagged = image_doc(plain.clone(), "image/png", (16, 16));
+        for (settings, limit) in [
+            (json!({"compression": {"color": {"compression": "jpeg"}}}), 256),
+            (json!({"compression": {"color": {"downsample": "bicubic", "ppi": 9, "abovePpi": 12, "compression": "zip"}}}), 256),
+            (json!({}), 64),
+        ] {
+            let expected = export_with_image_limits(&untagged, settings.clone(), limit, 1 << 20);
+            let actual = export_with_image_limits(&corrupt, settings, limit, 1 << 20);
+            assert_eq!(image_sizes(&actual.bytes), image_sizes(&expected.bytes), "corruption={corruption}, limit={limit}: {:?}", actual.warnings);
+            assert_eq!(image_spaces(&actual.bytes), image_spaces(&expected.bytes));
+            assert_eq!(image_data(&actual.bytes), image_data(&expected.bytes));
+        }
+    }
+}
+
+#[test]
+fn png_transparency_preflight_ignores_chunks_with_bad_crcs() {
+    for valid in [true, false] {
+        let pixels = image::RgbImage::from_fn(8, 8, |_, y| image::Rgb([if y < 4 { 60 } else { 70 }, 120, 200]));
+        let mut png = encoded(pixels.into(), ImageFormat::Png);
+        let mut chunk = Vec::from(6u32.to_be_bytes());
+        chunk.extend_from_slice(b"tRNS");
+        chunk.extend_from_slice(&[0, 60, 0, 120, 0, 200]);
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk[4..]);
+        chunk.extend_from_slice(&(crc.sum() ^ u32::from(!valid)).to_be_bytes());
+        png.splice(33..33, chunk);
+        assert_eq!(image::load_from_memory(&png).unwrap().color().has_alpha(), valid);
+        let report = export_with_image_limits(&image_doc(png, "image/png", (8, 8)), json!({}), 16, 1 << 20);
+        let spaces = image_spaces(&report.bytes);
+        assert!(spaces.len() == 1 && spaces[0].space == "DeviceRGB", "{spaces:?}");
+        assert_eq!(spaces[0].smask, valid);
+        // A valid transparency chunk writes both color samples and a soft-mask image.
+        let expected = if valid { vec![(4, 4), (4, 4)] } else { vec![(4, 4)] };
+        assert_eq!(image_sizes(&report.bytes), expected);
+        assert!(!has_budget_warning(&report, "8 × 8"));
+    }
+}
+
+#[test]
+fn an_oversized_optional_png_profile_is_discarded_without_refusing_pixels() {
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    let profile = icc_profile(b"RGB ", crate::images::MAX_ICC + 1);
+    let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (8, 8));
+    let plain = image_doc(encoded(pixels, ImageFormat::Png), "image/png", (8, 8));
+    for profiles in ["all", "none"] {
+        let settings = json!({"output": {"profiles": profiles}});
+        // Equality must classify MAX_ICC, rather than the budget, as the limiting cap.
+        for budget in [2 << 20, 4 * crate::images::MAX_ICC as u64 + 8 * 8 * 3, 80 << 20] {
+            let expected = export_with_image_limits(&plain, settings.clone(), 16, budget);
+            let actual = export_with_image_limits(&d, settings.clone(), 16, budget);
+            assert_eq!(image_sizes(&actual.bytes), [(4, 4)], "{:?}", actual.warnings);
+            assert_eq!(image_spaces(&actual.bytes), image_spaces(&expected.bytes));
+            assert_eq!(image_data(&actual.bytes), image_data(&expected.bytes));
+            assert!(!has_budget_warning(&actual, "8 × 8"));
+        }
+    }
+}
+
+/// `img` with an ICC profile in the file's own storage: a TIFF tag, a WebP chunk or a GIF
+/// application extension.
+fn stored_profile(img: &DynamicImage, icc: &[u8], format: ImageFormat) -> Vec<u8> {
+    match format {
+        ImageFormat::WebP => {
+            use image::ImageEncoder as _;
+            let mut out = Vec::new();
+            let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+            enc.set_icc_profile(icc.to_vec()).unwrap();
+            img.write_with_encoder(enc).unwrap();
+            out
+        }
+        ImageFormat::Gif => {
+            let mut out = encoded(img.to_rgba8().into(), format);
+            let palette = if out[10] & 0x80 == 0 { 0 } else { 3 << ((out[10] & 7) + 1) };
+            let blocks = icc.chunks(255).flat_map(|c| [&[c.len() as u8], c].concat());
+            let extension: Vec<u8> = b"\x21\xff\x0bICCRGBG1012".iter().copied().chain(blocks).chain([0]).collect();
+            out.splice(13 + palette..13 + palette, extension);
+            out
+        }
+        _ => tagged(img, icc, format),
+    }
+}
+
+#[test]
+fn stored_profiles_are_reserved_before_they_are_read() {
+    use crate::images::{SourceProfiles, TEST_RECODE_BYTES, TEST_RECODE_CONSTRUCTS, decoded_image, source_icc};
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    let profile = icc_profile(b"RGB ", 1 << 20);
+    for (format, mime) in [(ImageFormat::Tiff, "image/tiff"), (ImageFormat::WebP, "image/webp"), (ImageFormat::Gif, "image/gif")] {
+        let bytes = stored_profile(&pixels, &profile, format);
+        assert_eq!(source_icc(&bytes).as_ref(), Some(&profile), "{mime}");
+        let d = image_doc(bytes.clone(), mime, (8, 8));
+        let before = TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, json!({}), 16, 512 << 10);
+        assert!(has_budget_warning(&refused, "8 × 8"), "{mime}: {:?}", refused.warnings);
+        let old = TEST_RECODE_BYTES.replace(512 << 10);
+        let fallback = decoded_image(&bytes, false, true, SourceProfiles::Keep);
+        assert_eq!(TEST_RECODE_BYTES.replace(old), 512 << 10, "{mime}: the reservations are released");
+        assert!(fallback.is_none(), "{mime}");
+        assert_eq!(TEST_RECODE_CONSTRUCTS.get(), before, "{mime}: the profile is not read");
+
+        let written = export_with_image_limits(&d, json!({}), 16, 8 << 20);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.len() == 1 && spaces[0].icc.as_ref() == Some(&profile), "{mime}: {:?}", written.warnings);
+        let old = TEST_RECODE_BYTES.replace(8 << 20);
+        let fallback = decoded_image(&bytes, false, true, SourceProfiles::Keep);
+        TEST_RECODE_BYTES.set(old);
+        assert!(fallback.is_some(), "{mime}");
+    }
+    // A TIFF tag that declares more bytes than the file holds takes no room from the pixels.
+    let mut tiff = tagged(&pixels, &icc_profile(b"RGB ", 600), ImageFormat::Tiff);
+    let entry = tiff.windows(8).position(|w| w[..2] == 34_675u16.to_le_bytes() && w[4..] == 600u32.to_le_bytes()).unwrap();
+    assert_eq!(vectorcraft_doc::cmyk::tiff_icc_profile_len(&tiff), Some(600));
+    tiff[entry + 4..entry + 8].copy_from_slice(&(8u32 << 20).to_le_bytes());
+    let written = export_with_image_limits(&image_doc(tiff, "image/tiff", (8, 8)), json!({}), 16, 512 << 10);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.len() == 1 && spaces[0].icc.is_none() && !has_budget_warning(&written, "8 × 8"), "{:?}", written.warnings);
+}
+
+#[test]
+fn a_profile_the_export_does_not_use_is_not_read() {
+    use vectorcraft_color::cms::SRGB;
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    let profile = icc_profile(b"RGB ", 1 << 20);
+    let mime = "image/tiff";
+    let d = image_doc(tagged(&pixels, &profile, ImageFormat::Tiff), mime, (8, 8));
+    // The limits leave room for the pixels but not for the profile.
+    let removed = json!({"output": {"profiles": "none"}, "compression": {"color": {"downsample": "average", "ppi": 36, "abovePpi": 40}}});
+    for limit in [64, 16] {
+        let written = export_with_image_limits(&d, removed.clone(), limit, 600 << 10);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.len() == 1 && spaces[0].icc.is_none(), "{mime}, {limit}: {:?}", written.warnings);
+        assert!(!has_budget_warning(&written, "8 × 8"));
+    }
+    // Kept, or converted from, the profile is read within the budget, whether or not it is written.
+    for output in [json!({"profiles": "all"}), json!({"profiles": "none", "conversion": "destination", "destination": SRGB})] {
+        let refused = export_with_image_limits(&d, json!({"output": output}), 16, 600 << 10);
+        assert!(has_budget_warning(&refused, "8 × 8"), "{mime}, {output}: {:?}", refused.warnings);
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+    // A profile of another color space is not used either, and takes no room from the pixels.
+    let d = image_doc(tagged(&pixels, &icc_profile(b"GRAY", 1 << 20), ImageFormat::Tiff), "image/tiff", (8, 8));
+    let written = export_with_image_limits(&d, json!({}), 16, (2 << 20) + 2048);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.len() == 1 && spaces[0].icc.is_none(), "{:?}", written.warnings);
+}
+
+/// The text, EXIF and compressed profile a PNG carries are buffered by its decoder within the
+/// image's budget: larger than the decoder's own storage, they don't leave the pixels out.
+#[test]
+fn png_metadata_shares_the_budget_without_refusing_pixels() {
+    let plain = rgb_image(8, ImageFormat::Png);
+    let settings = json!({"compression": {"color": {"compression": "jpeg"}}});
+    let expected = export_with_image_limits(&image_doc(plain.clone(), "image/png", (8, 8)), settings.clone(), 64, 1 << 20);
+    let chunks = [(b"tEXt", "Comment\0"), (b"zTXt", "Comment\0\0"), (b"iTXt", "Comment\0\0\0\0\0"), (b"eXIf", "MM\0*"), (b"iCCP", "icc\0\0")];
+    for (kind, start) in chunks {
+        let mut data = start.as_bytes().to_vec();
+        data.resize(1 << 20, b'a');
+        let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(&data);
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk[4..]);
+        chunk.extend_from_slice(&crc.sum().to_be_bytes());
+        let mut png = plain.clone();
+        png.splice(33..33, chunk);
+        let what = String::from_utf8_lossy(kind);
+        let d = image_doc(png, "image/png", (8, 8));
+        let written = export_with_image_limits(&d, settings.clone(), 64, 16 << 20);
+        assert_eq!(image_data(&written.bytes), image_data(&expected.bytes), "{what}: {:?}", written.warnings);
+        assert_eq!(image_sizes(&written.bytes), [(8, 8)], "{what}");
+        let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 64, 2 << 20);
+        assert!(has_budget_warning(&refused, "8 × 8"), "{what}: {:?}", refused.warnings);
+        assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before, "{what}");
+    }
+}
+
+/// The lossless decoder holds opaque pixels as RGBA besides its RGB output, and its transforms:
+/// 300,000 bytes for 100,000 pixels, and 500,000 more. Pixels with alpha are written in place.
+#[test]
+fn webp_decoder_pixels_are_reserved_before_decoding() {
+    let settings = json!({"compression": {"color": {"downsample": "average", "ppi": 72, "abovePpi": 72}}});
+    let opaque = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(400, 250, image::Rgb([60, 120, 200])));
+    let clear = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(400, 250, image::Rgba([60, 120, 200, 90])));
+    for (pixels, short, budget) in [(opaque, 750_000, 900_000), (clear, 450_000, 650_000)] {
+        let d = image_doc(encoded(pixels, ImageFormat::WebP), "image/webp", (400, 250));
+        let decodes = crate::images::TEST_RECODE_DECODES.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 100_000, short);
+        assert!(has_budget_warning(&refused, "400 × 250"), "{short}: {:?}", refused.warnings);
+        assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes, "{short}");
+        let written = export_with_image_limits(&d, settings.clone(), 100_000, budget);
+        assert_eq!(image_spaces(&written.bytes).len(), 1, "{budget}: {:?}", written.warnings);
+        assert_eq!(image_sizes(&written.bytes)[0].0, 72, "{budget}");
+        assert!(written.warnings.is_empty(), "{budget}: {:?}", written.warnings);
+    }
+}
+
+/// A wide, low image makes the decoder's rows of MCUs cost more than its pixels.
+#[test]
+fn jpeg_row_buffers_are_reserved_before_decoder_construction() {
+    use jpeg_encoder::SamplingFactor;
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    // Two bytes a sample: three block rows of 4096 samples; with 2 × 2 sampling more, for the
+    // rows it enlarges.
+    for (sampling, rows) in [(SamplingFactor::F_1_1, 196_608), (SamplingFactor::F_2_2, 1_015_808)] {
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+        encoder.set_sampling_factor(sampling);
+        encoder.encode(&[60, 120, 200].repeat(4096), 4096, 1, jpeg_encoder::ColorType::Rgb).unwrap();
+        let d = image_doc(jpeg, "image/jpeg", (4096, 1));
+        let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 4096, rows);
+        assert!(has_budget_warning(&refused, "4096 × 1"), "{rows}: {:?}", refused.warnings);
+        assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+        let written = export_with_image_limits(&d, settings.clone(), 4096, rows + (128 << 10));
+        assert_eq!(image_sizes(&written.bytes), [(4096, 1)], "{rows}: {:?}", written.warnings);
+    }
+}
+
+#[test]
+fn jpeg_metadata_copies_are_reserved_before_decoder_construction() {
+    let jpeg = |progressive: bool| {
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+        encoder.set_progressive(progressive);
+        encoder.encode(&[60, 120, 200].repeat(16 * 16), 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+        out
+    };
+    // `jpeg` with a 60,000-byte segment of `marker` that starts with `prefix`, at `at`.
+    let with_segment = |mut jpeg: Vec<u8>, at: usize, marker: u8, prefix: &[u8]| {
+        let mut segment = vec![0xff, marker];
+        segment.extend_from_slice(&60_002u16.to_be_bytes());
+        segment.extend_from_slice(prefix);
+        segment.resize(60_004, 1);
+        jpeg.splice(at..at, segment);
+        assert!(image::load_from_memory(&jpeg).is_ok());
+        jpeg
+    };
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    let first_scan = |jpeg: &[u8]| jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let second_scan = |jpeg: &[u8]| jpeg.windows(2).rposition(|w| w == [0xff, 0xda]).unwrap();
+    // One copy of each, two of an extended XMP part, and none of a segment the decoder skips.
+    let plain = jpeg(false);
+    let progressive = jpeg(true);
+    assert!(second_scan(&progressive) > first_scan(&progressive));
+    let cases = [
+        ("EXIF", with_segment(plain.clone(), 2, 0xe1, b"Exif\0\0"), 1),
+        ("XMP", with_segment(plain.clone(), 2, 0xe1, b"http://ns.adobe.com/xap/1.0/\0"), 1),
+        ("extended XMP", with_segment(plain.clone(), 2, 0xe1, b"http://ns.adobe.com/xmp/extension/\0"), 2),
+        ("gain map", with_segment(plain.clone(), 2, 0xe2, b"urn:iso:std:iso:ts:21496:-1\0"), 1),
+        ("multi-picture", with_segment(plain.clone(), 2, 0xe2, b"MPF\0"), 1),
+        ("Photoshop", with_segment(plain.clone(), 2, 0xed, b"Photoshop 3.0\0"), 1),
+        ("unknown APP1", with_segment(plain.clone(), 2, 0xe1, b"other"), 0),
+        ("unknown APP13", with_segment(plain.clone(), 2, 0xed, b"other"), 0),
+        // Each EXIF segment replaces the last, so two are held at most; gain maps are all kept.
+        ("four EXIF", (0..4).fold(plain.clone(), |jpeg, _| with_segment(jpeg, 2, 0xe1, b"Exif\0\0")), 2),
+        ("four gain maps", (0..4).fold(plain.clone(), |jpeg, _| with_segment(jpeg, 2, 0xe2, b"urn:iso:std:iso:ts:21496:-1\0")), 4),
+        ("after the frame", with_segment(plain.clone(), first_scan(&plain), 0xe1, b"Exif\0\0"), 1),
+        ("between scans", with_segment(progressive.clone(), second_scan(&progressive), 0xe1, b"Exif\0\0"), 1),
+    ];
+    for (what, bytes, copies) in cases {
+        let coefficients = if what == "between scans" { 32 * 32 * 3 * 2 } else { 0 };
+        let base = bytes.len() as u64 + coefficients + 4096;
+        let d = image_doc(bytes.clone(), "image/jpeg", (16, 16));
+        if copies > 0 {
+            let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+            let refused = export_with_image_limits(&d, settings.clone(), 256, base + 60_000 * (copies - 1));
+            assert!(has_budget_warning(&refused, "16 × 16"), "{what}: {:?}", refused.warnings);
+            assert!(image_sizes(&refused.bytes).is_empty());
+            assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before, "{what}");
+        }
+        let written = export_with_image_limits(&d, settings.clone(), 256, base + 60_000 * copies);
+        assert_eq!(image_sizes(&written.bytes), [(16, 16)], "{what}: {:?}", written.warnings);
+        // Compressed pass-through needs no decoder.
+        let kept = export_with_image_limits(&d, json!({}), 256, 1);
+        assert!(kept.warnings.is_empty() && image_data(&kept.bytes) == [bytes], "{what}");
+    }
+}
+
+#[test]
+fn sequential_jpeg_scans_share_the_coefficient_budget() {
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_4_1);
+    encoder.encode(&[60, 120, 200].repeat(16 * 16), 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+    let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    assert!(jpeg[scan + 4] < 3, "the first scan does not contain every component");
+    assert!(image::load_from_memory(&jpeg).is_ok());
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    let d = image_doc(jpeg.clone(), "image/jpeg", (16, 16));
+    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+    let refused = export_with_image_limits(&d, settings.clone(), 256, 4096);
+    assert!(has_budget_warning(&refused, "16 × 16"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    let written = export_with_image_limits(&d, settings.clone(), 256, 32 << 10);
+    assert_eq!(image_sizes(&written.bytes), [(16, 16)], "{:?}", written.warnings);
+    jpeg.truncate(scan + 5);
+    let broken = export_with_image_limits(&image_doc(jpeg, "image/jpeg", (16, 16)), settings, 64, 32 << 10);
+    assert!(image_sizes(&broken.bytes).is_empty());
+    assert!(!has_budget_warning(&broken, "16 × 16"));
+    assert!(!broken.warnings.is_empty());
+}
+
+#[test]
+fn a_fitted_unreadable_profile_does_not_claim_to_be_retained() {
+    let png =
+        tagged(&DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200]))), &icc_profile(b"RGB ", 600), ImageFormat::Png);
+    let d = image_doc(png, "image/png", (8, 8));
+    for profiles in ["none", "all"] {
+        let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB, "profiles": profiles}});
+        let written = export_with_image_limits(&d, settings, 16, 1 << 20);
+        assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+        assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+        assert!(written.warnings.iter().all(|w| !w.contains("keeps it")));
+        if profiles == "none" {
+            let spaces = image_spaces(&written.bytes);
+            assert!(spaces.len() == 1 && spaces[0].icc.is_none(), "{spaces:?}");
+        }
+    }
+    // Profile storage shares the allowance, rather than imposing a fixed metadata cap.
+    let profile = icc_profile(b"RGB ", 1 << 20);
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB, "profiles": "none"}});
+    for (format, mime, budget) in [(ImageFormat::Png, "image/png", 1 << 20), (ImageFormat::Jpeg, "image/jpeg", 2 << 20)] {
+        let d = image_doc(tagged(&pixels, &profile, format), mime, (8, 8));
+        let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 16, budget);
+        assert!(has_budget_warning(&refused, "8 × 8"));
+        assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+        let decodes = crate::images::TEST_RECODE_DECODES.get();
+        let packed_profile = export_with_image_limits(&d, settings.clone(), 16, 7 << 19);
+        assert!(has_budget_warning(&packed_profile, "8 × 8"));
+        assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
+        let written = export_with_image_limits(&d, settings.clone(), 16, 8 << 20);
+        assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+        assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+    }
 }
 
 /// When the Output settings convert colors, a color image beyond the decode allowance can't be
@@ -378,11 +1604,26 @@ fn a_color_image_beyond_the_allowance_for_a_conversion_is_unconverted() {
         ("grey declaring more than the allowance", declared_png(60_000, 60_000), false),
     ];
     for (what, bytes, unconverted) in cases {
-        let r = crate::images::recode(&bytes, (72.0, 72.0), &c, false, out.pixels(), crate::images::SourceProfiles::Keep, to_srgb);
+        let r = crate::images::recode(
+            &bytes,
+            (72.0, 72.0),
+            &c,
+            false,
+            out.pixels(),
+            crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb, sixteen_bit: true },
+        );
         assert!(r.image.is_none(), "{what}");
         assert_eq!(r.unconverted, unconverted, "{what}");
         assert!(
-            !crate::images::recode(&bytes, (72.0, 72.0), &c, false, None, crate::images::SourceProfiles::Keep, None).unconverted,
+            !crate::images::recode(
+                &bytes,
+                (72.0, 72.0),
+                &c,
+                false,
+                None,
+                crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true }
+            )
+            .unconverted,
             "{what}, no conversion"
         );
     }
@@ -954,7 +2195,7 @@ fn convert_to_srgb_converts_tagged_images_from_their_profile() {
     settings.compression.compress_text = false;
     let r = export_with_report(&doc(tagged(&colour(), &unread, ImageFormat::Tiff), "image/tiff"), &PdfOptions { settings, ..Default::default() })
         .unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == "an image's ICC profile couldn't be used: the image is not converted to sRGB"), "{:?}", r.warnings);
     let spaces = image_spaces(&r.bytes);
     assert!(spaces.len() == 1 && spaces[0].icc.as_deref() == Some(unread.as_slice()), "unread profile: {spaces:?}");
     // A tagged image whose header declares more pixels than the decoding allowance is kept as it
@@ -971,9 +2212,23 @@ fn convert_to_srgb_converts_tagged_images_from_their_profile() {
     let srgb_out = Some(crate::images::ToSrgb { intent: Intent::RelativeColorimetric, sixteen_bit: true, then: None, grey: true });
     for (what, png) in [("RGB", declared(&colour(), &p3)), ("gray", declared(&colour().grayscale(), &gray))] {
         let keep = crate::images::SourceProfiles::Keep;
-        let r = crate::images::recode(&png, (100.0, 100.0), &c, false, None, keep, srgb_out);
+        let r = crate::images::recode(
+            &png,
+            (100.0, 100.0),
+            &c,
+            false,
+            None,
+            crate::images::ImageOutput { profiles: keep, to_srgb: srgb_out, sixteen_bit: true },
+        );
         assert!(r.image.is_none() && r.warning.is_some_and(|w| w.contains("not converted to sRGB")), "{what}: {:?}", r.warning);
-        let r = crate::images::recode(&png, (100.0, 100.0), &c, false, None, keep, None);
+        let r = crate::images::recode(
+            &png,
+            (100.0, 100.0),
+            &c,
+            false,
+            None,
+            crate::images::ImageOutput { profiles: keep, to_srgb: None, sixteen_bit: true },
+        );
         assert!(r.image.is_none() && r.warning.is_none(), "{what}, no conversion: {:?}", r.warning);
         // Too large to embed as it is too: the export leaves it out, and says only that.
         let mut settings: PdfSettings = serde_json::from_value(to_srgb(json!({}))).unwrap();
@@ -1289,7 +2544,7 @@ fn preserve_numbers_converts_tagged_images_from_their_profile() {
         cms::with_active(active.clone(), || export_with_report(&unread_doc, &PdfOptions { settings: s, ..Default::default() })).unwrap()
     };
     let r = unread_export(WIDE_GAMUT_RGB);
-    assert!(r.warnings.iter().any(|w| w.contains("the image keeps it")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("not converted to sRGB")), "{:?}", r.warnings);
     let spaces = image_spaces(&r.bytes);
     assert!(spaces.len() == 1 && spaces[0].space == "ICCBased" && spaces[0].icc.as_deref() == Some(unread.as_slice()), "unread profile: {spaces:?}");
     let r = unread_export(GENERIC_CMYK);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::shapes;
 use vectorcraft_doc::{Appearance, Selection};
-use vectorcraft_geom::shapes;
 
 fn two_rects() -> (Document, NodeId, NodeId) {
     two_rects_at(0.0)
@@ -140,7 +140,7 @@ fn shape_builder_builds_its_map_once_for_hover_alt_hover_and_a_merge() {
     // The same objects, one of them moved.
     let mut moved = d.clone();
     let second = s.objects[1];
-    moved.node_mut(second).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+    moved.node_mut(second).unwrap().transform(craft_geom::Affine::translate((10.0, 0.0)), false);
     let cx3 = ToolContext { revision: (1, 3), ..cx(&moved, &s, &p) };
     t.pointer(&cx3, &ev(PointerKind::Move, 75.0, 75.0));
     assert_eq!(t.cache.builds, 2, "a hover on a new revision of other art");
@@ -167,12 +167,7 @@ fn square_row_at(n: usize, y: f64) -> (Document, Selection) {
 
 /// Polls `t`, as the desktop app does each frame, until it stops waiting.
 fn poll_until_ready(t: &mut dyn Tool, cx: &ToolContext) {
-    let start = std::time::Instant::now();
-    while t.waiting() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the tool is still waiting");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        t.poll(cx, false);
-    }
+    poll_actions(t, cx);
 }
 
 #[test]
@@ -227,15 +222,22 @@ fn shape_builder_hover_builds_a_large_map_on_another_thread() {
     assert!(!t.waiting());
 }
 
+/// How long [`poll_actions`] waits for a map build or merge to finish before it fails.
+const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Polls `t` until it stops waiting, as the desktop app does each frame, and returns the
-/// actions the polls gave.
+/// actions the polls gave. A poll that leaves it waiting is followed by the next one once
+/// another map build or merge has finished, since the one it waits on had not finished before
+/// that poll.
 fn poll_actions(t: &mut dyn Tool, cx: &ToolContext) -> Vec<Action> {
-    let start = std::time::Instant::now();
+    let finished = background_finished();
     let mut acts = vec![];
     while t.waiting() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the tool is still waiting");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let seen = finished.seen();
         acts.extend(t.poll(cx, false));
+        if t.waiting() {
+            assert!(finished.more_than(seen, BACKGROUND_WAIT), "the tool is still waiting, and no map build or merge finished");
+        }
     }
     acts
 }
@@ -1511,7 +1513,7 @@ fn visible_edges_along_finds_crossed_and_near_edges() {
     for (path, visible) in [
         (shapes::line(Point::new(0.0, 0.0), Point::new(0.0, 100.0)), true),
         (shapes::line(Point::new(50.0, 0.0), Point::new(50.0, 100.0)), false),
-        (vectorcraft_geom::PathData::from_bezpath(&arc), true),
+        (craft_geom::PathData::from_bezpath(&arc), true),
         (shapes::line(Point::new(0.0, 200.0), Point::new(100.0, 200.0)), true),
     ] {
         let id = d.alloc_id();
@@ -1547,7 +1549,7 @@ fn visible_edges_along_skips_an_edge_the_drag_meets_only_past_its_end() {
     curve.move_to((0.0, 0.0));
     curve.curve_to((100000.0, 0.0), (200000.0, 100.0), (300000.0, 100.0));
     let id = d.alloc_id();
-    let mut edge = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&curve), Appearance::default());
+    let mut edge = Node::path(id, craft_geom::PathData::from_bezpath(&curve), Appearance::default());
     edge.name = Some(EDGE_NAME.into());
     let gid = d.alloc_id();
     let mut g = Node::group(gid, vec![empty_sources(&mut d), Arc::new(edge)]);
@@ -1809,8 +1811,8 @@ fn bucket_multi_click_on_an_edge_matches_the_paint_it_draws() {
 /// group makes there: an open path in front, whose outline bounds no face, does not give it.
 #[test]
 fn bucket_triple_click_on_a_made_group_skips_open_paths() {
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::{PathData, SubPath};
     let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
     let mut d = Document::new(500.0, 500.0);
     let l = d.layers[0].id;
@@ -1825,12 +1827,12 @@ fn bucket_triple_click_on_a_made_group_skips_open_paths() {
     look.set_fill(blue);
     d.insert(Some(l), 1, Node::path(front, PathData::single(SubPath::polyline(&u, false)), look)).unwrap();
     // The face the planar map makes there takes its fill from the square, as the group's would.
-    let shapes: Vec<vectorcraft_pathops::Shape> = [back, front]
+    let shapes: Vec<craft_pathops::Shape> = [back, front]
         .iter()
         .enumerate()
-        .filter_map(|(k, id)| node_outline(d.node(*id)?).map(|(path, rule)| vectorcraft_pathops::Shape::new(path, rule, k as u64)))
+        .filter_map(|(k, id)| node_outline(d.node(*id)?).map(|(path, rule)| craft_pathops::Shape::new(path, rule, k as u64)))
         .collect();
-    let (regions, _) = vectorcraft_pathops::live_paint(&shapes);
+    let (regions, _) = craft_pathops::live_paint(&shapes);
     let face = regions.iter().find(|r| r.contains(Point::new(75.0, 25.0))).expect("a face at (75, 25)");
     assert_eq!(face.top(), Some(0), "the square is the face's top shape");
     let mut s = Selection::default();
@@ -2107,7 +2109,6 @@ fn bucket_cursor_shows_what_a_click_paints() {
     assert_eq!([at(&t, 75.0, Mods::default()), at(&t, 51.0, shift)], [face, edge]);
     for c in [face, edge, none] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -2246,11 +2247,10 @@ fn bucket_highlights_an_edge_thinner_than_a_face() {
     // With both on, the edge a click paints is drawn thin too.
     t.set_option("paintStrokes", &json!(true));
     assert_eq!((width(&mut t, 75.0, false), width(&mut t, 50.0, false)), (9.0, 4.5));
-    // The Live Paint Selection tool outlines a face and an edge (Alt) at its one Width.
+    // The Live Paint Selection tool outlines a face and an edge at its one Width.
     let mut sel = LivePaintSelectionTool::default();
-    for alt in [false, true] {
-        let x = if alt { 50.0 } else { 75.0 };
-        sel.pointer(&cx, &ev(PointerKind::Move, x, 25.0).with_mods(Mods { alt, ..Default::default() }));
+    for x in [75.0, 50.0] {
+        sel.pointer(&cx, &ev(PointerKind::Move, x, 25.0));
         let ov = sel.overlays(&cx);
         assert!(matches!(ov.as_slice(), [Overlay::Path { width: 4.0, .. }]), "{ov:?}");
     }
@@ -2356,7 +2356,7 @@ fn bucket_alt_shift_samples_gradient_image_and_stroke_color() {
         key: "px".into(),
         width: 3,
         height: 1,
-        xf: vectorcraft_geom::Affine::scale(10.0),
+        xf: craft_geom::Affine::scale(10.0),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -2437,7 +2437,7 @@ fn bucket_keeps_its_map_while_the_document_is_unchanged() {
     t.pointer(&cx2, &ev(PointerKind::Move, 25.0, 50.0));
     assert_eq!(t.cache.builds, 1, "a hover on a new revision of the same art");
     let mut moved = d.clone();
-    moved.node_mut(b).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+    moved.node_mut(b).unwrap().transform(craft_geom::Affine::translate((10.0, 0.0)), false);
     let cx3 = ToolContext { revision: (1, 3), ..cx(&moved, &s, &p) };
     t.pointer(&cx3, &ev(PointerKind::Move, 25.0, 50.0));
     assert_eq!(t.cache.builds, 2, "a hover on a new revision of other art");
@@ -2510,6 +2510,145 @@ fn lp_click(t: &mut LivePaintSelectionTool, cx: &ToolContext, down: PointerEvent
 }
 
 #[test]
+fn live_paint_selection_sampling_hides_the_part_highlight_and_samples_on_press() {
+    let (mut d, _, face, edge) = live_group_doc();
+    let layer = d.layers[0].id;
+    let source = d.alloc_id();
+    d.insert(Some(layer), 0, Node::path(source, shapes::rectangle(Rect::new(200.0, 0.0, 250.0, 50.0)), Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.set([face, edge]);
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut tool = LivePaintSelectionTool::default();
+    let alt = Mods { alt: true, ..Default::default() };
+    let alt_shift = Mods { alt: true, shift: true, ..Default::default() };
+
+    tool.pointer(&cx, &ev(PointerKind::Move, 75.0, 25.0));
+    assert!(tool.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { .. })));
+    tool.pointer(&cx, &ev(PointerKind::Move, 75.0, 25.0).with_mods(alt));
+    assert_eq!(tool.cursor(&cx, Point::new(75.0, 25.0), alt), Cursor::Eyedropper);
+    assert!(tool.overlays(&cx).is_empty(), "the part under the pipette has no selection highlight");
+
+    let color = d.node(source).unwrap().appearance.fill_paint().color().unwrap();
+    for (mods, expected) in [
+        (alt, Action::Exec("appearance.copyFrom".into(), json!({"source": source.0}))),
+        (alt_shift, Action::Exec("paint.sampleColor".into(), json!({"color": crate::params::color_json(&color)}))),
+    ] {
+        assert_eq!(tool.pointer(&cx, &ev(PointerKind::Down, 225.0, 25.0).with_mods(mods)), vec![expected]);
+        // The modifier can be lifted before the pointer button.
+        assert_eq!(tool.cursor(&cx, Point::new(75.0, 25.0), Mods::default()), Cursor::Eyedropper);
+        assert!(tool.pointer(&cx, &ev(PointerKind::Down, 225.0, 25.0).with_mods(mods)).is_empty());
+        assert!(tool.pointer(&cx, &ev(PointerKind::Drag, 75.0, 25.0)).is_empty());
+        assert!(tool.overlays(&cx).is_empty());
+        assert!(tool.pointer(&cx, &ev(PointerKind::Up, 225.0, 25.0)).is_empty());
+        assert_eq!(tool.cursor(&cx, Point::new(75.0, 25.0), Mods::default()), Cursor::LivePaintSelectFace);
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            assert!(tool.pointer(&cx, &ev(kind, 75.0, 25.0)).is_empty(), "{kind:?} belongs to the sample press");
+        }
+    }
+    assert!(tool.pointer(&cx, &ev(PointerKind::Down, 400.0, 25.0).with_mods(alt)).is_empty());
+    assert!(tool.pointer(&cx, &ev(PointerKind::Up, 400.0, 25.0).with_mods(alt)).is_empty(), "a miss preserves the selection");
+    tool.pointer(&cx, &ev(PointerKind::Move, 75.0, 25.0));
+    assert!(tool.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { .. })));
+}
+
+#[test]
+fn live_paint_selection_sampling_resets_shift_click_history() {
+    let (d, _, face, edge) = live_group_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let shift = Mods { shift: true, ..Default::default() };
+    let alt_shift = Mods { alt: true, ..shift };
+
+    for double in [false, true] {
+        let mut t = LivePaintSelectionTool::default();
+        assert_eq!(
+            lp_click(&mut t, &cx, ev(PointerKind::Down, 75.0, 25.0).with_mods(shift)),
+            vec![Action::Exec("select.toggle".into(), json!({"id": face.0}))]
+        );
+        // A miss still interrupts the Shift-click sequence.
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 400.0, 25.0).with_mods(alt_shift)).is_empty());
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 400.0, 25.0).with_mods(shift)).is_empty());
+        assert_eq!(
+            lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(shift)),
+            vec![Action::Exec("select.toggle".into(), json!({"id": edge.0}))]
+        );
+        let toggle_edge = vec![Action::Exec("select.toggle".into(), json!({"ids": [edge.0]}))];
+        if double {
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::DoubleClick, 51.0, 25.0).with_mods(shift)), toggle_edge);
+        }
+        // The follow-up corrects the edge toggles since sampling. It never toggles the earlier face.
+        let expected = if double { toggle_edge } else { vec![] };
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::TripleClick, 51.0, 25.0).with_mods(shift)), expected);
+    }
+}
+
+#[test]
+fn live_paint_selection_sampling_ends_on_escape_or_deactivation() {
+    let (d, _, face, _) = live_group_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut t = LivePaintSelectionTool::default();
+    let alt = Mods { alt: true, ..Default::default() };
+    for escape in [true, false] {
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 400.0, 25.0).with_mods(alt)).is_empty());
+        assert_eq!(t.cursor(&cx, Point::new(75.0, 25.0), Mods::default()), Cursor::Eyedropper);
+        if escape {
+            t.key(&cx, ToolKey::Escape, Mods::default());
+        } else {
+            t.deactivate(&cx);
+        }
+        assert_eq!(t.cursor(&cx, Point::new(75.0, 25.0), Mods::default()), Cursor::LivePaintSelectFace);
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 75.0, 25.0)).is_empty());
+        assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 75.0, 25.0)), vec![Action::Exec("select.set".into(), json!({"ids": [face.0]}))]);
+    }
+}
+
+#[test]
+fn live_paint_selection_sampling_waits_for_an_ordinary_drag_to_end() {
+    let (d, ..) = live_group_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut tool = LivePaintSelectionTool::default();
+    let alt = Mods { alt: true, ..Default::default() };
+
+    assert!(tool.pointer(&cx, &ev(PointerKind::Down, 75.0, 25.0)).is_empty());
+    assert!(tool.pointer(&cx, &ev(PointerKind::Drag, 120.0, 35.0).with_mods(alt)).is_empty());
+    assert_eq!(tool.cursor(&cx, Point::new(120.0, 35.0), alt), Cursor::LivePaintSelectFace);
+    assert!(tool.overlays(&cx).iter().any(|o| matches!(o, Overlay::Marquee(_))));
+    let release = tool.pointer(&cx, &ev(PointerKind::Up, 120.0, 35.0).with_mods(alt));
+    assert!(matches!(release.as_slice(), [Action::Exec(command, _)] if command == "select.set"), "{release:?}");
+    assert_eq!(tool.cursor(&cx, Point::new(120.0, 35.0), alt), Cursor::Eyedropper);
+}
+
+/// Ordinary edge focus, click selection and Shift toggling target the same eligible part.
+#[test]
+fn live_paint_selection_plain_edge_hover_and_click_agree() {
+    let (d, _group, face, edge) = live_group_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut tool = LivePaintSelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Move, 75.0, 25.0));
+    assert_eq!(tool.cursor(&cx, Point::new(75.0, 25.0), Mods::default()), Cursor::LivePaintSelectFace);
+    assert_eq!(lp_click(&mut tool, &cx, ev(PointerKind::Down, 75.0, 25.0)), vec![Action::Exec("select.set".into(), json!({"ids": [face.0]}))]);
+    tool.pointer(&cx, &ev(PointerKind::Move, 51.0, 25.0));
+    assert_eq!(tool.cursor(&cx, Point::new(51.0, 25.0), Mods::default()), Cursor::LivePaintSelectEdge);
+    let overlays = tool.overlays(&cx);
+    let [Overlay::Path { path, .. }] = overlays.as_slice() else { panic!("the focused edge is highlighted: {overlays:?}") };
+    assert_eq!(*path, d.node(edge).unwrap().path_data().unwrap().to_bezpath());
+    assert_eq!(lp_click(&mut tool, &cx, ev(PointerKind::Down, 51.0, 25.0)), vec![Action::Exec("select.set".into(), json!({"ids": [edge.0]}))]);
+    let shift = Mods { shift: true, ..Default::default() };
+    assert_eq!(
+        lp_click(&mut tool, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(shift)),
+        vec![Action::Exec("select.toggle".into(), json!({"id": edge.0}))]
+    );
+}
+
+#[test]
 fn live_paint_selection_selects_faces() {
     let (d, _gid, f2, e) = live_group_doc();
     let s = Selection::default();
@@ -2518,8 +2657,7 @@ fn live_paint_selection_selects_faces() {
     let mut t = LivePaintSelectionTool::default();
     let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 75.0, 25.0));
     assert_eq!(acts, vec![Action::Exec("select.set".into(), json!({ "ids": [f2.0] }))]);
-    let alt = Mods { alt: true, ..Default::default() };
-    let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(alt));
+    let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0));
     assert_eq!(acts, vec![Action::Exec("select.set".into(), json!({ "ids": [e.0] }))]);
     let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 300.0, 300.0));
     assert_eq!(acts, vec![Action::Exec("select.none".into(), json!({}))]);
@@ -2531,7 +2669,6 @@ fn live_paint_selection_options_choose_what_a_click_selects() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let alt = Mods { alt: true, ..Default::default() };
     let set = |ids: &[NodeId]| vec![Action::Exec("select.set".into(), json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))];
     let none = vec![Action::Exec("select.none".into(), json!({}))];
     let mut t = LivePaintSelectionTool::default();
@@ -2542,20 +2679,20 @@ fn live_paint_selection_options_choose_what_a_click_selects() {
     t.pointer(&cx, &ev(PointerKind::Move, 75.0, 25.0));
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0)), set(&[e]));
-    assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(alt)), set(&[e]));
-    // Select Strokes off: Alt-click by an edge selects the face under the pointer.
+    assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 49.0, 25.0)), set(&[e]));
+    // Select Strokes off: a click by an edge selects the face under the pointer.
     t.set_option("selectFills", &json!(true));
     t.set_option("selectStrokes", &json!(false));
-    assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(alt)), set(&[f2]));
-    t.pointer(&cx, &ev(PointerKind::Move, 51.0, 25.0).with_mods(alt));
+    assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0)), set(&[f2]));
+    t.pointer(&cx, &ev(PointerKind::Move, 51.0, 25.0));
     let ov = t.overlays(&cx);
     let [Overlay::Path { path, .. }] = ov.as_slice() else { panic!("{ov:?}") };
     assert_eq!(path.bounding_box(), Rect::new(50.0, 0.0, 100.0, 50.0), "the face, not the edge");
     // Both off: nothing is selected or highlighted.
     t.set_option("selectFills", &json!(false));
-    for m in [Mods::default(), alt] {
-        assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(m)), none);
-        t.pointer(&cx, &ev(PointerKind::Move, 51.0, 25.0).with_mods(m));
+    for x in [51.0, 75.0] {
+        assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, x, 25.0)), none);
+        t.pointer(&cx, &ev(PointerKind::Move, x, 25.0));
         assert!(t.overlays(&cx).is_empty());
     }
     let shift = Mods { shift: true, ..Default::default() };
@@ -2569,19 +2706,18 @@ fn live_paint_selection_click_outside_the_faces_selects_the_edge_it_highlights()
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let alt = Mods { alt: true, ..Default::default() };
     let mut t = LivePaintSelectionTool::default();
-    // Alt held, and Select Fills off without Alt: 2 pt right of the square, the pointer
+    // With Select Fills on or off, 2 pt right of the square, the pointer
     // highlights the square's right side, and a click selects that side (Shift-click adds it).
-    for (fills, m) in [(true, alt), (false, Mods::default())] {
+    for fills in [true, false] {
         t.set_option("selectFills", &json!(fills));
-        t.pointer(&cx, &ev(PointerKind::Move, 102.0, 50.0).with_mods(m));
+        t.pointer(&cx, &ev(PointerKind::Move, 102.0, 50.0));
         let ov = t.overlays(&cx);
         let [Overlay::Path { path, .. }] = ov.as_slice() else { panic!("{ov:?}") };
         assert_eq!(path.bounding_box(), Rect::new(100.0, 0.0, 100.0, 100.0));
-        let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 102.0, 50.0).with_mods(m));
+        let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 102.0, 50.0));
         assert_eq!(acts, vec![Action::Exec("select.set".into(), json!({ "ids": [right.0] }))]);
-        let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 102.0, 50.0).with_mods(Mods { shift: true, ..m }));
+        let acts = lp_click(&mut t, &cx, ev(PointerKind::Down, 102.0, 50.0).with_mods(Mods { shift: true, ..Default::default() }));
         assert_eq!(acts, vec![Action::Exec("select.toggle".into(), json!({ "id": right.0 }))]);
     }
     // Farther than 4 pixels from every edge: no highlight, and a click selects nothing.
@@ -2798,7 +2934,7 @@ fn live_paint_flood_crosses_unstroked_curves_in_built_groups() {
         shapes::line(pt(113.0, 0.0), pt(113.0, 80.0)),
         shapes::line(pt(113.0, 200.0), pt(113.0, 120.0)),
     ];
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Smooth };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Smooth };
     let (start, end) = (pt(102.7, 20.0), pt(109.0, 100.0 + (2500.0f64 - 81.0).sqrt() - 2.0));
     let curve = PathData::single(SubPath::new(
         vec![a(start, start, start + kurbo::Vec2::new(40.0, 40.0)), a(end, end + kurbo::Vec2::new(-30.0, -40.0), end)],
@@ -2818,7 +2954,7 @@ fn live_paint_flood_crosses_unstroked_curves_in_built_groups() {
 
 /// A closed outline: `curve`, then straight lines through `rest` and back to the curve's start.
 fn curve_then_lines(curve: kurbo::CubicBez, rest: &[Point]) -> PathData {
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
     let mut anchors = vec![a(curve.p0, curve.p0, curve.p1), a(curve.p3, curve.p2, curve.p3)];
     anchors.extend(rest.iter().map(|&p| a(p, p, p)));
     PathData::single(SubPath::new(anchors, true))
@@ -2867,7 +3003,7 @@ fn live_paint_flood_crosses_curved_edges_that_outlines_lie_slightly_off() {
     use kurbo::ParamCurve;
     let c = kurbo::CubicBez::new(Point::new(0.0, 0.0), Point::new(30.0, 40.0), Point::new(70.0, 40.0), Point::new(100.0, 0.0));
     let edge = |s: kurbo::CubicBez| {
-        let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+        let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
         PathData::single(SubPath::new(vec![a(s.p0, s.p0, s.p1), a(s.p3, s.p2, s.p3)], false))
     };
     // T-junction: a stroked line ends on the curve at t = 0.4 and parts the faces below it (L and R);
@@ -2982,7 +3118,7 @@ fn live_paint_flood_crosses_an_unstroked_edge_beside_a_stroked_one() {
 #[test]
 fn live_paint_flood_crosses_an_edge_with_a_cusp_at_its_middle() {
     let c = kurbo::CubicBez::new(Point::new(0.0, 0.0), Point::new(100.0, 60.0), Point::new(0.0, 60.0), Point::new(100.0, 0.0));
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
     let edge = PathData::single(SubPath::new(vec![a(c.p0, c.p0, c.p1), a(c.p3, c.p2, c.p3)], false));
     let (g, ids) = live_of(
         vec![
@@ -3105,9 +3241,8 @@ fn live_paint_connected_edges_follow_the_stroke_paint_they_draw_with() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let set = |ids: &[NodeId]| vec![Action::Exec("select.set".into(), json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))];
-    let alt = Mods { alt: true, ..Default::default() };
     let mut t = LivePaintSelectionTool::default();
-    let mut dbl = |x: f64| t.pointer(&cx, &ev(PointerKind::DoubleClick, x, 1.0).with_mods(alt));
+    let mut dbl = |x: f64| t.pointer(&cx, &ev(PointerKind::DoubleClick, x, 1.0));
     assert_eq!(dbl(75.0), set(&[ids[1], ids[0]]));
     assert_eq!(dbl(125.0), set(&[ids[2]]));
 }
@@ -3121,36 +3256,35 @@ fn live_paint_selection_double_click_selects_connected_faces_or_edges() {
     let cx = cx(&d, &s, &p);
     let set = |ids: &[NodeId]| vec![Action::Exec("select.set".into(), json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))];
     let toggle = |ids: &[NodeId]| vec![Action::Exec("select.toggle".into(), json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))];
-    let alt = Mods { alt: true, ..Default::default() };
     let shift = Mods { shift: true, ..Default::default() };
     let dbl = |t: &mut LivePaintSelectionTool, x: f64, y: f64, m: Mods| t.pointer(&cx, &ev(PointerKind::DoubleClick, x, y).with_mods(m));
     let mut t = LivePaintSelectionTool::default();
     // A face: the faces not parted from it by a stroked edge.
     assert_eq!(dbl(&mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
     assert_eq!(dbl(&mut t, 125.0, 25.0, Mods::default()), set(&[c]));
-    // An edge (Alt): the edges joined to it end to end with its stroke paint.
-    assert_eq!(dbl(&mut t, 25.0, 1.0, alt), set(&[top_a, top_b]));
+    // An edge: the edges joined to it end to end with its stroke paint.
+    assert_eq!(dbl(&mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b]));
     // With Shift held, the parts reached leave the selection or join it.
     assert_eq!(dbl(&mut t, 75.0, 25.0, shift), toggle(&[b, a]));
-    assert_eq!(dbl(&mut t, 75.0, 1.0, Mods { alt: true, shift: true, ..Default::default() }), toggle(&[top_b, top_a]));
+    assert_eq!(dbl(&mut t, 75.0, 1.0, shift), toggle(&[top_b, top_a]));
     // Away from the group, a double-click adds nothing to what its clicks did.
     assert!(dbl(&mut t, 300.0, 300.0, Mods::default()).is_empty());
     // Select Fills off: the double-click picks the edge nearest the pointer as a click does.
     t.set_option("selectFills", &json!(false));
     assert_eq!(dbl(&mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b]));
     assert!(dbl(&mut t, 25.0, 25.0, Mods::default()).is_empty());
-    // Select Strokes off: Alt picks the face.
+    // Select Strokes off: a double-click picks the face.
     t.set_option("selectFills", &json!(true));
     t.set_option("selectStrokes", &json!(false));
-    assert_eq!(dbl(&mut t, 25.0, 1.0, alt), set(&[a, b]));
+    assert_eq!(dbl(&mut t, 25.0, 1.0, Mods::default()), set(&[a, b]));
     // Both off: nothing.
     t.set_option("selectFills", &json!(false));
     assert!(dbl(&mut t, 25.0, 25.0, Mods::default()).is_empty());
-    assert!(dbl(&mut t, 25.0, 1.0, alt).is_empty());
+    assert!(dbl(&mut t, 25.0, 1.0, Mods::default()).is_empty());
 }
 
 /// A triple-click on a face selects every face of its group with that face's fill, joined to it or
-/// not; on an edge (Alt), every edge of its group that draws with that edge's stroke paint. Shift
+/// not; on an edge, every edge of its group that draws with that edge's stroke paint. Shift
 /// toggles them. Hidden parts, other groups and parts with another paint are left out.
 #[test]
 fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
@@ -3169,7 +3303,6 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     let p = paint();
     let set = |ids: &[NodeId]| vec![Action::Exec("select.set".into(), json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))];
     let toggle = |ids: &[NodeId]| vec![Action::Exec("select.toggle".into(), json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))];
-    let alt = Mods { alt: true, ..Default::default() };
     let shift = Mods { shift: true, ..Default::default() };
     let tri = |d: &Document, t: &mut LivePaintSelectionTool, x: f64, y: f64, m: Mods| {
         let cx = cx(d, &s, &p);
@@ -3180,12 +3313,12 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     assert_eq!(tri(&d, &mut t, 125.0, 25.0, Mods::default()), set(&[c, a]));
     assert_eq!(tri(&d, &mut t, 75.0, 25.0, Mods::default()), set(&[b]));
     // An edge: every edge of its group that draws with its stroke paint, joined to it or not.
-    assert_eq!(tri(&d, &mut t, 25.0, 1.0, alt), set(&[top_a, top_b, bottom]));
-    assert_eq!(tri(&d, &mut t, 125.0, 1.0, alt), set(&[top_c, bc]));
-    assert_eq!(tri(&d, &mut t, 50.0, 25.0, alt), set(&[ab]));
+    assert_eq!(tri(&d, &mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b, bottom]));
+    assert_eq!(tri(&d, &mut t, 125.0, 1.0, Mods::default()), set(&[top_c, bc]));
+    assert_eq!(tri(&d, &mut t, 50.0, 25.0, Mods::default()), set(&[ab]));
     // With Shift held, the parts leave the selection or join it.
     assert_eq!(tri(&d, &mut t, 25.0, 25.0, shift), toggle(&[a, c]));
-    assert_eq!(tri(&d, &mut t, 125.0, 1.0, Mods { alt: true, shift: true, ..Default::default() }), toggle(&[top_c, bc]));
+    assert_eq!(tri(&d, &mut t, 125.0, 1.0, shift), toggle(&[top_c, bc]));
     // Away from the group, a triple-click adds nothing to what its clicks did.
     assert!(tri(&d, &mut t, 400.0, 400.0, Mods::default()).is_empty());
     // A hidden face of the same fill is left out.
@@ -3193,13 +3326,13 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a]));
     // On the other group, a triple-click selects that group's parts alone.
     assert_eq!(tri(&d, &mut t, 250.0, 50.0, Mods::default()), set(&[other_face]));
-    assert_eq!(tri(&d, &mut t, 250.0, 1.0, alt), set(&[other_top]));
+    assert_eq!(tri(&d, &mut t, 250.0, 1.0, Mods::default()), set(&[other_top]));
     // Select Fills off: the triple-click picks the edge nearest the pointer; both off: nothing.
     t.set_option("selectFills", &json!(false));
     assert_eq!(tri(&d, &mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b, bottom]));
     t.set_option("selectStrokes", &json!(false));
     assert!(tri(&d, &mut t, 25.0, 25.0, Mods::default()).is_empty());
-    assert!(tri(&d, &mut t, 25.0, 1.0, alt).is_empty());
+    assert!(tri(&d, &mut t, 25.0, 1.0, Mods::default()).is_empty());
 }
 
 /// The whole event series of a triple-click (three presses and releases, the double-click after
@@ -3258,7 +3391,6 @@ fn live_paint_selection_triple_click_series_ends_with_the_same_paint_parts() {
         v.sort_unstable();
         v
     };
-    let alt = Mods { alt: true, ..Default::default() };
     let shift = Mods { shift: true, ..Default::default() };
     let mut t = LivePaintSelectionTool::default();
     for (start, first, x, y, m, want) in [
@@ -3266,11 +3398,11 @@ fn live_paint_selection_triple_click_series_ends_with_the_same_paint_parts() {
         (vec![top_c.0], (25.0, 25.0), 25.0, 25.0, Mods::default(), sorted(&[a, c])),
         (vec![], (25.0, 25.0), 25.0, 25.0, shift, sorted(&[a, c])),
         (vec![top_c.0, c.0], (25.0, 25.0), 25.0, 25.0, shift, sorted(&[a, top_c])),
-        (vec![], (25.0, 1.0), 25.0, 1.0, Mods { alt: true, shift: true, ..Default::default() }, sorted(&[top_a, top_b, bottom])),
-        (vec![bc.0], (125.0, 1.0), 125.0, 1.0, alt, sorted(&[top_c, bc])),
-        // The first click on A and the rest on B, beside it: B alone has B's fill.
-        (vec![], (49.0, 25.0), 51.0, 25.0, shift, sorted(&[b])),
-        (vec![c.0], (49.0, 25.0), 51.0, 25.0, shift, sorted(&[b, c])),
+        (vec![], (25.0, 1.0), 25.0, 1.0, shift, sorted(&[top_a, top_b, bottom])),
+        (vec![bc.0], (125.0, 1.0), 125.0, 1.0, Mods::default(), sorted(&[top_c, bc])),
+        // The first click on A and the rest on B are beyond the shared edge's reach.
+        (vec![], (45.0, 25.0), 55.0, 25.0, shift, sorted(&[b])),
+        (vec![c.0], (45.0, 25.0), 55.0, 25.0, shift, sorted(&[b, c])),
     ] {
         let mut sel = start.clone();
         series(&mut t, &mut sel, first, x, y, m);
@@ -3394,40 +3526,41 @@ fn live_paint_selection_cursor_shows_what_a_click_selects() {
     let s = Selection::default();
     let p = paint();
     let plain = Mods::default();
-    let alt = Mods { alt: true, ..Default::default() };
     let (face, edge, out) = (Cursor::LivePaintSelectFace, Cursor::LivePaintSelectEdge, Cursor::LivePaintSelectOutside);
     let at = |t: &LivePaintSelectionTool, cx: &ToolContext, x: f64, m: Mods| t.cursor(cx, Point::new(x, 50.0), m);
     let mut t = LivePaintSelectionTool::default();
     {
         let cx = cx(&d, &s, &p);
-        // Both options on: a face inside the square; with Alt the side within reach, inside or
-        // outside the face; nothing away from the groups or from every side.
+        // Both options on: an edge within reach on either side of the boundary, a face at the
+        // center, and nothing away from the group.
         assert_eq!(
             [at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, plain), at(&t, &cx, 102.0, plain), at(&t, &cx, 150.0, plain)],
-            [face, face, out, out]
+            [face, edge, edge, out]
         );
-        assert_eq!([at(&t, &cx, 98.5, alt), at(&t, &cx, 102.0, alt), at(&t, &cx, 50.0, alt), at(&t, &cx, 150.0, alt)], [edge, edge, out, out]);
         // The cursor agrees with what a click there selects.
         let face_id = faces(d.node(g).unwrap())[0].id;
         assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 50.0, 50.0)), vec![Action::Exec("select.set".into(), json!({ "ids": [face_id.0] }))]);
-        assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 50.0, 50.0).with_mods(alt)), vec![Action::Exec("select.none".into(), json!({}))]);
-        // Select Fills off: a side without Alt too, never a face.
+        // Select Fills off: a side on either side of the boundary, never a face.
         t.set_option("selectFills", &json!(false));
-        assert_eq!([at(&t, &cx, 98.5, plain), at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, alt)], [edge, out, edge]);
-        // Select Strokes off: the face with Alt too, never a side.
+        assert_eq!(
+            [at(&t, &cx, 98.5, plain), at(&t, &cx, 102.0, plain), at(&t, &cx, 50.0, plain), at(&t, &cx, 150.0, plain)],
+            [edge, edge, out, out]
+        );
+        assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 50.0, 50.0)), vec![Action::Exec("select.none".into(), json!({}))]);
+        // Select Strokes off: a face just inside the boundary, nothing outside.
         t.set_option("selectFills", &json!(true));
         t.set_option("selectStrokes", &json!(false));
-        assert_eq!([at(&t, &cx, 98.5, alt), at(&t, &cx, 102.0, alt)], [face, out]);
+        assert_eq!([at(&t, &cx, 98.5, plain), at(&t, &cx, 102.0, plain)], [face, out]);
         // Both off: nothing.
         t.set_option("selectFills", &json!(false));
-        assert_eq!([at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, alt)], [out, out]);
+        assert_eq!([at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, plain)], [out, out]);
     }
     let mut t = LivePaintSelectionTool::default();
     // A locked group shows nothing to select; the other group still does.
     d.node_mut(g).unwrap().locked = true;
     {
         let cx = cx(&d, &s, &p);
-        assert_eq!([at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, alt), at(&t, &cx, 250.0, plain)], [out, out, face]);
+        assert_eq!([at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, plain), at(&t, &cx, 250.0, plain)], [out, out, face]);
     }
     d.node_mut(g).unwrap().locked = false;
     // In isolation mode, a group outside the isolated art shows nothing to select.
@@ -3439,7 +3572,7 @@ fn live_paint_selection_cursor_shows_what_a_click_selects() {
     d.node_mut(g).unwrap().visible = false;
     {
         let cx = cx(&d, &s, &p);
-        assert_eq!([at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, alt)], [out, out]);
+        assert_eq!([at(&t, &cx, 50.0, plain), at(&t, &cx, 98.5, plain)], [out, out]);
     }
     d.node_mut(g).unwrap().visible = true;
     // A press keeps its look while the drag goes elsewhere, and the release lets it follow again.
@@ -3456,7 +3589,6 @@ fn live_paint_selection_cursor_shows_what_a_click_selects() {
     assert_eq!(at(&t, &cx, 50.0, plain), face, "Escape ends the press");
     for c in [face, edge, out] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -3520,9 +3652,8 @@ fn live_paint_selection_shift_marquee_adds_and_removes() {
     assert_eq!(lp_drag(&mut t, &cx, (50.0, 50.0), (60.0, -10.0), shift), toggle(&[face, top]));
     // From a press by the right side (which a Shift-click there toggles), a marquee that touches
     // nothing changes nothing.
-    let alt_shift = Mods { alt: true, shift: true, ..Default::default() };
-    assert_eq!(lp_drag(&mut t, &cx, (102.0, 50.0), (102.0, 50.0), alt_shift), vec![Action::Exec("select.toggle".into(), json!({ "id": right.0 }))]);
-    assert!(lp_drag(&mut t, &cx, (102.0, 50.0), (150.0, 60.0), alt_shift).is_empty());
+    assert_eq!(lp_drag(&mut t, &cx, (102.0, 50.0), (102.0, 50.0), shift), vec![Action::Exec("select.toggle".into(), json!({ "id": right.0 }))]);
+    assert!(lp_drag(&mut t, &cx, (102.0, 50.0), (150.0, 60.0), shift).is_empty());
 }
 
 #[test]
@@ -3608,7 +3739,6 @@ fn live_paint_edges_outside_the_faces_come_from_the_nearest_visible_group() {
     let (front, [front_left, ..]) = live_square(&mut d, Rect::new(104.0, 0.0, 204.0, 100.0));
     let s = Selection::default();
     let p = paint();
-    let alt = Mods { alt: true, ..Default::default() };
     let shift = Mods { shift: true, ..Default::default() };
     // 1.5 pt from the back group's right side and 2.5 pt from the front group's left side.
     let (x, y) = (101.5, 50.0);
@@ -3617,17 +3747,17 @@ fn live_paint_edges_outside_the_faces_come_from_the_nearest_visible_group() {
         [Overlay::Path { path, .. }] => Some(path.bounding_box().x0),
         _ => panic!("{ov:?}"),
     };
-    // Live Paint Selection (Alt) and Live Paint Bucket (Shift) highlight and pick the same edge.
+    // Live Paint Selection and Live Paint Bucket (Shift) highlight and pick the same edge.
     let check = |d: &Document, want: Option<(NodeId, NodeId, f64)>| {
         let cx = cx(d, &s, &p);
         let mut sel = LivePaintSelectionTool::default();
-        sel.pointer(&cx, &ev(PointerKind::Move, x, y).with_mods(alt));
+        sel.pointer(&cx, &ev(PointerKind::Move, x, y));
         assert_eq!(edge_x(&sel.overlays(&cx)), want.map(|w| w.2));
         let picked = match want {
             Some((_, e, _)) => Action::Exec("select.set".into(), json!({ "ids": [e.0] })),
             None => Action::Exec("select.none".into(), json!({})),
         };
-        assert_eq!(lp_click(&mut sel, &cx, ev(PointerKind::Down, x, y).with_mods(alt)), vec![picked]);
+        assert_eq!(lp_click(&mut sel, &cx, ev(PointerKind::Down, x, y)), vec![picked]);
         let mut bucket = LivePaintBucketTool::default();
         bucket.set_option("cursorSwatchPreview", &json!(false));
         bucket.pointer(&cx, &ev(PointerKind::Move, x, y).with_mods(shift));
@@ -3658,7 +3788,6 @@ fn live_paint_tools_skip_hidden_edges() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let alt = Mods { alt: true, ..Default::default() };
     let shift = Mods { shift: true, ..Default::default() };
     let edge_x = |ov: &[Overlay]| match ov {
         [] => None,
@@ -3667,16 +3796,17 @@ fn live_paint_tools_skip_hidden_edges() {
     };
     // Outside the faces, 1.5 pt from the hidden side and 2.5 pt from the front group's left
     // side, both tools highlight and pick the visible side. Inside the back face, 1.5 pt from
-    // the hidden side, no edge is in reach, so neither tool highlights or picks one.
+    // the hidden side, no edge is in reach. Test edge selection with Select Fills off.
     for (x, want) in [(101.5, Some((front, front_left, 104.0))), (98.5, None)] {
         let mut sel = LivePaintSelectionTool::default();
-        sel.pointer(&cx, &ev(PointerKind::Move, x, 50.0).with_mods(alt));
+        sel.set_option("selectFills", &json!(false));
+        sel.pointer(&cx, &ev(PointerKind::Move, x, 50.0));
         assert_eq!(edge_x(&sel.overlays(&cx)), want.map(|w| w.2), "x {x}");
         let picked = match want {
             Some((_, e, _)) => Action::Exec("select.set".into(), json!({ "ids": [e.0] })),
             None => Action::Exec("select.none".into(), json!({})),
         };
-        assert_eq!(lp_click(&mut sel, &cx, ev(PointerKind::Down, x, 50.0).with_mods(alt)), vec![picked], "x {x}");
+        assert_eq!(lp_click(&mut sel, &cx, ev(PointerKind::Down, x, 50.0)), vec![picked], "x {x}");
         let mut bucket = LivePaintBucketTool::default();
         bucket.set_option("cursorSwatchPreview", &json!(false));
         bucket.pointer(&cx, &ev(PointerKind::Move, x, 50.0).with_mods(shift));
@@ -3703,7 +3833,6 @@ fn live_paint_tools_skip_hidden_faces() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let alt = Mods { alt: true, ..Default::default() };
     let part = |ov: &[Overlay]| match ov {
         [] => None,
         [Overlay::Path { path, .. }] => Some(path.bounding_box()),
@@ -3728,11 +3857,11 @@ fn live_paint_tools_skip_hidden_faces() {
     sel.pointer(&cx, &ev(PointerKind::Move, 125.0, 50.0));
     assert_eq!(part(&sel.overlays(&cx)), None);
     assert_eq!(lp_click(&mut sel, &cx, ev(PointerKind::Down, 125.0, 50.0)), vec![Action::Exec("select.none".into(), json!({}))]);
-    // Inside the hidden face, 1.5 pt from the back group's right side, Alt-click takes that side
+    // Inside the hidden face, 1.5 pt from the back group's right side, a click takes that side
     // as it does outside every face.
-    sel.pointer(&cx, &ev(PointerKind::Move, 101.5, 50.0).with_mods(alt));
+    sel.pointer(&cx, &ev(PointerKind::Move, 101.5, 50.0));
     assert_eq!(part(&sel.overlays(&cx)), Some(Rect::new(100.0, 0.0, 100.0, 100.0)));
-    let picked = lp_click(&mut sel, &cx, ev(PointerKind::Down, 101.5, 50.0).with_mods(alt));
+    let picked = lp_click(&mut sel, &cx, ev(PointerKind::Down, 101.5, 50.0));
     assert_eq!(picked, vec![Action::Exec("select.set".into(), json!({ "ids": [back_right.0] }))]);
 }
 
@@ -3816,11 +3945,39 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     twice.subpaths.extend(back);
     assert!(clip(shapes::rectangle(unit), &twice, FillRule::EvenOdd).is_none());
     // A top side drawn as a cubic whose tangent vanishes at its middle shows as well.
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
     let (o, x, xy, y) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0));
     let cusp = SubPath::new(vec![a(o, o, x), a(x, o, x), a(xy, xy, xy), a(y, y, y)], true);
     let kept = clip(PathData::single(cusp), &shapes::rectangle(unit), FillRule::NonZero).expect("the sides on the mask's edge");
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
+}
+
+/// Clipped outlines on either side of a narrow ring remain boundaries with samples inside the
+/// filled band.
+#[test]
+fn fill_area_clip_preserves_narrow_mask_bands() {
+    for round in [false, true] {
+        let outline: fn(Rect) -> PathData = if round { shapes::ellipse } else { shapes::rectangle };
+        let outer = outline(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for band in [0.00005, 0.00000005] {
+            let inner = outline(Rect::new(band, band, 100.0 - band, 100.0 - band));
+            let mut ring = outer.clone();
+            ring.subpaths.extend(inner.subpaths.clone());
+            for edge in [&outer, &inner] {
+                let mut unresolved = vec![];
+                let kept =
+                    super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, FillRule::EvenOdd, &mut unresolved)
+                        .expect("both contours beside the narrow band stay");
+                assert!(
+                    (kept.path.length() - edge.length()).abs() < 1e-6,
+                    "the whole outline remains: round {round}, band {band}, kept {}, original {}",
+                    kept.path.length(),
+                    edge.length()
+                );
+                assert!(unresolved.is_empty());
+            }
+        }
+    }
 }
 
 #[test]

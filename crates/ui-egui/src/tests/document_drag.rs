@@ -1,9 +1,9 @@
 //! Real tab-strip and canvas gestures for dragging editable artwork between documents.
 
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2};
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::{VectorcraftApp, canvas, chrome};

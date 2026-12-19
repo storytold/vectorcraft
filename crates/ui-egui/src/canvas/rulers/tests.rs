@@ -3,9 +3,9 @@
 use craft::behavior::{Axis, GesturePhase};
 use craft::ui::canvas::GuideDrag;
 use craft::ui::runtime::env::Env;
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use super::{guide, scales, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;
@@ -257,6 +257,37 @@ fn ruler_labels_carry_the_sign_and_the_steps_decimals() {
         (1.0, 0.0625, "1"),
         (1.1875, 0.0625, "1.1875"),
     ] {
-        assert_eq!(x.tick_label(&units, value, step), want, "the tick at {value} of a {step} step");
+        assert_eq!(x.tick_label(&units, value, step), crate::tests::regional_text(want), "the tick at {value} of a {step} step");
     }
+}
+
+/// The top and left strips' thickness under the app's root values, and under them with `strip` instead.
+fn strips(strip: Option<craft::ui::canvas::RulerStrip>) -> (f32, f32) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let seen = Rc::new(Cell::new((0.0, 0.0)));
+    let shown = Rc::clone(&seen);
+    let mut fx = craft::ui::testing::Fixture::new(move |ui| {
+        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let (top, left, _) = craft::ui::canvas::Rulers::strips(ui, full);
+        shown.set((top.height(), left.width()));
+    });
+    let mut root = crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None);
+    if let Some(strip) = strip {
+        root.values.set(strip);
+    }
+    fx.root(root).settle();
+    seen.get()
+}
+
+/// The canvas's rulers are the slim strips: thinner than the tall ones that leave room for markers, and as thick along
+/// the top as down the left.
+#[test]
+fn the_canvas_rulers_are_slim_strips() {
+    let (top, left) = strips(None);
+    let (tall_top, tall_left) = strips(Some(craft::ui::canvas::RulerStrip::Tall));
+    assert!(top > 0.0 && top < tall_top, "the top strip is thinner than a tall one: {top} against {tall_top}");
+    assert!(left < tall_left, "the left strip is thinner than a tall one: {left} against {tall_left}");
+    assert!((top - left).abs() < 0.5, "both strips are one thickness: {top} and {left}");
 }

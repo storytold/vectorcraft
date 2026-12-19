@@ -58,6 +58,8 @@ pub(crate) struct SGlyph {
     /// Outline scale (font units -> points).
     pub sx: f64,
     pub sy: f64,
+    /// Em used for character spacing, unscaled in vertical type.
+    pub spacing_em: f64,
     /// Baseline shift in points (positive = up).
     pub bshift: f64,
     /// Character rotation in degrees (counter-clockwise).
@@ -370,22 +372,25 @@ pub(crate) fn is_unspaced_script(c: char) -> bool {
     matches!(c.script(), Script::Thai | Script::Lao | Script::Khmer | Script::Myanmar)
 }
 
-/// The byte offsets of `text` where a word of Thai, Lao, Khmer or Myanmar starts or ends: where a
-/// line may break, and where the caret stops word by word, in text without spaces between words.
-/// They come from ICU4X's line segmenter (its dictionaries on the desktop, its far smaller LSTM
-/// models on the web); empty when `text` has none of those scripts. Offsets elsewhere (around
-/// other text) are UAX #14's breaks.
-pub(crate) fn unspaced_word_breaks(text: &str) -> Vec<usize> {
+/// The byte offsets of `text` where a line may break, the start and end of `text` included: UAX
+/// #14's breaks, with the words of Thai, Lao, Khmer and Myanmar text found by ICU4X's line
+/// segmenter (its dictionaries on the desktop, its far smaller LSTM models on the web).
+pub fn line_breaks(text: &str) -> impl Iterator<Item = usize> + '_ {
     #[cfg(not(target_arch = "wasm32"))]
     static SEGMENTER: std::sync::LazyLock<icu_segmenter::LineSegmenterBorrowed<'static>> =
         std::sync::LazyLock::new(|| icu_segmenter::LineSegmenter::new_dictionary(Default::default()));
     #[cfg(target_arch = "wasm32")]
     static SEGMENTER: std::sync::LazyLock<icu_segmenter::LineSegmenterBorrowed<'static>> =
         std::sync::LazyLock::new(|| icu_segmenter::LineSegmenter::new_auto(Default::default()));
-    if !text.chars().any(is_unspaced_script) {
-        return vec![];
-    }
-    SEGMENTER.segment_str(text).collect()
+    SEGMENTER.segment_str(text)
+}
+
+/// The byte offsets of `text` where a word of Thai, Lao, Khmer or Myanmar starts or ends: where a
+/// line may break, and where the caret stops word by word, in text without spaces between words
+/// ([`line_breaks`]); empty when `text` has none of those scripts. Offsets elsewhere (around
+/// other text) are UAX #14's breaks.
+pub(crate) fn unspaced_word_breaks(text: &str) -> Vec<usize> {
+    if text.chars().any(is_unspaced_script) { line_breaks(text).collect() } else { Vec::new() }
 }
 
 /// Mark the glyphs of `sg` (shaped from `text`, which starts at byte `start` of the text the
@@ -1158,6 +1163,11 @@ fn source_run_at(runs: &[(Range<usize>, &CharStyle)], span: &Range<usize>, byte:
 fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
     // Exhaustive, like `shapes_alike`: compare borrowed fields without copying feature lists.
     let CharStyle {
+        // Export diagnostics do not change shaping or cluster boundaries.
+        fill_source_inks: _,
+        stroke_source_inks: _,
+        fill_plate_source: _,
+        stroke_plate_source: _,
         font_family,
         font_style,
         file_font_id,
@@ -1294,6 +1304,11 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
 fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
     // Every field is named, so that a new attribute has to be sorted into one group or the other.
     let CharStyle {
+        // Export diagnostics do not change shaping or cluster boundaries.
+        fill_source_inks: _,
+        stroke_source_inks: _,
+        fill_plate_source: _,
+        stroke_plate_source: _,
         font_family,
         font_style,
         file_font_id,
@@ -1382,11 +1397,22 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         && ligatures_suppressed_by(*tracking) == ligatures_suppressed_by(b.tracking)
 }
 
-/// The characters of a grapheme cluster that need a glyph of their own, in the numeral system
+/// The characters of the text that need a glyph of their own, in the numeral system
 /// `digits`: not what the layout handles itself (tab, line and paragraph breaks), joiners or
 /// variation selectors.
-fn drawn_chars(cluster: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
-    craft::font_catalog::drawable_characters(cluster, move |c| digits.map(c))
+pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
+    craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
+}
+
+/// The characters one face needs to draw all of `text` in style `st`: those of [`drawn_chars`],
+/// which the layout picks a face by, and the capitals it then draws in that face for All Caps, and
+/// for the lowercase letters of synthesized Small Caps.
+pub fn cased_chars<'a>(text: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+    let (all_caps, small_caps) = (st.all_caps, st.small_caps.is_some());
+    drawn_chars(text, st.digits).flat_map(move |c| {
+        let capitals = (all_caps || (small_caps && c.is_lowercase())).then(|| c.to_uppercase());
+        std::iter::once(c).chain(capitals.into_iter().flatten())
+    })
 }
 
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
@@ -1481,6 +1507,7 @@ fn inline_glyph(
         // character of its run's size, whatever its scale (see `layout::glyph_em`).
         sx: if km.is_finite() { km * vs } else { 0.0 },
         sy: if km.is_finite() { km * vs } else { 0.0 },
+        spacing_em,
         bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
         rotation: 0.0,
         ascent: ascent.max(mid + h * 0.5),
@@ -2007,6 +2034,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             tsume: 0.0,
             sx: k * hs,
             sy: k * vs,
+            spacing_em,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
             ascent,
@@ -2090,7 +2118,7 @@ pub(crate) fn painted_box(db: &FontDb, g: &SGlyph) -> Option<kurbo::Rect> {
         return None;
     }
     let image_box = |image: &crate::GlyphImage| image.xf.transform_rect_bbox(image.rect());
-    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK, None) {
+    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK.into(), None) {
         Some(crate::colr::ColourContent::Art(art)) => art.geometric_bounds(),
         Some(crate::colr::ColourContent::Image(image)) => Some(image_box(&image)),
         None => match db.glyph_image(&g.face, g.gid) {
