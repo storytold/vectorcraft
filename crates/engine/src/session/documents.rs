@@ -491,19 +491,16 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        let before = self.active().filter(|st| st.doc.type_measured.get() != cmd::fonts::generation()).and_then(|_| cmd::font_reflow_selection(self));
-        let (active_changed, waits) = self.poll_fonts_quietly();
-        if active_changed {
-            self.notify_text_tool("text.relayout");
-            cmd::restore_font_reflow_selection(self, before);
-            self.after_command(None);
-        }
-        waits
+        self.poll_fonts_inner(true).1
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
     /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
+        self.poll_fonts_inner(false)
+    }
+
+    fn poll_fonts_inner(&mut self, notify: bool) -> (bool, bool) {
         let now = cmd::fonts::generation();
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
             return (false, false);
@@ -511,7 +508,14 @@ impl Session {
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
             return (false, true);
         }
-        self.measure_type_in_fonts_now(true)
+        let before = notify.then(|| cmd::font_reflow_selection(self)).flatten();
+        let (active_changed, waits) = self.measure_type_in_fonts_now(true);
+        if active_changed && notify {
+            self.notify_text_tool("text.relayout");
+            cmd::restore_font_reflow_selection(self, before);
+            self.after_command(None);
+        }
+        (active_changed, waits)
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
