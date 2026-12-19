@@ -872,6 +872,10 @@ fn set_bounds_sizes_the_box_a_shadow_reaches() {
         let v = s.transform_bounds(&[id]).unwrap();
         assert!((v.width() - 200.0).abs() < 1e-6, "strokes {strokes}: {v:?}");
         assert!((v.x0 - 100.0).abs() < 1e-6, "strokes {strokes}: {v:?}");
+        // The shadow takes 15 pt of that width, 10 of offset and 5 of blur, and more when Scale
+        // Strokes & Effects enlarges it.
+        let shadow = 200.0 - geometric(&s, id).width();
+        assert!(if strokes { shadow > 16.0 } else { (shadow - 15.0).abs() < 1e-6 }, "strokes {strokes}: {shadow}");
     }
 }
 
