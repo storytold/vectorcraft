@@ -1364,7 +1364,8 @@ The older names below remain listed because existing workflows use them.
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level
 argument keys return JSON-RPC `-32602`; command failures and caught tool panics return `isError`
-content, and the server continues serving. Command `params` are passed through: the registry
+content, and the server continues serving. A `command.batch` with a step that panics is rolled back whole,
+as after a failed step. Command `params` are passed through: the registry
 currently describes them in prose, so MCP does not guess schemas or silently remove keys.
 
 
