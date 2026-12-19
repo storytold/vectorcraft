@@ -519,12 +519,13 @@ fn shaper_class(ch: char) -> u8 {
 }
 
 /// Returns the characters the shaper turns `text` into before substitution, when they differ from
-/// `text`. The Hangul shaper runs `preprocess_hangul`. Other shapers decompose a base and the marks
-/// after it into mapped parts, and the Indic, Khmer, Myanmar and Universal shapers decompose every
-/// character that way. A cluster with a variation selector is not decomposed. When a mark follows
-/// the first character, each run of marks is sorted by `shaper_class` and by the Hebrew or Arabic
-/// shaper's own reordering, and a mark that is not blocked joins the preceding starter when the
-/// shaper composes the pair into a mapped character.
+/// `text`. The Hangul shaper runs `preprocess_hangul`, and the Thai and Lao shaper runs
+/// `split_sara_am` first. Other shapers decompose a base and the marks after it into mapped parts,
+/// and the Indic, Khmer, Myanmar and Universal shapers decompose every character that way. A cluster
+/// with a variation selector is not decomposed. When a mark follows the first character, each run of
+/// marks is sorted by `shaper_class` and by the Hebrew or Arabic shaper's own reordering, and a mark
+/// that is not blocked joins the preceding starter when the shaper composes the pair into a mapped
+/// character.
 fn mapped_composition(letters: &Letters, text: &str, hebrew_mark_positioning: bool) -> Option<String> {
     use unicode_normalization::char::is_combining_mark;
     let mapped = |ch: &char| letters.contains_key(ch);
@@ -537,9 +538,10 @@ fn mapped_composition(letters: &Letters, text: &str, hebrew_mark_positioning: bo
     }
     let decomposes_all =
         matches!(shaper, ShaperNormalization::Indic | ShaperNormalization::Khmer | ShaperNormalization::Myanmar | ShaperNormalization::Universal);
-    let mut chars = Vec::with_capacity(original.len());
+    let entered = split_sara_am(&original);
+    let mut chars = Vec::with_capacity(entered.len());
     let mut all_simple = true;
-    let mut rest = original.as_slice();
+    let mut rest = entered.as_slice();
     while let Some((&first, tail)) = rest.split_first() {
         let end = 1 + tail.iter().take_while(|&&ch| is_combining_mark(ch)).count();
         let (cluster, remaining) = rest.split_at(end);
@@ -566,6 +568,32 @@ fn mapped_composition(letters: &Letters, text: &str, hebrew_mark_positioning: bo
         chars = compose_marks(classified, |a, b| shaper.compose(a, b, hebrew_mark_positioning).filter(mapped));
     }
     (chars != original).then(|| chars.into_iter().collect())
+}
+
+/// The Thai and Lao shaper's preprocessing: each sara am becomes nikhahit and sara aa, mapped or not,
+/// and the nikhahit moves before the above-base marks in front of it.
+fn split_sara_am(chars: &[char]) -> Vec<char> {
+    let above_base = |ch: &char| {
+        matches!(
+            ch,
+            '\u{e31}' | '\u{e34}'..='\u{e37}' | '\u{e3b}' | '\u{e47}'..='\u{e4e}' | '\u{eb1}' | '\u{eb4}'..='\u{eb7}' | '\u{ebb}' | '\u{ec7}'..='\u{ece}'
+        )
+    };
+    let mut out = Vec::with_capacity(chars.len());
+    for &ch in chars {
+        let (nikhahit, sara_aa) = match ch {
+            '\u{e33}' => ('\u{e4d}', '\u{e32}'),
+            '\u{eb3}' => ('\u{ecd}', '\u{eb2}'),
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        let marks = out.iter().rev().take_while(|ch| above_base(ch)).count();
+        out.insert(out.len() - marks, nikhahit);
+        out.push(sara_aa);
+    }
+    out
 }
 
 /// The Hangul shaper's preprocessing, with each character's class for the mark sort that follows.
@@ -744,6 +772,19 @@ fn ligatures_by_first(rules: &BTreeMap<Vec<char>, char>) -> LigaturesByFirst<'_>
 /// Whether the text belongs to a single script run.
 fn fits_script_run(text: &str) -> bool {
     script_runs(text, 0..text.len(), false).len() == 1
+}
+
+/// Whether the text belongs to a single script run and text direction.
+fn fits_script_and_direction(text: &str) -> bool {
+    fits_script_run(text) && unicode_bidi::BidiInfo::new(text, None).levels.windows(2).all(|levels| levels[0] == levels[1])
+}
+
+/// Whether contextual rules support the script of every character in `input`.
+fn fits_contextual_scripts(input: &str) -> bool {
+    input.chars().all(|ch| {
+        matches!(ch.script(), WritingSystem::Latin | WritingSystem::Greek | WritingSystem::Cyrillic | WritingSystem::Hangul | WritingSystem::Common)
+            && !matches!(u32::from(ch), 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
+    })
 }
 
 fn record_caret_source(sources: &mut BTreeMap<usize, String>, count: usize, source: &str) {
@@ -931,17 +972,19 @@ impl Features {
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
         // shaper finds it for Hebrew text whenever the font positions marks.
         let marks_positioned = crate::font_components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
+        let all_mapped = |input: &str| input.chars().all(|ch| letters.contains_key(&ch));
         for (seq, dst) in rules(&self.ligatures)? {
             let chars: Vec<_> = seq.chars().collect();
             if !(2..=32).contains(&chars.len()) {
                 return Err("Use 2 to 32 characters per ligature.".into());
             }
-            check_normalization(letters, seq, marks_positioned, |input| (2..=32).contains(&input.chars().count()))?;
-            let bidi = unicode_bidi::BidiInfo::new(seq, None);
-            if script_runs(seq, 0..seq.len(), false).len() > 1 || bidi.levels.windows(2).any(|p| p[0] != p[1]) {
+            check_normalization(letters, seq, marks_positioned, |input| {
+                (2..=32).contains(&input.chars().count()) && all_mapped(input) && fits_script_and_direction(input)
+            })?;
+            if !fits_script_and_direction(seq) {
                 return Err(format!("Keep each ligature in one script and text direction.\n{seq}"));
             }
-            if chars.iter().any(|ch| !letters.contains_key(ch)) || plan.ligatures.insert(chars, glyph(dst)?).is_some() {
+            if !all_mapped(seq) || plan.ligatures.insert(chars, glyph(dst)?).is_some() {
                 return Err(format!("Use a unique sequence of 2 to 32 mapped characters for each ligature.\n{seq}"));
             }
         }
@@ -1066,21 +1109,18 @@ impl Features {
             };
             let replacement = glyph(output)?;
             check_normalization(letters, input, marks_positioned, |normalized| {
-                normalized.chars().count() == 3 && normalized.chars().nth(1) == Some(base)
+                normalized.chars().count() == 3
+                    && normalized.chars().nth(1) == Some(base)
+                    && fits_contextual_scripts(normalized)
+                    && all_mapped(normalized)
+                    && fits_script_and_direction(normalized)
             })?;
-            if input.chars().any(|ch| {
-                !matches!(
-                    ch.script(),
-                    WritingSystem::Latin | WritingSystem::Greek | WritingSystem::Cyrillic | WritingSystem::Hangul | WritingSystem::Common
-                ) || matches!(u32::from(ch), 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
-            }) {
+            if !fits_contextual_scripts(input) {
                 return Err("Use unmixed Latin, Greek, Cyrillic or composed Hangul characters in contextual rules.".into());
             }
-            let bidi = unicode_bidi::BidiInfo::new(input, None);
-            if [before, base, after].iter().any(|c| !letters.contains_key(c))
+            if !all_mapped(input)
                 || replacement == base
-                || script_runs(input, 0..input.len(), false).len() > 1
-                || bidi.levels.windows(2).any(|levels| levels[0] != levels[1])
+                || !fits_script_and_direction(input)
                 || plan.contextual.insert((before, base, after), replacement).is_some()
             {
                 return Err("Use distinct contextual rules and mapped glyphs in one script.".into());
@@ -2761,6 +2801,54 @@ mod tests {
         features.ligatures = "fA\u{340}=B".into();
         let error = features.apply(&mut glyphs).err().ok_or("A ligature with a decomposing mark was accepted")?;
         assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\nfÀ");
+        Ok(())
+    }
+
+    #[test]
+    fn normalization_errors_suggest_only_inputs_the_rule_accepts() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['a', 'e', '\u{300}', '\u{301}', '\u{340}', 'é'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // `Xé` is no ligature input while X is not mapped.
+        let mut features = Features { ligatures: "Xe\u{301}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with an unmapped character was accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\nXe\u{301}");
+        glyphs.glyphs.insert('X', drawing);
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a composable mark was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\nXé");
+        // Contextual rules take no combining marks, so `aA` with U+0300 is not suggested.
+        features = Features { contextual: "aA\u{340}=C".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A contextual rule with a decomposing mark was accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\naA\u{340}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_split_sara_am_as_the_shaper_does() -> Result<(), String> {
+        for [consonant, tone, nikhahit, sara_aa, sara_am] in
+            [['\u{e01}', '\u{e48}', '\u{e4d}', '\u{e32}', '\u{e33}'], ['\u{e81}', '\u{ec8}', '\u{ecd}', '\u{eb2}', '\u{eb3}']]
+        {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            for ch in [consonant, tone, nikhahit, sara_am] {
+                glyphs.glyphs.insert(ch, drawing.clone());
+            }
+            let entered = format!("{consonant}{tone}{sara_am}");
+            let mut features = Features { ligatures: format!("{entered}=A"), ..Default::default() };
+            let error = features.apply(&mut glyphs).err().ok_or("Sara am was accepted without its parts")?;
+            assert_eq!(error, format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{entered}"));
+            glyphs.glyphs.insert(sara_aa, drawing);
+            // The nikhahit moves in front of the tone mark.
+            let shaped = format!("{consonant}{nikhahit}{tone}{sara_aa}");
+            let error = features.apply(&mut glyphs).err().ok_or("Sara am was accepted in a ligature")?;
+            assert_eq!(error, format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{shaped}"));
+            features.ligatures = format!("{shaped}=A");
+            features.apply(&mut glyphs)?;
+            let (_, layout) = caret_layout(export(&glyphs, "Sara Am Proof", "", "ttf")?, "Sara Am Proof", &entered);
+            assert_eq!(layout.glyphs.len(), 1, "typed sara am forms the ligature: {entered}");
+        }
         Ok(())
     }
 

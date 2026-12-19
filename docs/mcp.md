@@ -533,10 +533,14 @@ Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Enter ligature and contextual inputs in the
 characters the shaper keeps for that script with the mapped glyphs: it
 joins a mark into a mapped precomposed character, splits a character into
-mapped parts when a mark follows it, sorts marks into canonical order and
-joins Hangul jamo into a mapped syllable. A mapped character that Unicode
-never composes, such as `U+FB1D`, stays as entered. A rule the shaper would
-change is rejected, with the characters to use when they form a valid input.
+mapped parts when a mark follows it, sorts marks into an order that depends on
+the script and joins Hangul jamo into a mapped syllable. In Indic, Khmer,
+Myanmar and other complex scripts it also splits most characters that no mark
+follows: `U+0958 U+0917` becomes `U+0915 U+093C U+0917` when those parts are
+mapped. Thai and Lao sara am always splits into nikhahit and sara aa. In other
+scripts a mapped character that Unicode never composes, such as `U+FB1D`, stays
+as entered when no mark follows it. A rule the shaper would change is rejected,
+with the characters to use when they form a valid input.
 Map each source and
 replacement character to a separate artboard. You can
 name helper artboards with private-use values such as `U+E000` and enter the
