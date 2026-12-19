@@ -139,10 +139,8 @@ pub(super) fn comparison_render(
     scale: f64,
     samples: u32,
 ) -> vectorcraft_render::Rendered {
-    // A black-and-white colorized image is drawn smoothed, as other images are: the page draws a
-    // PostScript image mask as a plain image, which is, and the hard pixels the canvas keeps
-    // would differ from it along every edge of the mask's pixels.
-    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    // Solid-painted PostScript image masks keep the same hard pixels as the editable layers.
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, ..Default::default() };
     let rendered = renderer.render_region_with(doc, rect, scale * f64::from(samples), &opts);
     if samples == 1 {
         return rendered;

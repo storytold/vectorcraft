@@ -525,13 +525,10 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    // Images unsmoothed on both sides, as a RIP prints them: the program's image masks come in as
-    // plain images, which the canvas smooths, while the canvas keeps a black-and-white colorized
-    // image's pixels hard.
+    // Both the program and the expected artwork keep full black-and-white mask pixels hard.
     let opts = vectorcraft_render::RenderOptions {
         background: Some([255, 255, 255, 255]),
         skip_templates: true,
-        smooth_images: false,
         ..Default::default()
     };
     let render = |d: &Document, r: Rect| vectorcraft_render::Renderer::new().render_region_with(d, r, scale, &opts);
@@ -3284,39 +3281,6 @@ fn a_colorized_image_mask_run_as_its_program_keeps_its_color() {
     }
 }
 
-/// A legacy file with an image mask in a spot ink that another app wrote (its program isn't
-/// VectorCraft's, so its layers are checked against the page it prints) comes in from its layers,
-/// with no notes: the page brings the mask in colorized by the ink, as the layers do.
-#[test]
-fn a_spot_image_mask_from_another_app_comes_in_from_its_layers() {
-    let mut doc = Document::new(200.0, 100.0);
-    doc.layers.clear();
-    doc.swatches.push(vectorcraft_color::Swatch {
-        name: "Spot Test".into(),
-        paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
-        global: true,
-        spot: true,
-    });
-    let layer = doc.add_layer(Some("Art"));
-    let paint = Paint::Solid { color: Color::cmyk(0.0, 0.5, 1.0, 0.0), swatch: Some("Spot Test".into()), tint: 1.0 };
-    let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
-    let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
-    doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
-    let text = String::from_utf8(write(&doc).bytes).unwrap();
-    let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
-    assert!(text.contains(&own), "{text}");
-    let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
-    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
-    assert_eq!(read.document.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Art"]);
-    let mut found = vec![];
-    read.document.walk(|n| {
-        if matches!(n.kind, NodeKind::Image(_)) {
-            found.push(n.extras().colorize.as_deref().cloned());
-        }
-    });
-    assert_eq!(found, [Some(paint)]);
-}
-
 /// An earlier even-odd path cannot change the fill rule of an inline painted type frame.
 #[test]
 fn type_path_review_inline_fill_resets_inherited_rule() {
@@ -3471,29 +3435,46 @@ fn review6_baked_frame_preserves_lock() {
     }
 }
 
-/// A legacy file with a colorized image mask that another app wrote (its program isn't
-/// VectorCraft's, so its layers are checked against the page it prints) comes in from its layers:
-/// the page's image mask is a plain image, which the check draws as smoothly as the layers'
-/// black-and-white colorized image, though the canvas keeps that one's pixels hard.
+/// A foreign legacy file is checked against its printed page. Both process and spot
+/// image masks keep their editable color and layer, and the spot ink keeps its swatch.
 #[test]
 fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
-    let mut doc = Document::new(200.0, 100.0);
-    doc.layers.clear();
-    let layer = doc.add_layer(Some("Art"));
-    let paint = Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0));
-    let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
-    let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
-    doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
-    let text = String::from_utf8(write(&doc).bytes).unwrap();
-    let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
-    assert!(text.contains(&own), "{text}");
-    let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
-    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
-    let mut found = vec![];
-    read.document.walk(|n| {
-        if matches!(n.kind, NodeKind::Image(_)) {
-            found.push(n.extras().colorize.as_deref().cloned());
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.5, 1.0, 0.0), swatch: Some("Spot Test".into()), tint: 1.0 };
+    for paint in [Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)), spot.clone()] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.layers.clear();
+        if paint == spot {
+            doc.swatches.push(vectorcraft_color::Swatch {
+                name: "Spot Test".into(),
+                paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
+                global: true,
+                spot: true,
+            });
         }
-    });
-    assert_eq!(found, [Some(paint)]);
+        let layer = doc.add_layer(Some("Art"));
+        let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+        let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
+        doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
+        assert!(text.contains(&own), "{text}");
+        let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        assert_eq!(read.document.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Art"]);
+        let mut found = vec![];
+        read.document.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((
+                    read.document.image_blob(im).and_then(ImageBlob::gray_source).is_some(),
+                    n.extras().colorize.as_deref().cloned(),
+                ));
+            }
+        });
+        if paint == spot {
+            let swatch = read.document.swatch("Spot Test").unwrap();
+            assert!(swatch.spot && swatch.global);
+            assert_eq!(swatch.paint, Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)));
+        }
+        assert_eq!(found, [(true, Some(paint))]);
+    }
 }
