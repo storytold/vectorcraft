@@ -729,7 +729,7 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     let mut roots = cx.selection.objects.clone();
     roots.extend(hit_test(cx.doc, p, HitOptions { tol, skip_guides: false, ..cx.hit_options() }).map(|h| h.leaf));
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
-    Targets::points_near(cx.doc, &roots, near).styled(cx).snap_point(p, tol)
+    Targets::points_near(cx.snap_art(), &roots, near).styled(cx).snap_point(p, tol)
 }
 
 /// Distance Guides (Smart Guides → Invoke Distance Guides): how far the selection's bounds `from`

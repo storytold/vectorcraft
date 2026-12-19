@@ -1814,3 +1814,33 @@ fn parallel_edge_guides_keep_to_the_active_artboard() {
     assert_eq!(shown(&scoped(Some(0))), (false, false), "on: it doesn't");
     assert_eq!(shown(&scoped(Some(1))), (true, true), "on, with that artboard active");
 }
+
+/// A reference point set by a click snaps to a corner on another artboard only while Snap Only to
+/// the Active Artboard is off, and to a corner outside the isolated group only while Snap Only
+/// Inside the Isolated Group is off.
+#[test]
+fn a_clicked_reference_point_keeps_to_the_snapping_scope() {
+    let (mut doc, rect) = doc_with_rect();
+    let mut second = doc.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    doc.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1200.0, 100.0));
+    edge.line_to((1200.0, 200.0));
+    let other = angle_guide_path(&mut doc, &edge, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let pick = |scope: SnapScope, p: Point| snap_pick(&ToolContext { snap_scope: scope, ..cx(&doc, &selection, &paint) }, p).0;
+    let near_other = Point::new(1102.0, 102.0);
+    assert_eq!(pick(SnapScope::default(), near_other), Point::new(1100.0, 100.0), "off: onto the other artboard's corner");
+    assert_eq!(pick(SnapScope { artboard: Some(0), isolated: None }, near_other), near_other, "on: left where clicked");
+    assert_eq!(pick(SnapScope { artboard: Some(1), isolated: None }, near_other), Point::new(1100.0, 100.0), "on, with that artboard active");
+    let near_rect = Point::new(102.0, 102.0);
+    assert_eq!(
+        pick(SnapScope { artboard: None, isolated: Some(other) }, near_rect),
+        near_rect,
+        "isolated elsewhere: the rectangle's corner is left out"
+    );
+    assert_eq!(pick(SnapScope { artboard: None, isolated: Some(rect) }, near_rect), Point::new(100.0, 100.0), "isolated in it: kept");
+}

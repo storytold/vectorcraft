@@ -308,6 +308,15 @@ impl<'a> SnapArt<'a> {
         self.scope.artboard.and_then(|i| self.doc.artboards.get(i)).map(|a| a.rect)
     }
 
+    /// Whether node `id` is in the art: with an isolation limit (to a node found in the document),
+    /// that node or one inside it.
+    pub(super) fn holds(&self, id: NodeId) -> bool {
+        match self.scope.isolated.filter(|iso| self.doc.ancestry(*iso).is_some()) {
+            Some(iso) => self.doc.ancestry(id).is_some_and(|a| a.contains(&iso)),
+            None => true,
+        }
+    }
+
     /// Whether art with bounds `b` gives targets: with an artboard limit, `b` touches it (on its
     /// edge counts, so a line along the edge does).
     pub(super) fn keeps(&self, b: Rect) -> bool {
@@ -951,14 +960,16 @@ impl Targets {
     }
 
     /// Anchors and centres of the visible leaves under `roots` (the roots included) whose bounds
-    /// reach into `near`. Nothing inside a hidden group or layer counts.
-    pub(super) fn points_near(doc: &Document, roots: &[NodeId], near: Rect) -> Self {
+    /// reach into `near`, of the art `art` keeps. Nothing inside a hidden group or layer counts.
+    pub(super) fn points_near<'a>(art: impl Into<SnapArt<'a>>, roots: &[NodeId], near: Rect) -> Self {
+        let art = art.into();
+        let doc = art.doc;
         let mut t = Targets::default();
         let mut push = |c: &Node| {
             if c.is_container() {
                 return;
             }
-            let Some(b) = c.geometric_bounds() else { return };
+            let Some(b) = c.geometric_bounds().filter(|b| art.keeps(*b)) else { return };
             if b.x0 > near.x1 || b.x1 < near.x0 || b.y0 > near.y1 || b.y1 < near.y0 {
                 return;
             }
@@ -967,7 +978,7 @@ impl Targets {
             }
             t.points.push((b.center(), Kind::Center));
         };
-        for n in roots.iter().filter_map(|id| doc.node(*id)).filter(|n| n.visible) {
+        for n in roots.iter().filter(|id| art.holds(**id)).filter_map(|id| doc.node(*id)).filter(|n| n.visible) {
             push(n);
             if let Some(ch) = n.children() {
                 walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), &HashSet::new(), &mut push);

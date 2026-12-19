@@ -13965,11 +13965,13 @@ Guides change where a snapped point lands:
   its edge counts), and of the artboards only to that one. Ruler guides, the grid and pixels still snap, the path
   being drawn or reshaped still snaps to its own anchors, an artboard dragged with the Artboard tool still lines up
   with the others, and pattern, opacity mask and symbol editing modes are not limited. Which art counts and that guides and the
-  grid are not limited are VectorCraft's own choices. A value that is not a boolean is refused.
+  grid are not limited are VectorCraft's own choices. It takes `true` or `false`, also as the strings `"true"`
+  and `"false"`; any other value is refused.
 - `snapIsolatedGroupOnly` (Snap Only Inside the Isolated Group, off by default): in isolation mode (`object.isolate`),
   points snap only to the art inside the isolated group, layer or object; ruler guides, the grid and pixels still
-  snap. Pattern, opacity mask and symbol editing modes are not limited by it. A value that is not a boolean is
-  refused.
+  snap. The editing layer of pattern, opacity mask and symbol editing modes is not a limit, but a group isolated
+  inside one of those modes is. It takes `true` or `false`, also as the strings `"true"` and `"false"`; any other
+  value is refused.
 
 The Snap to Glyph options (the desktop app's Character panel menu › Show Snap to Glyph Options; View › Snap to Glyph
 is the desktop app's): `view.snapToGlyph.options {baseline?, xHeight?, bounds?, proximity?, angular?, anchors?}` (or

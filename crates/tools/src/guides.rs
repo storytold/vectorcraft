@@ -43,6 +43,7 @@ pub(crate) struct RotationEdges {
     selected: NodeId,
     visible: Option<Rect>,
     trim: u64,
+    scope: SnapScope,
     targets: Option<Targets>,
     /// The original remains a target when Alt rotates a copy.
     copy_targets: Option<Targets>,
@@ -71,7 +72,15 @@ impl RotationEdges {
         if original.is_empty() {
             return None;
         }
-        Some(Self { original, selected: id, visible: None, trim: vectorcraft_effects::stroke::trim_key(), targets: None, copy_targets: None })
+        Some(Self {
+            original,
+            selected: id,
+            visible: None,
+            trim: vectorcraft_effects::stroke::trim_key(),
+            scope: SnapScope::default(),
+            targets: None,
+            copy_targets: None,
+        })
     }
 
     pub(crate) fn overlays(&mut self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
@@ -80,9 +89,10 @@ impl RotationEdges {
         }
         let visible = snap::visible(cx);
         let trim = vectorcraft_effects::stroke::trim_key();
-        if self.visible != visible || self.trim != trim {
+        if self.visible != visible || self.trim != trim || self.scope != cx.snap_scope {
             self.visible = visible;
             self.trim = trim;
+            self.scope = cx.snap_scope;
             self.targets = None;
             self.copy_targets = None;
         }
