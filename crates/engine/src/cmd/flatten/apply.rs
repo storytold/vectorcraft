@@ -370,6 +370,21 @@ impl Kept {
         k
     }
 
+    /// Place geometry-dependent repetitions before outlining their source type. Nested repeats
+    /// receive new IDs when the outer copies are placed, so find the affected IDs again, using
+    /// the same bounded expansion for the whole edit.
+    fn place_outline_repeats(mut self, d: &mut Document, o: &FlattenOptions, expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>) -> Result<Self> {
+        while !self.outline_repeats.is_empty() {
+            for repeat in &self.outline_repeats {
+                // Keep nested repeats live until their own placement is needed. In particular a
+                // clipping Repeat must remain a clipping holder for the outline step.
+                expansion.replace(d, *repeat, false)?;
+            }
+            self = Self::of(d, self.id, o);
+        }
+        Ok(self)
+    }
+
     /// Note what the options `o` do to `n` and to everything under it.
     fn visit(&mut self, n: &Node, o: &FlattenOptions, at: At) {
         kept_seen(n);
@@ -1526,15 +1541,8 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    for mut k in plan.work {
-        while !k.outline_repeats.is_empty() {
-            // Keep nested repeats live while placing their parent; their placed IDs may need
-            // expansion in turn, but a clipping Repeat must remain a clipping holder.
-            for repeat in &k.outline_repeats {
-                expansion.replace(d, *repeat, false)?;
-            }
-            k = Kept::of(d, k.id, o);
-        }
+    for k in plan.work {
+        let k = k.place_outline_repeats(d, o, &mut expansion)?;
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
     let linked = expansion.into_linked();
