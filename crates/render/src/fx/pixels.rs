@@ -1444,11 +1444,15 @@ impl Renderer {
         composed.then_some((pm, SourceGrid::Composed))
     }
 
-    /// Draw the Rasterize image on its own grid, composing each band into the rows it
-    /// decides. Each band starts with the same work allowances. A completed image charges
-    /// the largest band charge of each kind, and repeated or discarded work spends the
-    /// extra band allowances. An incomplete mask, effect reduced on a grid cropped to the band,
-    /// or denied charge discards the bands and leaves their starting allowances for the retry.
+    /// Draw the image Effect › Rasterize `r` makes of the content `paint` draws into `data`,
+    /// premultiplied RGBA8 pixels in rows `w` wide lying in the document as `space` says, one band
+    /// of [`image_bands`] at a time: the band's part of the image drawn on its own grid
+    /// ([`Self::rasterize_image`]) and composed into the rows it decides
+    /// ([`effects::Rasterize::compose_part`]). Each band starts with the same work allowances, and a
+    /// completed image charges the frame the largest band charge of each kind. Repeated and discarded band work can spend
+    /// one extra allowance in the frame. An incomplete mask, effect reduced on a grid cropped to the band,
+    /// or denied charge discards the bands and restores the starting allowances for the
+    /// frame-resolution retry. Stops when the export is canceled.
     pub(super) fn rasterize_bands(
         &mut self,
         f: &Frame,

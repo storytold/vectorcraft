@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use vectorcraft_brush::{Brush, BrushLookup};
 use vectorcraft_doc::coverage;
 use vectorcraft_render::draws_transparent_bitmap;
 
@@ -1137,18 +1138,150 @@ fn bitmap_on_object(n: &Node) -> bool {
     draws_transparent_bitmap(outer) || draws_transparent_bitmap(inner)
 }
 
-/// Whether a node, its children or its opacity mask draw a transparent Bitmap.
-fn node_uses_transparent_bitmap(root: &Node) -> bool {
-    let mut pending = vec![root];
+/// Whether node `n` itself draws a transparent Bitmap: on the object, on one of its fills or
+/// strokes, or on the paint of its type on a path.
+fn draws_bitmap_itself(n: &Node) -> bool {
+    if bitmap_on_object(n) || n.appearance.items.iter().any(|item| draws_transparent_bitmap(item.effects())) {
+        return true;
+    }
+    matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|ap| {
+        draws_transparent_bitmap(&ap.effects) || ap.items.iter().any(|item| draws_transparent_bitmap(item.effects()))
+    }))
+}
+
+/// The resources whose art [`uses_transparent_bitmap`] has already walked.
+#[derive(Default)]
+struct BitmapReach {
+    all_resources: bool,
+    patterns: HashSet<String>,
+    symbols: HashSet<String>,
+    brushes: HashSet<(Option<Arc<str>>, String)>,
+    placements: HashSet<String>,
+}
+
+/// Whether a live effect can introduce resource references in its painted output.
+fn can_paint_new_resources(n: &Node) -> bool {
+    effects::has_painted_plugin_effect(n)
+        || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|ap| {
+            ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects)).any(|e| {
+                e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::paints_output)
+            })
+        }))
+}
+
+/// Collect the pattern paints, stroke brushes and graphic symbols used by an appearance.
+fn bitmap_appearance_resources<'a>(
+    doc: &Document,
+    appearance: &'a Appearance,
+    lookup: &BrushLookup,
+    seen: &mut BitmapReach,
+    patterns: &mut Vec<&'a str>,
+    symbols: &mut Vec<String>,
+    brushes: &mut Vec<Arc<Brush>>,
+) {
+    symbols.extend(effects::appearance_graphic_symbols(appearance));
+    for item in &appearance.items {
+        if let Paint::Pattern { pattern, .. } = item.paint() {
+            patterns.push(pattern);
+        }
+        if let AppearanceItem::Stroke(s) = item
+            && let Some(name) = &s.brush
+            && seen.brushes.insert((s.brush_placement.clone(), name.clone()))
+        {
+            brushes.extend(lookup.stroke(doc, s));
+        }
+    }
+}
+
+/// Whether `art` of `doc` draws a transparent Bitmap, in itself or in the pattern tiles, symbols,
+/// brushes and placed documents it uses, each followed through its own art. A painted plug-in can
+/// reference any resource in its document.
+fn uses_transparent_bitmap(doc: &Document, art: &[Node]) -> bool {
+    reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut BitmapReach::default(), &BrushLookup::default())
+}
+
+/// Walk a batch of art, collecting referenced brushes and placements for later traversal.
+fn walk_bitmap_nodes<'a>(
+    doc: &'a Document,
+    namespace: &str,
+    roots: impl Iterator<Item = &'a Node>,
+    seen: &mut BitmapReach,
+    lookup: &BrushLookup,
+    brushes: &mut Vec<Arc<Brush>>,
+    placements: &mut Vec<vectorcraft_doc::PlacedDocument>,
+) -> bool {
+    let mut pending: Vec<&'a Node> = roots.collect();
     while let Some(n) = pending.pop() {
-        if bitmap_on_object(n) || n.appearance.items.iter().any(|item| draws_transparent_bitmap(item.effects())) {
+        if draws_bitmap_itself(n) {
             return true;
         }
-        if let NodeKind::Text(t) = &n.kind
-            && let Some(ap) = t.type_path_paint.as_deref()
-            && (draws_transparent_bitmap(&ap.effects) || ap.items.iter().any(|item| draws_transparent_bitmap(item.effects())))
-        {
-            return true;
+        if !seen.all_resources && can_paint_new_resources(n) {
+            seen.all_resources = true;
+            for p in &doc.patterns {
+                if seen.patterns.insert(p.name.clone()) {
+                    pending.extend(p.art.iter().map(Arc::as_ref));
+                }
+            }
+            for s in &doc.symbols {
+                if seen.symbols.insert(s.name.clone()) {
+                    pending.push(&s.art);
+                }
+            }
+            for b in vectorcraft_brush::library(doc) {
+                if seen.brushes.insert((None, b.name.clone())) {
+                    brushes.push(Arc::new(b));
+                }
+            }
+            for (key, library) in vectorcraft_brush::mounted_libraries(doc) {
+                let key: Arc<str> = key.into();
+                for (name, b) in library {
+                    if seen.brushes.insert((Some(key.clone()), name)) {
+                        brushes.push(Arc::new(b));
+                    }
+                }
+            }
+        }
+        let mut patterns: Vec<&'a str> = Vec::new();
+        let mut symbols = Vec::new();
+        bitmap_appearance_resources(doc, &n.appearance, lookup, seen, &mut patterns, &mut symbols, brushes);
+        let mut paint = |p: &'a Paint| {
+            if let Paint::Pattern { pattern, .. } = p {
+                patterns.push(pattern);
+            }
+        };
+        n.extras().symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten().for_each(&mut paint);
+        match &n.kind {
+            NodeKind::Text(t) => {
+                for r in &t.runs {
+                    paint(&r.style.fill);
+                    paint(&r.style.stroke);
+                    symbols.extend(r.inline.as_ref().map(|inline| inline.symbol.clone()));
+                }
+                if let Some(ap) = t.type_path_paint.as_deref() {
+                    bitmap_appearance_resources(doc, ap, lookup, seen, &mut patterns, &mut symbols, brushes);
+                }
+            }
+            NodeKind::SymbolInstance { symbol, .. } => symbols.push(symbol.clone()),
+            NodeKind::PlacedDocument(pl) if seen.placements.insert(format!("{namespace}{}", pl.key)) => {
+                let mut placement = pl.as_ref().clone();
+                placement.key = format!("{namespace}{}", pl.key);
+                placements.push(placement);
+            }
+            _ => {}
+        }
+        for name in patterns {
+            if seen.patterns.insert(name.to_owned())
+                && let Some(p) = doc.pattern(name)
+            {
+                pending.extend(p.art.iter().map(Arc::as_ref));
+            }
+        }
+        for name in symbols {
+            if let Some(s) = doc.symbols.iter().find(|s| s.name == name)
+                && seen.symbols.insert(name)
+            {
+                pending.push(&s.art);
+            }
         }
         if let Some(mask) = &n.extras().mask {
             pending.push(&mask.art);
@@ -1158,22 +1291,40 @@ fn node_uses_transparent_bitmap(root: &Node) -> bool {
     false
 }
 
-/// Whether a document's pattern tiles or symbol definitions draw a Bitmap.
-fn definitions_use_transparent_bitmap(doc: &Document) -> bool {
-    doc.patterns.iter().flat_map(|p| &p.art).any(|n| node_uses_transparent_bitmap(n))
-        || doc.symbols.iter().any(|s| node_uses_transparent_bitmap(&s.art))
-}
-
-/// Whether a Bitmap can draw through art, patterns, symbols or local or mounted brushes.
-fn uses_transparent_bitmap(doc: &Document, art: &[Node]) -> bool {
-    let brush_uses_bitmap = |brush: &vectorcraft_brush::Brush| brush.art().into_iter().any(node_uses_transparent_bitmap);
-    art.iter().any(node_uses_transparent_bitmap)
-        || definitions_use_transparent_bitmap(doc)
-        || vectorcraft_brush::library(doc).iter().any(brush_uses_bitmap)
-        || vectorcraft_brush::mounted_libraries(doc).any(|(_, brushes)| brushes.values().any(brush_uses_bitmap))
-        || doc
-            .placed_resource_documents()
-            .any(|(_, source)| definitions_use_transparent_bitmap(source) || source.layers.iter().any(|n| node_uses_transparent_bitmap(n)))
+/// [`uses_transparent_bitmap`] for `roots`, art of `doc`. `top` holds the files of placed documents,
+/// with their local placement keys qualified by `namespace`.
+fn reaches_transparent_bitmap<'a>(
+    top: &Document,
+    doc: &'a Document,
+    namespace: &str,
+    roots: impl Iterator<Item = &'a Node>,
+    seen: &mut BitmapReach,
+    lookup: &BrushLookup,
+) -> bool {
+    let mut brushes = Vec::new();
+    let mut placements = Vec::new();
+    if walk_bitmap_nodes(doc, namespace, roots, seen, lookup, &mut brushes, &mut placements) {
+        return true;
+    }
+    // Keep each brush alive while its art is on the node worklist.
+    while let Some(brush) = brushes.pop() {
+        if walk_bitmap_nodes(doc, namespace, brush.art().into_iter(), seen, lookup, &mut brushes, &mut placements) {
+            return true;
+        }
+    }
+    // A placed document draws from its own file: its art uses that file's resources.
+    for placement in placements {
+        let Some(source) = top.mounted_placement(&placement) else { continue };
+        let namespace = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placement.key);
+        let mut inner = BitmapReach { placements: std::mem::take(&mut seen.placements), ..Default::default() };
+        let found =
+            reaches_transparent_bitmap(top, &source.doc, &namespace, std::iter::once(source.art.as_ref()), &mut inner, &BrushLookup::default());
+        seen.placements = inner.placements;
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 /// The document for the coverage draw and whether opacity is normalized while rendering it.
@@ -2277,8 +2428,11 @@ mod tests {
             let png = flatten_coverage_png(&doc, &[bitmap.clone(), plugin.clone()], region);
             (ppi, png.get_pixel(5, 5).0, png.get_pixel(15, 5).0)
         });
+        Arc::make_mut(&mut doc.patterns[0].art[0]).appearance.effects.push(transparent_bitmap_for_coverage(72.0));
+        let plugin_bitmap = uses_transparent_bitmap(&doc, std::slice::from_ref(&plugin));
         drop(plugins);
         assert!(vectorcraft_plugins::registry::remove(ID));
+        assert!(plugin_bitmap, "the plug-in can paint with a pattern whose tile draws a transparent Bitmap");
         for (ppi, cleared, painted) in pixels {
             assert_eq!(cleared[3], 0, "{ppi} ppi: the Bitmap clears its translucent fill");
             assert!(painted[3] == 255 && painted[0].abs_diff(153) <= 2, "{ppi} ppi: the plug-in pattern flattens opaque over white, got {painted:?}");
