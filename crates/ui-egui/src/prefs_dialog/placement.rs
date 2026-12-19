@@ -182,6 +182,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "alignmentGuides",
                     "transformToolsGuides",
                     "spacingGuides",
+                    "drawingSpacingGuides",
                     "distanceGuides",
                     "constructionGuides",
                     "constructionAngles",
