@@ -302,6 +302,7 @@ impl Session {
                 self.drop_tool_press(view)?;
             }
         }
+        self.tool_drag = None;
         Ok(())
     }
 
@@ -1103,7 +1104,8 @@ impl Session {
             return Ok(());
         }
         // Nothing to roll back without a document; the tool still drops the press and gets the release.
-        if self.in_interaction() || self.holds_interaction() {
+        // An interaction the tool neither began nor joined stays.
+        if self.tool_drag.is_some() && self.tool_drag == self.open_interaction() {
             let _ = self.cancel_interaction();
         }
         let before = self.press_options.take();
@@ -1129,6 +1131,7 @@ impl Session {
         }
         let up = PointerEvent { kind: PointerKind::Up, pos: Point::ZERO, mods: Mods::default(), backquote: false, pressure: 1.0, pen: None };
         let r = dropped.and(self.pointer_event(&up, view, false));
+        self.tool_drag = None;
         // A drag out of the object previews the point's removal, which deselects it.
         if let Some(p) = point {
             self.freeform_point = p;
@@ -2297,8 +2300,63 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the interaction open now is not the one the tool's gesture began or joined: a command
+    /// ended that one (it renumbered the points being dragged, say), and a panel or a dialog has opened
+    /// another since.
+    fn tool_drag_ended(&self) -> bool {
+        self.tool_drag.zip(self.open_interaction()).is_some_and(|(drag, open)| drag != open)
+    }
+
+    /// The [`crate::Interaction::id`] of the open interaction, also while a command from outside it runs.
+    fn open_interaction(&self) -> Option<u64> {
+        let shown = self.active().and_then(|st| st.interaction.as_ref());
+        shown.or(self.held_interaction.as_ref().map(|held| &held.interaction)).map(|it| it.id)
+    }
+
+    /// Whether `a` is a preview, a commit or a cancel of a gesture whose interaction has ended
+    /// ([`Self::tool_drag_ended`]), which is not applied. A commit or a cancel also ends the gesture's drag.
+    fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
+        let closes = matches!(a, Action::Commit | Action::Cancel);
+        let skips = (closes || matches!(a, Action::Preview(..))) && self.tool_drag_ended();
+        if closes {
+            self.tool_drag = None;
+            // The drag is over: the dabs of a Liquify stroke have no further use.
+            self.liquify_stroke = None;
+        }
+        skips
+    }
+
+    /// Opens the interaction of the tool's gesture, or joins the open one, and keeps its id in
+    /// [`Self::tool_drag`].
+    fn begin_tool_drag(&mut self, label: &str) -> Result<()> {
+        // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
+        if label == "Typing" && self.field_preview_open() {
+            self.commit_interaction()?;
+        }
+        // A dialog's live preview on show is not joined.
+        let over_dialog = self.tool_leaves_dialog_preview()?;
+        // The snapshot of the interaction open before, which the tool's drag then joins.
+        let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+        // Beginning settles typing in progress and opens a new interaction, even when the
+        // typing left the document as it was.
+        let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
+        self.begin_interaction(label)?;
+        self.preview_count += 1;
+        self.tool_drag = self.open_interaction();
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.tool_joined = true;
+            it.over_dialog_preview |= over_dialog;
+            if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                it.tool = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
+    /// A preview, a commit or a cancel of a gesture whose interaction has ended does not act on an
+    /// interaction opened since ([`Self::tool_drag_ended`]).
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         // A preview of these actions failed: the tool's later status messages, and the clearing of
@@ -2308,29 +2366,11 @@ impl Session {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
                 failed |= !self.run_preview(&cmd, &p, &mut ui);
             }
+            if self.skips_for_ended_drag(&a) {
+                continue;
+            }
             match a {
-                Action::Begin(label) => {
-                    // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
-                    if label == "Typing" && self.field_preview_open() {
-                        self.commit_interaction()?;
-                    }
-                    // A dialog's live preview on show is not joined.
-                    let over_dialog = self.tool_leaves_dialog_preview()?;
-                    // The snapshot of the interaction open before, which the tool's drag then joins.
-                    let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
-                    // Beginning settles typing in progress and opens a new interaction, even when the
-                    // typing left the document as it was.
-                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
-                    self.begin_interaction(&label)?;
-                    self.preview_count += 1;
-                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                        it.tool_joined = true;
-                        it.over_dialog_preview |= over_dialog;
-                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
-                            it.tool = true;
-                        }
-                    }
-                }
+                Action::Begin(label) => self.begin_tool_drag(&label)?,
                 Action::Preview(cmd, p) => {
                     // Performance › Real-time Drawing and Editing (#394): off, remember the latest
                     // params and apply them once on Commit instead of every move. A ruler guide
@@ -2378,9 +2418,7 @@ impl Session {
                     self.sampled_preview = None;
                     failed |= !self.run_preview(&cmd, &p, &mut ui);
                 }
-                // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
-                    self.liquify_stroke = None;
                     let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
@@ -2405,10 +2443,7 @@ impl Session {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
                     }
                 }
-                Action::Cancel => {
-                    self.liquify_stroke = None;
-                    self.cancel_interaction()?
-                }
+                Action::Cancel => self.cancel_interaction()?,
                 // The place cursor's file, placed by the frontend that asked for it.
                 Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => {
                     self.leave_dialog_preview_for_direct_edit(&cmd)?;
