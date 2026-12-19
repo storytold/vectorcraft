@@ -225,23 +225,32 @@ fn check_command_side_font_warning(family: &str, array_reply: bool) {
     session.execute("object.lock", &json!({"ids": [c]})).unwrap();
     session.execute("select.set", &json!({"ids": [b]})).unwrap();
     session.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": start + word.len()}));
+    let area_before = session.execute("text.areaOptions", &json!({"ids": [b]})).unwrap();
     refresh(&mut Session::new(), family);
 
     let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
     if array_reply {
         assert_eq!(session.execute("guide.list", &json!({})).unwrap(), json!([]), "an array reply stays an array");
         assert_eq!(session.poll_fonts_with_warning(), (false, Some(warning)), "the window can report the pending warning");
+    } else {
+        let area_after = session.execute("text.areaOptions", &json!({"ids": [b]})).unwrap();
+        assert_eq!(
+            area_after.as_object().unwrap().keys().collect::<Vec<_>>(),
+            area_before.as_object().unwrap().keys().collect::<Vec<_>>(),
+            "Area Type Options passes the query's fields to the dialog, so the schema must stay exact"
+        );
     }
     let inspected = session.execute("document.inspect", &json!({})).unwrap();
-    if array_reply {
-        assert!(inspected["warning"].is_null());
-    } else {
-        assert_eq!(inspected["warning"], warning, "automation receives the warning in its object reply");
-    }
+    assert!(inspected["warning"].is_null(), "a read retains its reply schema");
     assert!(session.tool_options()["editing"].is_null(), "the command-side poll ended the old range");
     assert_eq!(inspected["selection"], json!([]));
     assert!(text(&mut session, c).contains(word), "the selected word moved into the locked frame");
     assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
+    if !array_reply {
+        let rectangle = session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        assert!(rectangle["id"].is_number());
+        assert_eq!(rectangle["warning"], warning, "automation receives the pending warning in an edit's object reply");
+    }
 
     assert_eq!(session.poll_fonts_with_warning().1, None, "the warning is reported once");
 }

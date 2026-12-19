@@ -188,6 +188,7 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
+        let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
@@ -210,9 +211,15 @@ impl Session {
             r => r,
         };
         // A top-level command may have noticed a change to the available fonts before the
-        // window's next poll. Report the lost range to automation too, where a reply can carry
-        // a warning. Preserve non-object replies and errors, leaving the warning for a later poll.
-        if self.depth == 0 && self.font_reflow_selection_lost && let Ok(Value::Object(fields)) = &mut r {
+        // window's next poll. Report the lost range to automation too, in replies to actual edits
+        // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
+        // so even an object reply to a read must keep its exact schema.
+        if self.depth == 0
+            && self.font_reflow_selection_lost
+            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+                || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
+            && let Ok(Value::Object(fields)) = &mut r
+        {
             let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
             let reported = match fields.get_mut("warning") {
                 Some(Value::String(existing)) => {

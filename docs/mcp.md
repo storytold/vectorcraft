@@ -20925,8 +20925,9 @@ desktop app looks at the font folders and the metadata of up to 8,192 of the fon
 and does so by itself when one changed. The Type tool's caret and selected characters follow their position in a
 threaded story when it reflows. Select All keeps the whole story selected. If a partial range can no longer be edited
 in one frame, the selection ends and `text.rescanFonts` and `text.addFontFiles` return a `warning` asking the user to select
-the text again. When another command first notices the change, an object reply includes the warning. A reply that is
-not an object keeps its usual shape; the warning is available for the next compatible reply or the desktop status bar.
+the text again. When another command first notices the change, the warning is logged. A drawing edit's object reply can
+include the pending warning; queries and other reply shapes keep their schemas. The warning remains available for the
+next compatible reply or the desktop status bar.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
