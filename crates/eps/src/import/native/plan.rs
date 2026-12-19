@@ -325,7 +325,11 @@ struct ThreadMatch<'a> {
 /// Has made type that shows and draws where the page's text object `object` lies every word of it
 /// ([`spelling`], each slot's in `spelled`), in any order? `None` once the answer cannot be checked.
 fn has_made_words(
-    object: &[Arc<Node>], content: &[Content], spelled: &[String], checks: &mut WordChecks, mut thread: Option<ThreadMatch<'_>>,
+    object: &[Arc<Node>],
+    content: &[Content],
+    spelled: &[String],
+    checks: &mut WordChecks,
+    mut thread: Option<ThreadMatch<'_>>,
 ) -> Option<bool> {
     let Some(r) = extent(object) else { return Some(true) };
     if checks.spent() {
@@ -373,9 +377,9 @@ fn has_made_words(
                 }
             }
             if !found {
-                let unavailable = thread.as_ref().is_some_and(|t| {
-                    near.iter().any(|(slot, _)| t.unknown.contains(slot) || (t.words.is_none() && t.takes.contains_key(slot)))
-                });
+                let unavailable = thread
+                    .as_ref()
+                    .is_some_and(|t| near.iter().any(|(slot, _)| t.unknown.contains(slot) || (t.words.is_none() && t.takes.contains_key(slot))));
                 return if unavailable { None } else { Some(false) };
             }
         }
@@ -383,7 +387,9 @@ fn has_made_words(
     })();
     // The whole page object is either taken or left spare. A rejected object cannot spend some
     // of the frame's occurrences; only its actual comparison work remains spent.
-    if accepted != Some(true) && let Some(t) = thread {
+    if accepted != Some(true)
+        && let Some(t) = thread
+    {
         for (slot, changes) in undo {
             if let Some(take) = t.takes.get_mut(&slot) {
                 take.restore(changes);
@@ -561,10 +567,14 @@ fn compare_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], count: O
     // Establish the canonical repaint groups before any frame spends an occurrence. Only page
     // objects covered by a known threaded frame need their glyphs laid out.
     let order = if !shares.known.is_empty() {
-        let regions: Vec<_> = shares.known.keys().filter_map(|&slot| match content.get(slot) {
-            Some(Content::Made(node, region, _)) => region.or_else(|| node.visual_bounds()),
-            _ => None,
-        }).collect();
+        let regions: Vec<_> = shares
+            .known
+            .keys()
+            .filter_map(|&slot| match content.get(slot) {
+                Some(Content::Made(node, region, _)) => region.or_else(|| node.visual_bounds()),
+                _ => None,
+            })
+            .collect();
         budget = budget.checked_sub(regions.len().checked_mul(pieces)?)?;
         for ((rects, words, _), object) in objects.iter_mut().zip(shown) {
             if regions.iter().any(|&drawn| rects.iter().any(|r| holds(drawn, r))) {
@@ -686,9 +696,11 @@ fn canonicalize_places<'a>(objects: impl Iterator<Item = &'a mut Placed>, budget
         // The x of the anchor is already the minimum x by sorted iteration.
         let mut anchors: std::collections::HashMap<Cell, (i64, i64)> = Default::default();
         for (cell @ (x, y), words) in cells {
-            let anchor = (-1..=0).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+            let anchor = (-1..=0)
+                .flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
                 .filter(|a| anchors.get(a).is_some_and(|&(lo, hi)| hi.max(y) - lo.min(y) <= 1))
-                .min().unwrap_or(cell);
+                .min()
+                .unwrap_or(cell);
             let bounds = anchors.entry(anchor).or_insert((y, y));
             bounds.0 = bounds.0.min(y);
             bounds.1 = bounds.1.max(y);
@@ -703,16 +715,15 @@ fn canonicalize_places<'a>(objects: impl Iterator<Item = &'a mut Placed>, budget
 
 fn canonical_order<'a>(objects: impl Iterator<Item = &'a Placed>, budget: &mut usize) -> Option<Vec<usize>> {
     let objects: Vec<_> = objects.collect();
-    let weight = objects.iter().flat_map(|words| words.iter()).try_fold(0usize, |n, (w, at)| {
-        n.checked_add(w.len().checked_add(at.look.as_ref().map_or(0, Vec::len))?.checked_add(1)?)
-    })?;
+    let weight = objects
+        .iter()
+        .flat_map(|words| words.iter())
+        .try_fold(0usize, |n, (w, at)| n.checked_add(w.len().checked_add(at.look.as_ref().map_or(0, Vec::len))?.checked_add(1)?))?;
     let levels = usize::BITS - objects.len().max(1).leading_zeros();
     *budget = budget.checked_sub(weight.checked_mul(levels as usize)?)?;
     let positions: Vec<_> = objects.iter().enumerate().filter(|(_, words)| words.iter().any(|(_, at)| at.cell.is_some())).map(|(i, _)| i).collect();
     let mut sorted = positions.clone();
-    sorted.sort_by(|&a, &b| {
-        objects[a].iter().map(|(w, at)| (at.cell, w, &at.look)).cmp(objects[b].iter().map(|(w, at)| (at.cell, w, &at.look)))
-    });
+    sorted.sort_by(|&a, &b| objects[a].iter().map(|(w, at)| (at.cell, w, &at.look)).cmp(objects[b].iter().map(|(w, at)| (at.cell, w, &at.look))));
     let mut order: Vec<_> = (0..objects.len()).collect();
     for (position, object) in positions.into_iter().zip(sorted) {
         order[position] = object;
@@ -776,7 +787,12 @@ impl Takes {
     }
 
     fn take_one_recording<'a>(
-        &mut self, w: &'a str, at: &'a At, spelled: &str, budget: &mut usize, undo: Option<&mut Vec<TakeUndo<'a>>>,
+        &mut self,
+        w: &'a str,
+        at: &'a At,
+        spelled: &str,
+        budget: &mut usize,
+        undo: Option<&mut Vec<TakeUndo<'a>>>,
     ) -> Option<bool> {
         let previous = self.0.get(w).map(|taken| taken.next);
         // An unknown place or look never identifies a repaint.
@@ -881,7 +897,9 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize) 
         let Some(texts) = texts else { continue };
         // Flowing a story can lay out its remaining text in each frame. Bound that work before
         // laying out any of it, including a second layout of the last frame to trim overflow.
-        let cost = texts.iter().try_fold(0usize, |sum, t| sum.checked_add(t.plain_text().len()))
+        let cost = texts
+            .iter()
+            .try_fold(0usize, |sum, t| sum.checked_add(t.plain_text().len()))
             .and_then(|bytes| bytes.checked_mul(texts.len().saturating_add(1)));
         let Some(remaining) = cost.and_then(|cost| budget.checked_sub(cost)) else {
             shares.unknown.extend(frames.iter().map(|&(_, slot)| slot));
@@ -1007,11 +1025,7 @@ pub(super) fn plan(
     };
     // The letters and digits of each slot's made type that shows, in any script, in lower case.
     let mut flow_budget = MAX_PAIRS;
-    let shares = if shown.is_empty() {
-        Default::default()
-    } else {
-        threaded_shares(infos, &content, &mut flow_budget)
-    };
+    let shares = if shown.is_empty() { Default::default() } else { threaded_shares(infos, &content, &mut flow_budget) };
     if !shares.unknown.is_empty() {
         note_unchecked(warn);
     }
@@ -1031,17 +1045,23 @@ pub(super) fn plan(
         None
     } else {
         (|| {
-            let regions: Vec<_> = shares.known.keys().filter_map(|&slot| match content.get(slot) {
-                Some(Content::Made(_, Some(region), _)) => Some(*region),
-                _ => None,
-            }).collect();
+            let regions: Vec<_> = shares
+                .known
+                .keys()
+                .filter_map(|&slot| match content.get(slot) {
+                    Some(Content::Made(_, Some(region), _)) => Some(*region),
+                    _ => None,
+                })
+                .collect();
             let mut placed = Vec::with_capacity(shown.len());
             flow_budget = flow_budget.checked_sub(shown.len().checked_mul(regions.len())?)?;
             for (j, object) in shown.iter().enumerate() {
                 let bytes = object.iter().try_fold(0usize, |n, node| n.checked_add(plain_text(node).len()))?;
                 flow_budget = flow_budget.checked_sub(bytes)?;
                 let mut words = placed_words(object);
-                if owner.get(j).copied().flatten().is_none() && extent(object).is_some_and(|r| regions.iter().any(|region| !region.intersect(r).is_zero_area())) {
+                if owner.get(j).copied().flatten().is_none()
+                    && extent(object).is_some_and(|r| regions.iter().any(|region| !region.intersect(r).is_zero_area()))
+                {
                     flow_budget = flow_budget.checked_sub(bytes)?;
                     lay_out_words(object, &mut words);
                 }
@@ -1074,7 +1094,7 @@ pub(super) fn plan(
     for &j in order {
         let object = &shown[j];
         match owner.get(j).copied().flatten() {
-            Some(_) => {},
+            Some(_) => {}
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
@@ -1403,7 +1423,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
-        let mut infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let mut infos: Vec<_> =
+            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
         let page = |id, s, y| {
             let mut piece = text(id, s);
@@ -1413,7 +1434,15 @@ mod tests {
         };
         let shown = [page(10, "ONE", 14.0), page(11, "TWO EXTRA", 214.0), page(12, "TWO", 229.0)];
         let mut warn = vec![];
-        let content = plan(&infos, &[None, None], vec![frame(1, "ONE\nTWO", first), frame(2, "", second), None], None, Affine::IDENTITY, [&shown, &[]], &mut warn);
+        let content = plan(
+            &infos,
+            &[None, None],
+            vec![frame(1, "ONE\nTWO", first), frame(2, "", second), None],
+            None,
+            Affine::IDENTITY,
+            [&shown, &[]],
+            &mut warn,
+        );
         let Some(Content::Page(parts)) = content.get(2) else { panic!("expected spare point text: {warn:?}") };
         assert_eq!(parts.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(11)]);
         assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
@@ -1442,8 +1471,11 @@ mod tests {
         // This story's byte-by-frame estimate exceeds the matching budget, before any flow is attempted.
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let infos: Vec<_> = (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        let make = || (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == count - 1 { last } else { first })).collect::<Vec<_>>();
+        let infos: Vec<_> =
+            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let make = || {
+            (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == count - 1 { last } else { first })).collect::<Vec<_>>()
+        };
         let mut piece = text(3000, "TWO");
         let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
         t.xf = Affine::translate((10.0, 214.0));
