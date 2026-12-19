@@ -304,7 +304,14 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
             json!({"instances": instances, "radius": radius, "startAngle": start_angle, "endAngle": end_angle, "reverseOverlap": reverse_overlap})
         }
         RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
-            json!({"hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols, "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols})
+            let mut fields = json!({
+                "hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols,
+                "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols,
+            });
+            if let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = grid_type {
+                fields["__params"]["brickOffset"] = json!(offset);
+            }
+            fields
         }
         RepeatKind::Mirror { angle, .. } => json!({"angle": angle}),
         // The Repeater panel holds a Repeater's options.
@@ -312,6 +319,7 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
     })
 }
 
+// The Repeat Options tests incur the cost of a full hosted app session and dialog lifecycle to exercise Preview, OK, and Cancel.
 #[cfg(test)]
 mod tests {
     use super::*;
