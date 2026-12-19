@@ -38,14 +38,12 @@ impl Spans {
     /// measures them square to `frame`, each plain group member by member and each symbol instance
     /// that [`open`] opens object by object in its art. Past [`MAX_SPANS`] parts, each object of
     /// `ids` is measured as one. The margins of the visual box without the strokes in symbols' art
-    /// ([`scaling_box`]) scale with the strokes, and the rest stay; with `art_strokes`, the scale
-    /// scales the strokes in symbols' art too, and every margin scales. With `strokes` false, every
+    /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
     /// margin stays. A member is measured with the clip frames that the groups around it paint.
     /// The fit cannot use these spans if transformed symbol geometry ran out of work.
-    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool, art_strokes: bool) -> Result<Self, BoundsWorkLimit> {
+    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
         let symbols = d.symbol_boxes().with_exact_geometry();
-        let without = d.symbol_boxes().with_exact_geometry();
-        let without = if art_strokes { without } else { without.without_art_strokes() };
+        let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
         let to_local = frame.to_doc().inverse();
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
         // (`Node::painted_by_container`), along the members the Transform box measures.
@@ -88,13 +86,7 @@ impl Spans {
                     let Some(g) = placed.geometric_bounds_with(&symbols) else { continue };
                     let v = placed.visual_bounds_with(&symbols).map_or(g, |v| v.union(g));
                     let v = kept.iter().fold(v, |v, a| placed.painted_by_container(a, Some(&symbols)).map_or(v, |p| v.union(p))).inflate(grow, grow);
-                    let vs = if strokes && art_strokes {
-                        v
-                    } else if strokes {
-                        g.inflate(grow, grow)
-                    } else {
-                        g
-                    };
+                    let vs = if strokes { g.inflate(grow, grow) } else { g };
                     (g, v, vs)
                 }
             };
@@ -198,7 +190,7 @@ enum Part<'a> {
 /// selection bounds, including clip frames that those groups paint. When none of a group's
 /// members contribute selection bounds, `editing` applies to its descendants. In that mode,
 /// every plain group opens all its editing children, including hidden ones.
-/// A symbol instance without effects, an opacity mask or scaled art strokes of its own adds the objects of its art, with plain
+/// A symbol instance without effects or an opacity mask of its own adds the objects of its art, with plain
 /// groups there opened too ([`Part::Art`]), when its symbol's art
 /// measures it, it is not in perspective, and its transform keeps the art square to the frame (a
 /// turned or slanted instance is measured as a single part). Anything else is
@@ -231,7 +223,6 @@ fn open<'a>(
             NodeKind::SymbolInstance { symbol, xf } => {
                 let xf = to_local * *xf;
                 if n.projection().is_none()
-                    && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
                     && square(xf)
                     && !symbols.rebuilds_when_scaled(n)
                     && !symbols.draws_sliced_symbols(n)

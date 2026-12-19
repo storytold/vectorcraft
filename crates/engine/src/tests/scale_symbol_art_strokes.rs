@@ -154,6 +154,27 @@ fn set_bounds_with_preview_bounds_fits_each_object_of_art_with_scaled_strokes() 
     }
 }
 
+/// The first scale of an instance whose art nests the two squares in a symbol of their own.
+#[test]
+fn set_bounds_with_preview_bounds_fits_the_objects_of_nested_instances() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"values": {"usePreviewBounds": true, "scaleSymbolArtStrokes": true}}));
+    let wide = id_of(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10})));
+    run(&mut s, "stroke.set", json!({"weight": 20}));
+    let thin = id_of(&run(&mut s, "shape.rectangle", json!({"x": 120, "y": 100, "width": 10, "height": 10})));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
+    run(&mut s, "select.set", json!({"ids": [wide.0, thin.0]}));
+    let inner = id_of(&run(&mut s, "symbol.new", json!({"name": "Pair"})));
+    let dot = id_of(&run(&mut s, "shape.rectangle", json!({"x": 110, "y": 105, "width": 1, "height": 1})));
+    run(&mut s, "select.set", json!({"ids": [inner.0, dot.0]}));
+    let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Outer"})));
+    assert_eq!(node(&s, id).art_stroke_scale(), 1.0);
+    run(&mut s, "object.setBounds", json!({"width": 22.5, "height": 60, "strokes": true}));
+    let d = &s.doc().unwrap().doc;
+    let b = d.node(id).unwrap().visual_bounds_with(&d.symbol_boxes()).unwrap();
+    assert!((b.width() - 22.5).abs() < 1e-6 && (b.height() - 60.0).abs() < 1e-6, "{b:?}");
+}
+
 #[test]
 fn transform_again_repeats_the_art_stroke_scale() {
     let mut s = session();

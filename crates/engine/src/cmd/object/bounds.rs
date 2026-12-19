@@ -436,12 +436,18 @@ fn fitted_size(
             })
             .is_break()
         });
-    // Spans also keep an instance with scaled art strokes as one part, and a different object of
-    // its art can set an edge at each scale.
+    // Spans keep the strokes in symbol art at the weight the symbol gives them. Measure resized art
+    // when this scale or an earlier one scales them: a different object of the art, or of an
+    // instance nested in it, can set an edge at each scale.
     let scales_art_strokes = || {
         use std::ops::ControlFlow::{Break, Continue};
         roots().any(|n| {
-            n.try_walk(&mut |part| if vectorcraft_doc::symbol_overrides::scales_art_strokes(part) { Break(()) } else { Continue(()) }).is_break()
+            n.try_walk(&mut |part| {
+                let instance = matches!(part.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. });
+                let scales = options.symbol_art_strokes || vectorcraft_doc::symbol_overrides::scales_art_strokes(part);
+                if instance && scales { Break(()) } else { Continue(()) }
+            })
+            .is_break()
         })
     };
     // A scale can also tighten or open up a curve enough to change whether its stroke loses an
@@ -542,7 +548,7 @@ fn fitted_size(
     let fit_axis = linked_axis.or(auto_height_axis);
     let gp = craft_geom::reference_point(g, refi);
     let sp = craft_geom::reference_point(vs, refi);
-    let spans = || Spans::measure(d, ids, &frame, strokes, options.symbol_art_strokes).map_err(|_| symbol_geometry_limit());
+    let spans = || Spans::measure(d, ids, &frame, strokes).map_err(|_| symbol_geometry_limit());
     let closed_fit = |sx, sy| {
         let scale = about(rp, Affine::scale_non_uniform(sx, sy));
         // The geometric reference moves with the art. The scaling margins grow by the strokes'
