@@ -1077,7 +1077,7 @@ impl Texts {
             if let Some(FrameKind::OnPath { options, .. }) = frames.first()
                 && !vertical
             {
-                path_spacing = has_glyph_positions(f).then(|| self::path_spacing(f, options.effect));
+                path_spacing = has_glyph_positions(f, options.effect).then(|| self::path_spacing(f, options.effect));
             }
             if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(Val::nums)
                 && let [x, y, ..] = a.as_slice()
@@ -1488,7 +1488,7 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
 
 /// Does layout `f` keep its glyphs' positions (key 21 of a line's glyph run), which
 /// [`path_spacing`] measures the spacing from? Some files keep only the glyphs and their tracking.
-fn has_glyph_positions(f: &Val) -> bool {
+fn has_glyph_positions(f: &Val, effect: PathEffect) -> bool {
     let mut found = vec![];
     find_nodes(f, "G", &mut found);
     found.iter().any(|g| {
@@ -1496,7 +1496,7 @@ fn has_glyph_positions(f: &Val) -> bool {
         let readable =
             |key, count| at.get(key).is_some_and(|v| v.list().len() >= count && v.list().iter().all(|n| n.num().is_some_and(f64::is_finite)));
         // Stair Step uses the origins and advances without baseline matrices.
-        readable("1", 1) && readable("2", 1) && readable("4", 2)
+        readable("1", 1) && readable("2", 1) && readable("4", 2) && (effect == PathEffect::StairStep || readable("3", 6))
     })
 }
 
@@ -3669,11 +3669,14 @@ mod tests {
     fn empty_glyph_positions_do_not_disable_frame_spacing() {
         for positions in ["", "/21 << >>", "/21 << /1 [ ] /2 [ ] /3 [ ] /4 [ ] >>"] {
             let layout = read(format!("/0 << /99 /G {positions} >>").as_bytes()).unwrap();
-            assert!(!has_glyph_positions(&layout), "{positions}");
+            assert!(!has_glyph_positions(&layout, PathEffect::Rainbow), "{positions}");
         }
         let layout = read(b"/0 << /99 /G /21 << /1 [ 0 ] /2 [ 0 ] /3 [ 1 0 0 1 0 0 ] /4 [ 0 10 ] >> >>").unwrap();
-        assert!(has_glyph_positions(&layout));
+        assert!(has_glyph_positions(&layout, PathEffect::Rainbow));
         assert_eq!(path_spacing(&layout, PathEffect::Rainbow), 0.0);
+        let no_matrix = read(b"/0 << /99 /G /21 << /1 [ 0 ] /2 [ 0 ] /4 [ 0 10 ] >> >>").unwrap();
+        assert!(!has_glyph_positions(&no_matrix, PathEffect::Rainbow));
+        assert!(has_glyph_positions(&no_matrix, PathEffect::StairStep));
     }
 
     #[test]
