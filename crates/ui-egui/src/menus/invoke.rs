@@ -666,6 +666,27 @@ mod tests {
         assert!(app.command_dialog.label().is_none());
     }
 
+    /// Repeat commands with params make the repeat without opening options, even with the preference on.
+    #[test]
+    fn repeat_make_with_params_skips_options() {
+        for (command, field, value, params) in
+            [("object.repeat.grid", "cols", 4, json!({"cols": 4})), ("object.repeat.radial", "instances", 5, json!({"instances": 5}))]
+        {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+            app.run("file.new", json!({})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+
+            crate::menus::invoke(&mut app, command, params);
+
+            assert!(app.command_dialog.label().is_none(), "{command}");
+            let (targets, fields) = crate::panels::pattern_options::repeat_fields(&app).unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(fields[field], json!(value), "{command}");
+        }
+    }
+
     /// When Repeater Options cannot open for a single Repeater, the status bar reports the error
     /// and the document stays unchanged.
     #[test]

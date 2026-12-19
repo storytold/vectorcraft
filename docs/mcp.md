@@ -13832,8 +13832,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
   Repeat › Radial, Grid and Mirror, chosen in the app without params, make the repeat and then open Repeat Options on
-  it, and their menu labels end in "…". OK applies the dialog's values as a second undo step after the make. Cancel
-  also undoes a standalone make while its document is active, the make is still the last edit, and no undo group
+  it, and their menu labels end in "…". OK applies the dialog's values as a second undo step after a standalone make;
+  inside an open undo group, the values join the group's step. Cancel also undoes a standalone make while its document is active, the make is still the last edit, and no undo group
   or interaction is open. If the history step changed after a standalone make (another edit or an Undo), or an
   undo group or interaction is in progress, Cancel leaves the document as it is and the status bar explains why. A make
   inside an open undo group joins the group's step and stays on Cancel. Calls with params, and `object.repeat.radial`,
