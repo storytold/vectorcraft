@@ -2355,14 +2355,8 @@ fn pattern_with_linked_placeholder(dir: &Folder, name: &str, link: &str, extra: 
 #[test]
 fn imported_link_placeholder_notice_follows_the_art_that_remains() {
     let dir = Folder::new("imported-placeholder-notice");
-    let rgb = craft_image_codecs::Image::from_raw(
-        2,
-        2,
-        craft_image_codecs::ChannelLayout::Rgb,
-        craft_image_codecs::SampleType::U8,
-        RED.repeat(4),
-    )
-    .unwrap();
+    let rgb =
+        craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, RED.repeat(4)).unwrap();
     let tiff = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
     write(&dir.file("found.tif"), &tiff);
     write(&dir.file("corrupt.tif"), b"not a TIFF");
@@ -2372,9 +2366,8 @@ fn imported_link_placeholder_notice_follows_the_art_that_remains() {
     let preview = "%AI5_BeginPlace\n[0.1 0 0 -0.1 120 80] 0 0 600 300 4 4 0\n(missing-preview.png)`\n\
                    %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
     let mixed = pattern_with_linked_placeholder(&dir, "mixed.ai", "found.tif", preview);
-    let has_notice = |r: &Value| {
-        r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("linked pictures with no preview"))
-    };
+    let has_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("linked pictures with no preview"));
     let mut s = session();
     for (path, want_placeholder, want_missing) in [(&found, false, 0), (&missing, true, 1), (&corrupt, true, 1), (&mixed, false, 1)] {
         let reply = open(&mut s, path);
@@ -2389,7 +2382,10 @@ fn imported_link_placeholder_notice_follows_the_art_that_remains() {
         });
         assert_eq!(linked_pattern, [want_placeholder], "{path}");
         if path == &mixed {
-            assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview")), "{reply}");
+            assert!(
+                reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview")),
+                "{reply}"
+            );
         }
     }
     let reply = s.execute("file.newFromTemplate", &json!({"path": found})).unwrap();

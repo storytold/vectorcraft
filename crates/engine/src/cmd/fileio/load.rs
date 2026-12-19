@@ -1591,7 +1591,7 @@ fn open_loaded(
     let Loaded {
         mut doc,
         format,
-        warnings,
+        mut warnings,
         restored,
         converted,
         native_pdf_compatible,
@@ -1603,6 +1603,11 @@ fn open_loaded(
         text_as,
         ..
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    // Import reads the placeholder before resolving its linked file. Keep the notice only
+    // when a picture still shows that placeholder after the file has been looked for.
+    if warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PLACEHOLDERS) && !crate::cmd::links::shows_linked_placeholder(&doc) {
+        warnings.retain(|w| w != vectorcraft_eps::LINKED_PLACEHOLDERS);
+    }
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
     // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
