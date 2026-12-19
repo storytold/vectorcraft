@@ -246,6 +246,19 @@ pub fn space_axis_tag_font() -> Option<Vec<u8>> {
 
 /// [`variable_font`]'s face as family `family`, with `axis_tag` as its axis's tag.
 fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    variable_font_built(family, &postscript, "Version 1.000", axis_tag)
+}
+
+/// [`variable_font`] as family `family`, its default instance's PostScript name `postscript` and
+/// its version `version`.
+fn variable_font_named(family: &str, postscript: &str, version: &str) -> Option<Vec<u8>> {
+    variable_font_built(family, postscript, version, *b"wght")
+}
+
+/// [`variable_font`]'s face as family `family`, PostScript name `postscript`, version `version`
+/// and `axis_tag` as its axis's tag.
+fn variable_font_built(family: &str, postscript: &str, version: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
@@ -286,13 +299,13 @@ fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
     };
     let instances = vec![instance(257, 400), instance(258, 550), instance(259, 700), instance(260, 600), instance(261, 650)];
     let fvar = Fvar::new(AxisInstanceArrays::new(vec![axis], instances));
-    let (full_name, postscript_name) = (format!("{family} Regular"), format!("{}-Regular", family.replace(' ', "")));
+    let full = format!("{family} Regular");
     let name = name_table(&[
         (1, family),
         (2, "Regular"),
-        (4, &full_name),
-        (5, "Version 1.000"),
-        (6, &postscript_name),
+        (4, &full),
+        (5, version),
+        (6, postscript),
         (256, "Weight"),
         (257, "Normal"),
         (258, "SemiBold"),
@@ -310,6 +323,30 @@ fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
         }
     }
     Some(builder.build())
+}
+
+/// The family of [`shadowed_fonts`].
+pub const SHADOWED_FAMILY: &str = "Shadowtest Sans";
+
+/// Two fonts of family [`SHADOWED_FAMILY`] whose Regular faces share the PostScript name
+/// `ShadowtestSans-Regular`: [`variable_font`] as that family (`Version 2.000`), and a static
+/// Source Sans 3 Regular of that family and style (`Version 1.500`), as when a static font and the
+/// variable font of the same family are both installed. `None` when they can't be built.
+pub fn shadowed_fonts() -> Option<(Vec<u8>, Vec<u8>)> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let postscript = "ShadowtestSans-Regular";
+    let variable = variable_font_named(SHADOWED_FAMILY, postscript, "Version 2.000")?;
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let name = name_table(&[(1, SHADOWED_FAMILY), (2, "Regular"), (4, "Shadowtest Sans Regular"), (5, "Version 1.500"), (6, postscript)])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some((variable, builder.build()))
 }
 
 /// The family of [`unlisted_variable_font`].
@@ -1619,6 +1656,54 @@ pub fn variable_ligature_caret_font(caret: i16, delta: i16) -> Option<Vec<u8>> {
     let mut builder = FontBuilder::new();
     builder.add_raw(Tag::new(b"name"), name);
     builder.add_table(&gdef).ok()?.add_table(&fvar).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// [`variable_ligature_caret_font`] whose ligature glyph's advance also changes by `advance_delta`
+/// font units at 700: through an `HVAR` table when `hvar`, else through the advance phantom point of
+/// a `gvar` table that leaves every outline where it is. `None` when it can't be built.
+pub fn varied_advance_ligature_caret_font(caret: i16, delta: i16, advance_delta: i16, hvar: bool) -> Option<Vec<u8>> {
+    use write_fonts::tables::hvar::Hvar;
+    use write_fonts::tables::variations::{ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList};
+
+    let base = variable_ligature_caret_font(caret, delta)?;
+    let font = skrifa::FontRef::new(&base).ok()?;
+    let ligature = u32::from(source_sans_gid(LIGATURE_CARET_GLYPH)?);
+    let glyphs = u32::from(font.maxp().ok()?.num_glyphs());
+    let mut builder = FontBuilder::new();
+    if hvar {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+        // One delta set of one 16-bit delta per glyph, read by glyph id: only the ligature's is not zero.
+        let deltas = (0..glyphs).flat_map(|g| if g == ligature { advance_delta } else { 0 }.to_be_bytes()).collect();
+        let data = ItemVariationData::new(u16::try_from(glyphs).ok()?, 1, vec![0], deltas);
+        let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(data)]);
+        builder.add_table(&Hvar::new(store, None, None, None)).ok()?;
+    } else {
+        let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
+        let mut variations = Vec::new();
+        for g in 0..glyphs {
+            let deltas = if g == ligature {
+                let points = match loca.get_glyf(GlyphId::new(g), &glyf).ok()?? {
+                    Glyph::Simple(s) => s.num_points(),
+                    Glyph::Composite(c) => c.components().count(),
+                };
+                let mut d: Vec<GlyphDelta> = (0..points).map(|_| GlyphDelta::required(0, 0)).collect();
+                // The phantom points: left side bearing, advance, top, bottom.
+                d.extend([(0, 0), (advance_delta, 0), (0, 0), (0, 0)].map(|(x, y)| GlyphDelta::required(x, y)));
+                vec![GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.0), None)], d)]
+            } else {
+                vec![]
+            };
+            variations.push(GlyphVariations::new(write_fonts::types::GlyphId::new(g), deltas));
+        }
+        builder.add_table(&Gvar::new(variations, 1).ok()?).ok()?;
+    }
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {

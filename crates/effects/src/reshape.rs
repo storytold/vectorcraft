@@ -1666,6 +1666,7 @@ fn as_art_opts(
                     image_rows_overprint(n, &discard_white)
                 };
                 e.colorize_opaque = n.extras().colorize_opaque;
+                e.colorize_clear_on_screen = n.extras().colorize_clear_on_screen;
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();
                 e.embedded_profile = n.extras().embedded_profile;

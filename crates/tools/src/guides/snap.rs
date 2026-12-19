@@ -236,28 +236,29 @@ impl PointSnap {
     /// [`Self::snap`], with whether the point landed on a target, pixel or gridline, including one
     /// it already lay on.
     pub(crate) fn snap_hit(&self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>, bool) {
-        self.drawing_hit(cx, p, None)
+        let (q, guides, held) = self.drawing_hit(cx, p, None);
+        (q, guides, held.contains(&true))
     }
 
-    /// The point, guides and target status from the same operation. A construction line alone
+    /// The snapped point, its guides and the axes it holds. A construction line alone
     /// supplies a direction; a slide along it onto artwork also supplies a target.
-    fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, bool) {
+    fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, [bool; 2]) {
         let keep = |q: Point| from.and_then(|f| f.constrained(q)).unwrap_or(q);
         if cx.snaps_to_pixel(self.op) {
             let q = keep(Point::new(p.x.round(), p.y.round()));
             let hit = aligned_grid_line(q.x, 1.0).is_some() && aligned_grid_line(q.y, 1.0).is_some();
-            return (q, vec![], hit);
+            return (q, vec![], [hit; 2]);
         }
         if cx.snap_to_grid {
             let raw = cx.snap_grid_point(p);
             let q = keep(raw);
             let step = cx.grid_step();
             let hit = aligned_grid_line(q.x, step).is_some() || aligned_grid_line(q.y, step).is_some();
-            return (q, grid_snap_guides(cx, [q]), hit);
+            return (q, grid_snap_guides(cx, [q]), [hit; 2]);
         }
         match &self.targets {
             Some((t, tol)) => t.drawing_hit(p, from, cx.tol(*tol)),
-            None => (keep(p), vec![], false),
+            None => (keep(p), vec![], [false; 2]),
         }
     }
 
@@ -428,8 +429,8 @@ pub struct DrawSnap {
     /// The targets, and what they were gathered for (none: for one drag only).
     targets: Option<(Option<SnapKey>, PointSnap)>,
     guides: Vec<Overlay>,
-    /// Whether the last snap reached a target beyond a construction direction alone.
-    target_hit: bool,
+    /// Axes held by the last snap, even when it drew no guides.
+    held: [bool; 2],
 }
 
 /// What a [`DrawSnap`]'s targets were gathered for: the document state, the art left out, the
@@ -583,6 +584,25 @@ impl DrawSnap {
         self.snap(cx, p, from)
     }
 
+    /// After the drawing snap, apply spacing to the free axes of a page-aligned corner drag.
+    pub(crate) fn space_corner(&mut self, cx: &ToolContext, targets: &Targets, start: Point, corner: Point) -> Point {
+        if !cx.smart_guides || !cx.spacing_guides || !cx.drawing_spacing_guides || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid {
+            return corner;
+        }
+        let (out, gaps) = targets.snap_spacing_corner(start, corner, self.held, cx.tol(cx.snapping_tolerance));
+        if out != corner {
+            for guide in &mut self.guides {
+                match guide {
+                    Overlay::Line { b, .. } if *b == corner => *b = out,
+                    Overlay::Label { p, .. } if *p == corner => *p = out,
+                    _ => {}
+                }
+            }
+        }
+        self.guides.extend(gaps);
+        out
+    }
+
     /// How far from `p` the nearest Smart Guides point (an anchor or a center) or crossing of the
     /// targets lies, when one is within the snapping tolerance: none otherwise, and none while
     /// pixels or the grid snap instead.
@@ -623,7 +643,7 @@ impl DrawSnap {
     /// Whether the last hover, press or drag landed on a target, including Snap to Point,
     /// pixels and the grid. A construction direction alone does not count as a target.
     pub(crate) fn lands_on_snap_target(&self) -> bool {
-        self.target_hit
+        self.held.contains(&true)
     }
 
     /// The guides of the last snap.
@@ -639,7 +659,7 @@ impl DrawSnap {
 
     /// Hide the guides (the gesture ended).
     pub fn clear(&mut self) {
-        self.target_hit = false;
+        self.held = [false; 2];
         self.guides.clear();
     }
 
@@ -669,12 +689,12 @@ impl DrawSnap {
     }
 
     fn snap(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Point {
-        let (q, guides, hit) = match &self.targets {
+        let (q, guides, held) = match &self.targets {
             Some((_, t)) => t.drawing_hit(cx, p, from),
-            None => (p, vec![], false),
+            None => (p, vec![], [false; 2]),
         };
         self.guides = guides;
-        self.target_hit = hit;
+        self.held = held;
         q
     }
 }

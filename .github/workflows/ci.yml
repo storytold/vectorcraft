@@ -40,6 +40,11 @@ jobs:
       # lockfile change) took 90 minutes to reach its last three steps on 2026-11-27 and was
       # canceled there; with those steps and the save it needs about two hours.
       timeout-minutes: 150
+      # A test shard's command stops after 90 minutes, and its log lists the processes still running
+      # a minute before. A shard runs the archived tests and compiles only xtask. From 2026-12-17 to
+      # 2026-12-19 no passing shard took more than 59 minutes, except one that waited 99 minutes on
+      # a stalled download. The build and lint jobs keep the 150 minutes above.
+      shard-gate-timeout-minutes: 90
       # The gate's test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
       # CARGO_PROFILE_TEST_STRIP=symbols), as photocraft's do: linking ~100 test binaries with line
       # tables ran the hosted runner out of resources, and it stopped mid-link with "received a
