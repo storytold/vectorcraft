@@ -182,6 +182,11 @@ const SUBJECT_STEPS: [(&str, Acted); 17] = [
     ("Paste on All Artboards", Acted::Added),
 ];
 
+/// Whether the step names objects it added.
+pub(crate) fn names_added_objects(label: &str) -> bool {
+    SUBJECT_STEPS.contains(&(label, Acted::Added))
+}
+
 /// The most selected objects whose step is checked for [`step_subject`]: a step on more is named
 /// by its label alone, so that a large selection costs no lookups.
 pub(crate) const SUBJECT_CHECK_LIMIT: usize = 16;

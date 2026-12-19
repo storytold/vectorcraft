@@ -755,6 +755,7 @@ impl Session {
                     it.suppress_subject |= suppress_subject
                         || st.effect_step.is_some()
                         || (label != it.label && !affine_preview)
+                        || (crate::history::names_added_objects(label) && !Arc::ptr_eq(&before, &it.doc))
                         || before_sel.objects != it.selection.objects
                         || crate::history::has_partial_picks(&before_sel);
                 } else {

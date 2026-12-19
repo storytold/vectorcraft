@@ -263,6 +263,28 @@ fn a_move_preview_that_moves_and_copies_keeps_a_plain_label() {
     assert_eq!(last(&s), ("Move".into(), "Move".into()));
 }
 
+/// Two pastes separated by a deselection in one preview keep the plain label.
+#[test]
+fn a_preview_that_pastes_twice_keeps_a_plain_label() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    select(&mut s, &[a]);
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "select.none", json!({}));
+    s.begin_interaction("Paste").unwrap();
+    s.preview(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "edit.paste", "params": {}},
+            {"command": "select.none", "params": {}},
+            {"command": "edit.paste", "params": {}}
+        ]}),
+    )
+    .unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(last(&s), ("Paste".into(), "Paste".into()));
+}
+
 /// A matrix preview names the rectangle changed or copied by the gesture.
 #[test]
 fn affine_gestures_name_their_rectangle() {
