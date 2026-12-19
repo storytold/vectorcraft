@@ -2480,7 +2480,7 @@ const COMPLETE_MESSAGES: &[&str] = &[
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d",
+    "three-d", "freehand",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

@@ -36,6 +36,9 @@ fn one() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FillLayer {
     pub paint: Paint,
+    /// The original fill paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub plate_source: Option<Box<Paint>>,
     /// Transient source inks retained while exporting generated art. Copies keep attribution
     /// independently of object ids; serialization and paint evaluation leave it out.
     #[serde(skip)]
@@ -56,7 +59,16 @@ pub struct FillLayer {
 
 impl FillLayer {
     pub fn new(paint: Paint) -> Self {
-        Self { paint, source_inks: None, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
+        Self {
+            paint,
+            plate_source: None,
+            source_inks: None,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            visible: true,
+            effects: vec![],
+            overprint: false,
+        }
     }
 }
 
