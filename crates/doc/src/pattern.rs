@@ -3263,7 +3263,8 @@ mod tests {
         (grid.flips.columns_horizontal, grid.source_selection) = (true, SourceSelection::Cycle);
         let exact = doc.symbol_boxes().with_exact_geometry();
         let copies = outer.expand(Some(&doc));
-        assert!(copies.iter().all(|copy| copy.children().is_some_and(|sources| sources.len() == 1)));
+        let sources: Vec<_> = copies.iter().map(|copy| copy.children().map_or(0, |sources| sources.len())).collect();
+        assert_eq!(sources, [1, 1, 1]);
         let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
         let laid_out = estimate_after_layout(&doc, &outer);
         assert!(laid_out.inflate(1e-9, 1e-9).contains_rect(drawn), "{laid_out:?} {drawn:?}");
