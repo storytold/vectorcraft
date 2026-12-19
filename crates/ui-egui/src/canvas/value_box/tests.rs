@@ -1056,6 +1056,23 @@ fn a_later_copy_cancels_a_paste_waiting_for_the_one_it_replaced() {
     assert_eq!(shown(&mut app).unwrap()[0].text, "1");
 }
 
+/// A Copy of the box's value replaces an earlier Copy that is still writing its formats, so a paste waiting for those is
+/// canceled too and the status bar says so; the box's value goes to the clipboard and the frame does not wait.
+#[test]
+fn a_copy_in_the_box_cancels_a_paste_waiting_for_the_copy_it_replaces() {
+    let (mut app, ctx, hold) = while_a_copy_is_writing();
+    let jobs = manual_jobs(&ctx);
+    press_paste(&mut app, &ctx, 10.0, "99", vec![]);
+    let outs = [step(&mut app, &ctx, clip_chord(Key::C, Event::Copy)), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["1"]);
+    assert_eq!(app.ui.status, CANCELED);
+    drop(hold);
+    crate::background::wait_all(&mut app);
+    jobs.run_all();
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1", "the canceled paste types nothing");
+}
+
 /// Alt+E opening the Edit menu keeps a paste whose read is running, and the text is typed while the menu is open.
 #[test]
 fn a_pending_paste_outlives_a_menu_opened_from_the_keyboard() {

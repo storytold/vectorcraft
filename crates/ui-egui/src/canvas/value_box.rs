@@ -500,8 +500,9 @@ fn active_cell(app: &mut VectorcraftApp, view: ViewInfo) -> Option<ValueCell> {
 /// the status bar says why.
 fn edit(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, decimal: char, view: ViewInfo) -> Option<Result<(), String>> {
     let edit = box_edit(id)?;
-    // Pastes whose text has come type first. An edit the box takes cancels the others, as typing does, except a Copy,
-    // which changes nothing.
+    // Pastes whose text has come type first. Select All and Cut cancel the others, as typing does. A Copy leaves the
+    // ones whose read has started; one that still waits for an earlier Copy's or Cut's formats is canceled, since this
+    // Copy replaces them ([`start_reads`]).
     type_finished(app, ctx, decimal, view);
     let cell = active_cell(app, view)?;
     let text = swap_marks(&cell.text, decimal);
