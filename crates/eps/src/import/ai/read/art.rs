@@ -123,7 +123,7 @@ impl<'a> Reader<'a> {
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
         if story.is_some()
-            && let Some(frame) = object_frame(self.lex.slice(start, self.lex.offset()))
+            && let Some(frame) = object_frame(o, self.lex.slice(start, self.lex.offset()))
         {
             self.slot_frames.insert(n.id, frame);
         }

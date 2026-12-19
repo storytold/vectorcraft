@@ -188,7 +188,8 @@ fn baseline(n: &Node) -> Option<f64> {
 
 /// The text objects the page paints, each as the run of nodes that make it up (its text, once for
 /// each fill and stroke it has, with the paths of its strokes), in painting order: those that
-/// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`.
+/// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`. Nodes that show
+/// and nodes that don't are never one text object.
 pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
     let is_text = |n: &Node| matches!(n.kind, NodeKind::Text(_));
     let (mut i, mut free) = (0, 0);
@@ -205,12 +206,14 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
         let (mut start, mut end) = (i, i);
         while start > free
             && let Some(p) = nodes.get(start - 1)
+            && p.visible == n.visible
             && outlines(p, bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
         }
         while let Some(next) = nodes.get(end + 1)
+            && next.visible == n.visible
             && let Some(b) = next.visual_bounds()
             && (is_text(next)
                 && !b.intersect(bounds.inflate(OUTLINE_REACH, OUTLINE_REACH)).is_zero_area()
@@ -871,6 +874,30 @@ mod tests {
         assert!(right.x1 < anchor + 20.0 && (right.width() - left.width()).abs() < 1.0, "{right:?}");
         assert!((centered.center().x - anchor).abs() < 20.0 && (centered.width() - left.width()).abs() < 1.0, "{centered:?}");
         assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
+    }
+
+    /// Text in the same place, with a stroke before and after it, is one text object where all of it
+    /// shows. Where some of it is hidden, only what shows alike is.
+    #[test]
+    fn hidden_type_is_no_part_of_a_text_object_that_shows() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let mark = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
+        let stroke = |id: u64| Node::path(NodeId(id), mark.clone(), Appearance::default_art());
+        // The ids of the nodes of each object that shows and of each that doesn't.
+        let found = |visible: [bool; 4]| {
+            let mut nodes = [stroke(1), text(2), text(3), stroke(4)];
+            for (n, visible) in nodes.iter_mut().zip(visible) {
+                n.visible = visible;
+            }
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(&nodes.map(Arc::new), true, &mut shown, &mut hidden);
+            [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
+        };
+        assert_eq!(found([true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
+        assert_eq!(found([false; 4]), [vec![], vec![vec![1, 2, 3, 4]]]);
+        assert_eq!(found([true, true, false, false]), [vec![vec![1, 2]], vec![vec![3, 4]]]);
+        assert_eq!(found([false, true, true, false]), [vec![vec![2, 3]], vec![]]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.

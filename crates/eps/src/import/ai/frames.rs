@@ -14,6 +14,7 @@ use kurbo::{BezPath, Point};
 
 use super::find;
 use super::lex::number;
+use super::obj::Obj;
 
 /// The most text objects read.
 const MAX_OBJECTS: usize = 100_000;
@@ -68,11 +69,11 @@ pub(super) fn object_path(object: &[u8]) -> Option<BezPath> {
     object.get(art + ART.len()..end).and_then(path)
 }
 
-/// The frame a text object's slot keeps, from what [`object_path`] takes as its `object`: `None` for
-/// an object without an `/Art`, else its path, if that can be read.
-pub(super) fn object_frame(object: &[u8]) -> Option<Option<BezPath>> {
-    let path = object_path(object);
-    (path.is_some() || find(object, ART).is_some()).then_some(path)
+/// The frame a text object's slot keeps, from its dictionary and what [`object_path`] takes as its
+/// `object`: `None` for an object without an `/Art` dictionary, whatever its text holds, else its
+/// path, if that can be read.
+pub(super) fn object_frame(dictionary: &Obj, object: &[u8]) -> Option<Option<BezPath>> {
+    dictionary.items().any(|d| d.ty == "Art").then(|| object_path(object))
 }
 
 /// The words of `text`, without the `%_` that leads lines inside dictionaries.

@@ -2306,6 +2306,25 @@ fn a_text_object_whose_own_frame_cant_be_read_doesnt_take_anothers() {
     assert_eq!(frames, [own, craft_geom::Rect::new(30.0, 50.0, 90.0, 80.0), own], "{:?}", r.warnings);
 }
 
+/// A text object without an `/Art` takes the path its story has elsewhere, also when its strings hold
+/// those bytes.
+#[test]
+fn a_string_in_a_text_object_isnt_its_frame() {
+    let copy = text_object(0).replace("2 /TextAntialiasing ,\n", "/StoryDictionary :\n(/Art :) /Note ,\n; /Story ,\n");
+    let doc = document_of(&[area_frame(30.0, 20.0, 90.0, 50.0)], &[story("Area type\\r", &[0], "/0 0", "/1 8.0")]);
+    let objects = symbol_area_object(0, (10.0, 10.0, 40.0, 30.0)) + &copy;
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects);
+    let r = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let frames: Vec<_> = text_of(&r.document.layers[1])
+        .into_iter()
+        .map(|t| {
+            let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+            t.xf.transform_rect_bbox(frame.bounds().unwrap()).round()
+        })
+        .collect();
+    assert_eq!(frames, [craft_geom::Rect::new(10.0, 70.0, 40.0, 90.0); 2], "{:?}", r.warnings);
+}
+
 /// The editing data of a file whose layer shows an instance of the symbol Labels, which holds the
 /// point type `labels`: the text, its style and its frame's matrix in the symbol's space. The
 /// instance moves that by (20, 50) on the page, y down. `more` is art after the instance, and
