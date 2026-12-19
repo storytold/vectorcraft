@@ -924,7 +924,11 @@ fn assign_demand(
 /// compatible repaint bounds consume one occurrence. Multiword or unresolved allocations are
 /// unchecked instead of spending another object's known occurrence.
 fn reserve_threaded_matches(
-    words: &[Vec<&(String, At)>], eligible: &[Vec<usize>], order: &[usize], spelled: &[String], budget: &mut usize,
+    words: &[Vec<&(String, At)>],
+    eligible: &[Vec<usize>],
+    order: &[usize],
+    spelled: &[String],
+    budget: &mut usize,
 ) -> Vec<ThreadReservation> {
     let competing: std::collections::HashSet<_> = eligible.iter().filter(|slots| slots.len() > 1).flatten().copied().collect();
     let mut result = vec![ThreadReservation::Unmanaged; words.len()];
@@ -975,7 +979,9 @@ fn reserve_threaded_matches(
                 for (k, demand) in demands.iter().enumerate() {
                     let cost = demand.slots.len().saturating_add(at.look.as_ref().map_or(0, Vec::len)).saturating_add(1);
                     *budget = budget.checked_sub(cost)?;
-                    if demand.look == at.look.as_ref() && let Some(bounds) = demand.bounds.and_then(|b| b.including(cell)) {
+                    if demand.look == at.look.as_ref()
+                        && let Some(bounds) = demand.bounds.and_then(|b| b.including(cell))
+                    {
                         // A different compatible grouping might alter which copies consume an
                         // occurrence. Do not claim a shortage from an ambiguous grouping.
                         ambiguous_words.insert(word);
@@ -989,7 +995,12 @@ fn reserve_threaded_matches(
                 demands[k].objects.push(j);
                 demands[k].bounds = Some(bounds);
             } else {
-                demands.push(WordDemand { objects: vec![j], slots: eligible[j].clone(), look: at.look.as_ref(), bounds: cell.map(|c| PlaceBounds { min: c, max: c }) });
+                demands.push(WordDemand {
+                    objects: vec![j],
+                    slots: eligible[j].clone(),
+                    look: at.look.as_ref(),
+                    bounds: cell.map(|c| PlaceBounds { min: c, max: c }),
+                });
             }
         }
         for (word, mut demands) in by_word {
@@ -1290,9 +1301,7 @@ struct PreparedWords {
     eligible: Vec<Vec<usize>>,
 }
 
-fn prepare_threaded_words(
-    shown: &[Vec<Arc<Node>>], owner: &[Option<usize>], regions: &[(usize, Rect)], budget: &mut usize,
-) -> Option<PreparedWords> {
+fn prepare_threaded_words(shown: &[Vec<Arc<Node>>], owner: &[Option<usize>], regions: &[(usize, Rect)], budget: &mut usize) -> Option<PreparedWords> {
     let mut placed = Vec::with_capacity(shown.len());
     let mut eligible = vec![vec![]; shown.len()];
     let unowned = shown.iter().enumerate().filter(|(j, _)| owner.get(*j).copied().flatten().is_none()).count();
@@ -1443,10 +1452,14 @@ pub(super) fn plan(
                     continue;
                 }
                 let Some(r) = extent(object) else { continue };
-                let near: Vec<_> = content.iter().enumerate().filter_map(|(slot, c)| {
-                    let Content::Made(_, Some(region), _) = c else { return None };
-                    (!region.intersect(r).is_zero_area()).then_some(slot)
-                }).collect();
+                let near: Vec<_> = content
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, c)| {
+                        let Content::Made(_, Some(region), _) = c else { return None };
+                        (!region.intersect(r).is_zero_area()).then_some(slot)
+                    })
+                    .collect();
                 if near.iter().any(|slot| shares.unknown.contains(slot)) {
                     eligible[j].clear();
                     continue;
@@ -1518,7 +1531,8 @@ pub(super) fn plan(
                                 unknown: &shares.unknown,
                                 words: reservations.as_ref().and(prepared.as_ref()).and_then(|p| p.words.get(j)),
                             }),
-                        ).unwrap_or_else(|| {
+                        )
+                        .unwrap_or_else(|| {
                             unchecked = true;
                             true
                         }),
@@ -2327,7 +2341,9 @@ mod tests {
         let narrow = Rect::new(10.0, 30.0, 65.0, 65.0);
         let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
         let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
-        let infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None })).collect();
+        let infos: Vec<_> = (0..2)
+            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
+            .collect();
         let make = || vec![frame(1, "TWO", wide), frame(2, "", tail_a), frame(3, "TWO", narrow), frame(4, "", tail_b)];
         let page = |id, x| {
             let mut piece = text(id, "TWO");
@@ -2357,10 +2373,12 @@ mod tests {
         let tail = Rect::new(0.0, 200.0, 200.0, 240.0);
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let mut infos: Vec<_> = (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let mut infos: Vec<_> =
+            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         infos.extend((0..2).map(|frame| SlotInfo { story: Some(1), frame, shown: true, art_path: None, look: None, group: None }));
         let make = || {
-            let mut made: Vec<_> = (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == 0 { narrow } else { tail })).collect();
+            let mut made: Vec<_> =
+                (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == 0 { narrow } else { tail })).collect();
             made.extend([frame(3000, "TWO", wide), frame(3001, "", tail)]);
             made
         };
