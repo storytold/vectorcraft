@@ -1690,6 +1690,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
+        .properties(true)
         .sets(&sets)
         .scripts(&FontScript::ALL)
         .filter_layout(FilterLayout::Toolbar);

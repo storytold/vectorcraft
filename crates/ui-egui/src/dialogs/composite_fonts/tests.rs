@@ -26,13 +26,13 @@ fn is_open(app: &VectorcraftApp) -> bool {
     with_dialog(app, |_| ()).is_some()
 }
 
-/// OK as the user gives it: the held OK is filed, [`pump`] runs the command and answers it, and an accepted
+/// OK as the user gives it: the held OK is filed, the host runs the command and answers it, and an accepted
 /// answer closes the dialog. The command's refusal comes back as the error and keeps the dialog open.
 fn ok(app: &mut VectorcraftApp) -> Result<(), String> {
     let (ctx, id) = (ctx(app), dialog_id(KIND));
     let dialogs = app.dialogs().expect("a dialog host");
     dialogs.with(|host| host.confirm_by_id(&ctx, id));
-    pump(app, &ctx);
+    crate::dialogs::host::pump(app, &ctx);
     match dialogs.with(|host| host.held_state(id)) {
         Some(HeldOk::Refused(reason)) => Err(reason.as_str().to_owned()),
         _ => {
@@ -45,6 +45,88 @@ fn ok(app: &mut VectorcraftApp) -> Result<(), String> {
 fn cancel(app: &mut VectorcraftApp) {
     let (ctx, id) = (ctx(app), dialog_id(KIND));
     app.dialogs().expect("a dialog host").with(|host| host.cancel_by_id(&ctx, id));
+    crate::dialogs::host::pump(app, &ctx);
+}
+
+/// Font preferences are independent of accepting the document's composite-font draft.
+#[test]
+fn cell_picker_preferences_survive_cancel_without_changing_the_document() {
+    let mut app = app();
+    app.ui.favorite_fonts.clear();
+    app.ui.font_filters = FontFilters::default();
+    let before = (names(&app), steps(&app));
+    open(&mut app).unwrap();
+    let store = dialog(&mut app, |d| d.hold.clone());
+    // These are the normalized writes from the shared picker's star and filter controls.
+    let mut settings = store.settings();
+    settings.set_favorite("Inter", true);
+    store.set_settings(settings);
+    let mut filters = store.filters();
+    filters.favorites = true;
+    store.set_filters(filters);
+    cancel(&mut app);
+    assert!(!is_open(&app));
+    assert!(app.ui.favorite_fonts.iter().any(|name| name == "Inter"));
+    assert!(app.ui.font_filters.favorites);
+    assert_eq!((names(&app), steps(&app)), before, "preferences do not apply or undo the composite-font draft");
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| {
+        assert!(d.hold.settings().favorites.iter().any(|name| name == "Inter"));
+        assert!(d.hold.filters().favorites, "the reopened dialog reads the shared filter");
+    });
+    cancel(&mut app);
+}
+
+/// Reopening in the same command batch must not discard the unpumped Cancel hook's preferences.
+#[test]
+fn cell_preferences_survive_cancel_and_reopen_before_the_pump() {
+    let mut app = app();
+    app.ui.favorite_fonts.clear();
+    app.ui.font_filters = FontFilters::default();
+    let before = (names(&app), steps(&app));
+    open(&mut app).unwrap();
+    let store = dialog(&mut app, |d| d.hold.clone());
+    let mut settings = store.settings();
+    settings.set_favorite("Inter", true);
+    store.set_settings(settings);
+    let context = ctx(&app);
+    app.dialogs().unwrap().with(|host| host.cancel_by_id(&context, dialog_id(KIND)));
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| {
+        assert!(d.hold.settings().favorites.iter().any(|name| name == "Inter"), "the reopened dialog reads the favorite before the host pump");
+    });
+    crate::dialogs::host::pump(&mut app, &context);
+    dialog(&mut app, |d| assert!(d.hold.settings().favorites.iter().any(|name| name == "Inter")));
+    assert_eq!((names(&app), steps(&app)), before, "reopening still does not apply the document draft");
+    cancel(&mut app);
+}
+
+/// An idle draft cannot overwrite preferences changed elsewhere, and enabling Document loads its family set.
+#[test]
+fn picker_store_refreshes_external_preferences_and_document_families() {
+    let mut app = app();
+    app.ui.favorite_fonts.clear();
+    app.ui.font_filters = FontFilters::default();
+    app.run("text.create", json!({"x": 20, "y": 40, "text": "Fonts", "font": "Inter"})).unwrap();
+    open(&mut app).unwrap();
+    let store = dialog(&mut app, |d| d.hold.clone());
+    app.ui.favorite_fonts = vec!["Inter".into()];
+    app.ui.font_filters.variable = true;
+    let context = ctx(&app);
+    crate::dialogs::host::pump(&mut app, &context);
+    assert!(store.settings().favorites.iter().any(|name| name == "Inter"), "an idle draft keeps the new shared stars");
+    assert!(store.filters().variable, "an idle draft keeps the new shared filter");
+    // An edit from another picker and this dialog arrive before the same pump.
+    app.ui.font_filters.variable = false;
+    let mut filters = store.filters();
+    filters.favorites = true;
+    filters.sets.push("document".into());
+    store.set_filters(filters);
+    crate::dialogs::host::pump(&mut app, &context);
+    assert!(app.ui.font_filters.favorites, "this dialog's changed filter is stored");
+    assert!(!app.ui.font_filters.variable, "the unrelated newer filter is preserved");
+    assert!(store.sets().0.is_some_and(|families| families.iter().any(|name| name == "inter")), "the Document filter loads its live set");
+    cancel(&mut app);
 }
 
 /// The file dialog the Composite Font row's `command` asks for, for the font named `key`, taken by [`pump`].
@@ -257,7 +339,7 @@ fn a_held_composite_fonts_ok_keeps_the_draft_with_its_opening_document() {
     });
 
     app.run("document.activate", json!({"index": 1})).unwrap();
-    pump(&mut app, &ctx);
+    crate::dialogs::host::pump(&mut app, &ctx);
     assert_eq!((names(&app), steps(&app)), destination, "the other document keeps its fonts and undo history");
     assert!(matches!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Refused(_))));
     assert!(is_open(&app));
