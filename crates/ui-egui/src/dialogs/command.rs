@@ -1749,6 +1749,32 @@ mod tests {
         assert!(app.command_dialog.open.is_none());
     }
 
+    /// Repeater Options refuses malformed or empty named IDs and preserves the open dialog's target.
+    #[test]
+    fn repeater_options_refuse_invalid_named_ids_and_keep_the_open_dialog() {
+        let mut app = with_repeater(true);
+        let named = repeater(&mut app)["id"].clone();
+        let other = make_repeater(&mut app, 200);
+        let command = "object.repeater.options";
+        let params = json!({"__params": {"ids": [named]}, "content": 40.0});
+        app.run("ui.paramDialog", json!({"command": command, "params": params})).unwrap();
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+        app.run("select.set", json!({"ids": [other]})).unwrap();
+
+        for ids in [json!(other), json!([-1]), json!(["invalid"]), json!([other, -1]), json!([other, "invalid"]), json!([])] {
+            let params = json!({"__params": {"ids": ids}, "content": 40.0});
+            let error = app.run("ui.paramDialog", json!({"command": command, "params": params})).unwrap_err();
+            assert!(error.contains("Select a Repeater to open Repeater Options."), "{error}");
+            let open = app.command_dialog.open.as_ref().expect("the original dialog stays open");
+            assert!(Arc::ptr_eq(&open.token, &token));
+            assert_eq!(open.fixed["ids"], json!([named]));
+            let targets = open.repeat_targets.as_ref().unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].0, NodeId(named.as_u64().unwrap()));
+        }
+        answer_cancel(&mut app);
+    }
+
     #[test]
     fn repeater_options_refuse_an_inactive_target_document() {
         let mut app = with_repeater(true);

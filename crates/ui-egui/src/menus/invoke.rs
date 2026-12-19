@@ -647,6 +647,67 @@ mod tests {
         assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
     }
 
+    /// When Repeat Options cannot open after a successful make, the repeat stays and the status bar reports the error.
+    #[test]
+    fn repeat_make_keeps_the_repeat_when_options_have_no_window() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+
+        let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
+        assert_eq!(targets.len(), 1);
+        let node = app.session.active().unwrap().doc.node(targets[0]).unwrap();
+        assert!(matches!(&node.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(&spec.kind, vectorcraft_doc::RepeatKind::Grid { .. })));
+        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
+        assert!(app.command_dialog.label().is_none());
+    }
+
+    /// When Repeater Options cannot open for a single Repeater, the status bar reports the error
+    /// and the document stays unchanged.
+    #[test]
+    fn repeater_options_reports_a_missing_window_without_editing() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeaterOptionsDialog", "value": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let repeater = app.run("object.repeater.make", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [repeater["id"]]})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+
+        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert!(app.command_dialog.label().is_none());
+    }
+
+    /// With a Repeater and a Grid repeat selected, Repeat Options reveals the Repeater panel
+    /// even with the dialog preference on.
+    #[test]
+    fn repeater_options_show_the_panel_for_mixed_repeats() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeaterOptionsDialog", "value": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let repeater = app.run("object.repeater.make", json!({})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 20, "height": 20})).unwrap();
+        let grid = app.run("object.repeat.grid", json!({"ids": [rect["id"]]})).unwrap();
+        app.run("select.set", json!({"ids": [repeater["id"], grid["id"]]})).unwrap();
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+
+        assert!(app.command_dialog.label().is_none());
+        assert!(crate::panel_docking::showing(&app.ui, crate::panels::repeater::ID));
+    }
+
     #[test]
     fn repeat_options_opens_the_repeater_panel_only_without_params() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
