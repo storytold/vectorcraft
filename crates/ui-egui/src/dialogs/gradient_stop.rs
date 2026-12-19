@@ -1223,10 +1223,7 @@ mod tests {
         let (root_chip, root_popup) = panel_chip_popup(false, false);
         assert!(root_popup.expand(24.0).intersects(root_chip), "root popup {root_popup:?} beside {root_chip:?}");
         let (floating_chip, floating_popup) = panel_chip_popup(true, false);
-        assert!(
-            floating_popup.expand(24.0).intersects(floating_chip),
-            "floating popup {floating_popup:?} should be beside {floating_chip:?}"
-        );
+        assert!(floating_popup.expand(24.0).intersects(floating_chip), "floating popup {floating_popup:?} should be beside {floating_chip:?}");
     }
 
     #[test]
@@ -1234,10 +1231,7 @@ mod tests {
         let (root_chip, root_popup) = panel_chip_popup(false, true);
         assert!(root_popup.expand(24.0).intersects(root_chip), "root popup {root_popup:?} beside {root_chip:?}");
         let (floating_chip, floating_popup) = panel_chip_popup(true, true);
-        assert!(
-            floating_popup.expand(24.0).intersects(floating_chip),
-            "floating popup {floating_popup:?} should be beside {floating_chip:?}"
-        );
+        assert!(floating_popup.expand(24.0).intersects(floating_chip), "floating popup {floating_popup:?} should be beside {floating_chip:?}");
     }
 
     fn is_open(app: &VectorcraftApp) -> bool {
