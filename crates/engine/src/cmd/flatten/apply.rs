@@ -326,6 +326,8 @@ pub(super) struct Kept {
     /// In paint order: the type the text option outlines and the leaf shapes ([`leaves`]) other
     /// than type that the stroke option outlines.
     steps: Vec<Step>,
+    /// The outer Repeat objects whose source type must be outlined after placing their copies.
+    outline_repeats: Vec<NodeId>,
     /// The objects with overprints, each with the type or leaf shape that holds it (itself
     /// included) when a step replaces that.
     overprinted: Vec<(NodeId, Option<NodeId>)>,
@@ -352,14 +354,18 @@ struct At {
     leaf: bool,
     /// The type or leaf shape holding the node that a step replaces.
     holder: Option<NodeId>,
+    /// The outer Repeat holding this node, when one is part of the kept object.
+    repeat: Option<NodeId>,
+    /// Whether the type belongs to artwork that serves as a clipping path.
+    clipping: bool,
 }
 
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
     fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
-        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![], opaque: vec![] };
+        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], outline_repeats: vec![], overprinted: vec![], opaque: vec![] };
         if let Some(n) = d.node(root) {
-            k.visit(n, o, At { shown: true, leaf: true, holder: None });
+            k.visit(n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false });
         }
         k
     }
@@ -369,6 +375,14 @@ impl Kept {
         kept_seen(n);
         let shown = at.shown && n.visible;
         let mut holder = at.holder;
+        let clipping = at.clipping || n.is_clipping_path();
+        let repeat = if clipping {
+            None
+        } else {
+            at.repeat.or_else(|| {
+                matches!(&n.kind, NodeKind::Repeat(spec) if !matches!(spec.kind, vectorcraft_doc::pattern::RepeatKind::Mirror { .. })).then_some(n.id)
+            })
+        };
         if matches!(n.kind, NodeKind::Text(_)) {
             if o.text_to_outlines {
                 self.changes = true;
@@ -376,6 +390,11 @@ impl Kept {
                     self.shown_text.push(n.id);
                 }
                 self.steps.push(Step::Text { id: n.id, leaf: at.leaf });
+                if let Some(repeat) = repeat
+                    && self.outline_repeats.last() != Some(&repeat)
+                {
+                    self.outline_repeats.push(repeat);
+                }
                 holder = Some(n.id);
             }
         } else {
@@ -404,6 +423,8 @@ impl Kept {
             shown: shown && !matches!(n.kind, NodeKind::Compound { .. }),
             leaf: at.leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
             holder,
+            repeat,
+            clipping,
         };
         for c in children {
             self.visit(c, o, inside);
@@ -1326,7 +1347,7 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
         }
         return Ok(None);
     }
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o)?;
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new())?;
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -1425,7 +1446,7 @@ fn sanitize_container_transparency(n: &mut Node) {
 
 // ---------- apply ----------
 
-pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan: Plan, o: &FlattenOptions) -> Result<(Vec<NodeId>, usize, usize)> {
+pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan: Plan, o: &FlattenOptions, placed: &mut HashSet<NodeId>) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -1501,12 +1522,25 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
         d.insert(Some(layer), usize::MAX, guide)?;
     }
     let brushes = if o.strokes_to_outlines { vectorcraft_brush::library(d) } else { vec![] };
-    for k in plan.work {
+    // Grid, Radial and Repeater place copies using their source geometry. Outlining their
+    // live type changes the geometry the copies depend on. Place affected copies first,
+    // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
+    let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
+    for mut k in plan.work {
+        while !k.outline_repeats.is_empty() {
+            // Keep nested repeats live while placing their parent; their placed IDs may need
+            // expansion in turn, but a clipping Repeat must remain a clipping holder.
+            for repeat in &k.outline_repeats {
+                expansion.replace(d, *repeat, false)?;
+            }
+            k = Kept::of(d, k.id, o);
+        }
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
+    let linked = expansion.into_linked();
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
-    Ok((ids, vector, rasterized))
+    Ok((ids, vector, rasterized, linked))
 }
 
 /// Resolve dependencies before comparing definitions with the destination. An explicit work
@@ -2509,7 +2543,7 @@ mod tests {
             assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
             let mut once = doc.clone();
             let mut sel = vectorcraft_doc::Selection::default();
-            let (ids, ..) = apply(&mut once, &mut sel, p, &o).unwrap();
+            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new()).unwrap();
             let mut walked = doc.clone();
             let want = outlined_walk_by_walk(&mut walked, &kept, &o);
             assert_eq!(ids, want, "{o:?}");
