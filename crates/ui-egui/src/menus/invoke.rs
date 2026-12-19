@@ -446,13 +446,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
 /// them. Repeat Options checks its opening selection in the dialog and applies through the selection-based
 /// command.
 fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
-    // Params that are not an empty object or omitted go to the command, which rejects a value that is not an object.
-    if !p.is_null() && p.as_object().is_none_or(|o| !o.is_empty()) {
-        return false;
-    }
     // Radial, Grid and Mirror with Preferences › General › Repeat › Open Repeat Options After Making
     // a Repeat: the repeat is made, then Repeat Options opens on it. Cancel undoes a standalone make.
-    if matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror") && app.session.prefs.repeat_options_on_make {
+    // Params other than null and an empty object go to the command as they do with the preference off.
+    if matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
+        && app.session.prefs.repeat_options_on_make
+        && (p.is_null() || p.as_object().is_some_and(|o| o.is_empty()))
+    {
         let before = crate::dialogs::command::standalone_undo_step(app);
         let journal_start = app.session.journal.len();
         let made = match app.run(id, json!({})) {
@@ -476,7 +476,7 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         }
         return true;
     }
-    if id != "object.repeat.options" {
+    if id != "object.repeat.options" || p.as_object().is_some_and(|o| !o.is_empty()) {
         return false;
     }
     // Repeat Options on a Repeater opens its style.
@@ -657,9 +657,11 @@ mod tests {
     /// Repeat commands with params make the repeat without opening options, even with the preference on.
     #[test]
     fn repeat_make_with_params_skips_options() {
-        for (command, field, value, params) in
-            [("object.repeat.grid", "cols", 4, json!({"cols": 4})), ("object.repeat.radial", "instances", 5, json!({"instances": 5}))]
-        {
+        for (command, field, value, params) in [
+            ("object.repeat.grid", "cols", json!(4), json!({"cols": 4})),
+            ("object.repeat.radial", "instances", json!(5), json!({"instances": 5})),
+            ("object.repeat.mirror", "angle", json!(30.0), json!({"angle": 30})),
+        ] {
             let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
             app.run("file.new", json!({})).unwrap();
             app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
@@ -671,7 +673,7 @@ mod tests {
             assert!(app.command_dialog.label().is_none(), "{command}");
             let (targets, fields) = crate::panels::pattern_options::repeat_fields(&app).unwrap();
             assert_eq!(targets.len(), 1);
-            assert_eq!(fields[field], json!(value), "{command}");
+            assert_eq!(fields[field], value, "{command}");
         }
     }
 
@@ -696,5 +698,23 @@ mod tests {
         assert!(app.ui.status.contains("object.repeater.options"), "{}", app.ui.status);
         assert_eq!(app.session.active().unwrap().doc, before);
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    }
+
+    /// The two Repeat Options preferences leave Options… on a Repeater as it is: Repeater Style opens.
+    #[test]
+    fn repeat_preferences_keep_repeater_style_for_a_repeater() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        for key in ["repeatOptionsOnMake", "repeatPreviewRadialMirror"] {
+            app.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+        }
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        invoke(&mut app, "object.repeat.options", json!({}));
+        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
+        assert!(app.dialogs().unwrap().with(|host| host.open_serial(style).is_some()));
+        assert!(app.command_dialog.label().is_none());
     }
 }

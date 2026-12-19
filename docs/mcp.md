@@ -10667,7 +10667,7 @@ limit draws no copies; the layout is not cut short at the first 100,000 tiles.
 The layout options, template areas and samples save with the document.
 
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
-If the selected targets or their repeat kinds change while Repeat Options is open, Preview skips the edit
+While the selected targets or their repeat kinds differ from those Repeat Options opened on, Preview skips the edit
 and OK keeps the dialog open and asks you to reopen it.
 
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
@@ -13954,16 +13954,19 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
   Repeat › Radial, Grid and Mirror, chosen in the app without params, make the repeat and then open Repeat Options on
-  it, and their menu labels end in "…". OK applies the dialog's values as a second undo step after a standalone make;
-  inside an open undo group, the values join the group's step. Cancel also undoes a standalone make while its document
-  is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed after a standalone make (another edit or an Undo), or an
-  undo group or interaction is in progress, Cancel leaves the document as it is and the status bar explains why. A make
-  inside an open undo group joins the group's step and stays on Cancel. Calls with params, and `object.repeat.radial`,
+  it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
+  inside an open undo group, they join the group's step. Cancel also undoes a standalone make while its document
+  is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed
+  after a standalone make (another edit or an Undo), or an undo group or interaction is in progress, Cancel leaves the
+  document as it is and the status bar explains why. A make inside an open undo group joins the group's step and stays
+  on Cancel. A dialog opened in place of this one keeps the make. Calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
-  the repeat only. When Cancel takes the make and its Undo out of the recorded Action, it also removes the make from
-  the redo stack. An intervening journaled selection change or other command keeps the make and Cancel's Undo in the
-  journal and leaves the make available to redo. So does a recording started after the make, which records Cancel's
-  Undo as it records Edit › Undo.
+  the repeat only. With no command run between the make and Cancel, Cancel takes the make and its Undo out of the
+  journal, and so out of an Action being recorded, and removes the make from the redo stack. A selection change or
+  other journaled command in between keeps the make and Cancel's Undo in the journal and leaves the make available to
+  redo; when an Action recording is then at its step limit, Cancel keeps the repeat and the status bar shows the
+  limit's error. A recording started after the make records Cancel's Undo as it records Edit › Undo, and the make
+  stays available to redo.
 - `repeatPreviewRadialMirror` (General › Repeat › Preview in Radial and Mirror Repeat Options, off by default): on,
   Repeat Options for a radial or mirror repeat has a Preview checkbox, as Grid Repeat Options does: while it is on the
   repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one undo
@@ -13974,7 +13977,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the current selection after checking that the target IDs and kinds still match those at opening. Each selected
   object contributes its nearest repeat, including itself if it is a repeat. Shared targets are included once.
 
-  Repeat Options requires the document named by `__doc` to be active when opening. With another document active, OK
+  Repeat Options opens on the active document, refuses a `__doc` that names another one, and takes no `__params`. With another document active, OK
   closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
   the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
@@ -19033,7 +19036,8 @@ the wrong type is an error that leaves the dialog closed.
 For other command dialogs, `params.__doc` can supply a document uid. The dialog previews and confirms only while
 that document is active. Confirming after a document switch closes the dialog without running its command.
 Canceling or replacing that dialog does not cancel an interaction in another document. A supplied `__doc` must be
-an unsigned integer; omitting it preserves the command dialog's existing behavior. `ui.paramDialog` with a missing,
+an unsigned integer; omitting it preserves the command dialog's existing behavior, except that Repeat Options then
+uses the active document. `params.__params`, the fixed parameters sent with the dialog's own, must be an object. `ui.paramDialog` with a missing,
 empty, non-string or unknown `command`, a `label` that is neither a string nor null, or `params` that are neither an
 object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
 command that is not installed yet waits for the plug-ins still loading before it is checked. With an active document,
