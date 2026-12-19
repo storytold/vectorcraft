@@ -21769,15 +21769,20 @@ rectangles that pair as above stay live rectangles). When only one of them is a 
 painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
 and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order. These pairing
 rules are VectorCraft's own. The members that only the larger group has pair with the smaller group's members in
-turn, starting from its first, so each morphs into one of them; one whose turn falls on a group or a live object such as a blend,
+turn, starting from its first; one whose turn falls on a group or a live object such as a blend,
 an envelope or a repeat, or that meets an empty group, grows out of the other group's center. Only paths, compound paths, text,
 images, symbol instances, placed documents and meshes can be shared, and only paths and compound paths can be shared with an
-opacity mask. A nonempty, nonclipping group blended to a path, compound path or live shape pairs every
-member with that shape, so each step is a group whose members morph into the shape, and the shape's fills and strokes
-stay on the members. An empty group blended to a shape gives scaled copies of the nearer key. Each pair of keys, and each
+opacity mask. A nonclipping group blended to a path, compound path or live shape pairs every
+member with that shape, so each step is a group, and the shape's fills and strokes
+stay on the members. Hidden members, guides and the original shapes of a Shaper group take no part and are not drawn in the
+steps, and a group with no other members gives scaled copies of the nearer key against a shape. Paired paths and compound
+paths morph; a pair whose kinds cannot interpolate, such as type and a path, gives scaled copies of the nearer member.
+Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
-nearer key. A clipping group pairs only with a clipping group of as many members; against any other key its steps are
+nearer key. The count includes the anchors an open contour gains to run out and back against a closed one. The same happens
+when giving the paired contours equal anchor counts would take more than about 50 million segment comparisons besides those of the
+costliest pair. A clipping group pairs only with a clipping group of as many members; against any other key its steps are
 scaled copies of the nearer key. Compound paths stay compound paths unless one key is a single point (a step of
 one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the

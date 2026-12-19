@@ -15,14 +15,17 @@
 //!   compound paths of which one is a single point, the point takes the other key's fills and
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //! - **Groups** pair their children in stacking order ([`member_pairing`]); the children that one
-//!   group has more of pair with the other group's children in turn, from its first, so each
-//!   morphs into one of them; one whose turn falls on a group or a live object such as a blend,
-//!   an envelope or a repeat grows out of the other group's center instead. Only paths, compound
-//!   paths, text, images, symbol instances, placed documents and meshes can be shared, and only
-//!   paths and compound paths can be shared with an opacity mask. A group blended to a path,
-//!   compound path or live shape pairs every child with that shape, which stands in for a group
-//!   of one. Clipping groups pair only with clipping groups of as many children. Compound paths
-//!   stay compound paths unless one key is a single point; a step of one subpath is a plain path.
+//!   group has more of pair with the other group's children in turn, from its first; one whose
+//!   turn falls on a group or a live object such as a blend, an envelope or a repeat grows out of
+//!   the other group's center instead. Only paths, compound paths, text, images, symbol instances,
+//!   placed documents and meshes can be shared, and only paths and compound paths can be shared
+//!   with an opacity mask. A group that does not clip, blended to a path, compound path or live
+//!   shape, pairs every child with that shape, which stands in for a group of one. Hidden children,
+//!   guides and the original shapes of a Shaper group take no part, and a group with no other
+//!   children does not pair with a shape. A pair whose kinds cannot interpolate, such as text and a
+//!   path, is a scaled copy of the nearer child. Clipping groups pair only with clipping groups of
+//!   as many children. Compound paths stay compound paths unless one key is a single point; a step
+//!   of one subpath is a plain path.
 //! - **Text, symbols and images** interpolate their transforms (rotation, scale, shear and
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
@@ -2270,15 +2273,49 @@ fn collapsed(n: &Node, c: Point) -> Node {
 }
 
 /// Whether `lone` blends to `group` as a group of one member: `lone` is a path, compound path or
-/// live shape and `group` is a group with members that does not clip.
+/// live shape and `group` is a group with members to pair ([`paired_members`]) that does not clip.
 fn stands_in_for_group(lone: &Node, group: &Node) -> bool {
     matches!(lone.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && matches!(&group.kind, NodeKind::Group { children, clip: false } if !children.is_empty())
+        && matches!(&group.kind, NodeKind::Group { clip: false, .. })
+        && !paired_members(group).is_empty()
 }
 
-/// `n` as the only member of a group with no appearance of its own ([`stands_in_for_group`]).
+/// The indexes of the members of key `n` that a [`member_pairing`] pairs, in stacking order. The
+/// members of a group that a step must not draw are left out: hidden ones, guides and the original
+/// shapes a Shaper group keeps. A clipping group counts every member, so its first stays its clip.
+fn paired_members(n: &Node) -> Vec<usize> {
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => {
+            // The drawn children are some of `children`, in the same order.
+            let mut drawn = n.drawn_children().peekable();
+            let takes_part = |c: &Arc<Node>| drawn.next_if(|d| Arc::ptr_eq(d, c)).is_some() && !c.is_guide();
+            children.iter().map(takes_part).enumerate().filter_map(|(i, part)| part.then_some(i)).collect()
+        }
+        _ => (0..members_of(n)).collect(),
+    }
+}
+
+/// `n` as the only member of a group with no appearance of its own ([`stands_in_for_group`]). It
+/// takes part ([`paired_members`]) even when it is hidden or a guide, as a key of a blend does.
 fn member_group(n: &Node) -> Node {
-    Node::group(NodeId(0), vec![Arc::new(n.clone())])
+    let mut member = n.clone();
+    member.visible = true;
+    if let NodeKind::Path { guide, .. } = &mut member.kind {
+        *guide = false;
+    }
+    Node::group(NodeId(0), vec![Arc::new(member)])
+}
+
+/// The center of the members of group `n` that take part ([`paired_members`]), where a member that
+/// only the other group has grows from: the center of the whole group when it clips or none does.
+fn members_center(n: &Node) -> Point {
+    let drawn = match &n.kind {
+        NodeKind::Group { clip: false, .. } => {
+            paired_members(n).into_iter().filter_map(|i| member_node(n, i)).fold(None, |r, m| craft_geom::union_opt(r, m.geometric_bounds()))
+        }
+        _ => None,
+    };
+    drawn.map_or_else(|| center_of(n), |r| r.center())
 }
 
 /// The members of key `n` in a [`member_pairing`]: its children when it is a group, else `n`.
@@ -2340,8 +2377,8 @@ fn is_shareable(n: &Node) -> bool {
 ///
 /// A member that is a group or a live object such as a blend, an envelope or a repeat is not
 /// shared. Only members allowed by [`is_shareable`] can pair with several others, repeating their
-/// geometry in every step. When that would make a step weigh more than [`shared_weight_limit`]
-/// allows ([`step_weight`]), a path standing in for a group does not pair (the steps are copies
+/// geometry in every step. When that would make a step too large or too slow to prepare
+/// ([`sharing_fits`]), a path standing in for a group does not pair (the steps are copies
 /// of the nearer key), and the members one group has more of grow out of the other group's center
 /// instead.
 fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
@@ -2353,17 +2390,23 @@ fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
         _ => return None,
     };
     let shared = |n: &Node, i: usize| member_node(n, i).is_some_and(is_shareable);
-    let counts = (members_of(a), members_of(b));
-    let pairs = member_pairs(counts, |i| shared(a, i), |j| shared(b, j));
-    if counts.0 == counts.1 && !lone {
-        return Some((clip, pairs));
-    }
-    if step_weight(a, b, &pairs) <= shared_weight_limit(a, b) {
+    let (ma, mb) = (paired_members(a), paired_members(b));
+    // Pair the members by their place among those that take part, then name them by their index in
+    // their key, which picked starts count through.
+    let paired = |share: bool| -> MemberPairs {
+        let shares = |n: &Node, m: &[usize], i: usize| share && m.get(i).is_some_and(|&i| shared(n, i));
+        member_pairs((ma.len(), mb.len()), |i| shares(a, &ma, i), |j| shares(b, &mb, j))
+            .into_iter()
+            .map(|(i, j)| (i.and_then(|i| ma.get(i).copied()), j.and_then(|j| mb.get(j).copied())))
+            .collect()
+    };
+    let pairs = paired(true);
+    if (ma.len() == mb.len() && !lone) || sharing_fits(a, b, &pairs) {
         Some((clip, pairs))
     } else if lone {
         None
     } else {
-        Some((clip, member_pairs(counts, |_| false, |_| false)))
+        Some((clip, paired(false)))
     }
 }
 
@@ -2623,11 +2666,105 @@ fn weight(n: &Node) -> usize {
 }
 
 /// The pairs a path makes with `n` when it stands in for a group ([`stands_in_for_group`]): one
-/// for each member, at every depth of groups that pair the same way, and one for anything else.
+/// for each member that takes part, at every depth of groups that pair the same way, and one for
+/// anything else.
 fn fan_out(n: &Node) -> usize {
+    let members = paired_members(n);
     match &n.kind {
-        NodeKind::Group { children, clip: false } if !children.is_empty() => children.iter().map(|c| fan_out(c)).fold(0, usize::saturating_add),
+        NodeKind::Group { clip: false, .. } if !members.is_empty() => {
+            members.into_iter().filter_map(|i| member_node(n, i)).map(fan_out).fold(0, usize::saturating_add)
+        }
         _ => 1,
+    }
+}
+
+/// How many segments [`grow`] may compare to prepare the shared members of two keys, besides those
+/// of the pair that compares the most, which a blend of those two objects alone compares too.
+const MAX_SHARED_GROWTH: usize = 50_000_000;
+
+/// Whether the steps between keys `a` and `b`, paired as `pairs` says, are small enough to share
+/// members: a step weighs no more than [`shared_weight_limit`], counting the anchors its paths gain
+/// ([`PairGrowth`]), and preparing the paths compares no more segments than [`MAX_SHARED_GROWTH`].
+fn sharing_fits(a: &Node, b: &Node, pairs: &MemberPairs) -> bool {
+    let (weight, limit) = (step_weight(a, b, pairs), shared_weight_limit(a, b));
+    if weight > limit {
+        return false;
+    }
+    // Each contour counted here is part of `weight`, so this takes no longer than the limit allows.
+    let mut growth = PairGrowth::default();
+    for &(i, j) in pairs {
+        if let (Some(x), Some(y)) = (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
+            growth.add(x, y);
+        }
+    }
+    weight.saturating_add(growth.anchors) <= limit && growth.work.saturating_sub(growth.largest) <= MAX_SHARED_GROWTH
+}
+
+/// What [`PathPair`] adds to the paths of members that blend to each other.
+#[derive(Default)]
+struct PairGrowth {
+    /// Anchors the steps hold beyond those of the two members, as when an open contour runs out
+    /// and back to pair with a closed one.
+    anchors: usize,
+    /// Segments [`grow`] compares to give paired contours as many anchors as each other: every
+    /// segment of the shorter one for each anchor it gains.
+    work: usize,
+    /// The largest share of `work` from one pair.
+    largest: usize,
+}
+
+impl PairGrowth {
+    /// Count the paths that members `x` and `y` pair, at every depth where one of them stands in
+    /// for a group ([`stands_in_for_group`]).
+    fn add(&mut self, x: &Node, y: &Node) {
+        if stands_in_for_group(y, x) {
+            paired_members(x).into_iter().filter_map(|i| member_node(x, i)).for_each(|m| self.add(m, y));
+        } else if stands_in_for_group(x, y) {
+            paired_members(y).into_iter().filter_map(|j| member_node(y, j)).for_each(|m| self.add(x, m));
+        } else {
+            let (mut ps, mut qs) = match (&x.kind, &y.kind) {
+                // The frames of two area type members blend as paths ([`lerp_text`]).
+                (NodeKind::Text(p), NodeKind::Text(q)) => match (&p.kind, &q.kind) {
+                    (crate::TextKind::Area { frame: p }, crate::TextKind::Area { frame: q }) => {
+                        (p.subpaths.iter().collect(), q.subpaths.iter().collect())
+                    }
+                    _ => return,
+                },
+                _ => (contours(x), contours(y)),
+            };
+            // A key that is a single point pairs with one contour, as [`Lerp::new`] keeps it.
+            match (is_point_key(x), is_point_key(y)) {
+                (true, false) => ps.truncate(1),
+                (false, true) => qs.truncate(1),
+                _ => {}
+            }
+            let mut work = 0usize;
+            for (p, q) in ps.into_iter().zip(qs) {
+                let folds = p.closed != q.closed && [p, q].iter().all(|c| c.anchors.len() > 1 && point_of(c).is_none());
+                // A contour's anchors and segments once it is folded ([`out_and_back`]).
+                let sizes = |c: &SubPath| {
+                    let n = c.anchors.len();
+                    if folds && !c.closed { (2 * n - 2, 2 * n - 2) } else { (n, c.segment_count()) }
+                };
+                let (p_size, q_size) = (sizes(p), sizes(q));
+                let (short, long) = if p_size.0 < q_size.0 { (p_size, q_size) } else { (q_size, p_size) };
+                self.anchors = self.anchors.saturating_add(long.0.saturating_sub(p.anchors.len().saturating_add(q.anchors.len())));
+                // `grow` adds at most 20,000 anchors.
+                work = work.saturating_add(short.1.saturating_mul((long.0 - short.0).min(20_000)));
+            }
+            self.work = self.work.saturating_add(work);
+            self.largest = self.largest.max(work);
+        }
+    }
+}
+
+/// The contours of path or compound path `n` in the order [`node_path`] lists them; none for
+/// anything else.
+fn contours(n: &Node) -> Vec<&SubPath> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().collect(),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|p| &p.subpaths).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -2705,12 +2842,7 @@ fn member_pairs(counts: (usize, usize), shared_a: impl Fn(usize) -> bool, shared
 /// Whether path or compound path `n` draws one point: it has a subpath, and every subpath sits at
 /// the same point ([`point_of`]), as a one-click path does.
 fn is_point_key(n: &Node) -> bool {
-    let subpaths: Vec<&SubPath> = match &n.kind {
-        NodeKind::Path { path, .. } => path.subpaths.iter().collect(),
-        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter()).collect(),
-        _ => return false,
-    };
-    let mut points = subpaths.into_iter().map(point_of);
+    let mut points = contours(n).into_iter().map(point_of);
     match points.next() {
         Some(Some(first)) => points.all(|p| p == Some(first)),
         _ => false,
@@ -2736,8 +2868,9 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// outset in either subtree, including text strokes and, when `symbols` is supplied, symbol art.
 /// A copied group's own strokes can paint around a member's already stroked visual box. When both
 /// objects are points, the box grows by the inherited reach plus the reach of the strokes their
-/// steps draw, or the pair contributes nothing when that reach is zero. Pairs with neither object
-/// a point contribute nothing.
+/// steps draw, or the pair contributes nothing when that reach is zero. When neither object is a
+/// point, the pair counts only when its interpolated strokes can reach past both objects' own, as
+/// a narrow stroke against a wide one with a thin width profile does halfway.
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
     point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).0
 }
@@ -2789,14 +2922,7 @@ fn step_stroke_reach(a: &Appearance, b: &Appearance) -> f64 {
             .fold(0.0, f64::max);
     }
     // The steps keep the nearer key's other rows as they are, so only the rows that paint count.
-    let painted = |s: &Appearance| {
-        s.items
-            .iter()
-            .filter(|i| paints(i))
-            .filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.reach()) } else { None })
-            .fold(0.0, f64::max)
-    };
-    let own = painted(a).max(painted(b));
+    let own = painted_stroke_reach(a).max(painted_stroke_reach(b));
     if a.stroke_paint().is_none() && b.stroke_paint().is_none() {
         return own;
     }
@@ -2805,6 +2931,11 @@ fn step_stroke_reach(a: &Appearance, b: &Appearance) -> f64 {
         _ => 0.0,
     };
     own.max(top)
+}
+
+/// How far the strokes of appearance `ap` that paint reach from their path.
+fn painted_stroke_reach(ap: &Appearance) -> f64 {
+    ap.items.iter().filter(|i| paints(i)).filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.reach()) } else { None }).fold(0.0, f64::max)
 }
 
 /// Whether no stroke interpolated between `x` and `y` ([`lerp_stroke`]) paints: both are hidden
@@ -2817,10 +2948,10 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
         || (x.opacity <= 0.0 && y.opacity <= 0.0)
 }
 
-/// The widest a step of a pair with a single point key ([`is_point_key`]) paints past its shape,
-/// at any depth of paired groups: the largest amount by which [`point_pair_reach`] grows a box.
-/// Content whose reach misses the clipping masks' bounds contributes no padding.
-/// 0 when no pair has a point key.
+/// The widest a step of a pair with a single point key ([`is_point_key`]), or of one whose strokes
+/// reach past both keys' own, paints past its shape, at any depth of paired groups: the largest
+/// amount by which [`point_pair_reach`] grows a box. Content whose reach misses the clipping masks'
+/// bounds contributes no padding. 0 when there is no such pair.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
     point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).1
 }
@@ -2899,7 +3030,16 @@ fn point_pair_reach_with(
                     let o = extra + step_stroke_reach(&a.appearance, &b.appearance);
                     (both().filter(|_| o > 0.0).map(|r| r.inflate(o, o)), o)
                 }
-                (false, false) => (None, 0.0),
+                (false, false) => {
+                    let step = step_stroke_reach(&a.appearance, &b.appearance);
+                    if step <= painted_stroke_reach(&a.appearance).max(painted_stroke_reach(&b.appearance)) {
+                        return (None, 0.0);
+                    }
+                    let paths = supplies_point_paint(a) && supplies_point_paint(b);
+                    let inner = if paths { 0.0 } else { crate::live::max_outset(&[a.clone(), b.clone()], symbols) };
+                    let o = extra + step + inner;
+                    (both().map(|r| r.inflate(o, o)), o)
+                }
             }
         }
     }
@@ -2975,7 +3115,7 @@ impl Lerp {
         }
         let mut shape = match (&a.kind, &b.kind, pairing) {
             (NodeKind::Group { children: ca, .. }, NodeKind::Group { children: cb, .. }, Some((clip, pairs))) => {
-                let (oa, ob) = (center_of(a), center_of(b));
+                let (oa, ob) = (members_center(a), members_center(b));
                 // A start goes to the child holding it, counted in that child.
                 let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
                 let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
@@ -4555,8 +4695,13 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
 }
 
 fn node_profile_weight(n: &Node) -> usize {
-    let tuples: usize = n
-        .appearance
+    copied_profile_weight(&n.appearance)
+}
+
+/// The step weight of the width profiles a step copies with the rows of appearance `ap`, whether or
+/// not the rows paint.
+fn copied_profile_weight(ap: &Appearance) -> usize {
+    let tuples: usize = ap
         .items
         .iter()
         .filter_map(|it| match it {
@@ -4608,15 +4753,19 @@ impl StepCount {
     fn step(&mut self, a: &Node, b: &Node) -> usize {
         let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
         let inner = match member_pairing(a, b) {
-            Some((_, pairs)) => pairs
-                .into_iter()
-                .map(|(i, j)| match (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
-                    (Some(x), Some(y)) => self.step(x, y).saturating_sub(1),
-                    (Some(x), None) | (None, Some(x)) => self.node(x, true),
-                    (None, None) => 0,
-                })
-                .fold(0, usize::saturating_add)
-                .saturating_add(appearance_profile_weight(group_appearance(a), group_appearance(b), closure)),
+            Some((_, pairs)) => {
+                let (ga, gb) = (group_appearance(a), group_appearance(b));
+                // The steps near a key keep its rows, a hidden stroke's profile included.
+                let prof = appearance_profile_weight(ga, gb, closure).max(copied_profile_weight(ga)).max(copied_profile_weight(gb));
+                pairs
+                    .into_iter()
+                    .map(|(i, j)| match (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
+                        (Some(x), Some(y)) => self.step(x, y).saturating_sub(1),
+                        (Some(x), None) | (None, Some(x)) => self.node(x, true),
+                        (None, None) => 0,
+                    })
+                    .fold(prof, usize::saturating_add)
+            }
             None => {
                 let prof = appearance_profile_weight(&a.appearance, &b.appearance, closure);
                 self.node(a, true).max(self.node(b, true)).saturating_add(prof.saturating_sub(node_profile_weight(a).max(node_profile_weight(b))))
@@ -9608,6 +9757,206 @@ mod tests {
         let limit = MAX_SHARED_WEIGHT * (weight(&a) + weight(&b));
         let lerp = Lerp::new(&a, &b, (None, None));
         assert!(weight(&lerp.at(0.75)) <= limit);
+    }
+
+    /// An open path of `n` anchors, stroked black.
+    fn zigzag(x: f64, n: usize) -> Node {
+        let points: Vec<Point> = (0..n).map(|i| Point::new(x + i as f64, (i % 2) as f64)).collect();
+        Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+    }
+
+    /// An open path shared among closed ones runs out and back in every pair, which counts toward
+    /// the size of a step.
+    #[test]
+    fn folded_contours_count_toward_the_shared_weight() {
+        let squares = group_of((0..60).map(|i| filled_square(f64::from(i) * 3.0, 0.0, 2.0)).collect());
+        let open = zigzag(300.0, 150);
+        let pairs: MemberPairs = (0..60).map(|i| (Some(i), Some(0))).collect();
+        assert!(step_weight(&squares, &open, &pairs) <= shared_weight_limit(&squares, &open), "only the folded anchors pass the limit");
+        assert!(member_pairing(&squares, &open).is_none());
+        for t in [0.25, 0.75] {
+            let w = weight(&Lerp::new(&squares, &open, (None, None)).at(t));
+            assert!(w <= shared_weight_limit(&squares, &open), "a step at {t} weighs {w}");
+        }
+        // A closed path of as many anchors does not fold, so it is still shared.
+        let mut closed = open.clone();
+        if let NodeKind::Path { path, .. } = &mut closed.kind {
+            path.subpaths[0].closed = true;
+        }
+        assert!(member_pairing(&squares, &closed).is_some());
+        // Open members fold against a closed path at any depth.
+        let nested = group_of(vec![group_of((0..60).map(|i| zigzag(f64::from(i), 2)).collect()), zigzag(0.0, 3)]);
+        let mut growth = PairGrowth::default();
+        growth.add(&nested, &filled_square(0.0, 0.0, 2.0));
+        assert_eq!((growth.anchors, growth.work), (0, 60 * 2 * 2), "two anchors run out and back as two segments, three as four");
+        growth = PairGrowth::default();
+        growth.add(&nested, &open);
+        assert_eq!((growth.anchors, growth.work, growth.largest), (0, 60 * 148 + 2 * 147, 2 * 147), "open contours do not fold against each other");
+    }
+
+    /// Sharing a path that has many more anchors than each of several detailed members is left out
+    /// when it would take too many segment comparisons to give them as many.
+    #[test]
+    fn shared_paths_limit_the_work_of_matching_anchor_counts() {
+        let two = |n| group_of(vec![zigzag(0.0, n), zigzag(0.0, n)]);
+        let target = zigzag(0.0, 20_001);
+        let pairs = vec![(Some(0), Some(0)), (Some(1), Some(0))];
+        assert!(step_weight(&two(10_001), &target, &pairs) <= shared_weight_limit(&two(10_001), &target), "the step itself is small enough");
+        assert!(member_pairing(&two(10_001), &target).is_none());
+        assert_eq!(member_pairing(&two(10_001), &group_of(vec![target.clone()])), Some((false, vec![(Some(0), Some(0)), (Some(1), None)])));
+        // The frames of area type blend as paths too, while other type has no frame to match.
+        let area = |n| {
+            let mut text = TextObject::point(Point::new(0.0, 0.0), "A", crate::CharStyle::default());
+            text.kind = crate::TextKind::Area { frame: zigzag(0.0, n).path_data().unwrap().clone() };
+            Node::new(NodeId(2), NodeKind::Text(Box::new(text)))
+        };
+        let label = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 0.0), "A", crate::CharStyle::default()))));
+        for (y, want) in [(area(5), 4 * 15), (label, 0)] {
+            let mut growth = PairGrowth::default();
+            growth.add(&area(20), &y);
+            assert_eq!((growth.anchors, growth.work), (0, want));
+        }
+        // A single point key pairs only its first contour.
+        let click = |n| SubPath::polyline(&vec![Point::new(0.0, 0.0); n], false);
+        let point = Node::path(NodeId(3), PathData::new(vec![click(1), click(500)]), Appearance::default());
+        let pair = compound_lines(0.0, 10.0, &[&[0.0, 10.0]], Appearance::default());
+        for (x, y) in [(&point, &pair), (&pair, &point)] {
+            let mut growth = PairGrowth::default();
+            growth.add(x, y);
+            assert_eq!((growth.anchors, growth.work), (0, 0));
+        }
+        // One pair costs what a blend of the two paths alone does, and equal counts cost nothing.
+        assert!(member_pairing(&group_of(vec![zigzag(0.0, 10_001)]), &target).is_some());
+        assert!(member_pairing(&two(20_001), &target).is_some());
+    }
+
+    /// The original shapes a Shaper group keeps, hidden members and guides are not drawn by a
+    /// group, so no step draws them; the members that are drawn keep their picked starts.
+    #[test]
+    fn undrawn_members_take_no_part_in_the_steps() {
+        let sources = group_of(vec![filled_square(0.0, 0.0, 50.0), filled_square(25.0, 25.0, 50.0)]);
+        let mut shaper = group_of(vec![sources, segment((0.0, 0.0), (40.0, 0.0))]);
+        shaper.extras_mut().shaper = Some(Box::default());
+        let mut hidden = filled_square(0.0, 0.0, 10.0);
+        hidden.visible = false;
+        let mut guide = filled_square(0.0, 0.0, 10.0);
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let other = group_of(vec![hidden.clone(), guide, segment((0.0, 0.0), (40.0, 0.0))]);
+        let line = segment((0.0, 100.0), (40.0, 100.0));
+        for key in [&shaper, &other] {
+            // The line is the last member, and its right end the last anchor.
+            let last = start_anchor_count(key) - 1;
+            for target in [line.clone(), group_of(vec![line.clone()])] {
+                for (lerp, turned) in [(Lerp::new(key, &target, (Some(last), None)), true), (Lerp::new(&target, key, (None, None)), false)] {
+                    for t in [0.25, 0.75] {
+                        let step = lerp.at(t);
+                        let [member] = step_members(&step).as_slice() else { panic!("the step at {t} holds only the line: {step:?}") };
+                        let anchors = &member.path_data().unwrap().subpaths[0].anchors;
+                        assert_eq!(anchors.len(), 2);
+                        assert_eq!(anchors[0].p.x > anchors[1].p.x, turned, "the picked end starts the step");
+                    }
+                }
+            }
+        }
+        // A key that is hidden or a guide itself still makes the steps.
+        let mut unseen = line.clone();
+        unseen.visible = false;
+        if let NodeKind::Path { guide, .. } = &mut unseen.kind {
+            *guide = true;
+        }
+        for (key, seen) in [(&unseen, &line), (&line, &line)] {
+            assert_eq!(Lerp::new(&other, key, (None, None)).at(0.75), Lerp::new(&other, seen, (None, None)).at(0.75));
+        }
+        // An Image Trace group keeps its source image hidden, and draws it when its view shows it.
+        let source = crate::ImageObject {
+            key: "source".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut source = Node::new(NodeId(4), NodeKind::Image(Box::new(source)));
+        source.visible = false;
+        let mut trace = group_of(vec![source, line.clone()]);
+        for (view, want) in [("tracingResult", vec![1]), ("split", vec![0, 1])] {
+            trace.extras_mut().trace = Some(Box::new(serde_json::json!({ "view": view })));
+            assert_eq!(paired_members(&trace), want, "{view}");
+        }
+        // A member with no counterpart grows out of the center of the members that are drawn.
+        let mut far = filled_square(900.0, 900.0, 10.0);
+        far.visible = false;
+        let two = group_of(vec![line.clone(), line.clone()]);
+        let inner = group_of(vec![filled_square(200.0, 0.0, 10.0)]);
+        let step = |one: Vec<Node>| Lerp::new(&two, &group_of(one), (None, None)).at(0.75);
+        assert_eq!(step(vec![inner.clone(), far]), step(vec![inner]));
+        // A group that draws nothing has no member to pair with the line.
+        let undrawn = group_of(vec![hidden]);
+        assert!(member_pairing(&undrawn, &line).is_none());
+        assert_eq!(fan_out(&group_of(vec![undrawn, shaper])), 2);
+    }
+
+    /// The extra members of the longer group can make steps whose strokes reach past both keys':
+    /// a wide stroke with a thin width profile gains width before it loses weight.
+    #[test]
+    fn reach_covers_the_strokes_of_shared_members_that_are_not_points() {
+        let line = |y: f64, width, factor| {
+            let mut n = segment((0.0, y), (100.0, y));
+            n.appearance = Appearance { items: vec![round_stroke(Paint::solid(Color::BLACK), width, factor)], ..Appearance::default() }.into();
+            n
+        };
+        let wide = line(0.0, 64.0, Some(0.125));
+        let two = Arc::new(group_of(vec![line(0.0, 8.0, None), wide.clone()]));
+        let one = Arc::new(group_of(vec![line(0.0, 8.0, None)]));
+        assert!(widest_step_outset(&wide, &line(0.0, 8.0, None)) > 10.0, "the steps reach past both keys' 4 pt");
+        for (a, b) in [(&two, &one), (&one, &two)] {
+            let reach = point_pair_reach(a, b, None).expect("the steps outgrow the keys");
+            assert_steps_within(a, b, reach);
+            let blend = blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(1));
+            let bounds = blend.visual_bounds().unwrap();
+            assert!(bounds.y0 <= -10.0 && bounds.y1 >= 10.0, "{bounds:?}");
+        }
+        // An arrowhead grows toward the other key's scale, though neither key draws one so large.
+        let arrow = |arrow, scale| {
+            let mut n = line(0.0, 4.0, None);
+            let mut s = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+            (s.start_arrow, s.arrow_scale) = (arrow, scale);
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(s)], ..Appearance::default() }.into();
+            Arc::new(n)
+        };
+        let (small, none) = (arrow(Some(Arrowhead::Triangle), (100.0, 1000.0)), arrow(None, (1000.0, 1000.0)));
+        assert_steps_within(&small, &none, point_pair_reach(&small, &none, None).expect("the arrowhead outgrows its key"));
+        // Strokes that only change weight stay inside the keys' own reach.
+        let plain = |w| Arc::new(group_of(vec![line(0.0, w, None)]));
+        assert_eq!(point_pair_reach(&plain(8.0), &plain(64.0), None), None);
+        assert_eq!(point_pair_pad(&plain(8.0), &plain(64.0), None), 0.0);
+        // Clipped content counts only inside its clips.
+        let clipped = |n: &Node| {
+            let clip = Arc::new(filled_square(0.0, 0.0, 2.0));
+            Arc::new(Node::new(NodeId(1), NodeKind::Group { children: vec![clip, Arc::new(n.clone())], clip: true }))
+        };
+        assert_eq!(point_pair_reach(&clipped(&wide), &clipped(&line(0.0, 8.0, None)), None), Some(Rect::new(0.0, 0.0, 2.0, 2.0)));
+    }
+
+    /// Early steps from a group with a long width profile on its own stroke hold a copy of that
+    /// profile, though the stroke does not paint there, so the profile limits how many are made.
+    #[test]
+    fn hidden_group_strokes_charge_for_their_width_profiles() {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+        stroke.profile = Some(WidthProfile { points: (0..8192).map(|i| (f64::from(i) / 8191.0, 1.0, 1.0)).collect() });
+        let mut group = group_of(vec![filled_square(0.0, 0.0, 10.0)]);
+        group.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+        let target = filled_square(100.0, 0.0, 10.0);
+        let profile = |n: &Node| n.appearance.stroke().and_then(|s| s.profile.as_ref()).map_or(0, |p| p.points.len());
+        assert_eq!(profile(&Lerp::new(&group, &target, (None, None)).at(0.25)), 8192, "an early step keeps the group's row");
+        let each = 1 + profile_tuple_weight(8192);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+        for keys in [[group.clone(), target.clone()], [target, group]] {
+            assert_eq!(blend_steps(&keys.map(Arc::new), &spec), vec![MAX_BLEND_STEPS / each]);
+        }
     }
 
     /// An empty group has no member to pair with a path, so the steps stay copies of the keys.
