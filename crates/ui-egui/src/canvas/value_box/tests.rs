@@ -987,26 +987,29 @@ fn a_host_paste_of_art_pastes_nothing_while_the_box_is_open() {
         mime: vectorcraft_engine::cmd::clipboard::SVG,
         data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
     };
-    assert!(!VectorcraftApp::value_box_has_keys(&ctx));
+    let closed = VectorcraftApp::paste_origin(&ctx);
+    assert!(!closed.value_box);
     place_first_point(&mut app, &ctx);
-    assert!(VectorcraftApp::value_box_has_keys(&ctx));
+    let open = VectorcraftApp::paste_origin(&ctx);
+    assert!(open.value_box);
     let before = objects(&app);
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, true);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, open);
     assert_eq!(objects(&app), before);
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
     // A paste that came before the pass that opened the box, read once the box has the keys, pastes no art either.
     app.status("");
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, false);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, closed);
     assert_eq!(objects(&app), before);
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
     // Paste in Place is not a text paste: it pastes the art with the box open, as its key does.
-    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND }, true);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND }, open);
     assert!(objects(&app) > before, "Paste in Place pastes the art");
     let before = objects(&app);
     step(&mut app, &ctx, key(Key::Escape, ""));
     step(&mut app, &ctx, key(Key::Escape, ""));
-    assert!(!VectorcraftApp::value_box_has_keys(&ctx));
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, false);
+    let closed = VectorcraftApp::paste_origin(&ctx);
+    assert!(!closed.value_box);
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, closed);
     assert!(objects(&app) > before, "the box closed, the art is pasted");
 }
 
@@ -1021,13 +1024,52 @@ fn a_host_paste_read_after_the_box_closed_still_pastes_no_art() {
     place_first_point(&mut app, &ctx);
     step(&mut app, &ctx, key(Key::Num3, "3"));
     // The page's paste event comes while the box has the keys, and its file is read after Enter.
-    let value_box = VectorcraftApp::value_box_has_keys(&ctx);
+    let origin = VectorcraftApp::paste_origin(&ctx);
     step(&mut app, &ctx, key(Key::Enter, ""));
     assert!(circle(&app).is_some(), "Enter draws the circle");
     let before = objects(&app);
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, value_box);
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, origin);
     assert_eq!(objects(&app), before, "the late read pastes no art");
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
+}
+
+/// While the Home screen covers the document, the open box does not have the keys: Paste from its key or the Edit menu and
+/// typed digits leave its value alone, also once the document shows again, and an automation client's menu Paste pastes
+/// objects instead.
+#[test]
+fn the_home_screen_keeps_pastes_and_keys_out_of_the_open_box() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    for source in ["key", "menu", "automation", "digit"] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        let before = objects(&app);
+        app.run("app.home", json!({})).unwrap();
+        step(&mut app, &ctx, vec![]);
+        assert!(crate::menus::home_covers_document(&app));
+        match source {
+            "automation" => {
+                // A client's command acts on the covered document, and its edit shows the document again.
+                let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+                assert!(r["result"]["handledBy"].is_null(), "{r}");
+                assert!(objects(&app) > before && app.ui.home.is_none(), "{r}");
+                continue;
+            }
+            "digit" => drop(step(&mut app, &ctx, key(Key::Num7, "7"))),
+            _ => {
+                let from = if source == "key" { FireSource::Key } else { FireSource::Menu };
+                let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), from, FirePhase::Press, 0.0);
+                crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+            }
+        }
+        assert!(app.session.tool_value_box_open(), "{source}: the Home screen leaves the box open");
+        assert!(!VectorcraftApp::paste_origin(&ctx).value_box, "{source}");
+        assert_eq!(objects(&app), before, "{source}");
+        app.ui.home = None;
+        step(&mut app, &ctx, vec![]);
+        step(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&mut app).unwrap()[0].text, "3", "{source}");
+    }
 }
 
 /// The access tree has the box as a group named with its values, and a typed change is announced; a move of the

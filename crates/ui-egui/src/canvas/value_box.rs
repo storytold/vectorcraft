@@ -236,11 +236,12 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
     taken
 }
 
-/// Whether the active tool's value box is open and has the keys: the canvas has them ([`keys_on_canvas`]), and no text
-/// field, dialog or Type tool edit has them.
+/// Whether the active tool's value box is open and has the keys: the canvas has them ([`keys_on_canvas`]), the Home
+/// screen does not cover it, and no text field, dialog or Type tool edit has them.
 pub(crate) fn has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
     !WindowHost::of(ctx).typing()
         && !app.dialog_has_keys()
+        && !crate::menus::home_covers_document(app)
         && !app.session.tool_wants_text()
         && app.session.tool_value_box_open()
         && keys_on_canvas(app, ctx)
@@ -264,8 +265,12 @@ const ON_CANVAS: &str = "vectorcraft.value-box.keys-on-canvas";
 
 /// Saves after the window's pass whether the box has the keys, for a paste the host takes between passes
 /// ([`had_keys`]), and, while the menu bar is neither open nor focused, whether the canvas has them, for a menu's Paste
-/// ([`keys_on_canvas`]).
+/// ([`keys_on_canvas`]). The keys [`note_keys`] kept while the Home screen covered the canvas are dropped, so the box does
+/// not take them once the document shows again.
 pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if crate::menus::home_covers_document(app) {
+        app.canvas.value_keys.clear();
+    }
     let has = has_keys(app, ctx);
     if !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx) {
         let on_canvas = keys_on_canvas(app, ctx);
