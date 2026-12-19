@@ -495,6 +495,33 @@ fn style_geometry_clipboard_paste_records_replay_data() {
 }
 
 #[test]
+fn a_failed_batch_or_script_keeps_the_geometry_copied_before_it() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    s.execute("object.repeater.geometry.copy", &json!({"id":id})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let pasted = |s: &mut Session| {
+        s.execute("object.repeater.geometry.paste", &json!({"id":id})).unwrap();
+        let space = info(s)["spaceX"].clone();
+        s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+        space
+    };
+    let steps = json!({"commands":[
+        {"command":"object.repeater.geometry.copy","params":{"id":id}},
+        {"command":"no.such.command","params":{}},
+    ]});
+    assert!(s.execute("command.batch", &steps).is_err());
+    assert_eq!(pasted(&mut s), 19.0, "the failed batch");
+    let copy = format!("vc.run('object.repeater.geometry.copy', {{id: {id}}});");
+    let failing = json!({"name":"t.js","source":format!("{copy} throw new Error('stop');")});
+    assert!(s.execute("script.run", &failing).is_err());
+    assert_eq!(pasted(&mut s), 19.0, "the failed script");
+    s.execute("script.run", &json!({"name":"t.js","source":copy})).unwrap();
+    assert_eq!(pasted(&mut s), 3.0, "a script that ends keeps what it copied");
+}
+
+#[test]
 fn style_geometry_apply_records_resolved_style_and_preset() {
     for scope in ["style", "preset"] {
         let mut s = session();
