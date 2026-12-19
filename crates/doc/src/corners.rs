@@ -80,6 +80,15 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     }
 }
 
+/// Whether `xf` shears (its transformed axes are not orthogonal), using the same threshold as
+/// [`LiveShape::fold_scale`].
+fn is_sheared(xf: Affine) -> bool {
+    let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
+    let (sx, sy) = (m0.hypot(m1), m2.hypot(m3));
+    let finite = xf.as_coeffs().iter().all(|c| c.is_finite());
+    finite && sx > 1e-12 && sy > 1e-12 && (m0 * m2 + m1 * m3).abs() > 1e-9 * sx * sy
+}
+
 /// The Live Corners of a path.
 #[derive(Clone, Debug)]
 pub struct LiveCorners<'a> {
@@ -108,7 +117,12 @@ impl<'a> LiveCorners<'a> {
             None => (Cow::Borrowed(path), Affine::IDENTITY, vec![], vec![], false),
             Some(l @ LiveShape::Rectangle { .. }) => {
                 let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = l.folded() else { return None };
-                (Cow::Owned(shapes::rectangle(Rect::new(0.0, 0.0, w, h))), xf, radii.to_vec(), kinds.to_vec(), radii_relative)
+                let rect = shapes::rectangle(Rect::new(0.0, 0.0, w, h));
+                if is_sheared(xf) {
+                    (Cow::Owned(rect.transformed(xf)), Affine::IDENTITY, radii.to_vec(), kinds.to_vec(), radii_relative)
+                } else {
+                    (Cow::Owned(rect), xf, radii.to_vec(), kinds.to_vec(), radii_relative)
+                }
             }
             Some(l @ (LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. })) => {
                 (Cow::Owned(l.polygon_outline()), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative)
@@ -317,6 +331,25 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
     // Radii are document lengths and corners circular, also on a rectangle from a file that kept
     // an uneven scale in its transform (#442).
     l.fold_scale();
+    // A sheared rectangle can't keep circular corners as a `LiveShape::Rectangle`, whose `to_path`
+    // rounds before applying `xf` (#12608). Promote it to a `LiveShape::Path` in document space so
+    // its corners cut cleanly, matching a manually skewed shape.
+    if let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = &**l
+        && is_sheared(*xf)
+    {
+        let has_radii = radii.iter().any(|r| *r > 0.0);
+        let has_kinds = kinds.iter().any(|k| *k != CornerKind::Round);
+        let will_cut = has_radii || has_kinds || radius.is_some_and(|r| r > 0.0) || kind.is_some_and(|k| k != CornerKind::Round);
+        if will_cut {
+            let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)).transformed(*xf);
+            **l = LiveShape::Path {
+                base,
+                radii: if has_radii { radii.to_vec() } else { Vec::new() },
+                kinds: if has_kinds { kinds.to_vec() } else { Vec::new() },
+                radii_relative: *radii_relative,
+            };
+        }
+    }
     let relative = l.radii_relative();
     match &mut **l {
         LiveShape::Rectangle { w, h, radii, kinds, .. } => {
@@ -779,5 +812,27 @@ mod tests {
         assert_eq!(path.anchor_count(), 4);
         assert_eq!(path.subpaths[0].anchors[0].p, Point::new(0.0, 0.0));
         assert_eq!(path.subpaths[0].anchors[3].p, Point::new(100.0, 80.0));
+    }
+
+    #[test]
+    fn rounding_a_sheared_rectangle_matches_rounding_a_skewed_path() {
+        let shear = Affine::skew(45f64.to_radians().tan(), 0.0);
+        let rect = LiveShape::Rectangle { w: 200.0, h: 200.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf: shear };
+        let (mut sheared_path, mut sheared_live) = (rect.to_path(), Some(Box::new(rect)));
+        let all = {
+            let corners = LiveCorners::new(&sheared_path, sheared_live.as_deref()).unwrap();
+            assert_eq!(corners.xf, Affine::IDENTITY, "sheared rectangle corners live in document space");
+            corners.all()
+        };
+        set_corners(&mut sheared_path, &mut sheared_live, &all, Some(50.0), None);
+        assert!(matches!(sheared_live.as_deref(), Some(LiveShape::Path { .. })), "promoted to LiveShape::Path");
+
+        let manual = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)).transformed(shear);
+        let (mut manual_path, mut manual_live) = (manual.clone(), None);
+        let manual_all = LiveCorners::new(&manual_path, None).unwrap().all();
+        set_corners(&mut manual_path, &mut manual_live, &manual_all, Some(50.0), None);
+
+        assert_eq!(sheared_path, manual_path, "rounded sheared rectangle matches rounded skewed path");
+        assert_eq!(sheared_live, manual_live);
     }
 }
