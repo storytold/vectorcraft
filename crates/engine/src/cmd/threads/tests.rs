@@ -2022,6 +2022,31 @@ fn an_edit_looks_for_counts_to_restart_only_in_what_it_changed() {
     assert_eq!(counts_of(&s, copy.0), (0, vec![]), "a pasted copy counts from 1");
 }
 
+/// Every second object brought to the front in one edit is found among the objects passed over by
+/// one look each, not by a search of all of them, and without an index of the whole layer.
+#[test]
+fn alternate_objects_brought_to_front_are_matched_with_one_look_each() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let rects: Vec<u64> = (0..200)
+        .map(|i| new_id(s.execute("shape.rectangle", &json!({"x": 10 + i % 20, "y": 10 + i / 20, "width": 5, "height": 5})).unwrap()))
+        .collect();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let alternate: Vec<u64> = rects.iter().copied().step_by(2).collect();
+    s.execute("select.set", &json!({"ids": alternate})).unwrap();
+    let counts = || [&COUNT_VISITS, &COUNT_INDEXED, &COUNT_PASSED].map(|c| c.with(std::cell::Cell::get));
+    let start = counts();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let end = counts();
+    let [visited, indexed, passed] = std::array::from_fn(|i| end[i] - start[i]);
+    let order: Vec<u64> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+    let moved: Vec<u64> = rects.iter().skip(1).step_by(2).chain(&alternate).copied().collect();
+    assert_eq!(order, moved, "the moved objects are in front");
+    assert_eq!(visited, 1, "only the layer changed, of {nodes} nodes");
+    assert_eq!(indexed, 0, "objects of the layer indexed by id, of {nodes}");
+    assert!(passed > 0 && passed <= alternate.len(), "looks at objects passed over for {} moved ones: {passed}", alternate.len());
+}
+
 /// A frame converted to point type counts from 1, and still does after an edit elsewhere; the
 /// frames left in the thread keep counting on.
 #[test]

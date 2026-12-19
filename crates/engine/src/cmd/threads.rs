@@ -101,6 +101,8 @@ thread_local! {
     static COUNT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many nodes [`walk_changed`] indexed by id on this thread.
     static COUNT_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`walk_changed`] looked at a node its look-ahead passed over on this thread.
+    static COUNT_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A set of node ids, for the threaded-text commands to test whether a frame is selected, already
@@ -393,8 +395,9 @@ fn walk_changed<'a>(before: &'a [std::sync::Arc<Node>], after: &'a [std::sync::A
     let end = before.iter().rev().zip(after.iter().rev()).take_while(|(b, a)| std::sync::Arc::ptr_eq(b, a)).count();
     let (before, after) = (&before[..before.len() - end], &after[..after.len() - end]);
     let mut by_id: Option<std::collections::HashMap<NodeId, usize>> = None;
-    // The nodes of `before` the look-ahead passed over, for a node moved later in the list to find.
-    let mut passed: Vec<usize> = vec![];
+    // The nodes of `before` the look-ahead passed over, by id, for a node moved later in the list to
+    // find.
+    let mut passed: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
     let mut j = 0;
     for (i, node) in after.iter().enumerate() {
         if same(before.get(j), node) {
@@ -402,25 +405,33 @@ fn walk_changed<'a>(before: &'a [std::sync::Arc<Node>], after: &'a [std::sync::A
             continue;
         }
         if let Some(k) = (j + 1..before.len().min(j + 1 + LOOKAHEAD)).find(|&k| same(before.get(k), node)) {
-            passed.extend(j..k);
+            for (p, b) in (j..).zip(&before[j..k]) {
+                passed.entry(b.id).or_insert(p);
+            }
             j = k + 1;
             continue;
         }
+        let passed_over = || {
+            #[cfg(test)]
+            COUNT_PASSED.with(|c| c.set(c.get() + 1));
+            passed.get(&node.id).copied()
+        };
         let at = match before.get(j) {
             Some(b) if b.id == node.id => Some(j),
             _ if before.is_empty() => None,
             // Bring to Front and Send to Back move one node from one end of the list to the other.
             _ if same(before.first(), node) => Some(0),
             _ if same(before.last(), node) => Some(before.len() - 1),
-            _ if passed.iter().any(|&p| before[p].id == node.id) => passed.iter().copied().find(|&p| before[p].id == node.id),
-            _ => by_id
-                .get_or_insert_with(|| {
-                    #[cfg(test)]
-                    COUNT_INDEXED.with(|c| c.set(c.get() + before.len()));
-                    before.iter().enumerate().map(|(k, b)| (b.id, k)).collect()
-                })
-                .get(&node.id)
-                .copied(),
+            _ => passed_over().or_else(|| {
+                by_id
+                    .get_or_insert_with(|| {
+                        #[cfg(test)]
+                        COUNT_INDEXED.with(|c| c.set(c.get() + before.len()));
+                        before.iter().enumerate().map(|(k, b)| (b.id, k)).collect()
+                    })
+                    .get(&node.id)
+                    .copied()
+            }),
         };
         let Some(at) = at else {
             node.walk(f);
