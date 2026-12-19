@@ -589,15 +589,16 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     }
     // If word comparison runs out of work, preserve coverage marks and the omissions that can
     // be established from geometry alone. The unavailable text comparisons remain unchecked.
-    let left_out = if count.is_some() {
-        compare_page_type(content, boxes, shown, None).map_or(0, |result| result.left_out)
-    } else {
-        0
-    };
+    let left_out = if count.is_some() { compare_page_type(content, boxes, shown, None).map_or(0, |result| result.left_out) } else { 0 };
     PageComparison { left_out, unchecked: true }
 }
 
-fn compare_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> Option<PageComparison> {
+fn compare_page_type(
+    content: &mut [Content],
+    boxes: &[Option<[Rect; 2]>],
+    shown: &[Vec<Arc<Node>>],
+    count: Option<&[SlotInfo]>,
+) -> Option<PageComparison> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
     // each with where it is.
