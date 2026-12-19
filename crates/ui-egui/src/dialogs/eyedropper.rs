@@ -257,9 +257,18 @@ mod tests {
         h.run_steps(2);
         let dash_name = "Dash Pattern, Focal Stroke, Eyedropper Picks Up";
         let dash_in_view = |shapes: &[egui::epaint::ClippedShape], point: egui::Pos2| {
-            crate::tests::labels::painted_shapes(shapes)
-                .into_iter()
-                .any(|(shape, _, clip)| clip.contains(point) && matches!(shape, egui::Shape::Text(text) if text.galley.text() == "Dash Pattern"))
+            // The checkbox sits left of its label, so the label's own clip cannot hold the checkbox's point: the label must be
+            // painted whole inside its clip (so the dialog's viewport has not cut it off) on the checkbox's row.
+            crate::tests::labels::painted_shapes(shapes).into_iter().any(|(shape, transform, clip)| {
+                let egui::Shape::Text(text) = shape else { return false };
+                let bounds = transform * text.galley.rect.translate(text.pos.to_vec2());
+                text.galley.text() == "Dash Pattern"
+                    && clip.y_range().contains(point.y)
+                    && bounds.left() >= clip.left() - 1.0
+                    && bounds.right() <= clip.right() + 1.0
+                    && bounds.top() >= clip.top() - 1.0
+                    && bounds.bottom() <= clip.bottom() + 1.0
+            })
         };
         if !dash_in_view(&h.output().shapes, h.get_by_label(dash_name).rect().center()) {
             h.get_by_label("Focal Stroke, Eyedropper Picks Up").hover();
