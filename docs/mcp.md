@@ -10478,9 +10478,12 @@ with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
 without one). `object.repeat.release` gives the shapes and the boundary back. The effects of the Repeat itself go on a
 group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation, knockout and opacity mask
-go on a single released object that has none of its own, or else on a new group. `object.repeat.expand` keeps the
+go on a single released object that has none of its own, or else on a new group. A Repeat with none of these gives its
+objects back as they are, without a group. `object.repeat.expand` keeps the
 effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
-stays the same, and Object › Expand then expands the effects too. `object.repeat.expand` and Object ›
+stays the same and the effects stay live; Object › Expand Appearance expands them. The Object › Expand menu item is
+dimmed for a Repeat or group with effects until then, while the `object.expand` command expands the copies and the
+effects of a Repeat in one step. `object.repeat.expand` and Object ›
 Expand replace the Repeater with a group that keeps its id. With Clipped Content on, the group itself clips the
 copies to its first child, the boundary. With Clipped Content off, the group holds whole copies. A Repeater with no
 copies expands to an empty group.
