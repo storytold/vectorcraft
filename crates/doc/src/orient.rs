@@ -346,8 +346,10 @@ impl Node {
             }
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
             NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
-                if let Some(bounds) = symbols.live_placement_in_frame(symbol, *xf, a, visual) {
-                    let outset = if visual { self.appearance.outset() + symbols.brush_pad(symbol) } else { 0.0 };
+                // The definition's placement does not show the strokes an instance scales in its art.
+                let scaled = visual && symbols.art_strokes() && crate::symbol_overrides::scales_art_strokes(self);
+                if !scaled && let Some(bounds) = symbols.live_placement_in_frame(symbol, *xf, a, visual) {
+                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(symbol, self.art_stroke_scale()) } else { 0.0 };
                     return Some(bounds.inflate(outset, outset));
                 }
                 self.transformed_bounds(symbols, a, visual, frame)

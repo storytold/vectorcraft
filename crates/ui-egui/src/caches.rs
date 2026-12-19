@@ -254,6 +254,10 @@ pub struct CanvasCache {
     pub committed_preview: bool,
     /// The keys of this frame for the tool's on-canvas value box, in their order, until the tool pass takes them.
     pub(crate) value_keys: Vec<canvas::value_box::ValueKey>,
+    /// The arrivals and command IDs of pastes already typed by the box.
+    pub(crate) value_pastes: Vec<(f64, String)>,
+    /// The pastes into the value box that wait for the clipboard's text.
+    pub(crate) value_reads: canvas::value_box::ValueReads,
     /// What a screen reader was last told of the value box.
     pub(crate) value_said: Option<canvas::value_box::Said>,
     /// What the Contour bar's Distance edit in progress began with; `None` outside one.
@@ -338,9 +342,12 @@ pub struct CanvasCache {
 pub(crate) struct PatchCache {
     /// Allocated on demand so timing a patch does not create a renderer.
     pub renderer: Option<Box<vectorcraft_render::Renderer>>,
-    /// Milliseconds spent measuring and drawing the last patch over the worker's frame.
-    /// Zero after its cooldown is consumed; `None` before the first attempt in this cache.
+    /// Milliseconds spent measuring and drawing the last patch over the worker's frame. `None`
+    /// before the first attempt in this cache. A time over budget keeps patches on the worker.
     pub last_ms: Option<f64>,
+    /// The whole frame under that patch was slow too. Once the worker draws whole frames within
+    /// the budget, one patch is measured again.
+    pub slow_frame: bool,
 }
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.
@@ -383,6 +390,8 @@ pub(crate) struct ContentBoundsSource {
     pub fonts: u64,
     pub revision: u64,
     pub rect: Option<craft_geom::Rect>,
+    /// The boxes of the art's objects, for the next version of the drawing.
+    pub kept: vectorcraft_doc::KeptArtBounds,
 }
 
 /// [`CanvasCache::placed_keys`]: a document's [`CacheKey::placed`] and the placed-document bitmap

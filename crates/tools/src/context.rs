@@ -274,6 +274,10 @@ pub struct ToolContext<'a> {
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.
     pub shape_widgets: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats shows a handle at the center of a
+    /// selected radial repeat's circle when the radius is above 0. Dragging it moves the center
+    /// while keeping the instance count and radius the same ([`crate::repeat_radial`]).
+    pub radial_repeat_center: bool,
     /// Which paint proxy is in front (true = Fill): the one the Gradient tool edits.
     pub fill_active: bool,
     /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator. For
@@ -413,6 +417,8 @@ pub struct ToolContext<'a> {
     /// two other objects in its row or column, or evenly between its two neighbours, and the
     /// equal gaps show.
     pub spacing_guides: bool,
+    /// Whether the drawing gesture can snap to equal spacing.
+    pub drawing_spacing_guides: bool,
     /// Smart Guides → Invoke Distance Guides: with the Selection tool, Alt/Option held over another
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).

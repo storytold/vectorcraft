@@ -22,11 +22,13 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
 mod nodes;
+#[cfg(test)]
+pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{min_display_width, uncached_outline};
 mod text;
@@ -100,6 +102,8 @@ impl Renderer {
             outline_plain: PtrMap::default(),
             outline_sources: PtrMap::default(),
             flat_layer_bounds: None,
+            wide_layers: PtrMap::default(),
+            wide_layers_dropped: 0,
             kept: PtrMap::default(),
             symbols: vec![],
             plugin_revision: 0,
@@ -121,6 +125,7 @@ impl Renderer {
             fx_placement: None,
             stamp: 0,
             alpha: 1.0,
+            band: None,
             contexts: Vec::new(),
             resources: Resources::new(),
             stats: FrameStats::default(),
@@ -579,6 +584,16 @@ impl Renderer {
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
         self.geom.retain(|_, e| g - e.stamp <= 3);
+        // A wide layer's member boxes stay while its own bounds stay in `geom`: a frame that culls
+        // the whole layer does not look at them.
+        let geom = &self.geom;
+        self.wide_layers.retain(|&(_, mode), versions| {
+            versions.retain(|e| {
+                let bounds = geom.get(&(Arc::as_ptr(&e.layer) as usize | mode));
+                g - e.stamp <= 3 || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
+            });
+            !versions.is_empty()
+        });
         self.outline_plain.retain(|_, e| g - e.2 <= 3);
         self.outline_sources.retain(|_, e| g - e.2 <= 3);
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.

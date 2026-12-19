@@ -128,7 +128,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens Create Font. Import outlines from TTF or OTF into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
+        "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
@@ -497,7 +497,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.lineComposer",
         "Toggle Line Composer",
         "Cmd+Alt+Shift+C",
-        "{} the selected type's paragraphs (or those the Type tool's selection touches) use the Single-line Composer when they all use the Every-line Composer, else the Every-line Composer; paragraphs that all use a Standard composer keep it, any other mix takes the Middle Eastern & South Asian one (text.setFormat {composer}) → \"singleLine\" | \"everyLine\" | \"standardSingleLine\" | \"standardEveryLine\"",
+        "{} the selected type's paragraphs (or those the Type tool's selection touches) use the Single-line Composer when they all use the Every-line or Balanced Composer, else the Every-line Composer; paragraphs that all use a Standard composer keep it, any other mix takes the Middle Eastern & South Asian one (text.setFormat {composer}) → \"singleLine\" | \"everyLine\" | \"standardSingleLine\" | \"standardEveryLine\"",
     ),
     (
         "type.hyphenate",
@@ -521,7 +521,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Cmd+1",
         "{} 100%: with Display Print Size at 100% Zoom off, one document point per screen point; on, one document inch fills an inch of the display that shows the window, measured from the physical size the system reports for it, or 96 screen points where it reports none or a size no display has; the same at every UI Scaling",
     ),
-    ("view.setZoom", "Set Zoom", "", "{zoom: percent, center?: [x,y]}"),
+    ("view.setZoom", "Set Zoom", "", "{zoom: percent above 0, center?: [x,y]}"),
     (
         "view.goToArtboard",
         "Go to Artboard",
@@ -847,7 +847,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panel.float",
         "Float Panel",
         "",
-        "{panel: id or \"tools\", x?, y?, width?, height?, group?: bool, column?: bool or n, onto?: id, above?: id, below?: id, collapsed?: bool} float a panel (with `group`, its whole group; with `column`, its whole dock column or floating window) as a floating window with its top-left corner at x, y in window points (default: inside the dock area, cascaded), as dragging its tab out does; a whole floating window keeps its rect unless given one. Supplied geometry also moves or resizes an existing native window when the float takes the whole window (a panel alone in it, `column`, or `group` on a tab group that fills it); omitted components keep their current values. A panel that shares its native window floats into a new window instead, and the shared window keeps its other panels. `onto` makes it a tab of the floating group holding that panel instead; `above` / `below` a group of its own above or below the group holding that panel, in its floating window or dock column. `collapsed` then minimizes (true) or restores (false) its window or group. A hidden panel shows first. \"tools\" floats the Tools panel at x, y. On Windows, native floating palettes use the tool-window style and stay outside Alt-Tab and FancyZones. Their position, size, and resizing controls remain available. Returns {layout, closed, floating}",
+        "{panel: id or \"tools\", x?, y?, width?, height?, group?: bool, column?: bool or n, onto?: id, above?: id, below?: id, collapsed?: bool} float a panel (with `group`, its whole group; with `column`, its whole dock column or floating window) as a floating window with its top-left corner at x, y in window points (default for a docked panel or group: the place and size of the floating window it was last in, moved inside the dock area when floats show in the main window, else inside the dock area, cascaded), as dragging its tab out does; a whole floating window keeps its rect unless given one. For a docked panel or group, omitted parts of a partial rect come from the last floating rect only when floats show in the main window. When floats open as windows of their own, omitted parts come from the dock's default placement. Supplied geometry also moves or resizes an existing native window when the float takes the whole window (a panel alone in it, `column`, or `group` on a tab group that fills it); omitted components keep their current values. A panel that shares its native window floats into a new window instead, and the shared window keeps its other panels. `onto` makes it a tab of the floating group holding that panel instead; `above` / `below` a group of its own above or below the group holding that panel, in its floating window or dock column. `collapsed` then minimizes (true) or restores (false) its window or group. A hidden panel shows first. \"tools\" floats the Tools panel at x, y. On Windows, native floating palettes use the tool-window style and stay outside Alt-Tab and FancyZones. Their position, size, and resizing controls remain available. Returns {layout, closed, floating}",
     ),
     (
         "window.panel.dock",

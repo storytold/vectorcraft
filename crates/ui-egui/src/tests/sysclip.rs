@@ -1702,21 +1702,21 @@ fn on_the_web_a_picture_the_host_read_from_a_paste_pastes() {
     let v = app.view_mut().unwrap();
     (v.center, v.fitted) = (Point::new(250.0, 180.0), true);
     let ctx = crate::testing::ui_context();
-    app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
     let n = &pasted(&app)[0];
     let NodeKind::Image(im) = &n.kind else { panic!("not an image: {:?}", n.kind) };
     assert!(im.link.is_none() && (im.width, im.height) == (4, 2));
     assert!((n.geometric_bounds().unwrap().center() - Point::new(250.0, 180.0)).hypot() < 1e-6);
     // Cmd+Shift+V held: Paste in Place, where the picture was put (the view's centre) again.
-    app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    host_paste(&mut app, &ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
     assert_eq!(count(&app), 2);
     // A picture that isn't one pastes nothing, the stale internal clipboard neither.
-    app.paste_from_host(&ctx, Flavour { mime: PNG, data: b"not a picture".to_vec() }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &ctx, Flavour { mime: PNG, data: b"not a picture".to_vec() }, egui::Modifiers::COMMAND);
     assert_eq!(count(&app), 2);
     assert!(app.ui.status.starts_with("Couldn't paste"), "{}", app.ui.status);
     // A copied SVG file pastes as art.
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#;
-    app.paste_from_host(&ctx, Flavour { mime: SVG, data: svg.as_bytes().to_vec() }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &ctx, Flavour { mime: SVG, data: svg.as_bytes().to_vec() }, egui::Modifiers::COMMAND);
     assert!(matches!(pasted(&app)[0].kind, NodeKind::Path { .. }));
 }
 
@@ -1726,11 +1726,63 @@ fn on_the_web_a_paste_under_the_home_screen_leaves_the_covered_document_alone() 
     run(&mut app, "file.new", json!({"width": 400, "height": 300}));
     run(&mut app, "app.home", json!({}));
     let ctx = crate::testing::ui_context();
-    app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
     assert_eq!(count(&app), 0, "nothing is pasted into the covered document");
     assert!(app.ui.home.is_some(), "the Home screen stays");
     // Back on the document, the same paste goes in.
     app.ui.home = None;
-    app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
+    assert_eq!(count(&app), 1);
+}
+
+/// Pastes `f` as a web page does that reads its file at once.
+pub(super) fn host_paste(app: &mut VectorcraftApp, ctx: &egui::Context, f: Flavour, held: egui::Modifiers) {
+    app.note_paste_origin(ctx);
+    app.paste_from_host(ctx, f, held, VectorcraftApp::paste_origin(ctx));
+}
+
+/// A picture pasted on the Home screen, with or without a document behind it, whose file is read once a document shows
+/// pastes nothing: not into a document opened meanwhile, nor into the one the Home screen covered.
+#[test]
+fn on_the_web_a_paste_on_the_home_screen_read_later_pastes_nothing() {
+    for covered in [false, true] {
+        for opened in [false, true] {
+            if !covered && !opened {
+                continue;
+            }
+            let mut app = web_app();
+            if covered {
+                run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+            }
+            run(&mut app, "app.home", json!({}));
+            let ctx = crate::testing::ui_context();
+            app.note_paste_origin(&ctx);
+            let origin = VectorcraftApp::paste_origin(&ctx);
+            if opened {
+                run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+            }
+            app.ui.home = None;
+            app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND, origin);
+            assert_eq!(count(&app), 0, "covered {covered}, opened {opened}");
+        }
+    }
+}
+
+/// A picture pasted in one document whose file is read once another document shows pastes nothing there, and the status
+/// bar says so. Back in its own document, a late paste goes in.
+#[test]
+fn on_the_web_a_paste_read_after_another_document_shows_pastes_nothing_in_it() {
+    let mut app = web_app();
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    let ctx = crate::testing::ui_context();
+    app.note_paste_origin(&ctx);
+    let origin = VectorcraftApp::paste_origin(&ctx);
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let picture = || Flavour { mime: PNG, data: blue_png() };
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, origin);
+    assert_eq!(count(&app), 0);
+    assert_eq!(app.ui.status, "Couldn't paste: the document it was pasted in is no longer shown");
+    app.session.set_active(0);
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, origin);
     assert_eq!(count(&app), 1);
 }

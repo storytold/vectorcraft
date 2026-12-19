@@ -261,6 +261,7 @@ impl egui::plugin::Plugin for WindowsClipboardRouting {
                 },
             )
         });
+        vectorcraft_ui_egui::VectorcraftApp::remember_routed_value_input(ctx, raw);
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
             vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_| clipboard::prepare_shortcut_paste(Arc::clone(&offer), true));
@@ -815,15 +816,23 @@ fn read_file_refuses_what_is_not_a_regular_file() {
     assert!(read_file("/dev/zero").is_err());
 }
 
+fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
+    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    Ok(Box::new(file))
+}
+
 /// Read the first `max` bytes of a file (all of it when it is shorter), and nothing past them. Only
 /// a regular file is read.
 fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("{path}: not a file"));
-    }
     let mut out = vec![];
-    std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| e.to_string())?;
+    open_reader(path)?.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -874,6 +883,7 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_probe: cfg!(target_os = "linux")
             .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
+        open_reader: Some(Box::new(open_reader)),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
         write: Some(Box::new(write_file)),

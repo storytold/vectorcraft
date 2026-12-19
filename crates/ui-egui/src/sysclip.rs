@@ -305,14 +305,14 @@ impl std::fmt::Display for ClipboardReadError {
 /// Takes a snapshot for `mimes`. Returns `None` if the clipboard has none of the formats.
 pub type PrepareClipboardRead = Box<dyn Fn(&[&str]) -> Option<DeferredClipboardRead>>;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type ShortcutOffer = std::sync::Arc<dyn Fn(&[&str]) -> Option<DeferredClipboardRead> + Send + Sync>;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type ShortcutOffers = Vec<(u64, ShortcutOffer)>;
 
 /// Saves a shortcut's clipboard offer under the input time the runtime reports in `Fired::time`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn remember_shortcut_offer(ctx: &egui::Context, time: f64, offer: impl Fn(&[&str]) -> Option<DeferredClipboardRead> + Send + Sync + 'static) {
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"))
@@ -321,19 +321,45 @@ pub fn remember_shortcut_offer(ctx: &egui::Context, time: f64, offer: impl Fn(&[
 }
 
 /// Clears offers after the app has dispatched the runtime's frame output.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn clear_shortcut_offers(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers")));
 }
 
 /// Returns the captured offer for a paste key.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn shortcut_offer(ctx: &egui::Context, time: f64) -> Option<PrepareClipboardRead> {
     let offer = ctx.data_mut(|data| {
         let offers = data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"));
         offers.iter().find(|(at, _)| *at == time.to_bits()).map(|(_, offer)| std::sync::Arc::clone(offer))
     })?;
     Some(Box::new(move |mimes| offer(mimes)))
+}
+
+/// A Copy or Cut whose formats could not be written ([`VectorcraftApp::unwritten_copy_unchecked`]).
+pub(crate) struct UnwrittenCopy<'a> {
+    /// The copy's number ([`VectorcraftApp::forget_unwritten_copy`]).
+    pub(crate) copied: u64,
+    /// The clipboard's text when the write failed.
+    pub(crate) held: Option<&'a [u8]>,
+    /// The text of the copy's formats, if they have text.
+    pub(crate) text: Option<&'a str>,
+}
+
+/// Prepares a text-only read from the offer captured for a keyboard paste.
+#[cfg(any(windows, test))]
+pub(crate) fn shortcut_paste_text(ctx: &egui::Context, arrival: f64) -> Option<Option<DeferredClipboardRead>> {
+    shortcut_offer(ctx, arrival).map(|offer| offer(&[TEXT]))
+}
+
+/// Where a paste went as it came ([`VectorcraftApp::paste_origin`]), for a host that reads its file later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteOrigin {
+    /// The document shown then ([`vectorcraft_engine::DocState::uid`]); `None` with no document open or behind the Home
+    /// screen.
+    pub(crate) document: Option<u64>,
+    /// Whether a drawing tool's open value box had the keyboard.
+    pub(crate) value_box: bool,
 }
 
 /// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after
@@ -970,6 +996,21 @@ impl VectorcraftApp {
         self.unwritten_copy().flatten()
     }
 
+    /// The latest Copy or Cut whose formats could not be written, without reading the clipboard: that copy's number
+    /// ([`Self::forget_unwritten_copy`]), the clipboard's text when the write failed and that copy's text. A paste whose
+    /// read ran on a worker compares the text it read with the clipboard's, as [`Self::holds_unwritten_copy`] does,
+    /// and takes the copy's text when they match.
+    pub(crate) fn unwritten_copy_unchecked(&self) -> Option<UnwrittenCopy<'_>> {
+        let (held, text) = self.clipboard_publishing.unwritten.as_ref()?;
+        Some(UnwrittenCopy { copied: self.clipboard_publishing.latest(), held: held.as_deref(), text: text.as_deref() })
+    }
+
+    /// Drops the failed Copy or Cut numbered `copied` ([`Self::unwritten_copy_unchecked`]) when a worker's read found
+    /// other text on the clipboard, unless a later Copy or Cut has replaced it.
+    pub(crate) fn forget_unwritten_copy(&mut self, copied: u64) {
+        self.clipboard_publishing.forget_unwritten(copied);
+    }
+
     /// While [`Self::holds_unwritten_copy`]: the text of that copy's formats, `None` inside when
     /// they have no text.
     fn unwritten_copy(&mut self) -> Option<Option<String>> {
@@ -1257,11 +1298,32 @@ impl VectorcraftApp {
                 && craft::ui::runtime::focus::focused_rec(ctx).is_none_or(|rec| rec.stop.keys.edits.contains(craft::behavior::EditCommand::Paste)))
     }
 
+    /// After the window's pass: saves where a paste that comes before the next pass goes ([`Self::paste_origin`]).
+    pub(crate) fn note_paste_origin(&mut self, ctx: &egui::Context) {
+        crate::canvas::value_box::note_has_keys(self, ctx);
+        let document = crate::menus::shown_document(self);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.shown-document"), document));
+    }
+
+    /// Where a paste that comes now goes, as the window's last pass left it, for a host that takes a paste between passes
+    /// and reads its file later ([`Self::paste_from_host`]).
+    pub fn paste_origin(ctx: &egui::Context) -> PasteOrigin {
+        PasteOrigin {
+            document: ctx.data(|data| data.get_temp::<Option<u64>>(egui::Id::unique("clipboard.shown-document"))).flatten(),
+            value_box: crate::canvas::value_box::had_keys(ctx),
+        }
+    }
+
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys. While the Home screen covers the
-    /// document, nothing is pasted, as with the paste keys ([`crate::menus::hidden_by_home`]).
-    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers) {
+    /// unless a field or the Type tool has the keyboard, as with the paste keys. `origin` is [`Self::paste_origin`] as
+    /// the paste came. While the Home screen covers the document, nothing is pasted, as with the paste keys
+    /// ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
+    /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
+    /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
+    /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
+    /// When the command is refused, while a plug-in run holds the documents for example, `f` is dropped.
+    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, origin: PasteOrigin) {
         if self.pastes_into_text(ctx) {
             return;
         }
@@ -1274,8 +1336,22 @@ impl VectorcraftApp {
         if crate::menus::hidden_by_home(self, &command) {
             return;
         }
+        if origin.document != crate::menus::shown_document(self) {
+            // A paste on the Home screen is not for a document that shows since, so there is nothing to say.
+            if origin.document.is_some() {
+                self.status("Couldn't paste: the document it was pasted in is no longer shown");
+            }
+            return;
+        }
+        // The box may also have taken the keys since the paste came, from input before it.
+        if crate::canvas::value_box::takes_paste(&command) && (origin.value_box || crate::canvas::value_box::has_keys(self, ctx)) {
+            self.status(crate::canvas::value_box::NO_TEXT);
+            return;
+        }
         self.clipboard_in = Some(f);
         crate::menus::invoke(self, &command, json!({}));
+        // A command refused before it read `f` leaves nothing for a later Paste.
+        self.clipboard_in = None;
     }
 
     /// Before a paste: what another app put on the system clipboard replaces the internal
@@ -1550,6 +1626,20 @@ impl VectorcraftApp {
             Some(text) => Some(text.unwrap_or_default()),
             None => self.system_clipboard_text(),
         }
+    }
+
+    /// A read of the text now on the system clipboard, for a worker to run: from the host's snapshot
+    /// ([`crate::Services::clipboard_read_later`]), else as [`Clipboard::try_read_later`] prepares it.
+    pub(crate) fn read_text_later(&mut self) -> DeferredClipboardRead {
+        if let Some(prepare) = &self.services.clipboard_read_later {
+            return prepare(&[TEXT]).unwrap_or_else(|| Box::new(|_| Ok(None)));
+        }
+        let mut read = Some(self.clipboard.try_read_later(&[TEXT]));
+        Box::new(move |_| match read.take() {
+            Some(Ok(Some(read))) => Ok(read()?),
+            Some(Err(error)) => Err(error.into()),
+            Some(Ok(None)) | None => Ok(None),
+        })
     }
 
     /// The text on the system clipboard, if any.

@@ -19,7 +19,6 @@ pub(crate) enum EditValidation<'a> {
     BeforeCommit {
         before: &'a Document,
         doc: &'a Document,
-        global_edit_peers: &'a [NodeId],
         refresh_explicit: &'a dyn Fn(Arc<Document>, Selection) -> Result<Arc<Document>>,
         commit: &'a mut bool,
     },
@@ -265,12 +264,13 @@ fn refresh_edit_text_layout(
     let synced = doc.symbol_edit.is_some().then(|| doc.clone());
     // Text Wrap: area type follows its wrap objects; then threads re-flow.
     wrap.refresh_layers(before, Arc::make_mut(doc))?;
-    // Type in no thread numbers its list paragraphs from 1.
-    cmd::threads::restart_unthreaded_counts(doc);
     // Threaded text re-flows when any of its frames changed.
     if !doc.text_threads.is_empty() {
         cmd::threads::reflow(before, Arc::make_mut(doc));
     }
+    // Type in no thread, frames the re-flow took out of their threads included, numbers its list
+    // paragraphs from 1.
+    cmd::threads::restart_unthreaded_counts(before, doc);
     // Opacity-mask editing: the mask follows the final layout on its editing layer.
     if doc.mask_edit.is_some() {
         cmd::maskedit::sync(Arc::make_mut(doc));
@@ -656,6 +656,7 @@ impl Session {
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
         let previewing = self.previewing;
+        let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         let uid = st.uid;
@@ -697,7 +698,6 @@ impl Session {
             validate(EditValidation::BeforeCommit {
                 before: &before,
                 doc: &st.doc,
-                global_edit_peers: &spread.edited,
                 refresh_explicit: &|mut doc, mut selection| {
                     refresh_after_edit(&before, &before_sel, &mut doc, &mut selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
                     Ok(doc)
@@ -720,7 +720,7 @@ impl Session {
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
                 // and one that selects the slices it makes leaves them out while they are locked
                 // or hidden.
-                deselect_hidden(&menu, &st.doc, &mut st.selection);
+                let selection_filtered = deselect_hidden(&menu, &st.doc, &mut st.selection);
                 // The art on a locked artboard can't stay selected, however it got there, except
                 // the new art this edit made and new art still selected.
                 st.protect_locked_artboards(&before_sel.objects, &before_sel.new_art, Some(&*before));
@@ -742,13 +742,28 @@ impl Session {
                 st.leave_isolation_if_gone();
                 st.revision += 1;
                 swatch_edits = crate::swatch_state::changes(&before, &st.doc, rename);
-                if st.interaction.is_none() {
+                // A filtered selection can leave out items the edit added, such as pasted guides.
+                let suppress_subject = suppress_step_subject
+                    || selection_filtered
+                    || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
+                        && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
+                if let Some(it) = &mut st.interaction {
+                    // Affine gestures record their matrix edit as Transform, including drag copies.
+                    let affine_preview =
+                        label == "Transform" && matches!(it.label.as_str(), "Move" | "Rotate" | "Scale" | "Reflect" | "Shear" | "Copy");
+                    it.suppress_subject |= suppress_subject
+                        || st.effect_step.is_some()
+                        || (label != it.label && !affine_preview)
+                        || (crate::history::names_added_objects(label) && !Arc::ptr_eq(&before, &it.doc))
+                        || before_sel.objects != it.selection.objects
+                        || crate::history::has_partial_picks(&before_sel);
+                } else {
                     let selection = match st.history.undo.last() {
                         Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
                     let baseline = Arc::as_ptr(&before);
-                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
+                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks), suppress_subject);
                     if let Some(e) = st.history.undo.last_mut()
                         && Arc::as_ptr(&e.doc) == baseline
                         && e.appearance_item.is_none()
@@ -1070,27 +1085,35 @@ impl Session {
     /// it updates Recent Colors and converts or remaps the new-art paints at once, as it does with
     /// no drag in progress.
     ///
-    /// A dialog's live preview ([`crate::Interaction::dialog`]) is set aside the same way, except
-    /// for a command that acts on the drawing on show ([`reads_preview`]). Outside commands use
-    /// the shown selection with objects absent from the base document removed, and without a path
+    /// An interaction marked [`crate::Interaction::dialog`] is set aside the same way, except
+    /// for a command that acts on the drawing on show ([`reads_preview`]). A save sets it aside
+    /// only for a live dialog preview. An unmarked dialog preview stays on show during a save.
+    /// In either case the save writes the preview's baseline and is journaled after pending file output.
+    /// Outside commands that set aside the interaction use the shown selection with objects absent from the base
+    /// document removed, and without a path
     /// whose selected anchors the preview renumbered. A selection of only preview objects becomes
     /// empty. The journal records that selection before the command, and records the dialog's
     /// own selection again when the command is refused. The interaction stays as it is, and the command runs
     /// inside it, for an interaction a panel or
     /// another dialog began (it builds its preview from commands), for typing in progress
-    /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen (an edit made outside
-    /// it ends the path it draws), and for a copy made with `object.transform` during a drag that
+    /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
+    /// (an edit made outside it ends the path it draws), and for a copy made with `object.transform` during a drag that
     /// copies (it copies the document as the drag's move left it). A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        let dialog = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog);
-        if cmd::typing_in_progress(self) || (!dialog && self.tool_id() == vectorcraft_tools::quickpen::ID) {
+        if cmd::typing_in_progress(self) {
             return f(self);
         }
+        let quick_pen = self.tool_id() == vectorcraft_tools::quickpen::ID;
         let appearance_item = self.active_appearance_item.clone();
         let Some(st) = self.active_mut() else { return f(self) };
-        let Some(it) = st.interaction.as_ref().filter(|it| it.tool || (it.dialog && !reads_preview(id))) else { return f(self) };
+        let Some(it) = st.interaction.as_ref() else { return f(self) };
+        let tool_edit = it.tool && !quick_pen;
+        let outside_dialog = it.dialog && (!reads_preview(id) || (it.dialog_preview && saves_document(id)));
+        if !(tool_edit || outside_dialog) {
+            return f(self);
+        }
         // A drag that copies: its latest preview, applied or held back by Real-time Drawing off, copies.
         let copying = it.preview.as_ref().is_some_and(|(c, p)| c == "object.transform" && p.get("copy").and_then(Value::as_bool) == Some(true));
         if copying && id == "object.transform" && params.get("copy").and_then(Value::as_bool) == Some(true) {
@@ -1176,7 +1199,8 @@ impl Session {
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
     /// and so does one with anchors or segments selected on a path the command changed in more
-    /// than a move. A document the command left an interaction of its own on keeps that one.
+    /// than a move, and a drag of points of a mesh it added lines to or removed lines from. A
+    /// document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
     /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
@@ -1311,9 +1335,9 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        let ends = renumbered(&it.selection, &it.doc, &st.doc) || field_changed;
+        let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc) || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
-        self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art));
+        self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art), false);
         if ends {
             self.clear_deferred_overlay_cache();
             return;
@@ -1322,6 +1346,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
         it.active_appearance_item = None;
@@ -1343,7 +1368,11 @@ impl Session {
                 it.clear_preview_commands();
             }
         } else {
-            it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
+            // An unchanged selection keeps its `Arc`, by which a dialog knows its own live preview.
+            let kept = drag_selection(&it.selection, &st.doc);
+            if kept != *it.selection {
+                it.selection = Arc::new(kept);
+            }
         }
         // The journal holds the selection the command left. The drag's own selection is journaled
         // after it, so the drag and the commands after it replay on the objects they act on.
@@ -1391,14 +1420,22 @@ impl Session {
     /// before that command's selection steps and its own entry, with the preview they acted on, as one `command.batch`
     /// marked [`cmd::fileio::DISCARDED_PREVIEW`]: a replay runs them on the preview and then takes the preview off the
     /// document again, so what they did outside the document (a copy, a saved file) replays where it happened. The
-    /// interaction keeps none of them, so a commit does not journal them again and a cancel has nothing of theirs to drop.
+    /// supplied interaction gives up its buffered commands. When journaling only the output before a save
+    /// (`output_only`), the live interaction keeps the other commands and replay restores their session state.
     /// With no `journal_start` (the command took earlier entries of the document out of the journal, so the preview's
     /// own input is gone) they are dropped. When the document `uid` had an undo group open before the command
     /// (`grouped`) and still has one, the entry joins it, so canceling the group drops it with the edits it acted on.
     /// When the preview left the art as it was (`kept_art`), a save inside it dated the document under the preview, so
     /// the entry also carries [`cmd::fileio::PREVIEW_KEPT_ART`] and a replay keeps those dates.
-    fn journal_rebased_preview(&mut self, it: &mut Interaction, journal_start: Option<usize>, (uid, grouped, kept_art): (u64, bool, bool)) {
+    fn journal_rebased_preview(
+        &mut self,
+        it: &mut Interaction,
+        journal_start: Option<usize>,
+        (uid, grouped, kept_art): (u64, bool, bool),
+        output_only: bool,
+    ) {
         let mut direct = std::mem::take(&mut it.preview_commands);
+        direct.retain(|(_, params)| params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true);
         it.clear_preview_commands();
         let Some(journal_start) = journal_start.filter(|_| !direct.is_empty()) else { return };
         let preview = it.preview.clone().unwrap_or_else(|| direct.remove(0));
@@ -1407,6 +1444,9 @@ impl Session {
             entry = ("command.batch".into(), serde_json::json!({ "commands": [standalone_batch_step(entry)] }));
         }
         entry.1[cmd::fileio::DISCARDED_PREVIEW] = Value::Bool(true);
+        if output_only {
+            entry.1[cmd::fileio::PREVIEW_OUTPUT_ONLY] = Value::Bool(true);
+        }
         if kept_art {
             entry.1[cmd::fileio::PREVIEW_KEPT_ART] = Value::Bool(true);
         }
@@ -1434,6 +1474,65 @@ impl Session {
                 g.journal.insert(k, (at, None));
             }
         }
+    }
+
+    /// Record earlier file output from the active or held preview before journaling a save of the baseline.
+    /// Replay the output without changing session state. Keep edits and export destinations in the interaction
+    /// so a recorded action can repeat them. Journal replay skips file writes already recorded here and restores
+    /// remembered settings for completed screen exports when replaying the remaining commands.
+    /// An open undo group owns the output with the art it acted on.
+    pub(super) fn journal_preview_output_before_save(&mut self, id: &str, at: &mut usize) {
+        if !saves_document(id) {
+            return;
+        }
+        let Some(st) = self.active.and_then(|i| self.docs.get_mut(i)) else { return };
+        let held = self.held_interaction.as_mut().filter(|held| held.uid == st.uid && held.interaction.dialog_preview);
+        let (it, start, grouped, rebase_at) = if let Some(held) = held {
+            let Some(start) = held.journal_start else { return };
+            (&mut held.interaction, start, held.undo_grouped, Some(&mut held.journal_start))
+        } else {
+            let Some(it) = st.interaction.as_mut().filter(|it| it.dialog_preview) else { return };
+            (it, *at, st.undo_group.is_some(), None)
+        };
+        let written = &it.screen_exports_written;
+        let Some(last) = it.preview_commands.iter().enumerate().rposition(|(index, step)| preview_file_output(step, written.contains(&index))) else {
+            return;
+        };
+        let mut prefix = it.clone();
+        prefix.preview_commands.truncate(last + 1);
+        for (index, step) in it.preview_commands.iter_mut().enumerate().take(last + 1) {
+            if !preview_file_output(step, written.contains(&index)) {
+                continue;
+            }
+            let marker =
+                if step.0 == "document.exportForScreens" { cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY } else { cmd::fileio::PREVIEW_OUTPUT_RECORDED };
+            step.1[marker] = Value::Bool(true);
+        }
+        let uid = st.uid;
+        // Replay the output on the preview's original selection, before the save's selection steps.
+        // A later rebase of the held preview must follow the output batch so its inputs are still intact.
+        if let Some(rebase_at) = rebase_at {
+            *rebase_at = Some(start + 1);
+        }
+        // Any selection steps already belong to their undo groups. Skip them when noting the save.
+        if start < *at {
+            *at += 1;
+        }
+        self.journal_rebased_preview(&mut prefix, Some(start), (uid, grouped, false), true);
+    }
+
+    /// Cancel the active document's dialog preview, keeping journal entries for commands that read it, such as Copy.
+    pub fn discard_dialog_preview(&mut self) -> Result<()> {
+        let Some(st) = self.active() else { return Ok(()) };
+        let Some(it) = st.interaction.as_ref().filter(|it| it.dialog_preview) else { return Ok(()) };
+        if !it.preview_commands.is_empty() {
+            let context = (st.uid, st.undo_group.is_some(), Arc::ptr_eq(&st.doc, &it.doc));
+            // Cancel still needs the original commands to restore the preview's paint defaults.
+            let mut journaled = it.clone();
+            let start = self.journal.len();
+            self.journal_rebased_preview(&mut journaled, Some(start), context, false);
+        }
+        self.cancel_interaction_with(false)
     }
 
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
@@ -1514,6 +1613,7 @@ impl Session {
             swatch_edits: vec![],
             delivered_swatch_edits: vec![],
             effect: None,
+            suppress_subject: false,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
             active_appearance_item: None,
@@ -1524,11 +1624,13 @@ impl Session {
             preview_warn_on_snap: false,
             preview_queued: false,
             preview_commands: Vec::new(),
+            screen_exports_written: Default::default(),
             preview_selection_changed: false,
             preview_defaults_only: false,
             tool: false,
             dialog: false,
             dialog_preview: false,
+            over_dialog_preview: false,
             tool_joined: false,
             paint,
             used_defaults_only: false,
@@ -1576,6 +1678,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
@@ -1625,8 +1728,9 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
-            // The effect and row remaps belong to this preview, not the discarded one.
+            // The effect, row remaps and subject suppression belong to this preview, not the discarded one.
             it.effect = None;
+            it.suppress_subject = false;
             it.appearance_rows_changed = false;
             if selection_changed {
                 st.selection.clone_from(&it.selection);
@@ -1889,7 +1993,8 @@ impl Session {
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
-        // `keep_interaction` records no undo step): the last real transformation stands.
+        // `keep_interaction` records no undo step): the last real transformation stands. When one
+        // still sets it without an undo step, the history state keeps what it repeated.
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
         // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
         let moved = craft_geom::Vec2::new(
@@ -1904,9 +2009,8 @@ impl Session {
             vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
             st.revision += 1;
         }
-        if preview.0 == "object.transform" && changed {
-            let m = cmd::matrix_param(&preview.1, "matrix");
-            if let Some(m) = m {
+        let transform = if preview.0 == "object.transform" && changed {
+            cmd::matrix_param(&preview.1, "matrix").map(|m| {
                 // The options are the last preview's params with the values it noted, without the
                 // matrix, the ids and `drawBehind` (Transform Again puts its copies above).
                 let mut options = preview.1.clone();
@@ -1915,9 +2019,8 @@ impl Session {
                     o.remove("ids");
                     o.remove("drawBehind");
                 }
-                st.last_transform = Some(LastTransform::Matrix(m, options));
-                st.last_perspective = None;
-            }
+                LastTransform::Matrix(m, options)
+            })
         } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
             // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
             // selected): Transform Again moves the selected anchors and the objects selected whole
@@ -1928,15 +2031,15 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
-            st.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
-            st.last_perspective = None;
+            Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
             // Transform Again repeats it as it stood when OK was pressed.
-            st.last_transform = Some(LastTransform::Each(preview.1.clone()));
-            st.last_perspective = None;
-        }
-        if perspective_again.is_some() {
-            st.last_perspective = perspective_again;
+            Some(LastTransform::Each(preview.1.clone()))
+        } else {
+            None
+        };
+        if transform.is_some() || perspective_again.is_some() {
+            crate::history::TransformAgain::record(st, changed, transform, perspective_again);
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
@@ -1975,9 +2078,94 @@ impl Session {
         }
     }
 
+    /// Journal the commands run directly in the active document's preview that a cancel or the next
+    /// preview drops, after the preview they ran on, as one `command.batch` with `discard: true`: a
+    /// replay runs them on that preview and cancels them, so it keeps what they changed outside the
+    /// document (the clipboard), as the live session does. File output that a save journaled before
+    /// itself ([`Session::journal_preview_output_before_save`]) is left out, so a replay does not write
+    /// it over the saved file. Only a top-level cancel or preview journals.
+    pub(crate) fn journal_dropped_preview_commands(&mut self) {
+        if self.depth != 0 {
+            return;
+        }
+        let Some(it) = self.active().and_then(|st| st.interaction.as_ref()) else { return };
+        let unrecorded = it.preview_commands.iter().filter(|(_, params)| params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true);
+        let commands: Vec<_> = unrecorded.map(|(command, params)| serde_json::json!({ "command": command, "params": params })).collect();
+        if commands.is_empty() {
+            return;
+        }
+        let mut entry = serde_json::json!({ "label": it.label, "discard": true, "commands": commands });
+        if let Some((command, params)) = it.preview.as_ref().filter(|_| !it.preview_queued) {
+            entry["preview"] = serde_json::json!({ "command": command, "params": params });
+        }
+        let (from, uid) = (self.journal.len(), self.active().map(|st| st.uid));
+        self.journal.push(("command.batch".into(), entry));
+        // An open undo group of the document takes the entry as it takes a command run on its own,
+        // so canceling a group with an edit drops it, as it drops a Copy run in the group. The entry
+        // edits no document, so the groups of other documents do not take it.
+        let grouped = self.undo_group_docs();
+        self.journal_in_undo_groups(uid, &grouped, from);
+    }
+
+    /// Cancel a dialog's live preview on a press or before a tool begins an edit, even if the preview failed.
+    /// Keep the shown selection restricted to the confirmed document ([`shown_base_selection`]).
+    /// Return whether a preview was canceled so the dialog can wait for the gesture and edit to end.
+    pub(crate) fn leave_dialog_preview(&mut self) -> Result<bool> {
+        if self.previewing || !self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) {
+            return Ok(false);
+        }
+        self.cancel_dialog_preview_for_tool()?;
+        Ok(true)
+    }
+
+    /// Take the preview off, journal the restored selection, and load its paints before the tool acts.
+    pub(crate) fn cancel_dialog_preview_for_tool(&mut self) -> Result<()> {
+        let st = self.doc()?;
+        let (shown, mut selection) = (st.doc.clone(), st.selection.clone());
+        self.discard_dialog_preview()?;
+        let st = self.doc_mut()?;
+        shown_base_selection(&mut selection, &shown, &st.doc);
+        if st.selection == selection {
+            return Ok(());
+        }
+        let steps = selection_steps(&selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
+        let loads = selection_steps_load_paints(&steps);
+        st.selection = selection;
+        st.selections = st.selections.wrapping_add(1);
+        let uid = st.uid;
+        let (from, grouped) = (self.journal.len(), self.undo_group_docs());
+        for step in steps {
+            self.journal.push(step);
+        }
+        self.journal_in_undo_groups(Some(uid), &grouped, from);
+        self.load_restored_selection_paints(loads);
+        Ok(())
+    }
+
+    /// Return whether the start of a tool edit or its press canceled a dialog preview.
+    pub(crate) fn tool_leaves_dialog_preview(&mut self) -> Result<bool> {
+        let left = self.leave_dialog_preview()?;
+        let pressed = self.press_left_dialog_preview;
+        // Keep the preview suspended through release even when the tool begins an edit before it.
+        if !self.pointer_held {
+            self.press_left_dialog_preview = false;
+        }
+        Ok(left || pressed)
+    }
+
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        self.cancel_interaction_with(true)
+    }
+
+    /// Cancel the interaction in progress. With `journal_dropped`, the commands run inside its preview
+    /// are journaled first ([`Session::journal_dropped_preview_commands`]); without it, the caller has
+    /// journaled them.
+    fn cancel_interaction_with(&mut self, journal_dropped: bool) -> Result<()> {
         let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
+        if journal_dropped {
+            self.journal_dropped_preview_commands();
+        }
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
@@ -2069,11 +2257,43 @@ fn take_changed_paints(
     }
 }
 
-/// Whether command `id` acts on the drawing as a dialog's preview shows it (a copy, a save, a
-/// revert), so it runs inside that preview rather than as a step of its own. Place adds art, so
-/// it runs on the document without the preview, as other edits do.
+/// Commands that can run on the drawing on show. Place adds art to the baseline. The `file.save*`
+/// commands use the drawing on show in a panel field gesture and the baseline in a dialog's live preview.
 fn reads_preview(id: &str) -> bool {
-    id == "edit.copy" || (id.starts_with("file.") && id != "file.documentColorMode" && id != "file.place")
+    id == "edit.copy" || (id.starts_with("file.") && !matches!(id, "file.documentColorMode" | "file.place"))
+}
+
+/// Whether command `id` writes the document to a file. During any dialog's live preview it runs
+/// on the document without the preview, whose values the dialog has not confirmed, and the journal
+/// records it as a step of its own.
+fn saves_document(id: &str) -> bool {
+    matches!(id, "document.save" | "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate")
+}
+
+/// Whether a journal entry belongs to the tentative preview. A save of a dialog's baseline
+/// is recorded on its own so it survives preview replacement and cancellation. An undo group begins
+/// or ends as its command runs, so its entry keeps its place in the journal.
+pub(super) fn journals_in_preview(it: &Interaction, id: &str, typing: bool) -> bool {
+    id != "text.rescanFonts" && !id.starts_with("edit.undoGroup.") && !typing && !(it.dialog_preview && saves_document(id))
+}
+
+/// Direct file output still to record. For screen exports, use the buffered write outcome.
+fn preview_file_output((id, params): &(String, Value), screen_export_written: bool) -> bool {
+    if params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] == true {
+        return false;
+    }
+    let names = |key| params.get(key).and_then(Value::as_str).is_some_and(|value| !value.is_empty());
+    match id.as_str() {
+        "document.exportForScreens" => screen_export_written && params[cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY] != true,
+        "assets.export" => true, // The document's export settings can supply the folder.
+        "assets.export3D" => names("folder"),
+        "file.package" => params.get("folder").is_some_and(Value::is_string),
+        "file.info.saveTemplate" => names("path") || names("name"),
+        "file.print" => names("path"),
+        // Library, preset and other saves or exports given a destination write a file there.
+        id if id.contains("export") || id.contains("save") || id.contains("Save") => names("path") || names("folder"),
+        _ => false,
+    }
 }
 
 /// The selection on show in a dialog's preview `shown`, as a command from outside the dialog acts
@@ -2174,6 +2394,32 @@ fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool
     let (dx, dy) = (b0.p.x - a0.p.x, b0.p.y - a0.p.y);
     let alike = |a: craft_geom::Point, b: craft_geom::Point| (b.x - a.x - dx).abs() <= craft_geom::EPS && (b.y - a.y - dy).abs() <= craft_geom::EPS;
     std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
+}
+
+/// The meshes and envelopes whose points the drag preview `cmd` names by index.
+fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
+    if !matches!(cmd, "object.mesh.slidePoint" | "object.mesh.movePoint" | "object.mesh.movePoints") {
+        return vec![];
+    }
+    let items = params.get("items").and_then(Value::as_array).into_iter().flatten();
+    std::iter::once(params).chain(items).filter_map(|p| p.get("id")?.as_u64()).map(NodeId).collect()
+}
+
+/// Whether a mesh or an envelope whose points the drag `it` names by index has other rows or columns
+/// in `doc` than in the document the drag began from, or a grid in only one of them. The tool gives
+/// the meshes it drags points of (`dragged`) from the press on, before the drag's first preview.
+/// After a second press during a drag, the preview can still name points of another mesh.
+fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Document) -> bool {
+    if it.dialog {
+        return false;
+    }
+    if let Some((cmd, p)) = &it.preview {
+        dragged.extend(previewed_meshes(cmd, p));
+    }
+    dragged.into_iter().any(|id| {
+        let size = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
+        size(&it.doc) != size(doc)
+    })
 }
 
 /// The journal entries that select `selection` again in `doc` after `made`, the selection a
@@ -2292,9 +2538,10 @@ fn selection_steps_load_paints(steps: &[(String, Value)]) -> bool {
 }
 
 /// The journal entry for `preview` and the commands run directly inside it after it, `direct`: the preview alone, or
-/// one `command.batch` that runs the preview's steps and then each direct command.
+/// one `command.batch` that runs the preview's steps and then each direct command. A lone output
+/// already recorded before a save also needs a batch for its step flag.
 fn preview_with_direct(mut preview: (String, Value), direct: Vec<(String, Value)>) -> (String, Value) {
-    if direct.is_empty() {
+    if direct.is_empty() && preview.1[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true {
         preview
     } else if preview.0 == "command.batch" {
         // Artboards are resolved in the preview's steps. Its execution restrictions must
@@ -2337,6 +2584,7 @@ fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
     }
     let restored = params.as_object_mut().and_then(|p| p.remove(cmd::fileio::RESTORED_SELECTION));
     let keep_paints = params.as_object_mut().and_then(|p| p.remove(cmd::fileio::KEEP_NEW_ART_PAINTS));
+    let output_recorded = params.as_object_mut().and_then(|p| p.remove(cmd::fileio::PREVIEW_OUTPUT_RECORDED));
     let mut step = serde_json::json!({ "command": command, "params": params, "standalonePaints": true });
     if let Some(restored) = restored {
         step[cmd::fileio::RESTORED_SELECTION] = restored;
@@ -2344,5 +2592,50 @@ fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
     if let Some(keep_paints) = keep_paints {
         step[cmd::fileio::KEEP_NEW_ART_PAINTS] = keep_paints;
     }
+    if let Some(output_recorded) = output_recorded {
+        step[cmd::fileio::PREVIEW_OUTPUT_RECORDED] = output_recorded;
+    }
     step
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Session;
+
+    /// The output batch joins the group that drew its art as soon as it is inserted, before the save is journaled.
+    /// Cancel drops those entries, so replay leaves the drawing and the files already written by the live session.
+    #[test]
+    fn preview_output_before_save_leaves_the_journal_with_its_canceled_undo_group() {
+        let dir = vectorcraft_testkit::TempDir::new("group-preview-output");
+        let export = dir.join("selection.svg");
+        let save = dir.join("drawing.svg");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 30, "height": 30})).unwrap();
+        let drawn = s.doc().unwrap().selection.objects[0];
+        s.begin_interaction("Move").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview("object.move", &json!({"ids": [drawn.0], "dx": 37, "dy": 0})).unwrap();
+        s.execute("document.exportSelection", &json!({"path": export})).unwrap();
+
+        // Exercise insertion separately from the save's own journal bookkeeping.
+        let mut at = s.journal.len();
+        s.journal_preview_output_before_save("file.saveCopy", &mut at);
+        s.execute("file.saveCopy", &json!({"path": save})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        let exported = std::fs::read(&export).unwrap();
+        let saved = std::fs::read(&save).unwrap();
+
+        assert!(s.doc().unwrap().doc.node(drawn).is_none());
+        let mut replayed = Session::new();
+        for (id, params) in s.journal.iter() {
+            replayed.replay(id, params).unwrap();
+        }
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+        assert_eq!(std::fs::read(&export).unwrap(), exported);
+        assert_eq!(std::fs::read(&save).unwrap(), saved);
+    }
 }

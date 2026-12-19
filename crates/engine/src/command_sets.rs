@@ -59,9 +59,10 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
-/// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
+/// passes to Edit Symbol; the source box inferred by Free Distort; and the flag that keeps a screen
+/// export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 44] = [
+const REPLAY_ONLY: [(&str, &str); 45] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -106,13 +107,14 @@ const REPLAY_ONLY: [(&str, &str); 44] = [
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
+    ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
 ];
 
 pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
+/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values or batch step flags for files already written.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
@@ -136,6 +138,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
         && let Some(Value::Array(steps)) = p.get_mut("commands")
     {
         for step in steps {
+            if let Some(step) = step.as_object_mut() {
+                step.remove(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED);
+            }
             let id = step.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
             if let Some(p) = step.get_mut("params") {
                 strip(&id, p);
@@ -150,6 +155,7 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 /// fonts can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
+    "document.exportFontSpecimen",
     "document.exportFontCollection",
     "script.run",
     "command.batch",
@@ -177,6 +183,13 @@ pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
 }
 
+/// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's
+/// or a plug-in run's end sets both, so these wait for it as edits do
+/// ([`crate::Session::execute`]).
+pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
+    id.starts_with("clipboard.import") || id == "object.repeater.geometry.copy"
+}
+
 /// Does command `id` first install the plug-ins still loading on other threads
 /// ([`crate::Session::finish_plugin_loads`])? Plug-in commands do, a plug-in's own commands
 /// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
@@ -189,6 +202,14 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// dynamic symbol instance's art selected, they read the instance as queries do
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
+
+const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen"];
+
+/// Whether this query writes a file and journals the successful write. With no path, a font
+/// export reads the preview on show and returns the bytes.
+pub fn journaled_file_query(id: &str, params: &Value) -> bool {
+    JOURNALED_FILE_QUERIES.contains(&id) && params.get("path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty())
+}
 
 /// Commands that act on the selection and take `ids` by selecting them first (`select.set`, with
 /// its checks), then running as on the selection: the result and the selection afterwards are the

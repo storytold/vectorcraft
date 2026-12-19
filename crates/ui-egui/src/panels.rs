@@ -1123,20 +1123,41 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
+/// A command's label and its current shortcut in this window, as a tool's tip names its key.
+fn with_key(ctx: &egui::Context, label: &str, id: &str) -> String {
+    match craft::ui::runtime::commands::chord(ctx, &crate::keymap::command_of(id)) {
+        Some(chord) => format!("{label} ({})", chord.display(crate::keymap::platform())),
+        None => label.to_owned(),
+    }
+}
+
+/// The two wells and the Swap and Default buttons, with their current keys and the wells' double-click action.
+pub(crate) fn proxy_names(ctx: &egui::Context) -> [String; 4] {
+    let well =
+        |label| crate::i18n::fmt(tl!("{well}, double-click for the Color Picker"), &[("well", with_key(ctx, label, "paint.toggleActive").as_str())]);
+    [
+        well(tl!("Fill")),
+        well(tl!("Stroke")),
+        with_key(ctx, tl!("Swap Fill and Stroke"), "paint.swap"),
+        with_key(ctx, tl!("Default Fill and Stroke"), "paint.default"),
+    ]
+}
+
 /// The Fill and Stroke wells of a proxy, for this proxy and the Color panel's pair: a color, a
 /// gradient or None drawn as itself, a pattern as the well's plain fill (no texture is supplied), "?"
 /// when the selected objects' paints differ, and the stroke as a ring.
 pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWell; 2] {
     let (fill, stroke) = current_paints(app);
-    paint_wells(&fill, &stroke, mixed_paints(app, ctx))
+    let (fill, stroke) = (crate::panels::color::indicator_paint(app, &fill), crate::panels::color::indicator_paint(app, &stroke));
+    paint_wells(&fill, &stroke, mixed_paints(app, ctx), &proxy_names(ctx))
 }
 
 /// The Fill and Stroke wells of `fill` and `stroke`, each "?" where `mixed` (the fill's and the stroke's) holds.
-fn paint_wells(fill: &Paint, stroke: &Paint, mixed: (bool, bool)) -> [PairWell; 2] {
-    let well = |label: &'static str, paint: &Paint, mixed: bool| {
-        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
+fn paint_wells(fill: &Paint, stroke: &Paint, mixed: (bool, bool), names: &[String; 4]) -> [PairWell; 2] {
+    let well = |label: &str, paint: &Paint, mixed: bool| {
+        PairWell::paint(label.to_owned(), if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
     };
-    [well(tl!("Fill"), fill, mixed.0), well(tl!("Stroke"), stroke, mixed.1).ring(true)]
+    [well(&names[0], fill, mixed.0), well(&names[1], stroke, mixed.1).ring(true)]
 }
 
 /// The Fill/Stroke proxy ([`draw_proxy`]), whose clicks and drops run at once ([`run_proxy`]).
@@ -1174,6 +1195,12 @@ pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static
     proxy_picks(app, picks);
 }
 
+/// The key of what [`proxy_replayed`] shows, for a view around it that replays while that holds still. How far the
+/// wells grow follows the width of that view, which its own place holds.
+pub(crate) fn proxy_key(app: &VectorcraftApp, ctx: &egui::Context) -> u128 {
+    craft::ui::contract::MemoKey::of(&ProxyInputs::of(app, ctx, &mut Vec::new(), true, false))
+}
+
 /// What a Fill/Stroke proxy shows and reads: the fill's and stroke's paints, whether each is "?", which one is active,
 /// and the active document its drags come from and its drops go to.
 #[derive(craft::ui::contract::MemoProps)]
@@ -1185,6 +1212,12 @@ struct ProxyInputs<'a> {
     fill: Paint,
     #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
     stroke: Paint,
+    /// The fill and the stroke as the wells show them: in a CMYK document their nearest CMYK
+    /// reproduction, in a working-RGB paint. The paints above keep the stored values for drags.
+    #[memo_props(covered_by = "paints", reason = "derived from fill, stroke and the document colour mode in paints")]
+    fill_display: Paint,
+    #[memo_props(covered_by = "paints", reason = "derived from fill, stroke and the document colour mode in paints")]
+    stroke_display: Paint,
     /// The color settings the wells convert the paints with ([`color_key`]); 0 for a proxy that is not memoized.
     color: u64,
     /// The selected objects' fills differ ("?").
@@ -1199,6 +1232,8 @@ struct ProxyInputs<'a> {
     current: Option<[u64; 2]>,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
+    /// Live labels also invalidate the replay when a shortcut is changed or removed.
+    names: [String; 4],
     /// The wells grow to take the width the proxy is offered (a Tools rail of two or more columns).
     fill_width: bool,
     /// What the proxy reported in the pass.
@@ -1211,11 +1246,15 @@ impl<'a> ProxyInputs<'a> {
     fn of(app: &VectorcraftApp, ctx: &egui::Context, picks: &'a mut Vec<ProxyPick>, keyed: bool, fill_width: bool) -> ProxyInputs<'a> {
         let (fill, stroke) = current_paints(app);
         let (fill_mixed, stroke_mixed) = mixed_paints(app, ctx);
-        let (paints, color) = if keyed { (format!("{fill:?}\n{stroke:?}"), color_key()) } else { (String::new(), 0) };
+        let cmyk = crate::panels::color::cmyk_document(app);
+        let (paints, color) = if keyed { (format!("{cmyk}\n{fill:?}\n{stroke:?}"), color_key()) } else { (String::new(), 0) };
+        let (fill_display, stroke_display) = (crate::panels::color::indicator_paint(app, &fill), crate::panels::color::indicator_paint(app, &stroke));
         ProxyInputs {
             paints,
             fill,
             stroke,
+            fill_display,
+            stroke_display,
             color,
             fill_mixed,
             stroke_mixed,
@@ -1223,6 +1262,7 @@ impl<'a> ProxyInputs<'a> {
             enabled: paint_controls_enabled(app),
             current: app.session.active().map(|st| [st.uid, st.reverts]),
             lang: crate::i18n::current(),
+            names: proxy_names(ctx),
             fill_width,
             picked: craft::ui::contract::Outbox::new(picks),
         }
@@ -1253,13 +1293,13 @@ fn show_proxy(p: &mut ProxyInputs<'_>, ui: &mut Ui) {
 /// Draws the proxy from the same inputs for deferred actions and replayed views.
 fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
     let mixed = (p.fill_mixed, p.stroke_mixed);
-    let wells = paint_wells(&p.fill, &p.stroke, mixed);
+    let wells = paint_wells(&p.fill_display, &p.stroke_display, mixed, &p.names);
     let active = if p.fill_active { Well::Primary } else { Well::Secondary };
     let current = p.current.map(|[uid, reverts]| (uid, reverts));
     let source = current.map(|c| c.0);
     SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
-        .swap_button(tl!("Swap Fill and Stroke"))
-        .default_button(tl!("Default Fill and Stroke"))
+        .swap_button(p.names[2].clone())
+        .default_button(p.names[3].clone())
         .popover(false)
         .fill_width(p.fill_width)
         .enabled(p.enabled)
@@ -1371,8 +1411,9 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         (false, false) => (tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer")),
         (false, true) => (tl!("Fill"), tl!("Fill: click to edit the gradient, Shift-click for the color mixer")),
     };
-    let shown = if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(&paint, &|_| None)) };
-    let fallback = srgba(&paint.color().unwrap_or(Color::BLACK));
+    let shown_paint = crate::panels::color::indicator_paint(app, &paint);
+    let shown = if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(&shown_paint, &|_| None)) };
+    let fallback = srgba(&shown_paint.color().unwrap_or(Color::BLACK));
     let out = PaintChip::new(label, Bind::given(shown), fallback)
         .chip_size(PaintChipSize::Compact)
         .popover(false)

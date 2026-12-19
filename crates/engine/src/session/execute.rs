@@ -1,7 +1,8 @@
 use super::{
-    CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
-    cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
+    CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
+    TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
 /// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
@@ -38,6 +39,41 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
 fn unchanged_font_settings(id: &str, r: &Value) -> bool {
     (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
         || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
+}
+
+/// Buffer a direct command along with any completed screen export it made.
+fn buffer_preview_command(
+    it: &mut Interaction,
+    id: &str,
+    params: Value,
+    result: &Value,
+    ran_defaults_only: bool,
+    basic: bool,
+    (selection_changed, defaults_changed): (bool, bool),
+) {
+    // A confirmation request (an export or package that would replace files) leaves the settings untouched.
+    // Replaying it could write files or remember settings if the original collision no longer exists.
+    if result.get("replaces").is_some() {
+        return;
+    }
+    if id == "document.exportForScreens" {
+        // Folder exports report file names or a ZIP byte count. In-memory exports return file objects or ZIP data.
+        if result.get("dataBase64").is_none() && (result["bytes"].is_number() || result["files"].get(0).is_some_and(Value::is_string)) {
+            it.screen_exports_written.insert(it.preview_commands.len());
+        }
+    }
+    // An unapplied tool preview is replaced by the direct edit.
+    if it.preview_queued {
+        it.preview = None;
+        it.preview_warn_on_snap = false;
+        it.preview_queued = false;
+    }
+    // Cancellation must preserve the baseline defaults even when the restored selection
+    // would otherwise replace them through appearance inheritance.
+    it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &params);
+    it.preview_selection_changed |= selection_changed;
+    it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
+    it.preview_commands.push((id.to_string(), params));
 }
 
 impl Session {
@@ -203,15 +239,15 @@ impl Session {
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
-        // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
-        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
+        // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
+        let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
+        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {
             return Err(EngineError::Busy);
         }
         // A command-calling plug-in run blocks external document, selection and preference changes.
         // Its completion command can still apply the output.
         let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
-        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects))
-            || id.starts_with("clipboard.import");
+        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects)) || replaces_clipboard;
         if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
             return Err(EngineError::PluginBusy);
         }
@@ -229,17 +265,33 @@ impl Session {
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
-        // journaled (`Session::journal_query`), so it is one too.
-        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        // journaled (`Session::journal_query`), so it is one too, and so is a font export that
+        // writes a file at `path`.
+        let writes_file = journaled_file_query(id, params);
+        let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
-        let execute = |s: &mut Session| s.execute_spec(spec, id, params, run_spec, preview);
-        let r = if self.depth == 0 {
-            self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
-        } else {
-            execute(self)
+        let targeted = params.get("ids").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
+        // Restore the caller's suppression before an outside command resumes the preview.
+        let outer_suppression = self.suppress_step_subject;
+        let execute = |s: &mut Session| {
+            s.suppress_step_subject |= targeted;
+            let r = s.execute_spec(spec, id, params, run_spec, preview);
+            s.suppress_step_subject = outer_suppression;
+            r
         };
+        // A panic in a command that a plug-in calls passes through here to the guard around that
+        // call, after which the session runs on: both flags are put back before it carries on.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.depth == 0 {
+                self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
+            } else {
+                execute(self)
+            }
+        }));
+        self.suppress_step_subject = outer_suppression;
         self.reading = outer;
+        let r = r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
         }
@@ -386,7 +438,7 @@ impl Session {
         };
         // The entries the command journals belong to the undo groups of the documents it edits, and to
         // the group of the document it starts in when it ends there too.
-        let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
@@ -474,25 +526,14 @@ impl Session {
             // survives preview cancellation and must not turn layout cache changes into an undo step.
             // Commands that leave typing active are already accepted independently of its
             // replaceable text preview. Journal them now without consuming that preview.
-            let (selection_changed, defaults_changed) = drawing_state.map_or((false, false), |(selection, paint)| {
+            let changes = drawing_state.map_or((false, false), |(selection, paint)| {
                 (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
             });
-            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
-                // Commands run directly in a panel's preview change its shown document. Keep them
-                // with the preview for replay; replacing or canceling the preview discards them too.
-                // An unapplied tool preview is replaced by the direct edit, not journaled as art.
-                if it.preview_queued {
-                    it.preview = None;
-                    it.preview_warn_on_snap = false;
-                    it.preview_queued = false;
-                }
-                // Cancellation must preserve the baseline defaults even when the restored selection
-                // would otherwise replace them through appearance inheritance.
-                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);
-                it.preview_selection_changed |= selection_changed;
-                it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
-                it.preview_commands.push((id.to_string(), p));
+            let buffered = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|it| super::edit::journals_in_preview(it, id, typing));
+            if let Some(it) = buffered {
+                buffer_preview_command(it, id, p, &r, ran_defaults_only, basic, changes);
             } else {
+                self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p));
             }
@@ -542,6 +583,16 @@ impl Session {
         let noted = self.noted(params);
         (self.journal_note, self.note_depth) = outer;
         Ok((r?, noted))
+    }
+
+    /// [`Session::preview`] run by a command: the preview notes what it took from the preferences or
+    /// the clock in its own params, as [`Session::execute_step`] runs a step.
+    pub(crate) fn preview_step(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
+        self.note_depth = self.depth + 1;
+        let r = self.preview(id, params);
+        (self.journal_note, self.note_depth) = outer;
+        r
     }
 
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
@@ -596,21 +647,48 @@ impl Session {
         std::mem::take(&mut self.shape_drawn)
     }
 
+    /// The files the engine's own save commands (on their own or as steps of a batch, an action or a
+    /// script) wrote since the last call as their documents' own, the last one for each document. A
+    /// frontend that watches its documents' files asks this. A save the frontend writes itself
+    /// ([`cmd::fileio::SaveJob`]) is not listed.
+    pub fn take_saved_files(&mut self) -> Vec<cmd::fileio::SavedFile> {
+        std::mem::take(&mut self.saved_files)
+    }
+
+    /// Keeps `saved` for [`Session::take_saved_files`], under the document's own path, when it is its
+    /// document's own file (also reached through `..` or a link). A copy written to another file
+    /// leaves what is kept as it is.
+    pub(crate) fn note_saved_file(&mut self, mut saved: cmd::fileio::SavedFile) {
+        let docs = &self.docs;
+        let own = docs.iter().find(|d| d.uid == saved.uid).and_then(|d| d.path.as_ref());
+        let Some(own) = own.filter(|own| **own == saved.path || cmd::fileio::same_file(own, &saved.path)) else { return };
+        saved.path.clone_from(own);
+        self.saved_files.retain(|f| f.uid != saved.uid && docs.iter().any(|d| d.uid == f.uid));
+        self.saved_files.push(saved);
+    }
+
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
-    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
+    /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
-            // An action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
-            .filter(|(id, p)| !(id == "command.batch" && p.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
+            .filter(|(id, p)| Self::action_records(id, p))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
                 (id, p)
             })
             .collect()
+    }
+
+    /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced
+    /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is. So are
+    /// the preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]):
+    /// an action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+    pub fn action_records(id: &str, params: &Value) -> bool {
+        !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through

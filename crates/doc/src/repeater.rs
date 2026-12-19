@@ -19,6 +19,7 @@ mod path_layout;
 mod radial_layout;
 mod scatter_layout;
 
+use crate::repeater_path::nearest_steps;
 use crate::repeater_recursion::{RepeaterRecursion, checked_recursion_tiles};
 use crate::repeater_shapes::RepeaterShapes;
 use crate::repeater_template::{NamedTile, RepeaterTemplate};
@@ -121,6 +122,16 @@ pub struct RepeaterGrid {
     /// The orientation already applied to the source by transforms of the whole Repeater.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub guide_art_angle: f64,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub source_selection: crate::repeater_sources::SourceSelection,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub source_seed: u32,
+    /// Apply the boundary's object-level geometry effects to its copies as a group.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub distorted: bool,
+    /// Evaluated by the effects layer and saved for layout and export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_distortion: Option<Box<BoundaryDistortion>>,
     /// The width of a cell.
     pub extent_w: f64,
     /// The height of a cell.
@@ -178,6 +189,10 @@ impl RepeaterGrid {
             recursion_options: Box::default(),
             template: None,
             guide_art_angle: 0.0,
+            source_selection: crate::repeater_sources::SourceSelection::Together,
+            source_seed: 0,
+            distorted: false,
+            boundary_distortion: None,
             extent_w: w,
             extent_h: h,
             space_x: w / 4.0,
@@ -224,7 +239,9 @@ impl RepeaterGrid {
 
     /// A Recursion layout needs the boundary sample even without a colorizer or size adjustment.
     pub fn needs_backdrop(&self) -> bool {
-        self.geometry == RepeaterGeometry::Recursion || self.backdrop.reads_art()
+        self.geometry == RepeaterGeometry::Recursion
+            || self.backdrop.reads_art()
+            || self.source_selection == crate::repeater_sources::SourceSelection::Backdrop
     }
 
     /// The normalized luminance of a stored sample, when available.
@@ -274,6 +291,9 @@ impl RepeaterGrid {
     /// give the copies the transformed Repeater's copies would have had transformed; a skew is
     /// followed only along the grid's axes.
     pub fn transform(&mut self, a: Affine) {
+        if let Some((outline, _)) = self.boundary_distortion.as_deref_mut().and_then(|distortion| distortion.outline.as_mut()) {
+            outline.transform(a);
+        }
         let (sin, cos) = self.angle.to_radians().sin_cos();
         let linear = |v: Vec2| a * Point::new(v.x, v.y) - a * Point::ZERO;
         let across = linear(Vec2::new(cos, sin));
@@ -332,6 +352,13 @@ impl RepeaterGrid {
             self.backdrop.sample = None;
         }
     }
+}
+
+/// A boundary's outline after its live shape effects, and the effects of the containing object.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryDistortion {
+    pub outline: Option<(craft_geom::PathData, FillRule)>,
+    pub effects: Vec<crate::Effect>,
 }
 
 /// A cell of the layout: its column and row, counted from the cell at the boundary's center, and
@@ -620,7 +647,7 @@ fn sort_levels(len: usize) -> usize {
 /// from its center on each side, in paint order.
 #[cfg(test)]
 fn cells(grid: &RepeaterGrid, half: Vec2, mut keep: impl FnMut(&Cell) -> bool) -> Vec<Cell> {
-    cells_indexed(grid, half, None, None, |c, _| Some(keep(c))).unwrap_or_default()
+    cells_indexed(grid, half, None, None, |c, _| Some(keep(c))).unwrap_or_default().into_iter().map(|(cell, _)| cell).collect()
 }
 // Keep integer indices and the next two-index increment exact in floating-point cell centers.
 fn cell_index(value: f64) -> Option<i64> {
@@ -630,7 +657,7 @@ fn cell_index(value: f64) -> Option<i64> {
 
 fn cell_axis(fixed: bool, half: f64, extent: f64, step: f64, shift: f64, reverse: bool) -> Option<(f64, f64, i64, i64)> {
     if fixed {
-        let n = cell_index((2.0 * half / step).round().max(1.0))?;
+        let n = cell_index(nearest_steps(2.0 * half / step).max(1.0))?;
         let fitted = if half > 0.0 { 2.0 * half / n as f64 } else { step };
         Some(if reverse { (fitted, half - fitted / 2.0, 1 - n, 0) } else { (fitted, -half + fitted / 2.0, 0, n - 1) })
     } else {
@@ -661,7 +688,7 @@ fn cells_indexed(
     index: Option<&BoundaryIndex>,
     shared: Option<&dyn Fn(u64) -> Option<()>>,
     mut keep: impl FnMut(&Cell, &mut LayoutWork<'_>) -> Option<bool>,
-) -> Option<Vec<Cell>> {
+) -> Option<Vec<(Cell, u64)>> {
     let step = grid.step();
     if index.is_some()
         && [half.x / step.x, half.y / step.y, grid.extent_w / step.x, grid.extent_h / step.y]
@@ -724,6 +751,15 @@ fn cells_indexed(
 
     let reverse_outer = grid.reverse_rows && !grid.vertical_first;
     let reverse_inner = grid.reverse_rows && grid.vertical_first;
+    // Index into the complete grid before boundary pruning. The indices of interior
+    // cells remain the same when clipping adds or removes edge cells. The index ranges can reach
+    // 2^51 cells on a side, so the arithmetic wraps instead of overflowing.
+    let ordinal = |a: i64, b: i64| {
+        let row = if reverse_outer { outer.1.wrapping_sub(a) } else { a.wrapping_sub(outer.0) };
+        let column = if reverse_inner { inner.1.wrapping_sub(b) } else { b.wrapping_sub(inner.0) };
+        let width = inner.1.wrapping_sub(inner.0).wrapping_add(1);
+        (row as u64).wrapping_mul(width as u64).wrapping_add(column as u64)
+    };
     if reverse_outer {
         ranges.reverse();
     }
@@ -785,7 +821,7 @@ fn cells_indexed(
                 }
                 let c = Cell { column: i, row: j, at: Point::new(x, y) };
                 if keep(&c, &mut work)? {
-                    out.push(c);
+                    out.push((c, ordinal(a, b)));
                 }
             }
         }
@@ -938,6 +974,7 @@ pub(crate) fn measured_repeater_transforms(
 pub(crate) struct RepeatInstance {
     pub transform: Affine,
     pub color: Option<[u8; 3]>,
+    pub ordinal: u64,
     /// A named Template area draws this source only; other layouts use the source policy.
     pub source: Option<usize>,
 }
@@ -973,7 +1010,7 @@ fn recursion_instances(
     let source_to_doc = grid.source_frame().inverse();
     let doc_to_boundary = frame.inverse();
     let to_origin = Affine::translate(-(source_to_doc * source.center()).to_vec2());
-    for tile in tiles {
+    for (ordinal, tile) in tiles.into_iter().enumerate() {
         work.charge(1)?;
         let at = from_layout.transform_rect_bbox(tile.bounds).center();
         if !grid.clipped && !index.inside_limited(index.rule, at, &mut work)? {
@@ -999,9 +1036,24 @@ fn recursion_instances(
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, source: None });
+        result.push(RepeatInstance { transform, color, ordinal: ordinal as u64, source: None });
     }
     Some(result)
+}
+
+/// The largest scale and rotation the backdrop gives a Template copy.
+fn largest_template_modifiers(grid: &RepeaterGrid) -> (f64, f64) {
+    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
+    grid.backdrop.modifiers(darkest)
+}
+
+/// How far the art of a Template copy can reach from the center of its area: fitted art is
+/// centered and contained in its area, and the backdrop scales and turns it about that center.
+pub(crate) fn template_copy_reach(grid: &RepeaterGrid) -> Option<f64> {
+    let template = grid.template.as_deref()?;
+    let (max_scale, _) = largest_template_modifiers(grid);
+    let half_diagonal = template.areas().iter().fold(0.0_f64, |reach, area| reach.max(area.bounds.width().hypot(area.bounds.height()) / 2.0));
+    Some(max_scale.max(1.0) * half_diagonal)
 }
 
 fn template_instances(
@@ -1013,8 +1065,7 @@ fn template_instances(
     shared: Option<&dyn Fn(u64) -> Option<()>>,
 ) -> Option<Vec<RepeatInstance>> {
     let template = grid.template.as_deref()?;
-    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
-    let (max_scale, max_rotation) = grid.backdrop.modifiers(darkest);
+    let (max_scale, max_rotation) = largest_template_modifiers(grid);
     let candidates = if grid.clipped && (max_scale > 1.0 || max_rotation != 0.0) {
         // Fitted art is centered and contained in its authored area. Account for
         // growth along each axis and for the other axis turning into it.
@@ -1052,7 +1103,7 @@ fn template_instances(
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, source: Some(placement.source) });
+        result.push(RepeatInstance { transform, color, ordinal: 0, source: Some(placement.source) });
     }
     Some(result)
 }
@@ -1089,7 +1140,8 @@ fn guide_instances(
     // Set when a copy's transform is not finite, which fails the layout rather than running out of work.
     let non_finite = std::cell::Cell::new(false);
     // The copy at a sampled placement, or `Some(None)` for one that a clipped boundary leaves out.
-    // Each candidate is charged, rejected ones included.
+    // Each candidate is charged, rejected ones included. The caller sets the copy's ordinal, which
+    // counts every candidate, so rejecting one does not change the others' sources.
     let instance = |place: crate::repeater_path::PathPlacement, work: &mut LayoutWork<'_>| {
         work.charge(1)?;
         let at = local_to_guide * place.at;
@@ -1117,10 +1169,15 @@ fn guide_instances(
                 return Some(None);
             }
         }
-        Some(Some(RepeatInstance { transform, color, source: None }))
+        Some(Some(RepeatInstance { transform, color, ordinal: 0, source: None }))
     };
+    let mut next_ordinal = 0;
     let visit = |place, work: &mut LayoutWork<'_>| {
-        result.extend(instance(place, work)?);
+        if let Some(mut candidate) = instance(place, work)? {
+            candidate.ordinal = next_ordinal;
+            result.push(candidate);
+        }
+        next_ordinal += 1;
         Some(result.len() < MAX_REPEATER_CELLS)
     };
     if grid.geometry.is_scatter() {
@@ -1136,6 +1193,7 @@ fn guide_instances(
         let required = grid.scatter_options.count as usize;
         let mut judged = 0usize;
         let finished = grid.scatter_options.visit(grid.geometry, bounds, footprint, |place| {
+            let ordinal = judged as u64;
             judged += 1;
             // A candidate the minimum separation rejects is still charged.
             let Some(place) = place else {
@@ -1144,7 +1202,7 @@ fn guide_instances(
             };
             let accepted = instance(place, &mut work)?;
             let kept = accepted.is_some();
-            result.extend(accepted);
+            result.extend(accepted.map(|copy| RepeatInstance { ordinal, ..copy }));
             Some(kept)
         });
         // An exhausted shared allowance interrupts the measurement, and a copy without a finite
@@ -1156,14 +1214,15 @@ fn guide_instances(
     } else if grid.geometry == RepeaterGeometry::Sunflower {
         // The selection keeps the copies it tested, so no candidate is measured twice.
         let mut exhausted = false;
-        let mut kept = grid.radial_options.sunflower_select(bounds, p, source.height(), |place| {
+        let mut kept = grid.radial_options.sunflower_select(bounds, p, source.height(), |index, place| {
             if exhausted {
                 return None;
             }
-            instance(place, &mut work).unwrap_or_else(|| {
+            let copy = instance(place, &mut work).unwrap_or_else(|| {
                 exhausted = true;
                 None
-            })
+            })?;
+            Some(RepeatInstance { ordinal: index as u64, ..copy })
         });
         if exhausted {
             return None;
@@ -1264,7 +1323,7 @@ pub(crate) fn measured_repeater_instances_with_sources(
     let unrotate = rotate.inverse();
     cells_indexed(grid, half, Some(&index), shared, keep)?
         .into_iter()
-        .map(|c| {
+        .map(|(c, ordinal)| {
             let f = &grid.flips;
             let mut flip_x = false;
             let mut flip_y = false;
@@ -1289,7 +1348,7 @@ pub(crate) fn measured_repeater_instances_with_sources(
                 * Affine::scale(s * scale)
                 * to_origin
                 * unrotate;
-            transform.is_finite().then_some(RepeatInstance { transform, color, source: None })
+            transform.is_finite().then_some(RepeatInstance { transform, color, ordinal, source: None })
         })
         .collect()
 }
@@ -1342,6 +1401,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// How many copies `grid` places in a `width` by `height` boundary, unturned and then turned about
+    /// its center by several angles.
+    fn counts_when_turned(grid: &RepeaterGrid, source: Rect, width: f64, height: f64) -> Vec<(f64, usize)> {
+        let boundary = square(Rect::new(40.0, 25.0, 40.0 + width, 25.0 + height));
+        let center = Vec2::new(40.0 + width / 2.0, 25.0 + height / 2.0);
+        [0.0_f64, 7.0, 15.0, 30.0, 33.3, 45.0, 60.0, 90.0, 123.0, 180.0, 211.0, 270.0, 315.0]
+            .into_iter()
+            .map(|degrees| {
+                let turn = Affine::translate(center) * Affine::rotate(degrees.to_radians()) * Affine::translate(-center);
+                let mut turned = grid.clone();
+                turned.transform(turn);
+                let placed = (turned.source_frame() * turn).transform_rect_bbox(source);
+                let sources = [NamedTile { name: "tile", bounds: placed }];
+                let boundary = turn * boundary.clone();
+                let copies = measured_repeater_instances_with_sources(&turned, placed, &boundary, FillRule::NonZero, &sources, None);
+                (degrees, copies.unwrap().len())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn turning_a_repeater_keeps_its_number_of_copies() {
+        use crate::repeater_shapes::ShapeGuide;
+
+        // Every size here divides evenly by the step that fills it, or ends on half a step for the
+        // fixed tile count. `expected` is the number of copies in the unturned layout.
+        let source = Rect::new(0.0, 0.0, 10.0, 2.5);
+        let mut changed = vec![];
+        let mut check = |name: &str, (width, height): (f64, f64), expected: usize, set: &dyn Fn(&mut RepeaterGrid)| {
+            let mut grid = RepeaterGrid::for_source(source);
+            set(&mut grid);
+            let counts = counts_when_turned(&grid, source, width, height);
+            if counts.iter().any(|(_, count)| *count != expected) {
+                changed.push(format!("{name}, {expected} copies: {counts:?}"));
+            }
+        };
+        check("sunflower", (100.0, 100.0), 64, &|g| g.geometry = RepeaterGeometry::Sunflower);
+        for (geometry, shape, mode, expected) in [
+            (RepeaterGeometry::OffsetPath, GuideShape::Line, PathMode::Distance, 63),
+            (RepeaterGeometry::OffsetPath, GuideShape::Line, PathMode::Nodes, 18),
+            (RepeaterGeometry::OffsetPath, GuideShape::Rectangle, PathMode::Distance, 40),
+            (RepeaterGeometry::OffsetPath, GuideShape::Ellipse, PathMode::Distance, 32),
+            (RepeaterGeometry::ZigZag, GuideShape::Line, PathMode::Distance, 96),
+            (RepeaterGeometry::ZigZag, GuideShape::Line, PathMode::Nodes, 105),
+            (RepeaterGeometry::Waves, GuideShape::Line, PathMode::Distance, 96),
+            (RepeaterGeometry::Waves, GuideShape::Line, PathMode::Nodes, 105),
+            (RepeaterGeometry::Concentric, GuideShape::Line, PathMode::Distance, 37),
+        ] {
+            check(&format!("{geometry:?} {shape:?} {mode:?}"), (80.0, 60.0), expected, &|g| {
+                g.geometry = geometry;
+                g.path_options.shape = shape;
+                g.path_options.mode = mode;
+                g.path_options.gap = 5.0;
+                g.radial_options.gap = 10.0;
+            });
+        }
+        for (guide, ring_spacing, expected) in
+            [(ShapeGuide::Circle, 12.5, 65), (ShapeGuide::Rectangle, 12.5, 80), (ShapeGuide::Rectangle, -12.5, 80), (ShapeGuide::Boundary, -12.5, 80)]
+        {
+            check(&format!("{guide:?} rings {ring_spacing} pt apart"), (100.0, 100.0), expected, &|g| {
+                g.geometry = RepeaterGeometry::Shapes;
+                g.shape_options.guide = guide;
+                g.shape_options.ring_spacing = ring_spacing;
+            });
+        }
+        check("recursion", (96.0, 64.0), 6, &|g| g.geometry = RepeaterGeometry::Recursion);
+        check("template", (100.0, 60.0), 15, &|g| {
+            let area = crate::repeater_template::TemplateArea { name: "tile".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+            g.geometry = RepeaterGeometry::Template;
+            g.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+        });
+        check("grid with a fixed tile count", (90.0, 70.0), 20, &|g| {
+            (g.extent_w, g.space_x, g.extent_h, g.space_y) = (16.0, 4.0, 16.0, 4.0);
+            g.fixed_tile_count = true;
+        });
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
     }
 
     #[test]
@@ -1942,6 +2079,39 @@ mod tests {
                 for (copy, center) in copies.iter().zip(&initial) {
                     assert!((*copy * (movement * source.center()) - movement * *center).hypot() < 1e-7, "{geometry:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scattered_and_sunflower_copies_count_rejected_candidates_in_their_ordinals() {
+        let source = Rect::new(0.0, 0.0, 4.0, 4.0);
+        // Half of its bounding box, so the boundary rejects candidates.
+        let mut half = BezPath::new();
+        half.move_to((0.0, 0.0));
+        half.line_to((100.0, 0.0));
+        half.line_to((0.0, 100.0));
+        half.close_path();
+        for geometry in [
+            RepeaterGeometry::Random,
+            RepeaterGeometry::Dispersed,
+            RepeaterGeometry::Halton,
+            RepeaterGeometry::Hammersley,
+            RepeaterGeometry::Scattered,
+            RepeaterGeometry::Sunflower,
+        ] {
+            let mut grid = RepeaterGrid { geometry, clipped: false, ..RepeaterGrid::for_source(source) };
+            grid.scatter_options.count = 60;
+            grid.scatter_options.minimum_separation = 6.0;
+            grid.path_options.fixed_count = 60;
+            let cut = measured_repeater_instances(&grid, source, &half, FillRule::NonZero, None).expect("a layout");
+            assert!(cut.len() > 10, "{geometry:?} places {} copies", cut.len());
+            assert!(cut.windows(2).all(|pair| pair[0].ordinal < pair[1].ordinal), "{geometry:?} numbers its copies in order");
+            assert!(cut.last().unwrap().ordinal >= cut.len() as u64, "{geometry:?} counts the candidates the boundary rejected");
+            // Cycle and Random then use more than one source.
+            for selection in [crate::repeater_sources::SourceSelection::Cycle, crate::repeater_sources::SourceSelection::Random] {
+                let used: std::collections::HashSet<_> = cut.iter().filter_map(|copy| selection.index(3, copy.ordinal, 1, None)).collect();
+                assert_eq!(used.len(), 3, "{geometry:?} {selection:?}");
             }
         }
     }

@@ -106,6 +106,11 @@ pub struct NodeExtras {
     /// pixels knock out what is below instead of being clear. It counts only while
     /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
     pub colorize_opaque: bool,
+    /// An opaque colorized image ([`Self::colorize_opaque`]) that Object › Flatten Transparency
+    /// made opaque to keep its overprint: with Overprint Preview off the canvas draws its white
+    /// pixels clear, as it drew them before. Printing and export keep it opaque. It counts only
+    /// while the image is opaque and overprints ([`crate::Node::colorize_clear_on_screen`]).
+    pub colorize_clear_on_screen: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -114,6 +119,12 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// As a symbol instance, a multiplier for stroke weights, dash lengths and dash offsets in
+    /// the symbol's art ([`Node::art_stroke_scale`]). Character strokes scale with the instance's
+    /// transform alone. Scaling the instance with Scale Strokes & Effects multiplies this factor
+    /// by the transform's mean scale while General › Scale Strokes in Symbol Instances is on.
+    /// `None` uses a factor of 1.
+    pub art_stroke_scale: Option<f64>,
     /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
     /// ordinary symbol staining so gradient paints follow direct copies too.
     pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
@@ -211,9 +222,11 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     colorize: None,
     colorize_overprint: false,
     colorize_opaque: false,
+    colorize_clear_on_screen: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    art_stroke_scale: None,
     repeater_color: None,
     plate_override_strokes: None,
     plate_stain: None,
@@ -295,6 +308,30 @@ impl Node {
     pub fn with_mask(mut self, mask: Option<Box<OpacityMask>>) -> Self {
         self.extras_mut().mask = mask;
         self
+    }
+
+    /// What symbol instance `self` multiplies the stroke weights and dash lengths of its symbol's
+    /// art by ([`NodeExtras::art_stroke_scale`]): 1 for an instance without one and for every
+    /// other object.
+    pub fn art_stroke_scale(&self) -> f64 {
+        match self.kind {
+            NodeKind::SymbolInstance { .. } => self.extras().art_stroke_scale.unwrap_or(1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// Multiply [`Self::art_stroke_scale`] by `k`. A product that is 1 again (within 1e-9) clears
+    /// it. Objects other than symbol instances, and a `k` or a product that is not finite and
+    /// positive, leave it as it is.
+    pub fn scale_art_strokes(&mut self, k: f64) {
+        if !matches!(self.kind, NodeKind::SymbolInstance { .. }) {
+            return;
+        }
+        let scale = self.art_stroke_scale() * k;
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.extras_mut().art_stroke_scale = ((scale - 1.0).abs() > 1e-9).then_some(scale);
     }
 
     /// The extras, if this node has them allocated (for [`crate::mem`]'s estimate).

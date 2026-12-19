@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
 
 /// An in-progress drag: the snapshot the previews are applied to.
@@ -12,6 +14,8 @@ pub struct Interaction {
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
     pub(crate) effect: Option<&'static str>,
+    /// Whether the current preview should keep its plain step label.
+    pub(crate) suppress_subject: bool,
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
@@ -21,8 +25,8 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
-    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
-    /// baseline advances it to the document's next revision.
+    /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
+    /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
@@ -32,6 +36,8 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// Indices of buffered screen exports that finished writing to disk.
+    pub(crate) screen_exports_written: BTreeSet<usize>,
     /// A direct command changed the drawing preview's selection.
     pub(crate) preview_selection_changed: bool,
     /// The drawing preview has explicit new-art paints that automatic reselection should keep.
@@ -42,12 +48,15 @@ pub struct Interaction {
     pub(crate) tool: bool,
     /// A dialog's live preview began it: a command from outside the dialog runs as a step of its
     /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
-    /// (a `file.*` command still runs inside it).
+    /// (commands that read the preview, such as Copy and Export, still run inside it).
     pub dialog: bool,
-    /// A dialog's live preview began it and still owns it. A panel's drag that begins over it
-    /// takes it over: the drag's preview replaces the dialog's, the step gets the drag's label,
-    /// and this flag and [`Interaction::dialog`] are cleared.
+    /// A dialog's live preview began this interaction and still owns it.
+    /// A canvas press or the start of a tool edit cancels it, including a failed preview. A panel gesture
+    /// that takes over the interaction clears it, and saves then write the drawing on show.
     pub dialog_preview: bool,
+    /// A tool edit whose start or press canceled a dialog's live preview
+    /// ([`crate::Session::leave_dialog_preview`]). The dialog waits for the edit to end.
+    pub over_dialog_preview: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
@@ -114,6 +123,7 @@ pub struct Interaction {
 impl Interaction {
     pub(crate) fn clear_preview_commands(&mut self) {
         self.preview_commands.clear();
+        self.screen_exports_written.clear();
         self.preview_selection_changed = false;
         self.preview_defaults_only = false;
     }
@@ -279,6 +289,10 @@ pub struct UndoGroup {
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
+    /// The live and history values of Transform Again when the group began, updated by Undo or Redo
+    /// of a step outside the group. Only a step that follows history updates the live value.
+    /// Cancellation restores both when it drops the group's journal entries, matching journal playback.
+    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
 }
 
 /// A `command.batch` journal entry's number and the steps of it that belong to an undo group
@@ -317,4 +331,11 @@ pub struct UndoScope {
     /// Only used when cancelling a joined scope that converted those colors.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// The objects the group's step named at the scope's start ([`crate::HistoryEntry::subject`]),
+    /// restored when a joined scope is canceled.
+    pub(crate) subject: Option<(&'static str, crate::history::StepSubject, crate::history::Acted)>,
+    /// What Transform Again repeated when the scope began, and the history state's own value then
+    /// ([`crate::DocState::history_transform_again`]): a canceled scope whose journal entries go puts
+    /// both back as they were ([`crate::history::TransformAgain::restore`]).
+    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
 }

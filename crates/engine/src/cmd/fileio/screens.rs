@@ -782,6 +782,9 @@ impl Output {
     }
 }
 
+/// Journal metadata for a completed export whose files an earlier replay step writes.
+pub(crate) const REMEMBER_ONLY: &str = "rememberExportOnly";
+
 /// File → Export for Screens: [`export`] (over the settings of `exportPreset`, when given), with
 /// the params remembered in the document (`document.exportSettings`).
 pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
@@ -789,6 +792,14 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
     let given = p.get("folder").is_some();
     let asked = p;
     let p = with_preset(s, p)?;
+    if s.replaying() && asked[REMEMBER_ONLY] == true {
+        let mut settings = p;
+        if let Some(o) = settings.as_object_mut() {
+            o.remove(REMEMBER_ONLY);
+        }
+        remember(s, &settings);
+        return Ok(Value::Null);
+    }
     let hidden = if given { None } else { str_param(&p, "folder").filter(|f| !f.is_empty() && !super::access::shown(f)) };
     let mut r = export(s, &p, asked).map_err(|e| match hidden {
         Some(folder) => super::access::naming_in_error(e, folder),

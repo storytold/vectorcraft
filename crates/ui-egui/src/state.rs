@@ -1,6 +1,6 @@
 //! Serializable UI state (read and driven by the control channel).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use craft::behavior::canvas::{CanvasView, ZoomScheme};
 use craft::behavior::selection::Selection;
@@ -11,7 +11,17 @@ use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::panel_docking::FloatRect;
 use crate::theme::Brightness;
+
+/// Reads each floating panel record independently, drops those with no usable rect and treats a non-object field as empty.
+fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, FloatRect>, D::Error> {
+    let Value::Object(records) = Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    let usable = |record| serde_json::from_value(record).ok().filter(|saved: &FloatRect| saved.rect().is_some());
+    Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
+}
 
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
 #[derive(Clone, Debug, PartialEq)]
@@ -530,6 +540,9 @@ pub struct UiState {
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
     #[serde(rename = "dock")]
     pub dock_workspace: std::sync::Arc<craft::behavior::dock::Workspace<String>>,
+    /// Each panel's last floating rect in main-window points and its native placement if it floated in an OS window.
+    #[serde(default, deserialize_with = "deserialize_float_rects", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) float_rects: BTreeMap<String, FloatRect>,
     /// The tool each slot of the Tools panel showed last.
     pub tools_last_used: craft::ui::rails::LastUsed<String>,
     /// By a tool rail's panel: the strips torn off it that closed when it was hidden, which come
@@ -610,7 +623,13 @@ pub struct UiState {
     #[serde(skip)]
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
+    #[serde(skip)]
     pub(crate) font_import_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) scroll_to_font_import_error: bool,
+    /// How many PDF specimen exports the Create Font window has started, which numbers each one.
+    #[serde(skip)]
+    pub(crate) font_specimen_exports: u64,
     /// What each drawing's last saved font export left out, in English, by document UID; the
     /// Create Font panel translates each warning when it draws the active drawing's warnings.
     #[serde(skip)]
@@ -926,11 +945,11 @@ pub struct UiState {
     /// change the sets.
     #[serde(skip)]
     pub recording_base: Option<usize>,
-    /// The bytes that the steps recorded so far add to that file, at most, as last counted: (the
-    /// journal's rewrites, the recording's first entry, the journal's length, the bytes)
+    /// The steps recorded so far and the bytes they add to that file, at most, as last counted: (the
+    /// journal's rewrites, the recording's first entry, the journal's length, the steps, the bytes)
     /// ([`vectorcraft_engine::Journal::rewrites`]).
     #[serde(skip)]
-    pub recording_tail: Option<(u64, usize, usize, usize)>,
+    pub recording_tail: Option<(u64, usize, usize, usize, usize)>,
     /// The journal as the recording in progress last checked it against the limits of an action
     /// set file: (its rewrites, its length) ([`crate::panels::actions::after_journaled_edit`]).
     #[serde(skip)]
@@ -958,6 +977,14 @@ pub struct UiState {
     /// File → Open Recent Files uses matching cached paths to find entries to resolve again.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub recent_keys: HashMap<String, String>,
+    /// Entries of [`Self::recent_files`] looked up on disk this session, found or not, so an entry
+    /// with no path in [`Self::recent_keys`] is looked up at most once a session.
+    #[serde(skip)]
+    pub(crate) recent_looked_up: HashSet<String>,
+    /// Entries of [`Self::recent_files`] with a background lookup that has not ended: the automation
+    /// roots each lookup was started under. Noting an entry again drops its lookups from here.
+    #[serde(skip)]
+    pub(crate) recent_pending: HashMap<String, Vec<std::sync::Arc<vectorcraft_engine::file_access::ScopeHandle>>>,
     /// The folder each kind of file pick chose last, by the pick's purpose: the next pick of that
     /// kind starts there (the desktop host's file service).
     #[serde(default)]
@@ -1618,6 +1645,7 @@ impl UiState {
         if !legacy.is_empty() {
             self.shortcut_sets = crate::keymap::stored::legacy(&legacy.overrides, legacy.set.as_deref(), &legacy.holds);
         }
+        crate::shortcut_editor::drop_saved_clicks(&mut self.shortcut_sets);
         self
     }
 
@@ -1661,6 +1689,7 @@ impl Default for UiState {
             legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
+            float_rects: Default::default(),
             tools_last_used: Default::default(),
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),
@@ -1686,6 +1715,8 @@ impl Default for UiState {
             font_studio: None,
             font_drafts: Default::default(),
             font_import_error: None,
+            scroll_to_font_import_error: false,
+            font_specimen_exports: 0,
             font_export_warnings: Default::default(),
             font_export_status: None,
             constrain_pie_angle: false,
@@ -1781,6 +1812,8 @@ impl Default for UiState {
             touch_workspace_restore: None,
             recent_files: vec![],
             recent_keys: HashMap::new(),
+            recent_looked_up: HashSet::new(),
+            recent_pending: HashMap::new(),
             last_folders: HashMap::new(),
             recent_fonts: vec![],
             recent_commands: vec![],
@@ -1898,6 +1931,15 @@ pub(crate) const FONT_INSTALL_POLL: std::time::Duration = std::time::Duration::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_import_error_does_not_persist_in_preferences() -> serde_json::Result<()> {
+        let ui = UiState { font_import_error: Some("Could not show the save dialog.".into()), ..Default::default() };
+        let saved = serde_json::to_value(&ui)?;
+        let restored: UiState = serde_json::from_value(saved)?;
+        assert!(restored.font_import_error.is_none());
+        Ok(())
+    }
 
     /// storytold/vectorcraft#2719: 100% in the zoom field matches Actual Size when Display Print Size is on.
     #[test]

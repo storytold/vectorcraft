@@ -81,6 +81,9 @@ An importer adds a read-only format, `plugin.<id>`, which `document.formats` lis
 holds the extensions File › Open opens with the importer (the lists below describe which are left out). `document.open
 {"path"}` (or `{"name", "dataBase64"}`) opens a file with it when no built-in format reads the file, by its content or
 by its extension, and the importer lists the file's extension; when several do, the one whose id sorts first opens it.
+FreeHand extensions are shared with installed importers. When only the extension suggests FreeHand, an eligible
+importer takes precedence. A recognised FreeHand header or product signature keeps the built-in reader, including
+its input limit and its errors for damaged files. The same rule applies to placement among importers that set `place`.
 `document.open {"importer": "plugin.<id>", "params"?: {…}}` names the importer, which must list the file's extension,
 also one a built-in format reads (an importer that lists `svg` opens an `.svg` only this way). A damaged file of a
 built-in format reports that format's error, and the file is not handed to an importer. The importer's objects become a

@@ -76,13 +76,23 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
 /// the memoized sections land with where direct ones do.
 pub(super) fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+    memoized_with_layout(id, props, None, section, ui);
+}
+
+/// [`memoized`] whose containers measure under the version `layout` instead of the key's: a section whose values change
+/// and whose rows stay starts from what its containers measured last. `None` measures under the key.
+pub(super) fn memoized_with_layout<P: MemoProps>(id: &'static str, props: P, layout: Option<u64>, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
     #[cfg(test)]
     if tests::shown_directly() {
         let mut props = props;
         section(&mut props, ui);
         return;
     }
-    let _ = MemoView::new(id, props, section).shown_out_of_view().show(ui);
+    let view = MemoView::new(id, props, section).shown_out_of_view();
+    let _ = match layout {
+        Some(layout) => view.layout_version(layout).show(ui),
+        None => view.show(ui),
+    };
 }
 
 /// The Document section: its header and [`document_body`].
@@ -142,7 +152,7 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
     Field::new(tl!("Units")).show(ui, |ui, _| {
-        let entries: Vec<Entry<Unit>> = Unit::ALL.iter().map(|u| Entry::new(*u, u.label())).collect();
+        let entries: Vec<Entry<Unit>> = Unit::ALL.iter().map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let out = Select::new(tl!("Units"), Bind::given(p.units), &entries).show(ui);
         if let Some(u) = out.events.committed() {
             p.picked.send(*u);
@@ -313,6 +323,11 @@ pub(super) mod tests {
         DIRECT.with(std::cell::Cell::get)
     }
 
+    /// Makes this thread show the memoized sections directly with `direct`, and in their `MemoView`s without it.
+    pub(in crate::panels::properties) fn show_directly(direct: bool) {
+        DIRECT.with(|d| d.set(direct));
+    }
+
     /// The runs of text the whole Properties panel paints with nothing selected, after idle frames that replay the
     /// memoized sections, with the sections shown in their `MemoView`s or, with `direct`, directly.
     fn panel_texts(direct: bool) -> Vec<(String, egui::Rect)> {
@@ -419,6 +434,27 @@ pub(super) mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(panel.app().session.active().unwrap().doc.units, next, "Enter applies the chosen document unit");
         assert_eq!(panel.app().session.general_unit(), next);
+    }
+
+    /// In a translated interface the Units menu shows the units in that language, and a unit picked from it is still
+    /// the document's unit.
+    #[test]
+    fn the_units_menu_shows_the_units_in_the_interface_language() {
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [points, units] = ["Points", "Units"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([points, units], ["Points", "Units"], "pt-br translates Points and Units");
+        crate::i18n::set_current(pt);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200, "units": "Points"})).unwrap();
+        let mut panel = Panel::new(app, document_sections);
+        panel.room(egui::vec2(400.0, 1000.0));
+        let shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!(panel.app().session.active().unwrap().doc.units, Unit::Picas);
     }
 
     /// Frames that change nothing the sections show replay them instead of laying them out again. A change one of

@@ -846,7 +846,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let unwrapped = layout(db(), &t);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let half = wrapped(Rect::new(150.0, 0.0, 300.0, 200.0).to_path(0.1));
@@ -864,7 +864,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
 fn a_frame_a_wrap_object_covers_overflows_and_a_complex_wrap_shape_is_laid_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let covered = wrapped(Rect::new(-10.0, -10.0, 310.0, 210.0).to_path(0.1));
@@ -1112,6 +1112,38 @@ fn every_line_composer_balances_ragged_lines() {
         let forced = layout_with(db(), &t, &LayoutOptions { composer: Some(Composer::SingleLine), ..Default::default() });
         assert_eq!(line_texts(&t, &forced), greedy);
     }
+}
+
+/// The Balanced composers set ragged lines, the last one too, closer to the same length than
+/// Every-line does, with every line fitting, and in these rectangular frames in as many lines. Justified lines fill the measure
+/// already: they break as Every-line breaks them.
+#[test]
+fn balanced_composer_evens_out_the_line_lengths() {
+    const S: &str = "Destroy all creatures with toughness X or less.";
+    let w = natural_width("Destroy all creatures with toughness X or", 12.0) + 2.0;
+    let spread = |lines: &[String]| {
+        let widths: Vec<f64> = lines.iter().map(|line| natural_width(line.trim_end(), 12.0)).collect();
+        widths.iter().copied().fold(f64::NEG_INFINITY, f64::max) - widths.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    for (text, width) in [(S, w), (COPY, 190.0), (COPY, 310.0)] {
+        for (justify, composer) in [(Justify::Left, Composer::Balanced), (Justify::Center, Composer::StandardBalanced)] {
+            let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
+            t.para.composer = Composer::EveryLine;
+            let every = line_texts(&t, &layout(db(), &t));
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            let balanced = line_texts(&t, &l);
+            assert_eq!(balanced.len(), every.len(), "as many lines: {balanced:?}");
+            assert_eq!(balanced.concat().replace(' ', ""), every.concat().replace(' ', ""), "nothing is lost");
+            assert!(spread(&balanced) < spread(&every), "{width}: {balanced:?} against {every:?}");
+            assert_eq!(l.lines.len(), balanced.len());
+            assert!(l.lines.iter().all(|line| line.x1 - line.x0 <= width + 1e-6), "every line fits");
+        }
+    }
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 190.0, 4000.0), Justify::JustifyLeft);
+    let every = line_texts(&t, &layout(db(), &t));
+    t.para.composer = Composer::Balanced;
+    assert_eq!(line_texts(&t, &layout(db(), &t)), every, "justified");
 }
 
 /// Every-line evens the rag of a long ragged paragraph: the spread of the line ends is no worse
@@ -1674,7 +1706,7 @@ fn vertical_align_in_a_circle_reflows_and_stays_inside() {
 fn vertical_align_with_text_wrap_flows_again_around_the_object() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
     let obstacle = Rect::new(100.0, 250.0, 200.0, 330.0).to_path(0.1);
-    t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
+    t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
     let top = layout(db(), &t);
     let bottom = layout_with(db(), &t, &valign(VerticalAlign::Bottom));
     assert!(!bottom.overflow);
