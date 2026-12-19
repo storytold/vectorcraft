@@ -13837,6 +13837,20 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   move with the art. `object.nudge` (the arrow keys) and `path.moveAnchors` (a Direct Selection drag of selected
   anchors, and a Direct Selection or Group Selection drag from an object while anchors are selected) take the same
   param, with the same default, for the objects they move whole.
+- `transformAgainFollowsHistory` (General › Transform Again Follows Undo History, off by default): on, `edit.undo` and
+  `edit.redo` also put back what `object.transformAgain` repeats (a transformation or a perspective move) as it was on
+  the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
+  past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
+  transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
+  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
+  keeps the one before the run. `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts
+  back what Transform Again repeated before the group, as a played-back journal has it. An Undo or Redo in the group
+  of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
+  the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
+  Off, Undo and Redo do not change what Transform Again repeats: the last transformation made, or what an earlier Undo
+  or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
+  the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
+  Params must be an object or null, and a supplied flag must be true or false. Invalid params leave history unchanged.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
   of a global or spot swatch; on, only the same tint.
 

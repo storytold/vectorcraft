@@ -1974,7 +1974,8 @@ impl Session {
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
-        // `keep_interaction` records no undo step): the last real transformation stands.
+        // `keep_interaction` records no undo step): the last real transformation stands. When one
+        // still sets it without an undo step, the history state keeps what it repeated.
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
         // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
         let moved = craft_geom::Vec2::new(
@@ -1989,9 +1990,8 @@ impl Session {
             vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
             st.revision += 1;
         }
-        if preview.0 == "object.transform" && changed {
-            let m = cmd::matrix_param(&preview.1, "matrix");
-            if let Some(m) = m {
+        let transform = if preview.0 == "object.transform" && changed {
+            cmd::matrix_param(&preview.1, "matrix").map(|m| {
                 // The options are the last preview's params with the values it noted, without the
                 // matrix, the ids and `drawBehind` (Transform Again puts its copies above).
                 let mut options = preview.1.clone();
@@ -2000,9 +2000,8 @@ impl Session {
                     o.remove("ids");
                     o.remove("drawBehind");
                 }
-                st.last_transform = Some(LastTransform::Matrix(m, options));
-                st.last_perspective = None;
-            }
+                LastTransform::Matrix(m, options)
+            })
         } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
             // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
             // selected): Transform Again moves the selected anchors and the objects selected whole
@@ -2013,15 +2012,15 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
-            st.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
-            st.last_perspective = None;
+            Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
             // Transform Again repeats it as it stood when OK was pressed.
-            st.last_transform = Some(LastTransform::Each(preview.1.clone()));
-            st.last_perspective = None;
-        }
-        if perspective_again.is_some() {
-            st.last_perspective = perspective_again;
+            Some(LastTransform::Each(preview.1.clone()))
+        } else {
+            None
+        };
+        if transform.is_some() || perspective_again.is_some() {
+            crate::history::TransformAgain::record(st, changed, transform, perspective_again);
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
