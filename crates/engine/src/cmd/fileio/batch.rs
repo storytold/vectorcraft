@@ -60,9 +60,18 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     batch_impl(s, p, false, |_| {})
 }
 
-/// [`batch`], giving each step, as given, to `hook` just before it runs.
+/// A point in a batch step that `batch_with` reports to its caller.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) enum Step<'a> {
+    /// The step is about to run; its command may still be changed.
+    Prepare(&'a Session, &'a mut Value),
+    /// The step ran and returned this result.
+    Completed(&'a Value),
+}
+
+/// Prepare each step with the current session and report its result as soon as it runs.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn batch_with(s: &mut Session, p: &Value, hook: impl FnMut(&Value)) -> Result<Value> {
+pub(super) fn batch_with(s: &mut Session, p: &Value, hook: impl FnMut(Step<'_>)) -> Result<Value> {
     batch_impl(s, p, false, hook)
 }
 
@@ -96,7 +105,7 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "results": results }))
 }
 
-fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl FnMut(&Value)) -> Result<Value> {
+fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl FnMut(Step<'_>)) -> Result<Value> {
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
@@ -315,14 +324,14 @@ struct StepOptions {
 /// `cmds` becomes the journal's resolved sequence, including selection restored before a
 /// document switch. The results still correspond to the requested steps.
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
-/// `hook` gets each step, as given, just before it runs.
+/// `hook` sees each step before it runs and its result after.
 fn run_steps(
     s: &mut Session,
     label: &str,
     options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
-    mut hook: impl FnMut(&Value),
+    mut hook: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
     let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
     let opening_selection = if keep_shape_selection {
@@ -344,7 +353,7 @@ fn run_steps(
         if s.active().is_some() {
             s.begin_interaction(label)?;
         }
-        hook(&c);
+        hook(Step::Prepare(s, &mut c));
         // `"params": null` reads as no params, so the artboards below can still be added.
         let mut params = c.get("params").filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
         let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id.as_str()) {
@@ -439,6 +448,7 @@ fn run_steps(
         {
             super::action_batch::keep_step_note(kept, c.get("params"), &noted)?;
         }
+        hook(Step::Completed(&v));
         if keep_paints {
             // The enclosing batch inherits after its last step, so use the restored source.
             s.note_defaults_only();
