@@ -8157,12 +8157,14 @@ already walks Image Trace. Short agent entry points:
   destination, `a.svg` is saved as `a.svg`, so the Export for Screens folder of `a.svg.svg` is `a.svg-2`. When
   `destinationFolder` holds source files, only a file's own output takes its name, and no export folder takes the
   name of a subfolder that holds source files: with `a..svg` and `a.svg` saved in place, `a..svg` is saved as
-  `a-2.svg` and `a.svg` over itself. A file or folder already in `destinationFolder` keeps its contents, as for data
-  sets: when it has the name of one a source file writes, other than the source file itself, that file's name gets the
-  next free `-2`, `-3`… (with `a.svg` already there, `a.svg` exports `a-2.svg`). A file's artboard files count as its
-  files, as for data sets: with `a.vectorcraft` and `a-Artboard-1.vectorcraft` saved in place with
-  `separateArtboards`, `a.vectorcraft` is saved as `a-2`. A link in `destinationFolder` is a file of its own there, a
-  hard link to the source file and a link that leads nowhere included.
+  `a-2.svg` and `a.svg` over itself. When a file or folder already in `destinationFolder` has the name of one that
+  the folder destination or an override writes for a source file, other than the source file itself, that file's name
+  gets the next free `-2`, `-3`…, as for data sets (with `a.svg` already there, `a.svg` exports `a-2.svg`). A step that
+  keeps its own path (`overrideSave` or `overrideExport` false, or an export the override does not point there) can
+  still replace a file there. A file's artboard files count as its files, as for data sets: with
+  `a.vectorcraft` and `a-Artboard-1.vectorcraft` saved in place with `separateArtboards`, `a.vectorcraft` is saved as
+  `a-2`. A link in `destinationFolder` is a file of its own there, a hard link to the source file and a link that leads
+  nowhere included.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
   top set; by default the current set) with its actions to an action set file at `path`, else a picked file named
   after the set (the web downloads it), and returns `{path}`. `id` holds the panel's own set id, which the panel menu
