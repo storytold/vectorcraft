@@ -263,7 +263,13 @@ mod tests {
         };
         if !dash_in_view(&h.output().shapes, h.get_by_label(dash_name).rect().center()) {
             h.get_by_label("Focal Stroke, Eyedropper Picks Up").hover();
-            h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -96.0), modifiers: egui::Modifiers::NONE });
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -96.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            });
             h.run_steps(8);
         }
         let dash = h.get_by_label(dash_name);
