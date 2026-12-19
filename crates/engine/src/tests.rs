@@ -23,6 +23,7 @@ mod brushlib;
 mod brushsym;
 mod build;
 mod cancel;
+mod canvas;
 mod caret_kerning;
 mod charstroke;
 mod circle_through;

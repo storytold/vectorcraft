@@ -196,7 +196,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         app.before_view_command(win, command);
     }
     let ppp = ui.ctx().pixels_per_point();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor(), app.canvas_of(Some(win)));
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     let refit = refits(view);

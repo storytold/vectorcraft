@@ -280,7 +280,8 @@ fn ids_json(ids: &[NodeId]) -> Value {
 }
 
 fn finite(p: Point) -> bool {
-    p.x.is_finite() && p.y.is_finite() && p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD
+    let limit = crate::coord_limit();
+    p.x.is_finite() && p.y.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit
 }
 
 fn fill_only(paint: Paint) -> Appearance {

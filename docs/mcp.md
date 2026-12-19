@@ -1308,6 +1308,13 @@ whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document
 default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
 played from the Actions panel keeps the earlier rules: `artboards` is rounded and kept within 1 to 1000, a `columns` of
 1 or more is rounded and kept to at most 1000, and a `rows` is rounded, must then be 1 or more, and is kept to at most 1000.
+`file.new` `canvas` is `standard` (the default) or `infinite`, and any other value is an error. An infinite canvas holds
+art up to 1,000,000,000 pt from the origin, where a standard one holds it up to 4,000,000 pt. It zooms from 0.0001% to
+10,000,000%, where a standard one zooms from 3.13% to 64,000%. It keeps its artboards, whose sizes have the same limits
+on both canvases. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
+change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices or the ruler origin lie
+past 4,000,000 pt; the error counts each. Saving writes an infinite canvas only in files of version 6 and later, and a
+save as an older version is refused. `document.inspect` reports `canvas`.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value

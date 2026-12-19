@@ -2154,10 +2154,11 @@ fn view_center(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn view_set_center(h: &Host, a: &[Data]) -> Answer {
-    let (doc, id, _) = this_view(h, a)?;
+    let (doc, id, v) = this_view(h, a)?;
     let p = point(arg(a, 1), "centerPoint")?;
     let to = with_doc(h, doc, |_, st| frame(st).map(|f| f.to_document(h.dom.coords.get(), p)))?;
-    if to.x.abs() > crate::MAX_COORD || to.y.abs() > crate::MAX_COORD {
+    let limit = v.canvas.coord_limit();
+    if to.x.abs() > limit || to.y.abs() > limit {
         return Err(HostError::Range("centerPoint is outside the canvas".into()));
     }
     set_window(h, doc, id, |v| v.center = to)

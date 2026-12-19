@@ -428,7 +428,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
-    let tall = (crate::MAX_COORD - b.y0).min(1.0e5);
+    let tall = (crate::coord_limit() - b.y0).min(1.0e5);
     if tall <= 1.0 {
         return false;
     }
@@ -487,7 +487,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
     let mut next = frame.clone();
     next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)) {
+    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::coord_limit())) {
         return false;
     }
     *frame = next;
@@ -1214,7 +1214,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     let before = t.kind.clone();
     let within = |t: &TextObject| match &t.kind {
         vectorcraft_doc::TextKind::Area { frame } => {
-            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         }
         _ => false,
     };
@@ -1556,7 +1556,7 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
         let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
         if !(t.move_path_anchors(&refs, d) && within(t)) {
             t.kind = before;
@@ -1590,7 +1590,7 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
         let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
         if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
             t.kind = before;

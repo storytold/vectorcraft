@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::setup::{DEFAULT_FLATTENER, GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED};
-use vectorcraft_doc::{Background, CharPosition, CharStyle, DocSetup, Document, ExportText, GridSize, NodeKind, Quotes, ScriptMetrics};
+use vectorcraft_doc::{Background, CanvasKind, CharPosition, CharStyle, DocSetup, Document, ExportText, GridSize, NodeKind, Quotes, ScriptMetrics};
 
 use super::flatten::{FlattenOptions, FlattenerPreset};
 
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Document Setup",
         [],
         None,
-        "{units?: \"Points\"|\"Inches\"|\"Millimeters\"|…, bleed?: pt (all sides)|[top, bottom, left, right]|{top?, bottom?, left?, right?} (0–72 pt), outlineImages?: bool (show images in Outline mode; off: a linked image or placed document shows its box crossed from corner to corner), highlightSubstitutedGlyphs?: bool (Highlight Substituted Fonts is a preference: prefs.set highlightSubstitutedFonts; a highlightSubstitutedFonts key is ignored and the reply carries a warning),gridSize?: \"small\"|\"medium\"|\"large\", gridColors?: \"Light\"|\"Medium\"|\"Dark\"|\"Red\"|\"Orange\"|\"Green\"|\"Blue\"|\"Purple\"|[colour, colour] (transparency grid; the first is also the paper colour; #rrggbbaa and #rgba are refused), simulatePaper?: bool, flattenerPreset?: \"High Resolution\"|\"Medium Resolution\"|\"Low Resolution\"|a saved preset (flattener.presets.list), discardWhiteOverprint?: bool, language?: \"English: USA\"|\"German\"|\"French\"|… (also picks its quotes), quotes?: {double?: \"“”\", single?: \"‘’\"} (beside a language: only if they differ from the current ones), typographersQuotes?: bool (typed straight quotes become the document's quotes), superscript?: {size?: %, position?: %}, subscript?: {size?: %, position?: %}, smallCapsSize?: %, exportText?: \"editable\"|\"appearance\" (SVG text as text or as outlines), backgroundContents?: \"transparent\"|\"white\" (white: raster exports are white behind the art), alignNewObjectsToPixelGrid?: bool (Align New Objects to Pixel Grid: paths and compound paths drawn from then on are pixel-aligned, as object.setPixelAligned; art already in the document, pasted, duplicated or placed keeps its own setting), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} change the document setup in one undo step; no params → the current setup",
+        "{units?: \"Points\"|\"Inches\"|\"Millimeters\"|…, bleed?: pt (all sides)|[top, bottom, left, right]|{top?, bottom?, left?, right?} (0–72 pt), outlineImages?: bool (show images in Outline mode; off: a linked image or placed document shows its box crossed from corner to corner), highlightSubstitutedGlyphs?: bool (Highlight Substituted Fonts is a preference: prefs.set highlightSubstitutedFonts; a highlightSubstitutedFonts key is ignored and the reply carries a warning),gridSize?: \"small\"|\"medium\"|\"large\", gridColors?: \"Light\"|\"Medium\"|\"Dark\"|\"Red\"|\"Orange\"|\"Green\"|\"Blue\"|\"Purple\"|[colour, colour] (transparency grid; the first is also the paper colour; #rrggbbaa and #rgba are refused), simulatePaper?: bool, flattenerPreset?: \"High Resolution\"|\"Medium Resolution\"|\"Low Resolution\"|a saved preset (flattener.presets.list), discardWhiteOverprint?: bool, language?: \"English: USA\"|\"German\"|\"French\"|… (also picks its quotes), quotes?: {double?: \"“”\", single?: \"‘’\"} (beside a language: only if they differ from the current ones), typographersQuotes?: bool (typed straight quotes become the document's quotes), superscript?: {size?: %, position?: %}, subscript?: {size?: %, position?: %}, smallCapsSize?: %, exportText?: \"editable\"|\"appearance\" (SVG text as text or as outlines), backgroundContents?: \"transparent\"|\"white\" (white: raster exports are white behind the art), alignNewObjectsToPixelGrid?: bool (Align New Objects to Pixel Grid: paths and compound paths drawn from then on are pixel-aligned, as object.setPixelAligned; art already in the document, pasted, duplicated or placed keeps its own setting), canvas?: \"standard\"|\"infinite\" (as file.new; any other value is an error; changing an infinite canvas to standard is an error when art, artboards, guides, slices or the ruler origin lie more than 4,000,000 pt from the origin, and nothing changes), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} change the document setup in one undo step; no params → the current setup",
         has_doc,
         setup
     )]
@@ -47,7 +47,31 @@ pub(crate) fn setup_json(d: &Document) -> Value {
         "exportText": s.export_text.id(),
         "backgroundContents": s.background.id(),
         "alignNewObjectsToPixelGrid": s.align_new_objects_to_pixel_grid,
+        "canvas": d.canvas.key(),
     })
+}
+
+/// Can `d` become a standard canvas? Opening it as one would remove nothing
+/// ([`Document::drop_beyond_canvas`]), and its slices lie within the standard limit.
+fn to_standard_check(d: &Document) -> Result<()> {
+    let mut standard = d.clone();
+    standard.canvas = CanvasKind::Standard;
+    let far = standard.drop_beyond_canvas();
+    let limit = CanvasKind::Standard.coord_limit();
+    let slices = d.slices.iter().filter(|sl| ![sl.rect.x0, sl.rect.y0, sl.rect.x1, sl.rect.y1].iter().all(|v| v.abs() <= limit)).count();
+    let parts: Vec<String> = [(far.objects, "objects"), (far.artboards, "artboards"), (far.guides, "guides"), (slices, "slices")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{what}: {n}"))
+        .chain(far.ruler_origin.then(|| "the ruler origin".to_string()))
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    Err(bad(
+        C,
+        format!("can't change to a standard canvas: these lie more than {limit} pt from the origin ({}); move them nearer first", parts.join(", ")),
+    ))
 }
 
 fn setup(s: &mut Session, p: &Value) -> Result<Value> {
@@ -63,9 +87,16 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut new = st.doc.setup.clone();
     let mut units = st.doc.units;
+    let canvas = match o.get("canvas") {
+        None => st.doc.canvas,
+        Some(v) => super::newdoc::canvas_param(v, C)?,
+    };
+    if canvas != st.doc.canvas && !canvas.is_infinite() {
+        to_standard_check(&st.doc)?;
+    }
     // The language goes first: it picks its quotes, which `quotes` may then override.
     let current = st.doc.setup.quotes;
-    for (k, v) in o.iter().filter(|(k, _)| *k == "language").chain(o.iter().filter(|(k, _)| *k != "language")) {
+    for (k, v) in o.iter().filter(|(k, _)| *k == "language").chain(o.iter().filter(|(k, _)| *k != "language" && *k != "canvas")) {
         // With a language, unchanged quotes (a report fed back) don't undo the language's quotes.
         if k == "quotes" && o.contains_key("language") && quotes_param(v, current)? == current {
             continue;
@@ -83,7 +114,7 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
         r
     };
     let st = s.doc()?;
-    if new == st.doc.setup && units == st.doc.units {
+    if new == st.doc.setup && units == st.doc.units && canvas == st.doc.canvas {
         return Ok(reply(&st.doc));
     }
     s.edit("Document Setup", |d, _| {
@@ -91,6 +122,7 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
             (new.superscript, new.subscript, new.small_caps_size) != (d.setup.superscript, d.setup.subscript, d.setup.small_caps_size);
         d.setup = new;
         d.units = units;
+        d.canvas = canvas;
         if scripts_changed {
             restamp_scripts(d);
         }

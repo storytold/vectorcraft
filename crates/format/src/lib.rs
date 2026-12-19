@@ -26,7 +26,9 @@
 //! compressed; v4 may keep large data (images, placed documents, the PDF, profiles of at least
 //! [`INLINE_MAX`] bytes) after the JSON instead of in it: the JSON is followed by [`BLOB_MAGIC`] and
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
-//! `data`. Every version loads, and [`save_with`] writes any of them for older apps (under the
+//! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
+//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. Every
+//! version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
 //!
@@ -66,8 +68,8 @@ use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, VERSION,
-    is_compressed, json_part, sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
+    PREVIEW_MAX, VERSION, is_compressed, json_part, sniff,
 };
 use stream::Out;
 
@@ -147,6 +149,8 @@ pub enum FormatError {
     BadVersion(u32),
     #[error("version {0} files can't be compressed: only version {COMPRESSED_SINCE} and later open compressed files")]
     CompressedTooOld(u32),
+    #[error("an infinite canvas can't be saved as version {0}: only version {INFINITE_CANVAS_SINCE} and later open it")]
+    InfiniteCanvasTooOld(u32),
     #[error("the compressed file unpacks to more than VectorCraft reads ({} MB of document, {} MB per image)", MAX_JSON >> 20, MAX_BLOB >> 20)]
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
@@ -284,9 +288,13 @@ struct Body {
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
 /// documents as their art for older versions, path geometry rounded to `o.precision`, and its
-/// images taken out.
+/// images taken out. An infinite canvas is refused for a version older than
+/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art.
 fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let version = o.version;
+    if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
+        return Err(FormatError::InfiniteCanvasTooOld(version));
+    }
     let mut d = doc.without_edit_modes().into_owned();
     // Ruler guides are saved in the document's `guides` list, as before they were nodes, so every
     // version reads them.
@@ -676,12 +684,13 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.tidy_ruler_guides();
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
+    // The canvas is the document's own: an infinite canvas keeps art a standard one removes.
     let had_artboards = !doc.artboards.is_empty();
     let beyond = doc.drop_beyond_canvas();
     if had_artboards && doc.artboards.is_empty() {
         return Err(FormatError::NotVectorcraft(format!(
             "its artboards all lie beyond the canvas (more than {} pt from the origin)",
-            vectorcraft_doc::MAX_COORD
+            doc.coord_limit()
         )));
     }
     depth_notes.extend(beyond.note());

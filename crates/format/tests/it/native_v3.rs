@@ -336,7 +336,7 @@ fn older_versions_get_a_live_star_as_its_path() {
     }
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, node).unwrap();
-    for version in 1..VERSION {
+    for version in 1..vectorcraft_format::LIVE_STAR_SINCE {
         let bytes = save_with(&d, &opts(version, false)).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("\"star\""), "v{version} writes no live star");
@@ -350,10 +350,12 @@ fn older_versions_get_a_live_star_as_its_path() {
         });
         assert_eq!(anchors, Some(10), "v{version} keeps the star's outline");
     }
-    let back = load(&save(&d, false)).unwrap();
-    let mut live = None;
-    back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
-    assert_eq!(live, Some(star));
+    for version in vectorcraft_format::LIVE_STAR_SINCE..=VERSION {
+        let back = load(&save_with(&d, &opts(version, false)).unwrap()).unwrap();
+        let mut live = None;
+        back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
+        assert_eq!(live.as_ref(), Some(&star), "v{version} keeps the live star");
+    }
 }
 
 #[test]

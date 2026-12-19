@@ -16,7 +16,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
+use vectorcraft_doc::{Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -196,6 +196,10 @@ pub struct DocSettings {
     pub bleed: [f64; 4],
     pub background: Background,
     pub color_mode: ColorMode,
+    /// The canvas the document draws on ([`vectorcraft_doc::Document::canvas`]): standard in every
+    /// built-in preset and in a saved or Recent preset from before it.
+    #[serde(skip_serializing_if = "CanvasKind::is_standard")]
+    pub canvas: CanvasKind,
     /// 1 to 2400 ppi (a saved preset's value outside that range is read as the nearer end).
     #[serde(deserialize_with = "de_ppi")]
     pub raster_effects_ppi: f64,
@@ -227,6 +231,7 @@ impl Default for DocSettings {
             bleed: [0.0; 4],
             background: Background::Transparent,
             color_mode: ColorMode::Rgb,
+            canvas: CanvasKind::Standard,
             raster_effects_ppi: 72.0,
             preview_mode: PreviewMode::Default,
             align_new_objects_to_pixel_grid: false,
@@ -301,6 +306,7 @@ impl DocSettings {
             "bleed": self.bleed,
             "backgroundContents": self.background.id(),
             "colorMode": color_mode_id(self.color_mode),
+            "canvas": self.canvas.key(),
             "rasterEffectsPpi": self.raster_effects_ppi,
             "previewMode": self.preview_mode.id(),
             "alignNewObjectsToPixelGrid": self.align_new_objects_to_pixel_grid,
@@ -361,6 +367,9 @@ impl DocSettings {
                 "cmyk" | "cmyk color" => ColorMode::Cmyk,
                 _ => return Err(bad(cmd, format!("colorMode must be rgb or cmyk, not `{m}`"))),
             };
+        }
+        if let Some(c) = p.get("canvas").filter(|v| !v.is_null()) {
+            self.canvas = canvas_param(c, cmd)?;
         }
         if let Some(v) = p.get("rasterEffectsPpi").filter(|v| !v.is_null()) {
             self.raster_effects_ppi = v
@@ -460,6 +469,7 @@ impl DocSettings {
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
+        d.canvas = self.canvas;
         d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
         d.artboards = self
             .boards()
@@ -602,6 +612,12 @@ pub(crate) fn side_error(cmd: &str, units: Unit) -> crate::EngineError {
 }
 /// Largest artboard spacing, points.
 pub(crate) const MAX_SPACING: f64 = 1.0e5;
+
+/// The `canvas` param of `file.new` and `document.setup`: `"standard"` or `"infinite"`, else an
+/// error under `cmd`.
+pub(crate) fn canvas_param(v: &Value, cmd: &str) -> Result<CanvasKind> {
+    v.as_str().and_then(CanvasKind::from_key).ok_or_else(|| bad(cmd, format!("canvas must be standard or infinite, not {v}")))
+}
 
 pub fn color_mode_id(m: ColorMode) -> &'static str {
     match m {

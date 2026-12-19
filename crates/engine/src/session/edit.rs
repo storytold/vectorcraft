@@ -668,6 +668,8 @@ impl Session {
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
+        // Checks made without the document use its limit (an infinite canvas reaches further).
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);

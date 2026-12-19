@@ -19,7 +19,7 @@
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
-//!   artboard. A point assigned whose x or y is more than `MAX_COORD` from the origin throws a
+//!   artboard. A point assigned whose x or y is past the document's coordinate limit throws a
 //!   range error when it is assigned.
 //! - A path in a compound path or compound shape reads that owner's paint, which the paint
 //!   commands change in its place, and a gradient that `filled = true` gives it is placed on that
@@ -124,9 +124,11 @@ fn protected(h: &super::Host, st: &DocState, id: NodeId) -> Option<HostError> {
     }
 }
 
-/// `p`, a point the script assigned, whose x and y must each be within [`crate::MAX_COORD`] of the origin.
+/// `p`, a point the script assigned, whose x and y must each be within the document's coordinate
+/// limit ([`crate::coord_limit`]) of the origin.
 fn in_canvas(p: Point, what: &str) -> std::result::Result<Point, HostError> {
-    if p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD {
+    let limit = crate::coord_limit();
+    if p.x.abs() <= limit && p.y.abs() <= limit {
         Ok(p)
     } else {
         Err(HostError::Range(format!("{what} is outside the canvas")))

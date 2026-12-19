@@ -44,7 +44,8 @@ use std::sync::Arc;
 
 use craft_geom::{Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, MAX_COORD, Node, NodeId, NodeKind};
+use vectorcraft_doc::canvas::coord_limit;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::draw2::FEEDBACK;
 use crate::guides::{DrawSnap, Leave, SnapSettings};
@@ -254,7 +255,8 @@ pub fn arc_circle(sp: &SubPath, piece: &Piece) -> Option<ArcCircle> {
     // The center lies on the chord's perpendicular bisector, on the side away from the bulge for
     // less than a half circle and on the bulge's side for more.
     let center = a + c / 2.0 + rot(c / l, FRAC_PI_2) * (radius * half.cos() * s.signum());
-    (radius <= MAX_COORD && center.x.abs() <= MAX_COORD && center.y.abs() <= MAX_COORD).then_some(ArcCircle { center, radius, start: a, sweep: s })
+    let limit = coord_limit();
+    (radius <= limit && center.x.abs() <= limit && center.y.abs() <= limit).then_some(ArcCircle { center, radius, start: a, sweep: s })
 }
 
 /// The protractor tick nearest the end of a continuous arc ending at `piece.to`: the point on the
@@ -272,7 +274,7 @@ pub fn tick_end(sp: &SubPath, piece: &Piece) -> Option<Point> {
     let s = (arc.sweep / step).round() * step;
     (s.abs() > step / 2.0 && s.abs() < 2.0 * PI - step / 2.0)
         .then(|| arc.center + rot(arc.start - arc.center, s))
-        .filter(|b| b.x.abs() <= MAX_COORD && b.y.abs() <= MAX_COORD)
+        .filter(|b| b.x.abs() <= coord_limit() && b.y.abs() <= coord_limit())
 }
 
 /// The protractor around `arc`'s center: a tick across its circle every [`TICK_STEP`] from where
@@ -499,7 +501,8 @@ fn selected_alone(cx: &ToolContext, id: NodeId) -> bool {
 /// Whether `sp` lies on the canvas: every point and handle does, or else the curve itself (its
 /// extrema, not its handles) does.
 pub fn on_canvas(sp: &SubPath) -> bool {
-    let within = |v: f64| v.abs() <= MAX_COORD;
+    let limit = coord_limit();
+    let within = |v: f64| v.abs() <= limit;
     sp.anchors.iter().all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| within(q.x) && within(q.y)))
         || PathData::new(vec![sp.clone()]).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].into_iter().all(within))
 }

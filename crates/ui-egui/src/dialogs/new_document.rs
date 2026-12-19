@@ -18,7 +18,7 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Background, ColorMode, Unit};
+use vectorcraft_doc::{Background, CanvasKind, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
@@ -46,7 +46,7 @@ use super::host::open_held;
 use crate::VectorcraftApp;
 
 /// The fields `file.new` takes.
-const PARAMS: [&str; 14] = [
+const PARAMS: [&str; 15] = [
     "preset",
     "name",
     "width",
@@ -57,6 +57,7 @@ const PARAMS: [&str; 14] = [
     "bleed",
     "backgroundContents",
     "colorMode",
+    "canvas",
     "rasterEffectsPpi",
     "previewMode",
     "alignNewObjectsToPixelGrid",
@@ -232,7 +233,7 @@ impl DocumentSettings for VcNewDocument {
     /// A3 are two documents (#2860).
     fn same_document(&self, other: &Self) -> bool {
         let (a, b) = (&self.settings, &other.settings);
-        (a.width, a.height, a.units, a.color_mode, a.background) == (b.width, b.height, b.units, b.color_mode, b.background)
+        (a.width, a.height, a.units, a.color_mode, a.background, a.canvas) == (b.width, b.height, b.units, b.color_mode, b.background, b.canvas)
     }
 
     fn fits(&self) -> bool {
@@ -599,8 +600,8 @@ fn size_field(ui: &mut egui::Ui, name: &Label, points: &mut f64, lengths: Length
     }
 }
 
-/// The rows of Advanced Options: Color Mode, Raster Effects, Preview Mode and Align New Objects to
-/// Pixel Grid.
+/// The rows of Advanced Options: Color Mode, Canvas, Raster Effects, Preview Mode and Align New
+/// Objects to Pixel Grid.
 fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     let modes: Vec<Entry<ColorMode>> = COLOR_MODES.iter().map(|(m, name)| Entry::new(*m, text(tl!(name)))).collect();
     let ppi: Vec<Entry<u32>> = RASTER_PPI.iter().map(|(v, name)| Entry::new(*v as u32, text(tl!(name)))).collect();
@@ -621,6 +622,7 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
             s.color_mode = m;
         }
     });
+    canvas_field(ui, &mut s.canvas);
     Field::new(effects.clone()).show(ui, |ui, _| {
         // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
         let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
@@ -640,6 +642,18 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     if let Some(on) = align.events.committed().copied() {
         s.align_new_objects_to_pixel_grid = on;
     }
+}
+
+/// The Canvas choice of New Document and Document Setup: a standard canvas, or an infinite one
+/// that holds art much farther from the origin and zooms further.
+pub(crate) fn canvas_field(ui: &mut egui::Ui, canvas: &mut CanvasKind) {
+    let entries = [Entry::new(CanvasKind::Standard, text(tl!("Standard"))), Entry::new(CanvasKind::Infinite, text(tl!("Infinite")))];
+    let name = text(tl!("Canvas"));
+    Field::new(name.clone()).show(ui, |ui, _| {
+        if let Some(c) = Select::new(name.clone(), Bind::given(*canvas), &entries).show(ui).events.committed().copied() {
+            *canvas = c;
+        }
+    });
 }
 
 /// More Settings' pop-up: the artboard layout, spacing and columns. All three are off with one
@@ -1035,6 +1049,7 @@ mod tests {
         let doc = &app.session.active().unwrap().doc;
         assert_eq!(doc.units, expected.settings.units);
         assert_eq!(doc.color_mode, expected.settings.color_mode);
+        assert_eq!(doc.canvas, expected.settings.canvas);
         assert_eq!(doc.artboards.len(), expected.settings.artboards as usize);
         assert_eq!(doc.artboards[0].rect.width(), expected.settings.width);
         assert_eq!(doc.artboards[0].rect.height(), expected.settings.height);
@@ -1175,6 +1190,7 @@ mod tests {
             ("Units", "units"),
             ("Background Contents", "backgroundContents"),
             ("Color Mode", "colorMode"),
+            ("Canvas", "canvas"),
             ("Raster Effects", "rasterEffectsPpi"),
             ("Preview Mode", "previewMode"),
         ] {
@@ -1185,8 +1201,10 @@ mod tests {
             assert_ne!(fields(&panel.app())[key], before, "Enter commits {label}");
         }
         assert_eq!(fields(&panel.app())["basedOn"], CUSTOM);
+        assert_eq!(fields(&panel.app())["canvas"], "infinite");
         let expected = fields(&panel.app());
         actual_create(&mut panel, &expected);
+        assert!(panel.app().session.active().unwrap().doc.canvas.is_infinite(), "the Canvas choice reaches the document");
     }
 
     /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,

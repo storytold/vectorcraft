@@ -138,7 +138,8 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
     let shared: Vec<((u64, u64), WindowView)> = crate::doc_windows::windows(app)
         .into_iter()
         .filter_map(|window| {
-            let uid = app.session.documents().get(window.0)?.uid;
+            let st = app.session.documents().get(window.0)?;
+            let (uid, canvas) = (st.uid, st.doc.canvas);
             let v = crate::doc_windows::view(app, window)?;
             if !v.fitted || v.rect.width() <= 0.0 || v.rect.height() <= 0.0 {
                 return None;
@@ -147,7 +148,7 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
             let baseline = crate::state::zoom_baseline(print);
             let size = [f64::from(v.rect.width()) * scaling / baseline, f64::from(v.rect.height()) * scaling / baseline];
             let zoom = crate::state::zoom_display_percent(v.zoom, print) / 100.0;
-            Some(((uid, v.runtime_id), WindowView { center: v.center, zoom, zoom_baseline: baseline, rotation: v.rotation, size, screen_mode: mode }))
+            Some(((uid, v.runtime_id), WindowView { center: v.center, zoom, zoom_baseline: baseline, rotation: v.rotation, size, screen_mode: mode, canvas }))
         })
         .collect();
     app.session.window_views.clone_from(&shared);
@@ -156,7 +157,6 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
 
 /// Applies the zoom, center and screen mode a script assigned to the views from [`share_views`].
 pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), WindowView)]) {
-    let (min, max) = WindowView::ZOOM_RANGE;
     for (key, before) in shared {
         let Some(now) = app.session.window_views.iter().find(|(k, _)| k == key).map(|(_, v)| *v) else { continue };
         if now == *before {
@@ -164,6 +164,7 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
         }
         if let Some(v) = crate::doc_windows::view_by_id_mut(app, *key) {
             if now.zoom != before.zoom {
+                let (min, max) = before.camera_range();
                 v.zoom = (now.zoom * now.zoom_baseline).clamp(min, max);
             }
             v.center = now.center;

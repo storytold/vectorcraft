@@ -66,7 +66,7 @@ use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or, unique_name,
 };
-use crate::{EngineError, MAX_COORD};
+use crate::EngineError;
 
 const PLACE: &str = "file.place";
 const QUEUE: &str = "file.place.queue";
@@ -1197,7 +1197,8 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         return Err(bad(PLACE, "replace keeps the replaced object's place and transform: drop template, at and rect"));
     }
     let corners = [at, rect.map(|r| r.origin()), rect.map(|r| Point::new(r.x1, r.y1))];
-    if corners.iter().flatten().any(|c| !(c.x.abs() <= MAX_COORD && c.y.abs() <= MAX_COORD)) {
+    let limit = crate::coord_limit();
+    if corners.iter().flatten().any(|c| !(c.x.abs() <= limit && c.y.abs() <= limit)) {
         return Err(bad(PLACE, "at/rect lie outside the canvas"));
     }
     // An object selected in a symbol instance's art can't be swapped, and its instance stays.

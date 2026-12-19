@@ -3,7 +3,7 @@
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, MAX_COORD, Node, NodeKind, Selection, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
 
 use super::newart::NewArt;
 use super::{
@@ -732,7 +732,8 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The bounds of the path drawn: started where it touches, its cubics reach a little past the
     // circle.
-    if path.bounds().is_none_or(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= MAX_COORD)) {
+    let limit = crate::coord_limit();
+    if path.bounds().is_none_or(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit)) {
         return Err(bad(C, "the circle that matches the path there would reach past the canvas"));
     }
     // Not pixel-aligned: the circle stays on the path.
