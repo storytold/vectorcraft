@@ -1108,6 +1108,12 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
     d.text_threads.extend(threads.iter().filter(|t| t.len() >= 2).cloned());
     d.text_threads.retain(|t| t.len() >= 2);
     for id in changed.iter().chain(threads.iter().flatten()) {
+        // A frame no longer in a thread starts its own story, as a released one does:
+        if !d.text_threads.iter().any(|t| t.contains(id))
+            && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
+        {
+            t.first_para_continues = false;
+        }
         touch(d, *id);
     }
     Ok(())
