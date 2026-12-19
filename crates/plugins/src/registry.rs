@@ -271,6 +271,12 @@ pub fn list() -> Vec<Arc<Plugin>> {
     PLUGINS.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
 }
 
+/// Is `check` true of an installed plug-in? `check` must not call the other functions of this
+/// module, which wait for the lock held here.
+pub fn any(check: impl Fn(&Plugin) -> bool) -> bool {
+    PLUGINS.read().unwrap_or_else(|e| e.into_inner()).values().any(|p| check(p))
+}
+
 /// Uninstalls `id`; false if it wasn't installed.
 pub fn remove(id: &str) -> bool {
     // The revision moves while the write lock is held, as in `install`.

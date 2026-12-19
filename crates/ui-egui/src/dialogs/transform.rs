@@ -691,16 +691,19 @@ mod tests {
         assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
     }
 
-    /// Rotate reopened after Undo ended its preview and a newer Rotate edit began: the newer edit stays through the
-    /// reopened dialog's first preview, a passive frame, OK and Cancel.
+    /// Rotate reopened after Undo ended its preview (taking back the move before it, not the preview) and a newer
+    /// Rotate edit began: the newer edit stays through the reopened dialog's first preview, a passive frame, OK and
+    /// Cancel.
     #[test]
     fn rotate_reopened_after_undo_keeps_a_newer_edit() {
         let mut rig = Rig::new();
+        rig.app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
         rig.open("object.rotate");
         rig.set("angle", json!(90));
         assert_eq!(rig.size(), (20.0, 60.0));
         rig.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(rig.size(), (60.0, 20.0));
+        assert_eq!(rig.app.session.doc().unwrap().history.redo.last().map(|h| h.label.as_str()), Some("Move"), "Undo took back the move");
         let steps = rig.undo_steps();
         rig.app.session.begin_interaction("Rotate").unwrap();
         rig.app.session.preview("object.rotate", &json!({"angle": 45})).unwrap();

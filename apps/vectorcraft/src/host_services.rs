@@ -261,11 +261,10 @@ impl egui::plugin::Plugin for WindowsClipboardRouting {
                 },
             )
         });
+        vectorcraft_ui_egui::VectorcraftApp::remember_routed_value_input(ctx, raw);
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
-            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
-                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
-            });
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_| clipboard::prepare_shortcut_paste(Arc::clone(&offer), true));
         }
     }
 }
@@ -537,10 +536,9 @@ fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap:
     let platform = Platform::Windows;
     matches!(event, egui::Event::Key { pressed: true, .. })
         && KeyInput::from_egui(event, platform).is_some_and(|input| {
-            bindings.iter().any(|binding| {
-                let chord = &binding.trigger.chord;
-                layout.matches(chord, &input, platform)
-                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            bindings.iter().filter_map(|binding| binding.trigger.chord()).any(|chord| {
+                layout.matches(&chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(&chord, &input.with_shift_needed(false), platform))
             })
         })
 }
@@ -867,8 +865,6 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
-        #[cfg(windows)]
-        clipboard_written_sequence: Some(clipboard::written_sequence),
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
