@@ -1654,6 +1654,16 @@ mod tests {
         let shares = threaded_shares(&infos, &content, &mut budget);
         assert!(shares.known.is_empty());
         assert_eq!(shares.unknown, [0, 1].into_iter().collect());
+        // A large story must not discard another eligible, affordable story's share.
+        let mut infos = infos;
+        infos.extend((0..2).map(|frame| SlotInfo { story: Some(1), frame, shown: true, art_path: None, look: None, group: None }));
+        let content = [frame(1, "ONE TWO"), frame(2, ""), frame(3, "X"), frame(4, "")];
+        let mut budget = 4;
+        let shares = threaded_shares(&infos, &content, &mut budget);
+        assert_eq!(shares.unknown, [0, 1].into_iter().collect());
+        assert_eq!(shares.known.len(), 2);
+        assert_eq!(shares.known.get(&2).map(String::as_str), Some("X"));
+        assert_eq!(shares.known.get(&3).map(String::as_str), Some(""));
     }
 
     /// Copies of a word spaced otherwise are two: "TWO" twice where it starts, as big, one with its
