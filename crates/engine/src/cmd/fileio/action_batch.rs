@@ -2542,9 +2542,10 @@ mod tests {
         s.prefs.ease_arc_ends = false;
         let commands = json!([place, place, {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": true}}]);
         let saved_limit = CAPTURE_LIMIT.replace(limit);
-        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands}));
+        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands, "stopOnError": false}));
         CAPTURE_LIMIT.set(saved_limit);
         let err = result.unwrap_err().to_string();
+        assert!(err.contains("action step 2 (`library.use`) failed:"), "{err}");
         assert!(err.contains("replay capture exceeds"), "{err}");
         assert!(!s.prefs.ease_arc_ends, "the step after the one that passed the limit never runs");
     }
