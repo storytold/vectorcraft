@@ -2789,6 +2789,8 @@ mod tests {
             assert_eq!((enough.left_out, enough.unchecked), (0, false));
             let legacy = result("TOP", 60.0, reverse);
             assert_eq!((legacy.left_out, legacy.unchecked), (0, false));
+            let gap = result("TOP TOP", 450.0, reverse);
+            assert_eq!((gap.left_out, gap.unchecked), (1, false), "a holder cannot take words from an uncovered piece");
         }
     }
 
@@ -2854,8 +2856,7 @@ mod tests {
         assert!(distinct.left_out > 0 || distinct.unchecked);
     }
 
-    #[test]
-    fn later_threaded_path_frame_matches_the_glyphs_it_flows() {
+    fn flowed_path_fixture() -> (Vec<SlotInfo>, Vec<Option<Made>>, Vec<Arc<Node>>) {
         let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 30.0, ..CharStyle::default() };
         let first_rect = Rect::new(0.0, 0.0, 200.0, 40.0);
         let mut first = TextObject::point(Point::ZERO, "ONE\nTOP", style.clone());
@@ -2884,11 +2885,54 @@ mod tests {
         assert!(glyph_box.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(page_box).area() >= 0.5 * page_box.area());
         let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         let made = vec![Some((Box::new(Node::new(NodeId(1), NodeKind::Text(Box::new(first)))), Some(first_rect))), Some((Box::new(path), None))];
+        (infos, made, vec![Arc::new(word)])
+    }
+
+    #[test]
+    fn flowed_path_uses_the_already_budgeted_final_layout() {
+        let (infos, made, _) = flowed_path_fixture();
+        let (measured, _, _) = made_content(&infos, made, true);
+        let mut budget = "ONE\nTOP".len() * 3;
+        let shares = threaded_shares(&infos, &measured, &mut budget, true);
+        assert_eq!(shares.known.get(&1).map(String::as_str), Some("TOP"), "the already budgeted final layout gives its visible word");
+        assert!(shares.glyph_boxes.contains_key(&1), "the same final layout gives its glyph bounds");
+        assert!(!shares.unknown.contains(&1));
+    }
+
+    #[test]
+    fn geometry_retry_returns_the_flowed_glyph_region_it_used() {
+        let (mut infos, made, page) = flowed_path_fixture();
+        let (mut measured, boxes, _) = made_content(&infos, made, true);
+        let mut budget = MAX_PAIRS;
+        let glyph_box = threaded_shares(&infos, &measured, &mut budget, true).glyph_boxes[&1];
+        infos.push(SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None });
+        measured.push(Content::Made(Box::new(text(4, &"X".repeat(MAX_PAIRS + 1))), Some(glyph_box), false));
+        let retried = see_page_type(&mut measured, &boxes, &[page], Some(&infos));
+        assert!(retried.unchecked, "the long unrelated word exhausts the comparison budget");
+        assert_eq!(retried.left_out, 0);
+        assert_eq!(retried.flowed_paths, [(1, glyph_box)], "the geometry retry returns the flowed glyph region it used");
+    }
+
+    #[test]
+    fn later_threaded_path_frame_matches_the_glyphs_it_flows() {
+        let (infos, made, page) = flowed_path_fixture();
         let mut warn = vec![];
-        let shown = [vec![Arc::new(word)]];
+        let shown = [page];
         let content = made_only(&infos, &[None], made, [&shown, &[]], &mut warn);
         assert!(matches!(content[1], Content::Made(_, _, true)), "the flowed frame must be seen");
         assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
+    }
+
+    /// The editing-data-only import has no page word to compare, even when it contains threaded paths.
+    #[test]
+    fn no_page_text_needs_no_thread_measurement() {
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut content = vec![Content::Made(Box::new(text(1, "ONE TOP")), Some(region), false), Content::Made(Box::new(text(2, "")), Some(region), false)];
+        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        FLOWS.with(|n| n.set(0));
+        let compared = see_page_type(&mut content, &[], &[], Some(&infos));
+        assert_eq!((compared.left_out, compared.unchecked), (0, false));
+        assert_eq!(FLOWS.with(std::cell::Cell::get), 0, "without page text no story is measured");
     }
 
     #[test]
@@ -2994,6 +3038,23 @@ mod tests {
         assert_eq!((result.left_out, result.unchecked), (0, false));
         let result = review_page_comparison(&frames, &[("TOP", 20.0), ("TOP", 150.0), ("TOP", 350.0)]);
         assert_eq!((result.left_out, result.unchecked), (1, false));
+    }
+
+    #[test]
+    fn competing_glyph_only_holders_reuse_the_committed_path_box_repaint() {
+        let mut word = text(1, "TOP");
+        let NodeKind::Text(t) = &mut word.kind else { panic!("text") };
+        t.xf = Affine::translate((20.0, 50.0));
+        let mid = word.visual_bounds().unwrap().center().x;
+        // The repaint crosses the 50% path-box coverage threshold but stays in a compatible glyph cell.
+        let path = Rect::new(0.0, 0.0, mid + 0.05 - OUTLINE_REACH, 100.0);
+        let glyphs = Rect::new(0.0, 0.0, 250.0, 100.0);
+        let far = Rect::new(0.0, 200.0, 400.0, 220.0);
+        let frames = [(0, 0, "TOP TOP", [path, glyphs]), (1, 0, "NO", [far, glyphs])];
+        let result = review_page_comparison(&frames, &[("TOP", 20.0), ("TOP", 20.1), ("TOP", 150.0)]);
+        assert_eq!((result.left_out, result.unchecked), (0, false));
+        let distinct = review_page_comparison(&frames, &[("TOP", 20.0), ("TOP", 20.1), ("TOP", 150.0), ("TOP", 200.0)]);
+        assert_eq!((distinct.left_out, distinct.unchecked), (1, false));
     }
 
     #[test]
