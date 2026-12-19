@@ -3,9 +3,9 @@
 //! their dashes where they are as the view pans, and a stroke drawn along the cut path is outlined
 //! again after a pan rather than taken from the stroke cache.
 
-use craft_geom::{PathData, Point};
+use craft_geom::{FillRule, PathData, Point};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, FillLayer, Node, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Effect, FillLayer, Node, StrokeLayer};
 
 use crate::renderer::SHAPES_CUT;
 use crate::*;
@@ -152,4 +152,57 @@ fn outline_view_does_not_close_a_cut_open_path() {
     let d = doc_with(&v, vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0))]);
     let img = render(&mut Renderer::new(), &d, Point::ZERO, true);
     assert!(blank(&img));
+}
+
+/// The path a live effect draws in Outline view is cut to the guard band too, and its hairline
+/// lands where the effect moved it.
+#[test]
+fn outline_view_cuts_the_path_drawn_by_a_live_effect() {
+    let mut d = Document::new(1000.0, 1000.0);
+    let bp = line(4000.0);
+    let mut n = Node::path(d.alloc_id(), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let moved_y = 0.03125;
+    n.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": moved_y}), visible: true });
+
+    let symbols = d.symbol_boxes().quick();
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    // Center the moved hairline on a pixel, so its color is unambiguous with antialiasing.
+    let view = view_at(Point::new(0.0, moved_y - 0.5 / ZOOM));
+    let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(SIZE), f64::from(SIZE)));
+    let f = Frame {
+        mt: false,
+        exact_pans: true,
+        patch: None,
+        doc: &d,
+        brush_plate: None,
+        symbols: &symbols,
+        view,
+        visible,
+        px: 1.0 / ZOOM,
+        opts: &opts,
+        hidden_inputs: Frame::hidden_inputs(&opts),
+        ink: crate::ink::Ink::Display,
+        output: view,
+        plates: None,
+        unseparated: None,
+        unseparated_art: None,
+        neutral_editor_marks: false,
+        editor_reference: 255,
+        editor_marks: None,
+        blended_editor_marks: None,
+        blending_editor_marks: false,
+        editor_probe: None,
+    };
+    let mut r = Renderer::new();
+    let mut ctx = f.offscreen_context(SIZE as u16, SIZE as u16);
+    SHAPES_CUT.with(|c| c.set(0));
+    // The document's Outline traversal strips effects. Exercise the live-effect drawing route directly.
+    r.draw_shape_fx(&mut ctx, &f, &n, &bp, FillRule::NonZero);
+    assert_eq!(SHAPES_CUT.with(std::cell::Cell::get), 1);
+    ctx.flush();
+    let mut pm = vello_cpu::Pixmap::new(SIZE as u16, SIZE as u16);
+    ctx.render(&mut pm, &mut r.resources);
+    let mid = SIZE / 2;
+    let pixel = pm.data()[(mid * SIZE + mid) as usize];
+    assert!(pixel.a > 191 && pixel.r < 64, "the moved hairline inks the center pixel");
 }

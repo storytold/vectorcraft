@@ -23,9 +23,16 @@ impl Renderer {
     }
 
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
-    /// glyph of live type ([`Self::outline_type`]).
+    /// glyph of live type ([`Self::outline_type`]). Both paths use the band without stroke reach
+    /// when the shape extends far past the view.
     pub(crate) fn outline_shape(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
-        self.outline_paths(ctx, f, &ShapePaths::new(bp, None), rule);
+        let bands = guard::needs_cut(bp.control_box(), f.view).then(|| {
+            #[cfg(test)]
+            SHAPES_CUT.with(|c| c.set(c.get() + 1));
+            let band = guard::band(f.visible, 0.0);
+            CutBands { fill: band, stroke: band, tol: cut_tolerance(f) }
+        });
+        self.outline_paths(ctx, f, &ShapePaths::new(bp, bands), rule);
     }
 
     /// Draw the hairline along the stroke centerline, computing the fill path only when
@@ -56,24 +63,20 @@ impl Renderer {
             return self.draw_cut_shape(ctx, f, n, bp, rule);
         }
         if f.opts.outline {
-            self.outline_shape(ctx, f, bp, rule);
+            self.outline_paths(ctx, f, &ShapePaths::new(bp, None), rule);
             return;
         }
         self.draw_items(ctx, f, n, rule, ShapePaths::new(bp, None));
     }
 
     /// [`Self::draw_shape`] for a shape whose control points reach past [`guard::TRIGGER_PX`]: its
-    /// fill path is cut to a band around the view. The stroke band also includes stroke reach.
-    /// Strokes either use a centerline cut to that band without caching its outline, or use the
-    /// whole centerline and cut its outlines to the band (see [`draws_cut_line`]).
+    /// fill path and expanded stroke outlines are cut to the fill band around the view. The
+    /// stroke band adds stroke reach for cutting the centerline before expansion. Strokes that
+    /// depend on the whole centerline expand it before clipping (see [`draws_cut_line`]).
     fn draw_cut_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         #[cfg(test)]
         SHAPES_CUT.with(|c| c.set(c.get() + 1));
-        let [a, b, c, d, _, _] = f.view.as_coeffs();
-        // The largest singular value of the linear part.
-        let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
-        let tol = if stretch.is_finite() && stretch > 0.0 { CUT_TOLERANCE / stretch } else { f.px * CUT_TOLERANCE };
-        let bands = CutBands { fill: guard::band(f.visible, 0.0), stroke: guard::band(f.visible, stroke_reach(n, f)), tol };
+        let bands = CutBands { fill: guard::band(f.visible, 0.0), stroke: guard::band(f.visible, stroke_reach(n, f)), tol: cut_tolerance(f) };
         let paths = ShapePaths::new(bp, Some(bands));
         if f.opts.outline {
             self.outline_paths(ctx, f, &paths, rule);
@@ -128,15 +131,17 @@ impl Renderer {
                     match p.bands {
                         None => self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds),
                         // The cut line changes as the view pans, so no stroke cache keeps its outline.
-                        Some(_) if draws_cut_line(st) => {
+                        Some(bands) if draws_cut_line(st) => {
                             let cur = self.cur.take();
+                            let kept = self.band.replace((bands.fill, bands.tol));
                             self.draw_stroke(ctx, f, Affine::IDENTITY, p.line(), rule, st, None, bounds);
+                            self.band = kept;
                             self.cur = cur;
                         }
                         // Dashes, width profiles, arrowheads and gradients along the path are laid
                         // out on the whole path; its outlines are cut instead.
                         Some(bands) => {
-                            let kept = self.band.replace((bands.stroke, bands.tol));
+                            let kept = self.band.replace((bands.fill, bands.tol));
                             self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds);
                             self.band = kept;
                         }
@@ -146,8 +151,8 @@ impl Renderer {
         }
     }
 
-    /// `path` cut as a fill to the stroke band while drawing a cut shape's stroke from its whole
-    /// centerline ([`Self::draw_cut_shape`]); `path` itself otherwise.
+    /// `path` clipped to the fill band while drawing a cut shape's stroke
+    /// ([`Self::draw_cut_shape`]); `path` itself otherwise.
     fn banded<'p>(&self, path: &'p BezPath) -> std::borrow::Cow<'p, BezPath> {
         match self.band {
             Some((band, tol)) => std::borrow::Cow::Owned(guard::clip_fill(path, band, tol)),
@@ -630,6 +635,14 @@ pub(crate) const CROP_ELEMENTS: usize = 1024;
 /// The target flattening tolerance for guard-band clipping, in device pixels along the view's greatest stretch.
 const CUT_TOLERANCE: f64 = 0.05;
 
+/// The clipping tolerance in document units, based on the view's largest stretch.
+fn cut_tolerance(f: &Frame) -> f64 {
+    let [a, b, c, d, _, _] = f.view.as_coeffs();
+    // The largest singular value of the linear part.
+    let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
+    if stretch.is_finite() && stretch > 0.0 { CUT_TOLERANCE / stretch } else { f.px * CUT_TOLERANCE }
+}
+
 /// The fill and stroke guard bands and their shared flattening tolerance in document units.
 #[derive(Clone, Copy)]
 struct CutBands {
@@ -714,7 +727,8 @@ thread_local! {
     /// How many shapes' control boxes [`Renderer::draw_shape`] has measured from their path on this
     /// thread.
     pub(crate) static CONTROL_BOXES_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many shapes [`Renderer::draw_cut_shape`] has cut to the guard band on this thread.
+    /// How many shapes [`Renderer::draw_cut_shape`] and [`Renderer::outline_shape`] have cut to
+    /// the guard band on this thread.
     pub(crate) static SHAPES_CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
