@@ -99,7 +99,7 @@ impl Trailing {
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
         let image = || (*brand::image()).clone();
-        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, &image).show(ui);
+        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
     }
     let mut home = menus::home_showing(app);
     let before = home;
