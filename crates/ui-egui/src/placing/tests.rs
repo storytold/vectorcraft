@@ -663,7 +663,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                 app.run("edit.copy", json!({})).unwrap();
-                let saved = app.field_paste_text();
+                let saved = app.field_paste_text().unwrap();
                 assert_ne!(saved.as_deref(), Some("old text"));
                 app.services.clipboard_read_later = Some(Box::new(move |_| {
                     let mut reads = 0;
@@ -687,7 +687,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 }
                 if newer_copy {
                     app.run("edit.copy", json!({})).unwrap();
-                    assert_eq!(app.field_paste_text(), saved);
+                    assert_eq!(app.field_paste_text().unwrap(), saved);
                 }
                 let before = state(&app);
                 assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
@@ -695,7 +695,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 poll(&mut app);
                 assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
                 let expected = if outcome < 2 && !newer_copy { Some("old text".to_owned()) } else { saved };
-                assert_eq!(app.field_paste_text(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
+                assert_eq!(app.field_paste_text().unwrap(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
             }
         }
     }
@@ -714,7 +714,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                 app.run("edit.copy", json!({})).unwrap();
-                let saved = app.field_paste_text();
+                let saved = app.field_paste_text().unwrap();
                 assert_ne!(saved.as_deref(), Some("old text"));
                 let (entered, started) = channel();
                 let (resume, release) = channel();
@@ -741,7 +741,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 started.recv().unwrap();
                 if newer_copy {
                     app.run("edit.copy", json!({})).unwrap();
-                    assert_eq!(app.field_paste_text(), saved);
+                    assert_eq!(app.field_paste_text().unwrap(), saved);
                 }
                 let before = state(&app);
                 assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
@@ -763,7 +763,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 assert_eq!(app.ui.status, "Another message");
                 assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
                 let expected = if outcome < 2 && !newer_copy && !disconnected { Some("old text".to_owned()) } else { saved };
-                assert_eq!(app.field_paste_text(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
+                assert_eq!(app.field_paste_text().unwrap(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
             }
         }
     }
@@ -907,7 +907,7 @@ fn a_paste_while_another_app_holds_the_clipboard_open_says_so() {
         crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
         assert!(!app.session.clipboard.is_empty());
         let before = state(&app);
-        let busy = "Couldn't paste from the clipboard: the clipboard is busy";
+        let busy = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
         if user {
             crate::menus::invoke(&mut app, "edit.paste", json!({}));
         } else {
@@ -1052,7 +1052,7 @@ fn a_busy_picture_request_after_an_unreadable_bitmap_leaves_the_document_unchang
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
     placed(&mut app);
-    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.");
     assert!(state(&app) == before, "nothing is pasted");
 }
 
@@ -1103,7 +1103,7 @@ fn a_picture_name_read_before_another_app_opens_the_clipboard_is_not_pasted_as_t
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
     placed(&mut app);
-    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.");
     assert!(state(&app) == before, "nothing is pasted");
 }
 

@@ -355,6 +355,7 @@ impl From<&str> for ClipboardReadError {
 impl std::fmt::Display for ClipboardReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Read(ClipboardError::Busy) => f.write_str(BUSY),
             Self::Read(error) => std::fmt::Display::fmt(error, f),
             Self::OfferChanged => f.write_str(OFFER_CHANGED),
         }
@@ -428,6 +429,9 @@ pub(crate) type MakeFlavour = Box<dyn FnOnce() -> (Result<Option<SystemPaste>, S
 // Portable backends carry this terminal error through the platform's string error.
 const OFFER_CHANGED: &str = "the system clipboard changed. Try pasting again.";
 
+/// Why a paste failed while another app held the clipboard open ([`ClipboardError::Busy`]).
+const BUSY: &str = "another app is using the clipboard. Try pasting again.";
+
 /// The message Paste shows when a clipboard read fails.
 pub(crate) const UNREADABLE: &str = "what was copied could not be read";
 
@@ -440,7 +444,7 @@ fn unreadable(why: impl std::fmt::Display) -> String {
 /// Preserve the busy and changed-offer messages. Other failures report [`UNREADABLE`].
 fn read_failed(e: ClipboardError) -> String {
     match e {
-        ClipboardError::Busy => e.to_string(),
+        ClipboardError::Busy => BUSY.to_string(),
         ClipboardError::Other(message) if message == OFFER_CHANGED => message,
         e => unreadable(e),
     }
@@ -876,6 +880,17 @@ mod deferred_tests {
     }
 }
 
+/// What a failed write of a Copy's or Cut's formats left.
+struct Unwritten {
+    /// The system clipboard's text after the write failed.
+    held: Held,
+    /// The text of the formats, if they have text.
+    text: Option<String>,
+    /// The system clipboard's change counter after the write failed, on a host that has one
+    /// ([`crate::Services::clipboard_changes`]).
+    changes: Option<u64>,
+}
+
 /// The Copy or Cut whose formats go to the system clipboard ([`VectorcraftApp::publish_clipboard`]).
 #[derive(Default)]
 pub(crate) struct Publishing {
@@ -885,9 +900,8 @@ pub(crate) struct Publishing {
     latest: Arc<AtomicU64>,
     /// The latest one's formats wait to be written.
     pending: bool,
-    /// The latest one's formats could not be written: what the system clipboard's text was when the
-    /// write failed, and the text of those formats, if they have text.
-    unwritten: Option<(Held, Option<String>)>,
+    /// The latest one's formats could not be written.
+    unwritten: Option<Unwritten>,
     /// The status bar's message when the latest one ran, with [`crate::state::UiState::status_sets`]
     /// then. Its formats' notes replace the message only while the status bar still shows it and
     /// nothing has set the status since.
@@ -941,16 +955,18 @@ impl Publishing {
     /// copied since ([`VectorcraftApp::holds_unwritten_copy`])? Different text read from `cb` shows
     /// a later copy: the record of the failed write is then dropped, so the clipboard holding the
     /// older text again later does not bring it back. Text that could not be read keeps the record.
-    fn holds_unwritten(&mut self, cb: &mut Clipboard) -> bool {
-        let Some((held, _)) = &self.unwritten else { return false };
-        let now = held_text(cb);
-        if now == *held {
-            return true;
+    /// While another app holds the clipboard open, nothing shows what it holds: an error, and the
+    /// record stays.
+    fn holds_unwritten(&mut self, cb: &mut Clipboard) -> Result<bool, String> {
+        let Some(unwritten) = &self.unwritten else { return Ok(false) };
+        let now = unless_busy(cb.read(&[TEXT]))?.map(|f| f.data);
+        if now == unwritten.held {
+            return Ok(true);
         }
         if now.is_some() {
             self.unwritten = None;
         }
-        false
+        Ok(false)
     }
 
     /// Clears a failed write if the paste that read changed text followed the latest copy.
@@ -997,7 +1013,7 @@ pub(crate) fn imports_as_image(mime: &str) -> bool {
 /// copied may be newer than the internal clipboard.
 fn unless_busy<T>(read: Result<Option<T>, ClipboardError>) -> Result<Option<T>, String> {
     match read {
-        Err(e @ ClipboardError::Busy) => Err(e.to_string()),
+        Err(ClipboardError::Busy) => Err(BUSY.to_string()),
         read => Ok(read.ok().flatten()),
     }
 }
@@ -1040,19 +1056,34 @@ impl VectorcraftApp {
     /// Is the latest Copy or Cut one whose formats could not be written to the system clipboard,
     /// with nothing copied since? Paste then takes the internal clipboard, and a paste into type or
     /// a text field takes that copy's text (nothing when its formats have no text), until another
-    /// app copies something. A copy is noticed only when it changes the clipboard's text, so the
-    /// copy is kept only when the clipboard held text when the write failed. When it held only a
-    /// picture, or nothing that could be read, Paste takes what the clipboard holds.
-    fn holds_unwritten_copy(&mut self) -> bool {
-        self.clipboard_publishing.holds_unwritten(&mut self.clipboard)
+    /// app copies something. A copy is noticed when it moves the clipboard's change counter
+    /// ([`Self::drop_replaced_copy`]). A host without one notices it only when it changes the
+    /// clipboard's text, so the copy is kept only when the clipboard held text when the write
+    /// failed. When it held only a picture, or nothing that could be read, Paste takes what the
+    /// clipboard holds. An error while another app holds the clipboard open.
+    fn holds_unwritten_copy(&mut self) -> Result<bool, String> {
+        self.drop_replaced_copy();
+        let holds = self.clipboard_publishing.holds_unwritten(&mut self.clipboard)?;
+        // Another app can copy the same text after the check above and before the read.
+        self.drop_replaced_copy();
+        Ok(holds && self.clipboard_publishing.unwritten.is_some())
+    }
+
+    /// Drops the record of the failed write once the clipboard's change counter has moved since: another app copied,
+    /// also when it copied the same text.
+    pub(crate) fn drop_replaced_copy(&mut self) {
+        let Some(then) = self.clipboard_publishing.unwritten.as_ref().and_then(|u| u.changes) else { return };
+        if self.clipboard_change_count().is_some_and(|now| now != then) {
+            self.clipboard_publishing.unwritten = None;
+        }
     }
 
     /// The text of the latest Copy or Cut whose formats could not be written to the system
     /// clipboard, while nothing has been copied since that Copy or Cut
-    /// ([`Self::holds_unwritten_copy`]).
+    /// ([`Self::holds_unwritten_copy`]). `None` also while another app holds the clipboard open.
     pub(crate) fn unwritten_clipboard_text(&mut self) -> Option<String> {
-        self.clipboard_publishing.unwritten.as_ref()?.1.as_ref()?;
-        self.unwritten_copy().flatten()
+        self.clipboard_publishing.unwritten.as_ref()?.text.as_ref()?;
+        self.unwritten_copy().ok().flatten().flatten()
     }
 
     /// The latest Copy or Cut whose formats could not be written, without reading the clipboard: that copy's number
@@ -1060,7 +1091,7 @@ impl VectorcraftApp {
     /// read ran on a worker compares the text it read with the clipboard's, as [`Self::holds_unwritten_copy`] does,
     /// and takes the copy's text when they match.
     pub(crate) fn unwritten_copy_unchecked(&self) -> Option<UnwrittenCopy<'_>> {
-        let (held, text) = self.clipboard_publishing.unwritten.as_ref()?;
+        let Unwritten { held, text, .. } = self.clipboard_publishing.unwritten.as_ref()?;
         Some(UnwrittenCopy { copied: self.clipboard_publishing.latest(), held: held.as_deref(), text: text.as_deref() })
     }
 
@@ -1071,12 +1102,12 @@ impl VectorcraftApp {
     }
 
     /// While [`Self::holds_unwritten_copy`]: the text of that copy's formats, `None` inside when
-    /// they have no text.
-    fn unwritten_copy(&mut self) -> Option<Option<String>> {
-        if !self.holds_unwritten_copy() {
-            return None;
+    /// they have no text. An error while another app holds the clipboard open.
+    fn unwritten_copy(&mut self) -> Result<Option<Option<String>>, String> {
+        if !self.holds_unwritten_copy()? {
+            return Ok(None);
         }
-        self.clipboard_publishing.unwritten.as_ref().map(|(_, text)| text.clone())
+        Ok(self.clipboard_publishing.unwritten.as_ref().map(|u| u.text.clone()))
     }
 
     /// After Copy or Cut: offer the copied objects to other apps. The background worker makes the
@@ -1196,6 +1227,7 @@ impl VectorcraftApp {
             Ok(written) => return Ok(written),
             Err(e) => e,
         };
+        let changes = self.services.clipboard_changes.as_ref().and_then(|count| count());
         let held = held_text(cb);
         let CopyPrint { text, flavours } = print;
         // A change during the write is the failed write emptying the clipboard and writing some of
@@ -1212,7 +1244,7 @@ impl VectorcraftApp {
         // A clipboard with no text can't show a later copy of a picture, or tell an empty clipboard
         // from one that couldn't be read: unless it held text the write emptied, and it reads.
         let trackable = held.is_some() || (before_write.is_some() && cb.read(&[TEXT]).is_ok());
-        self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some((held, text));
+        self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes });
         Err(e.to_string())
     }
 
@@ -1289,7 +1321,7 @@ impl VectorcraftApp {
 
     /// Start of a frame, before the background results that arrived are applied: while a text
     /// field or type has the keyboard (egui's or the Type tool's), the formats a Copy or Cut is making
-    /// are written first ([`Self::written_clipboard_text`]). A paste whose text the host read before
+    /// are written first ([`Self::field_paste_text`]). A paste whose text the host read before
     /// that pastes their text instead, or nothing when they have none. A paste the host found no
     /// text for pastes their text, while the system clipboard still holds them. On the canvas the app does not wait
     /// for them: Paste takes the internal clipboard ([`Self::adopt_system_clipboard`]).
@@ -1308,7 +1340,29 @@ impl VectorcraftApp {
             // A copy whose formats could not be written: a paste takes its text, or nothing when
             // they have none, not the text the clipboard kept ([`Self::unwritten_copy`]).
             let pasting = textless || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-            if pasting && let Some(text) = self.unwritten_copy() {
+            let copy = if pasting { self.unwritten_copy() } else { Ok(None) };
+            if let Err(e) = copy {
+                // Another app holds the clipboard open. Other text than the clipboard held when the write failed is
+                // a later copy the host read before that, and goes in; the rest can't be told from what is copied now.
+                let held = self.clipboard_publishing.unwritten.as_ref().and_then(|u| u.held.clone());
+                let (mut refused, mut newer) = (textless, false);
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| {
+                        let egui::Event::Paste(t) = e else { return true };
+                        let other = Some(t.as_bytes()) != held.as_deref();
+                        (refused, newer) = (refused || !other, newer || other);
+                        other
+                    });
+                });
+                if newer {
+                    self.clipboard_publishing.unwritten = None;
+                }
+                if refused {
+                    self.status(format!("Couldn't paste from the clipboard: {e}"));
+                }
+                return;
+            }
+            if let Ok(Some(text)) = copy {
                 ctx.input_mut(|i| {
                     i.events.retain_mut(|e| match (e, &text) {
                         (egui::Event::Paste(t), Some(text)) => {
@@ -1325,15 +1379,18 @@ impl VectorcraftApp {
                 return;
             }
             // The formats the clipboard still holds were written after the chord's key went down.
-            if textless
-                && self.clipboard.own_copy::<InternalClipboard>().is_some()
-                && let Some(text) = self.system_clipboard_text()
-            {
-                ctx.input_mut(|i| i.events.insert(0, egui::Event::Paste(text)));
+            if textless && self.clipboard.own_copy::<InternalClipboard>().is_some() {
+                let text = self.clipboard_text();
+                if let Some(text) = self.text_or_paste_error(text) {
+                    ctx.input_mut(|i| i.events.insert(0, egui::Event::Paste(text)));
+                }
             }
             return;
         }
-        let text = self.written_clipboard_text();
+        let pasting = textless || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        let text = self.field_paste_text();
+        // A read that failed is an error only for a paste.
+        let text = if pasting { self.text_or_paste_error(text) } else { None }.filter(|text| !text.is_empty());
         ctx.input_mut(|i| {
             i.events.retain_mut(|e| match (e, &text) {
                 (egui::Event::Paste(t), Some(text)) => {
@@ -1432,26 +1489,27 @@ impl VectorcraftApp {
             // A picture or file the host read from the paste.
             Some(f) if f.mime != TEXT => import_command(&f, center),
             _ if self.clipboard.readable_any_time() => {
-                let publishing = &mut self.clipboard_publishing;
-                if publishing.pending {
+                if self.clipboard_publishing.pending {
                     return Ok(None);
                 }
+                self.drop_replaced_copy();
+                let publishing = &self.clipboard_publishing;
                 // After a Copy or Cut whose formats could not be written, with nothing copied
                 // since, what the clipboard still holds is older than the internal clipboard.
                 if publishing.unwritten.is_none() && self.take_own_copy() {
                     return Ok(None);
                 }
-                let publishing = &mut self.clipboard_publishing;
                 if defer && let Some(prepare) = &self.services.clipboard_read_later {
                     let Some(read) = prepare(&PASTE_ORDER) else { return Ok(None) };
-                    let held = publishing.unwritten.as_ref().map(|(held, _)| held.clone());
+                    let held = self.clipboard_publishing.unwritten.as_ref().map(|u| u.held.clone());
                     return Ok(Some(defer_system_flavour(read, held)));
                 }
-                if publishing.holds_unwritten(&mut self.clipboard) {
+                if self.holds_unwritten_copy().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
                     return Ok(None);
                 }
                 let read = if defer {
-                    if let Some(make) = self.read_copy_later().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
+                    let copy = self.read_copy_later().map_err(ClipboardReadError::from);
+                    if let Some(make) = copy.map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
                         return Ok(Some(make));
                     }
                     // Art and text load at once, so a paste that waits behind another takes them as it was given; only a
@@ -1627,7 +1685,7 @@ impl VectorcraftApp {
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
                 if first.is_none() && matches!(picture, Err(ClipboardError::Busy)) {
-                    return Err(ClipboardError::Busy.to_string());
+                    return Err(BUSY.to_string());
                 }
                 choose_paste_flavour(first, |text| {
                     let Some(read) = unless_busy(picture)? else { return Ok(None) };
@@ -1666,25 +1724,54 @@ impl VectorcraftApp {
             .map_err(|e| format!("Couldn't paste from the clipboard: {e}"))
     }
 
-    /// The text on the system clipboard once the formats a Copy or Cut is making are written, for a
-    /// paste into a text field or type. When they could not be written, their text, or `None` when
-    /// they have none ([`Self::unwritten_copy`]).
+    /// The text on the system clipboard once the formats a Copy or Cut is making are written. When they could not be
+    /// written, their text, or `None` when they have none ([`Self::unwritten_copy`]).
+    #[cfg(test)]
     pub(crate) fn written_clipboard_text(&mut self) -> Option<String> {
-        // Only other copies' formats are ahead of them on the worker ([`Self::publish_clipboard`]).
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
-        self.unwritten_copy().unwrap_or_else(|| self.system_clipboard_text())
+        self.unwritten_copy().ok().flatten().unwrap_or_else(|| self.system_clipboard_text())
     }
 
-    /// The text a paste from the Edit menu gives a focused text field ([`Self::written_clipboard_text`]):
-    /// empty when the formats of a Copy or Cut could not be written and have no text, so the field
-    /// takes nothing and the art is not pasted onto the canvas. `None` when the system clipboard
-    /// holds no text.
-    pub(crate) fn field_paste_text(&mut self) -> Option<String> {
+    /// The text a paste gives a focused text field or type: the text on the system clipboard once the
+    /// formats a Copy or Cut is making are written. When they could not be written, their text
+    /// ([`Self::unwritten_copy`]), empty when they have none, so the field takes nothing and the art
+    /// is not pasted onto the canvas. `None` when the system clipboard holds no text, an error while
+    /// another app holds it open.
+    pub(crate) fn field_paste_text(&mut self) -> Result<Option<String>, String> {
+        // Only other copies' formats are ahead of them on the worker ([`Self::publish_clipboard`]).
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
-        match self.unwritten_copy() {
-            Some(text) => Some(text.unwrap_or_default()),
-            None => self.system_clipboard_text(),
+        match self.unwritten_copy()? {
+            Some(text) => Ok(Some(text.unwrap_or_default())),
+            None => self.clipboard_text(),
         }
+    }
+
+    /// The text of `read` ([`Self::field_paste_text`]); an error shows in the status bar and gives no text.
+    pub(crate) fn text_or_paste_error(&mut self, read: Result<Option<String>, String>) -> Option<String> {
+        read.unwrap_or_else(|e| {
+            self.status(format!("Couldn't paste from the clipboard: {e}"));
+            None
+        })
+    }
+
+    /// `delivered`, the text a paste event brought for a drawing tool's open value box, once it is checked as
+    /// [`Self::write_formats_before_text_input`] checks a text field's. After a Copy or Cut whose formats could not be
+    /// written, an error while another app holds the clipboard open, unless the event brought other text than the
+    /// clipboard held when the write failed: whether something was copied since can't be told. That copy is kept.
+    pub(crate) fn event_paste_text(&mut self, delivered: Option<String>) -> Result<Option<String>, String> {
+        self.drop_replaced_copy();
+        let unwritten = self.clipboard_publishing.unwritten.as_ref();
+        if unwritten.is_some_and(|copy| delivered.is_none() || delivered.as_deref().map(str::as_bytes) == copy.held.as_deref()) {
+            unless_busy(self.clipboard.read(&[TEXT]))?;
+        }
+        Ok(delivered)
+    }
+
+    /// The text on the system clipboard: `None` when it holds none or can't be read, an error while another app holds it
+    /// open.
+    fn clipboard_text(&mut self) -> Result<Option<String>, String> {
+        let text = unless_busy(self.clipboard.read(&[TEXT]))?;
+        Ok(text.map(|f| String::from_utf8_lossy(&f.data).into_owned()))
     }
 
     /// A read of the text now on the system clipboard, for a worker to run: from the host's snapshot
@@ -1703,7 +1790,7 @@ impl VectorcraftApp {
 
     /// The text on the system clipboard, if any.
     pub(crate) fn system_clipboard_text(&mut self) -> Option<String> {
-        self.clipboard.read(&[TEXT]).ok().flatten().map(|f| String::from_utf8_lossy(&f.data).into_owned())
+        self.clipboard_text().ok().flatten()
     }
 
     /// Does the system clipboard hold something Paste can take (with nothing copied in the app)?
