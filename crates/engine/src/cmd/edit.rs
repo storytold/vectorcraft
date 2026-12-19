@@ -820,6 +820,18 @@ impl Unrecorded {
             plane: pick(&back.plane, &step.plane, &self.plane),
         }
     }
+
+    /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
+    /// the state that comes with `d`.
+    pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
+            self.brush = back.brush.clone();
+        }
+        if self.symbol != back.symbol && self.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
+            self.symbol = back.symbol.clone();
+        }
+        self
+    }
 }
 
 /// Undo and redo bring back `d`; `step` is that state as the document on the step's other side had
@@ -835,14 +847,9 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) -> 
 /// Give `d` the state `want`. A current brush or symbol that `d` does not hold stays as `d` has it.
 /// So does the point Automatic Plane Positioning holds, which is let go when the active plane of
 /// `want` is not the one it holds.
-pub(crate) fn put_unrecorded(mut want: Unrecorded, d: &mut Arc<Document>) {
+pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
     let back = Unrecorded::of(d);
-    if want.brush != back.brush && want.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
-        want.brush = back.brush.clone();
-    }
-    if want.symbol != back.symbol && want.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
-        want.symbol = back.symbol.clone();
-    }
+    let want = want.held_by(d, &back);
     if want == back {
         return;
     }
@@ -887,12 +894,18 @@ fn follow_transform_again(
     now
 }
 
-/// Keep what Undo (or Redo, without `undone`) of a step outside the open undo group leaves
-/// ([`crate::UndoGroup::moved_states`]). The step goes from `step` to `back`, as [`keep_unrecorded`]
-/// takes and returns them.
-fn note_moved_state(st: &mut crate::DocState, undone: bool, group_step: bool, step: Arc<Unrecorded>, back: Unrecorded) {
-    if !group_step && let Some(group) = &mut st.undo_group {
-        group.moved_states.push(crate::interaction::MovedState { undone, selection: st.selection.clone(), step, back });
+/// Keep what Undo (or Redo, without `undone`) of a step outside the open undo group leaves while a
+/// scope that joined the group is open ([`crate::UndoGroup::moved_states`]). The step goes from `step`
+/// to `back`, as [`keep_unrecorded`] takes and returns them.
+fn note_moved_state(st: &mut crate::DocState, undone: bool, group_step: bool, step: &Unrecorded, back: &Unrecorded) {
+    if !group_step
+        && let Some(group) = &mut st.undo_group
+        && !group.joined_scopes.is_empty()
+    {
+        for scope in &mut group.joined_scopes {
+            scope.kept = scope.kept.moved(step, back).held_by(&st.doc, back);
+        }
+        group.moved_states.push(crate::interaction::MovedState { undone, selection: st.selection.clone() });
     }
 }
 
@@ -985,7 +998,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
-    note_moved_state(st, true, group_step, e.unrecorded, back);
+    note_moved_state(st, true, group_step, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -1059,7 +1072,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
-    note_moved_state(st, false, e.group_redo, e.unrecorded, back);
+    note_moved_state(st, false, e.group_redo, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);

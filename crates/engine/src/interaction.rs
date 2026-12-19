@@ -285,7 +285,10 @@ pub struct UndoGroup {
     /// by entry number. A canceled group keeps them. A canceled scope that puts back the document of
     /// the group's own step drops its own, as they ended where they began.
     pub(crate) history_moves: Vec<HistoryMove>,
-    /// What each of them left, in order.
+    /// The open scopes that joined the group, outermost first ([`UndoScope::joined`]).
+    pub(crate) joined_scopes: Vec<JoinedScope>,
+    /// What each Undo or Redo of a step outside the group left while one of `joined_scopes` was open,
+    /// in order. The last of those scopes to end empties it.
     pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
@@ -316,10 +319,16 @@ pub(crate) struct MovedState {
     /// Whether it was an Undo.
     pub(crate) undone: bool,
     pub(crate) selection: Selection,
-    /// The state that also changes without an undo step, as the step had it on the side it left and on
-    /// the side it went to.
-    pub(crate) step: Arc<crate::cmd::Unrecorded>,
-    pub(crate) back: crate::cmd::Unrecorded,
+}
+
+/// An open scope that joined an undo group ([`UndoGroup::joined_scopes`]).
+#[derive(Clone, Debug)]
+pub(crate) struct JoinedScope {
+    /// [`UndoScope::id`].
+    pub(crate) id: Arc<()>,
+    /// The state that also changes without an undo step, from when the scope began, moved on by each
+    /// Undo and Redo of a step outside the group: what playback reaches without the scope's own changes.
+    pub(crate) kept: crate::cmd::Unrecorded,
 }
 
 /// A `command.batch` journal entry's number and the steps of it that belong to an undo group
@@ -337,6 +346,10 @@ pub(crate) enum BatchUndoStep {
 pub struct UndoScope {
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
+    /// What tells the scope from the others that joined its undo group.
+    pub(crate) id: Arc<()>,
+    /// The group's [`UndoGroup::joined_scopes`] when the scope began.
+    pub(crate) outer_scopes: Vec<JoinedScope>,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
@@ -363,6 +376,8 @@ pub struct UndoScope {
     pub(crate) transform_again: crate::history::RepeatBaseline,
     /// The joined group's own baseline ([`UndoGroup::transform_again`]) when the scope began.
     pub(crate) group_transform_again: Option<crate::history::RepeatBaseline>,
+    /// The length of the joined group's [`UndoGroup::moved_states`] when the scope began.
+    pub(crate) moved_states: usize,
     /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
     /// else none: an Undo and Redo in the scope changes it.
     pub(crate) step_selections: Vec<Arc<Selection>>,

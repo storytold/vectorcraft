@@ -166,11 +166,6 @@ impl RepeatBaseline {
         self.history = history;
     }
 
-    /// How many times a step outside the group was undone or redone in the group by now.
-    pub(crate) fn moves(&self) -> usize {
-        self.moves
-    }
-
     /// Whether a step outside the group was undone or redone between this baseline and `later`, one
     /// of the same group.
     pub(crate) fn moved_by(&self, later: &Self) -> bool {

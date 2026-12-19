@@ -694,6 +694,79 @@ fn a_canceled_scope_drops_what_it_changed_without_an_undo_step() {
     assert_eq!((shown(&s), top_left(&s, a)), (false, (100.0, 100.0)));
 }
 
+/// The first Undo goes to a document without the current brush, so none stays current, also when the
+/// next Undo brings back a brush of that name.
+#[test]
+fn a_canceled_scope_leaves_the_current_brush_that_its_undos_left() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let ink = json!({"type": "calligraphic", "name": "Ink"});
+    s.execute("brush.new", &ink).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": null})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("brush.delete", &json!({"name": "Ink"})).unwrap();
+    s.execute("brush.new", &ink).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Ink"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "the deletion and the new brush are the steps");
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    assert_eq!(current(&mut s), json!("Ink"));
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    for _ in 0..2 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(current(&mut s), Value::Null);
+    s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!((current(&mut s), top_left(&s, a)), (Value::Null, (100.0, 100.0)));
+}
+
+#[test]
+fn an_undo_group_keeps_what_undos_left_only_while_a_joined_scope_is_open() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let kept = |s: &Session| s.doc().unwrap().undo_group.as_ref().map(|g| g.moved_states.len());
+    let undo_redo = |s: &mut Session| {
+        for cmd in ["edit.undo", "edit.redo"] {
+            s.execute(cmd, &json!({})).unwrap();
+        }
+    };
+    undo_redo(&mut s);
+    assert_eq!(kept(&s), Some(0), "no scope is open");
+    let outer = s.begin_undo_scope().unwrap();
+    undo_redo(&mut s);
+    let inner = s.begin_undo_scope().unwrap();
+    undo_redo(&mut s);
+    s.end_undo_scope(inner, true);
+    assert_eq!(kept(&s), Some(4), "the outer scope can still be canceled");
+    s.end_undo_scope(outer, false);
+    assert_eq!(kept(&s), Some(0), "no scope is open any more");
+    undo_redo(&mut s);
+    assert_eq!(kept(&s), Some(0));
+}
+
+#[test]
+fn ending_a_scope_leaves_a_later_undo_group_alone() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let old = s.begin_undo_scope().unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.end_undo_scope(old, true);
+    assert_eq!(top_left(&s, a), (113.0, 100.0), "the old scope's group has closed");
+    let scopes = s.doc().unwrap().undo_group.as_ref().map(|g| g.joined_scopes.len());
+    assert_eq!(scopes, Some(1), "the later group's own scope is still open");
+    s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!(top_left(&s, a), (113.0, 100.0));
+}
+
 #[test]
 fn a_canceled_scope_puts_back_the_selection_of_the_steps_it_undid_and_redid() {
     let mut s = session();
