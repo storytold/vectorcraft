@@ -597,6 +597,225 @@ mod tests {
         assert!(app.ui.recent_keys.is_empty());
     }
 
+    /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are
+    /// resolved when a file with the same file name is noted: another spelling of the opened file is
+    /// dropped, entries with other file names are not looked up, and a file that no longer exists
+    /// stays listed and is not looked up again in the session.
+    #[test]
+    fn open_recent_resolves_entries_saved_without_resolved_paths() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b) = (file("a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        let up = file("sub/../a.svg");
+        let gone = dir.path().join("gone").join("a.svg").to_string_lossy().into_owned();
+        let real = vectorcraft_engine::cmd::findfiles::real_path(&a).unwrap().to_string_lossy().into_owned();
+        assert!(up != a && up != real);
+        let mut saved = serde_json::to_value(&app.ui).unwrap();
+        saved["recent_files"] = json!([up, gone, b]);
+        saved.as_object_mut().unwrap().remove("recent_keys");
+        app.ui = serde_json::from_value(saved).unwrap();
+        assert!(app.ui.recent_keys.is_empty());
+
+        note_recent(&mut app, &a);
+        background::wait_lookups(&mut app);
+        assert_eq!(app.ui.recent_files, [a.clone(), gone.clone(), b.clone()]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "only a.svg entries are looked up");
+        note_recent(&mut app, &real);
+        background::wait_lookups(&mut app);
+        assert_eq!(app.ui.recent_files, [real.clone(), gone.clone(), b.clone()]);
+        std::fs::create_dir(dir.path().join("gone")).unwrap();
+        std::fs::write(&gone, "<svg/>").unwrap();
+        note_recent(&mut app, &real);
+        assert!(!app.background.looking_up(), "a missing entry is looked up once a session");
+        assert_eq!(app.ui.recent_files, [real, gone.clone(), b]);
+        assert!(!app.ui.recent_keys.contains_key(&gone), "{:?}", app.ui.recent_keys);
+    }
+
+    /// A host that keeps each job for the test to run.
+    #[derive(Default)]
+    struct Held(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+    impl craft::host::Jobs for Held {
+        fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+            self.0.lock().unwrap().push(job);
+        }
+    }
+
+    impl Held {
+        /// Runs the jobs held so far → how many there were.
+        fn run_all(&self) -> usize {
+            let jobs = std::mem::take(&mut *self.0.lock().unwrap());
+            let n = jobs.len();
+            jobs.into_iter().for_each(|job| job());
+            n
+        }
+    }
+
+    /// A folder with `a.svg` and `b.svg`, an Open Recent list of `sub/../a.svg` and `b.svg` saved with
+    /// no resolved paths, and an app whose background jobs wait for the test → (app, jobs, folder,
+    /// `a.svg`, `sub/../a.svg`, `b.svg`).
+    fn legacy_recent() -> (VectorcraftApp, std::sync::Arc<Held>, tempfile::TempDir, String, String, String) {
+        let (mut app, _) = app();
+        let held = std::sync::Arc::new(Held::default());
+        crate::tests::background::with_jobs(&mut app, held.clone());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, up, b) = (file("a.svg"), file("sub/../a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        app.ui.recent_files = vec![up.clone(), b.clone()];
+        (app, held, dir, a, up, b)
+    }
+
+    /// Noting an opened file does not look up the Open Recent entries with no resolved path during
+    /// the UI pass: the lookup waits on a background job.
+    #[test]
+    fn open_recent_does_not_look_up_entries_without_resolved_paths_on_the_ui_thread() {
+        let (mut app, held, _dir, a, up, b) = legacy_recent();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, [a.clone(), up.clone(), b]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "{:?}", app.ui.recent_keys);
+        assert!(app.background.looking_up());
+        assert_eq!(held.0.lock().unwrap().len(), 1, "one job looks the entries up");
+    }
+
+    /// Another spelling of the opened file leaves Open Recent once its lookup's result is applied.
+    #[test]
+    fn open_recent_drops_another_spelling_once_its_lookup_is_applied() {
+        let (mut app, held, _dir, a, _up, b) = legacy_recent();
+        note_recent(&mut app, &a);
+        assert_eq!(held.run_all(), 1);
+        background::poll(&mut app);
+        assert!(!app.background.looking_up());
+        assert_eq!(app.ui.recent_files, [a.clone(), b]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "{:?}", app.ui.recent_keys);
+    }
+
+    /// A file opened while a lookup runs keeps its place: the result is applied to the list as it is
+    /// then, the looked-up spelling of the first file is dropped, a file of the same name in another
+    /// folder stays, and the entry being looked up is not looked up a second time.
+    #[test]
+    fn open_recent_applies_a_lookup_to_the_list_as_it_is_when_it_ends() {
+        let (mut app, held, dir, a, _up, b) = legacy_recent();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let other = dir.path().join("other").join("a.svg").to_string_lossy().into_owned();
+        std::fs::write(&other, "<svg/>").unwrap();
+        note_recent(&mut app, &a);
+        note_recent(&mut app, &other);
+        assert_eq!(app.ui.recent_files.len(), 4, "{:?}", app.ui.recent_files);
+        assert_eq!(held.run_all(), 1, "the entry already being looked up is not looked up again");
+        background::poll(&mut app);
+        assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+        assert_eq!(app.ui.recent_files, [other.clone(), a.clone(), b]);
+        let mut keys: Vec<&String> = app.ui.recent_keys.keys().collect();
+        keys.sort();
+        let mut want = vec![&a, &other];
+        want.sort();
+        assert_eq!(keys, want, "{:?}", app.ui.recent_keys);
+    }
+
+    /// With Open Recent full, an entry a lookup still runs for keeps the oldest entry listed: when the
+    /// lookup removes it as another spelling of the opened file, the oldest entry stays. Settings
+    /// saved meanwhile keep the newest entries up to the limit.
+    #[test]
+    fn open_recent_keeps_the_oldest_entry_while_a_lookup_may_remove_another() {
+        let (mut app, held, dir, a, up, _b) = legacy_recent();
+        let fillers: Vec<String> = (0..MAX_RECENT_FILES - 1).map(|i| dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned()).collect();
+        app.ui.recent_files = std::iter::once(up).chain(fillers.iter().cloned()).collect();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES + 1, "{:?}", app.ui.recent_files);
+        let saved = crate::settings::from_app(&app).ui;
+        assert_eq!(saved.recent_files[..], app.ui.recent_files[..MAX_RECENT_FILES], "settings saved meanwhile");
+        let want: Vec<String> = std::iter::once(a).chain(fillers).collect();
+        assert!(saved.recent_keys.keys().all(|p| saved.recent_files.contains(p)), "{:?}", saved.recent_keys);
+        assert_eq!(held.run_all(), 1);
+        background::poll(&mut app);
+        assert_eq!(app.ui.recent_files, want);
+    }
+
+    /// A lookup does not drop an entry for a file that an entry above it resolved to when noted but no
+    /// longer does (a link that leads elsewhere now).
+    #[cfg(unix)]
+    #[test]
+    fn open_recent_keeps_an_entry_whose_match_above_leads_elsewhere_now() {
+        let (mut app, held, dir, a, up, b) = legacy_recent();
+        let link = dir.path().join("link.svg").to_string_lossy().into_owned();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        app.ui.recent_files = vec![b.clone()];
+        note_recent(&mut app, &link);
+        assert!(!app.background.looking_up());
+        app.ui.recent_files.insert(1, up.clone());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let other = dir.path().join("other").join("a.svg").to_string_lossy().into_owned();
+        std::fs::write(&other, "<svg/>").unwrap();
+        note_recent(&mut app, &other);
+        assert_eq!(held.run_all(), 1, "{:?}", app.ui.recent_files);
+        background::poll(&mut app);
+        assert_eq!(app.ui.recent_files, [other, link, up.clone(), b]);
+        assert!(app.ui.recent_keys.contains_key(&up), "{:?}", app.ui.recent_keys);
+    }
+
+    /// When the only entry above an entry with the same resolved path was resolved after the lookup
+    /// started (a link opened meanwhile), the lookup leaves the entry listed and a new lookup checks
+    /// that link: it drops the entry while the link still leads to the same file, and keeps it once
+    /// the link leads elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn open_recent_checks_again_an_entry_whose_match_was_resolved_after_the_lookup_started() {
+        for retarget in [false, true] {
+            let (mut app, held, dir, a, up, b) = legacy_recent();
+            std::fs::create_dir(dir.path().join("other")).unwrap();
+            let other = dir.path().join("other").join("a.svg").to_string_lossy().into_owned();
+            std::fs::write(&other, "<svg/>").unwrap();
+            note_recent(&mut app, &other);
+            let link = dir.path().join("link.svg").to_string_lossy().into_owned();
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            note_recent(&mut app, &link);
+            if retarget {
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&b, &link).unwrap();
+            }
+            assert_eq!(held.run_all(), 1);
+            background::poll(&mut app);
+            assert_eq!(app.ui.recent_files, [link.clone(), other.clone(), up.clone(), b.clone()], "retarget {retarget}");
+            assert!(!app.ui.recent_keys.contains_key(&up), "{:?}", app.ui.recent_keys);
+            assert_eq!(held.run_all(), 1, "a new lookup checks the link");
+            background::poll(&mut app);
+            let want = if retarget { vec![link, other, up.clone(), b] } else { vec![link, other, b] };
+            assert_eq!(app.ui.recent_files, want, "retarget {retarget}");
+            assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+        }
+    }
+
+    /// A host that drops every job without running it, as one does when a thread can't be started.
+    struct Dropping;
+
+    impl craft::host::Jobs for Dropping {
+        fn spawn(&self, _name: &str, _job: Box<dyn FnOnce() + Send>) {}
+    }
+
+    /// A lookup whose job is dropped ends at the next poll: Open Recent goes back to its limit.
+    #[test]
+    fn open_recent_ends_a_lookup_whose_job_is_dropped() {
+        let (mut app, _held, dir, a, up, _b) = legacy_recent();
+        crate::tests::background::with_jobs(&mut app, std::sync::Arc::new(Dropping));
+        let fillers: Vec<String> = (0..MAX_RECENT_FILES - 1).map(|i| dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned()).collect();
+        app.ui.recent_files = std::iter::once(up.clone()).chain(fillers).collect();
+        note_recent(&mut app, &a);
+        background::poll(&mut app);
+        assert!(!app.background.looking_up());
+        assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(app.ui.recent_files[1], up);
+    }
+
     /// The entry that falls off the end of Open Recent takes its resolved path with it.
     #[test]
     fn open_recent_drops_the_resolved_path_when_an_entry_is_evicted() {

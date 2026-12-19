@@ -522,6 +522,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let one = settled(&mut app, &ctx, 0.0, height);
         app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
         let two = settled(&mut app, &ctx, 10.0, height);
+        let names = crate::panels::proxy_names(&ctx);
         let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
         // Whole-point chip widths can leave a gap of up to one point per chip at the end of the row.
         let slack = 3.0;
@@ -533,12 +534,13 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
             );
         }
         let pair = named_rect(&two, "Fill and Stroke");
-        let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
+        let [default, swap] = [&names[3], &names[2]].map(|label| named_rect(&two, label));
         assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
         assert!((default.left() - pair.left()).abs() < 0.5, "{case}: {default:?} aligns with the left edge of {pair:?}");
         assert!((swap.right() - pair.right()).abs() < 0.5, "{case}: {swap:?} aligns with the right edge of {pair:?}");
         let well = |nodes: &[Node], label: &str| {
-            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
+            let name = &names[usize::from(label == "Stroke")];
+            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(name.as_str()));
             node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))
         };
         for label in ["Fill", "Stroke"] {
@@ -570,7 +572,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         );
         // Default and Swap stop at their own size while the wells grow on.
         assert!((default.size() - swap.size()).length() < 0.5, "{case}: {default:?} and {swap:?} are the same size");
-        for (label, wide) in [("Default Fill and Stroke", default), ("Swap Fill and Stroke", swap)] {
+        for (label, wide) in [(&names[3], default), (&names[2], swap)] {
             let narrow = named_rect(&one, label);
             assert!(shown(&narrow) && shown(&wide), "{case}: {label} is shown in both layouts");
             assert!(
@@ -595,7 +597,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let room = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() };
         let mut out = crate::testing::part_frame(&mut app, &ctx, room, crate::panels::proxy);
         let roomy: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
-        let own = named_rect(&roomy, "Default Fill and Stroke").size();
+        let own = named_rect(&roomy, &names[3]).size();
         assert!(
             (default.size() - own).length() < 0.5 && (swap.size() - own).length() < 0.5,
             "{case}: Default and Swap are at their own size {own:?} in two columns: {default:?}, {swap:?}"
@@ -2055,6 +2057,59 @@ fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
     0.1
 }
 
+/// The Tools rail and Color panel show live shortcut hints, including after the rail has begun replaying.
+#[test]
+fn proxy_tips_follow_changed_and_removed_shortcuts() {
+    let mut app = app_with(200, 200);
+    app.run("window.panel", json!({"panel": "color"})).unwrap();
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({"double": true})).unwrap();
+    settled(&mut app, &ctx, 0.0, 1400.0);
+    let key = |id: &str| {
+        craft::ui::runtime::commands::chord(&ctx, &crate::keymap::command_of(id)).expect("the command has a key").display(crate::keymap::platform())
+    };
+    let names = |nodes: Vec<Node>| nodes.into_iter().filter_map(|n| n.label().map(str::to_owned)).collect::<Vec<_>>();
+    let initial_nodes = settled(&mut app, &ctx, 1.0, 1400.0);
+    let initial = names(initial_nodes.clone());
+    let focus = key("paint.toggleActive");
+    for well in ["Fill", "Stroke"] {
+        let label = format!("{well} ({focus}), double-click for the Color Picker");
+        assert!(initial.iter().filter(|n| **n == label).count() >= 2, "both panels name {label:?}: {initial:?}");
+    }
+    let old = format!("Swap Fill and Stroke ({})", key("paint.swap"));
+    let default = format!("Default Fill and Stroke ({})", key("paint.default"));
+    for label in [&old, &default] {
+        assert!(initial.iter().filter(|n| *n == label).count() >= 2, "both panels name {label:?}: {initial:?}");
+    }
+    let labels = [
+        format!("Fill ({focus}), double-click for the Color Picker"),
+        format!("Stroke ({focus}), double-click for the Color Picker"),
+        old.clone(),
+        default,
+    ];
+    let mut time = 4.0;
+    for label in labels {
+        for node in initial_nodes.iter().filter(|n| n.label() == Some(label.as_str())) {
+            let rect = bounds(node).expect("the named control has bounds");
+            let texts = review_8758_hovered_texts(&mut app, &ctx, time, rect.center());
+            assert!(texts.contains(&label), "hovering the control paints {label:?}: {texts:?}");
+            time += 3.0;
+        }
+    }
+    let before = control_runs();
+    app.run("shortcuts.set", json!({"id": "paint.swap", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let changed = names(settled(&mut app, &ctx, time, 1400.0));
+    let new = format!("Swap Fill and Stroke ({})", key("paint.swap"));
+    assert_ne!(new, old);
+    assert!(changed.iter().filter(|n| **n == new).count() >= 2, "both panels name {new:?}: {changed:?}");
+    assert!(!changed.contains(&old), "neither panel retains the old key");
+    assert!(control_runs().0 > before.0, "the memoized rail redraws its changed hint");
+    app.run("shortcuts.set", json!({"id": "paint.swap", "shortcut": ""})).unwrap();
+    let removed = names(settled(&mut app, &ctx, time + 1.0, 1400.0));
+    assert!(removed.iter().filter(|n| *n == "Swap Fill and Stroke").count() >= 2, "an unbound command keeps its label: {removed:?}");
+    assert!(!removed.contains(&new), "neither panel retains the removed key");
+}
+
 /// Frames that change nothing the controls under the tools show replay them, the frames of a pointer move over the
 /// canvas included, and the replayed controls still show and still take clicks.
 #[test]
@@ -2085,10 +2140,12 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let ctx = reader();
     app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let nodes = settled(&mut app, &ctx, 0.0, TALL);
+    let names = crate::panels::proxy_names(&ctx);
     let paint = [
-        "Fill",
-        "Swap Fill and Stroke",
-        "Default Fill and Stroke",
+        names[0].as_str(),
+        names[2].as_str(),
+        names[3].as_str(),
         "Color (, or Shift+,)",
         "Gradient (. or Shift+.)",
         "None (/)",
@@ -2097,7 +2154,6 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     ];
     let disabled =
         |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
-    let nodes = settled(&mut app, &ctx, 0.0, TALL);
     let on: Vec<&str> = paint.into_iter().filter(|label| !disabled(&nodes, label)).collect();
     assert!(on.is_empty(), "no document: {on:?} are not dimmed");
     assert!(!disabled(&nodes, "Change Screen Mode (F)"), "Change Screen Mode needs no document");
