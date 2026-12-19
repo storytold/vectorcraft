@@ -201,3 +201,62 @@ fn inactive_tabs_show_the_name_alone_and_the_current_one_its_whole_title() {
         assert_eq!(label(name), name, "an inactive tab shows the name alone: {tabs:?}");
     }
 }
+
+/// Click the accessible close button using pointer events, including the release modifiers.
+fn click_close(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str, modifiers: egui::Modifiers) {
+    let (_, out) = frame(app, ctx, 0.1, vec![]);
+    let at = out
+        .platform_output
+        .accesskit_update
+        .iter()
+        .flat_map(|u| &u.nodes)
+        .find_map(|(_, n)| {
+            if n.role() != egui::accesskit::Role::Button || !n.label()?.starts_with(&format!("Close {name}")) {
+                return None;
+            }
+            let b = n.bounds()?;
+            Some(egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        })
+        .expect("the tab's close button");
+    let click = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers };
+    frame(app, ctx, 0.2, vec![Event::PointerMoved(at), click(true)]);
+    frame(app, ctx, 0.3, vec![click(false)]);
+}
+
+#[test]
+fn shift_clicking_a_document_tab_close_button_closes_all_documents() {
+    let (mut app, ctx) = app();
+    click_close(&mut app, &ctx, "Delta", egui::Modifiers::SHIFT);
+    assert!(app.session.documents().is_empty());
+}
+
+#[test]
+fn ordinary_tab_close_and_shift_middle_click_close_only_that_document() {
+    let (mut app, ctx) = app();
+    click_close(&mut app, &ctx, "Delta", egui::Modifiers::NONE);
+    assert_eq!(order(&app), ["Alpha", "Bravo", "Charlie"]);
+    let at = tab(&mut app, &ctx, 0.4, "Bravo");
+    let middle = |pressed| Event::PointerButton { pos: at, button: PointerButton::Middle, pressed, modifiers: egui::Modifiers::SHIFT };
+    frame(&mut app, &ctx, 0.5, vec![Event::PointerMoved(at), middle(true)]);
+    frame(&mut app, &ctx, 0.6, vec![middle(false)]);
+    assert_eq!(order(&app), ["Alpha", "Charlie"]);
+}
+
+#[test]
+fn shift_tab_close_prompts_for_modified_documents_and_cancel_keeps_them_open() {
+    let (mut app, _) = app();
+    app.session.set_active(1);
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.session.set_active(3);
+    let ctx = crate::unsaved::ready_for_test(&mut app);
+    ctx.enable_accesskit();
+    click_close(&mut app, &ctx, "Delta", egui::Modifiers::SHIFT);
+    assert_eq!(order(&app), NAMES);
+    assert!(app.closing.is_some());
+    assert_eq!(current(&app), "Bravo");
+    app.run("ui.dialog.cancel", json!({})).unwrap();
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(app.closing.is_none());
+    assert_eq!(order(&app), NAMES);
+    assert!(app.session.documents()[1].is_dirty());
+}
