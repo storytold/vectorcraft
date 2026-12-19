@@ -389,6 +389,47 @@ fn blend_expand_makes_group_with_unique_ids() {
     assert!(s.execute("object.blend.release", &json!({})).is_err(), "no longer a blend");
 }
 
+/// A filled circle blended into a stroked circle in front of it: every step, live and expanded,
+/// keeps the fill and draws the stroke at a quarter, half and three quarters of its weight.
+/// After Reverse Front to Back the stroke is on the back key, and no step draws it.
+#[test]
+fn blend_of_a_fill_into_a_stroke_keeps_both_paints_at_every_step() {
+    let mut s = session();
+    let circle = |s: &mut Session, x: f64| id_of(&s.execute("shape.ellipse", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap());
+    let (a, b) = (circle(&mut s, 0.0), circle(&mut s, 200.0));
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    s.edit("t", |d, _| {
+        d.node_mut(a).unwrap().appearance = vectorcraft_doc::Appearance::basic(red.clone(), Paint::None, 1.0).into();
+        d.node_mut(b).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, red.clone(), 4.0).into();
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    let st = steps_of(&s, g);
+    assert_eq!(st.len(), 5);
+    for (i, step) in st[1..4].iter().enumerate() {
+        let want = 4.0 * (i + 1) as f64 / 4.0;
+        assert_eq!((step.appearance.fill_paint(), step.appearance.stroke_paint()), (red.clone(), red.clone()), "step {i}");
+        assert!(close(step.appearance.stroke_width(), want), "step {i}: {}", step.appearance.stroke_width());
+    }
+    s.execute("object.blend.reverseFrontToBack", &json!({})).unwrap();
+    for (i, step) in steps_of(&s, g)[1..4].iter().enumerate() {
+        assert_eq!(step.appearance.fill_paint(), red, "step {i} after Reverse Front to Back");
+        assert!(step.appearance.stroke_paint().is_none(), "step {i} draws no stroke after Reverse Front to Back");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    sel(&mut s, &[g]);
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    let expanded = node(&s, g);
+    let children = expanded.children().unwrap();
+    assert_eq!(children.len(), 5);
+    for (i, step) in children[1..4].iter().enumerate() {
+        assert_eq!((step.appearance.fill_paint(), step.appearance.stroke_paint()), (red.clone(), red.clone()), "expanded step {i}");
+        assert!(close(step.appearance.stroke_width(), (i + 1) as f64), "expanded step {i}: {}", step.appearance.stroke_width());
+    }
+}
+
 /// Expand Blend of keys `a` and `b` with 3 steps, as one undo step: the kind labels of the
 /// expanded group's objects, and each object's compound path member count (0 for others).
 fn expanded_kinds(s: &mut Session, a: NodeId, b: NodeId) -> Vec<(&'static str, usize)> {
