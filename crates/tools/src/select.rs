@@ -609,7 +609,11 @@ impl KeptArt {
 /// What a measurement or a hit depends on besides the document as it is: the fonts, hyphenation
 /// exceptions, plug-ins and stroke trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed
 /// files read ([`vectorcraft_doc::placed_document::reads_revision`]).
-fn outside_inputs() -> (u64, u64) {
+pub(crate) fn outside_inputs() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(held) = crate::testutil::HELD_OUTSIDE_INPUTS.get() {
+        return held;
+    }
     (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
 }
 

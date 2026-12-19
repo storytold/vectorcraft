@@ -66,6 +66,7 @@ fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
 
 #[test]
 fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
+    let _held = hold_outside_inputs();
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
     let first = d.alloc_id();
@@ -355,6 +356,7 @@ thread_local! {
 
 #[test]
 fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
+    let _held = hold_outside_inputs();
     let (d, id) = doc_with_rect();
     let selection = Selection::default();
     let paint = paint();
@@ -383,17 +385,11 @@ fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
     assert_eq!(count(), after_miss, "the cursor also reuses a miss");
 }
 
-/// What `run` gives in a run during which no other test changed the fonts, hyphenation exceptions or plug-ins, or read a
-/// placed file: tests run in parallel, and a count of hit tests must not include one that such a change caused.
-fn undisturbed<T>(mut run: impl FnMut() -> T) -> T {
-    let inputs = || (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
-    loop {
-        let before = inputs();
-        let out = run();
-        if inputs() == before {
-            return out;
-        }
-    }
+/// What `run` gives with the outside inputs held as they are ([`hold_outside_inputs`]): a count of hit tests must not
+/// include one that a change another test made caused.
+fn undisturbed<T>(run: impl FnOnce() -> T) -> T {
+    let _held = hold_outside_inputs();
+    run()
 }
 
 /// The kept hit tells art hit only inside an unfilled closed path from other hits: asked with Select Inside Unfilled
@@ -3642,6 +3638,7 @@ fn a_double_click_on_a_threaded_port_breaks_the_thread() {
 /// for, and measures again when any of them changes.
 #[test]
 fn the_preview_memo_measures_once_per_revision_selection_and_preview_bounds() {
+    let _held = hold_outside_inputs();
     let (d, id) = doc_with_rect();
     let mut moved = d.clone();
     if let Some(n) = moved.node_mut(id) {
@@ -3655,6 +3652,8 @@ fn the_preview_memo_measures_once_per_revision_selection_and_preview_bounds() {
     };
     assert_eq!(at(&d, &s, (1, 1), false), (Some(200.0), Some(200.0)));
     assert_eq!(memo.measurements(), 2);
+    // The inputs held above stay as they are while another test reads a placed file.
+    read_a_placed_preview();
     // The same revision with the moved square: the memo answers with what it measured.
     assert_eq!(at(&moved, &s, (1, 1), false), (Some(200.0), Some(200.0)));
     assert_eq!(memo.measurements(), 2);
@@ -3675,6 +3674,7 @@ fn the_preview_memo_measures_once_per_revision_selection_and_preview_bounds() {
 #[test]
 fn the_bounding_box_of_point_type_follows_measure_type_by_glyph_bounds() {
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
+    let _held = hold_outside_inputs();
     let mut d = Document::new(500.0, 500.0);
     let (l, id) = (d.layers[0].id, d.alloc_id());
     let text = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
@@ -4163,6 +4163,7 @@ fn a_shear_begins_only_at_the_threshold_and_cancels_only_after_beginning() {
 #[test]
 fn selection_edge_raster_margin_measures_only_effect_bearing_nodes() {
     use vectorcraft_doc::{Appearance, Effect, Node};
+    let _held = hold_outside_inputs();
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
     let art = d.alloc_id();
@@ -4269,6 +4270,7 @@ fn selection_edge_raster_margin_prunes_unpainted_subtrees_and_keeps_visible_sibl
 #[test]
 fn selection_edge_raster_free_transformed_group_skips_evaluation() {
     use vectorcraft_doc::{Appearance, Effect, Node};
+    let _held = hold_outside_inputs();
 
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
