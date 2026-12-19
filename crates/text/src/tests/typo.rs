@@ -846,7 +846,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let unwrapped = layout(db(), &t);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let half = wrapped(Rect::new(150.0, 0.0, 300.0, 200.0).to_path(0.1));
@@ -864,7 +864,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
 fn a_frame_a_wrap_object_covers_overflows_and_a_complex_wrap_shape_is_laid_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let covered = wrapped(Rect::new(-10.0, -10.0, 310.0, 210.0).to_path(0.1));
@@ -1706,7 +1706,7 @@ fn vertical_align_in_a_circle_reflows_and_stays_inside() {
 fn vertical_align_with_text_wrap_flows_again_around_the_object() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
     let obstacle = Rect::new(100.0, 250.0, 200.0, 330.0).to_path(0.1);
-    t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
+    t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
     let top = layout(db(), &t);
     let bottom = layout_with(db(), &t, &valign(VerticalAlign::Bottom));
     assert!(!bottom.overflow);

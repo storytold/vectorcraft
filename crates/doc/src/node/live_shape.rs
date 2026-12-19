@@ -468,6 +468,9 @@ pub struct Scaling {
     pub effects: Option<fn(&mut crate::Effect, f64)>,
     /// Type keeps its character strokes' weight (they otherwise scale with the type).
     pub keep_type_strokes: bool,
+    /// With `strokes`: a symbol instance scales the strokes in its symbol's art too
+    /// ([`crate::Node::scale_art_strokes`]; General › Scale Strokes in Symbol Instances).
+    pub symbol_art_strokes: bool,
     /// Live corner radii keep their size.
     pub keep_corners: bool,
     /// Pattern fills and strokes move with the art (Transform Patterns; General › Transform
