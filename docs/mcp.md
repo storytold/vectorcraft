@@ -9268,7 +9268,8 @@ See [the material library](three-d.md#material-library) for the file and renderi
 - `material.source.install {assetId,variant,consent:true}` downloads the selected JPG or PNG texture archive,
   validates its maps and adds it to the active document as an editable material. Variants are `1K-JPG`, `1K-PNG`,
   `2K-JPG`, `2K-PNG`, `4K-JPG` and `4K-PNG` when the catalog offers them within the file-size limit.
-  Use `material.library.save {name}` to keep the resulting entry for other drawings.
+  In a desktop session, `material.library.save {name}` keeps the entry for other drawings. In a headless
+  session, `material.export {name,format:zip,path}` saves the same portable library package.
 - `material.source.import {assetId,title,dataBase64}` imports an already downloaded texture ZIP with ambientCG
   source credit. It contacts no network endpoint.
 
