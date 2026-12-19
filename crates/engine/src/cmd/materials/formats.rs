@@ -67,15 +67,20 @@ fn name_of(name: &str) -> String {
     if stem.trim().is_empty() { "Material".into() } else { stem }
 }
 
-/// A data channel as a 16-bit grayscale PNG, including the inversion of a glossiness map.
-fn channel(bytes: &[u8], f: impl Fn([u16; 4]) -> u16) -> ReadResult<Vec<u8>> {
+/// A data channel in the same decoded RGB layout that material rendering uses.
+pub(super) fn channel_image(bytes: &[u8], f: impl Fn([u16; 4]) -> u16) -> ReadResult<image::ImageBuffer<image::Luma<u16>, Vec<u16>>> {
     let (w, h) = vectorcraft_doc::header_size(bytes).ok_or("Invalid material image size")?;
     if u64::from(w) * u64::from(h) * 8 > MAX_MAP_ALLOC {
         return Err("Material channel image is too large".into());
     }
     let (image, _) = vectorcraft_doc::decode::decode_within(bytes, MAX_MAP_ALLOC).map_err(failure)?.ok_or("Material image is too large")?;
     let image = image.to_rgba16();
-    let gray = image::ImageBuffer::from_fn(image.width(), image.height(), |x, y| image::Luma([f(image.get_pixel(x, y).0)]));
+    Ok(image::ImageBuffer::from_fn(image.width(), image.height(), |x, y| image::Luma([f(image.get_pixel(x, y).0)])))
+}
+
+/// A data channel as a 16-bit grayscale PNG, including the inversion of a glossiness map.
+fn channel(bytes: &[u8], f: impl Fn([u16; 4]) -> u16) -> ReadResult<Vec<u8>> {
+    let gray = channel_image(bytes, f)?;
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::ImageLuma16(gray).write_to(&mut png, image::ImageFormat::Png).map_err(failure)?;
     Ok(png.into_inner())

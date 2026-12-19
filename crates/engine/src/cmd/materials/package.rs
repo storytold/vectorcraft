@@ -237,8 +237,9 @@ fn standalone_alpha(doc: &Document, surface: &SurfaceMaterial) -> ReadResult<Opt
     let path = format!("maps/material_OpaqueBaseColor.{extension}");
     let color = craft_image_codecs::encode(&color, format, &Default::default()).map_err(failure)?;
     let mut resized = false;
-    if let Some(opacity) = decode_map(doc, surface, Role::Opacity)? {
-        let opacity = plane(&opacity, 0);
+    if let Some(map) = surface.maps.get(&Role::Opacity) {
+        let blob = doc.images.get(&map.key).ok_or("The material opacity texture is missing")?;
+        let opacity = super::formats::channel_image(&blob.bytes, |p| p[0])?;
         let (w, h) = (alpha.width().max(opacity.width()), alpha.height().max(opacity.height()));
         // Use the same bounded export-plane size as glTF for differently-sized maps.
         let longest = w.max(h);
