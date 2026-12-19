@@ -1138,15 +1138,23 @@ fn bitmap_on_object(n: &Node) -> bool {
     draws_transparent_bitmap(outer) || draws_transparent_bitmap(inner)
 }
 
-/// Whether node `n` itself draws a transparent Bitmap: on the object, on one of its fills or
-/// strokes, or on the paint of its type on a path.
+/// Whether a visible live-effect plug-in among `effects` declares `appearanceOutput`. The pieces
+/// such a plug-in returns may carry effects of their own, a transparent Bitmap among them.
+fn may_return_bitmap(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::returns_looks))
+}
+
+/// Whether node `n` itself draws a transparent Bitmap, or may: on the object, on one of its fills
+/// or strokes, on the paint of its type on a path, or on a piece one of their live-effect plug-ins
+/// returns ([`may_return_bitmap`]).
 fn draws_bitmap_itself(n: &Node) -> bool {
-    if bitmap_on_object(n) || n.appearance.items.iter().any(|item| draws_transparent_bitmap(item.effects())) {
+    let draws = |ap: &Appearance| {
+        may_return_bitmap(&ap.effects) || ap.items.iter().any(|item| draws_transparent_bitmap(item.effects()) || may_return_bitmap(item.effects()))
+    };
+    if bitmap_on_object(n) || draws(&n.appearance) {
         return true;
     }
-    matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|ap| {
-        draws_transparent_bitmap(&ap.effects) || ap.items.iter().any(|item| draws_transparent_bitmap(item.effects()))
-    }))
+    matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|ap| draws_transparent_bitmap(&ap.effects) || draws(ap)))
 }
 
 /// The resources whose art [`uses_transparent_bitmap`] has already walked.
@@ -2436,6 +2444,40 @@ mod tests {
         for (ppi, cleared, painted) in pixels {
             assert_eq!(cleared[3], 0, "{ppi} ppi: the Bitmap clears its translucent fill");
             assert!(painted[3] == 255 && painted[0].abs_diff(153) <= 2, "{ppi} ppi: the plug-in pattern flattens opaque over white, got {painted:?}");
+        }
+    }
+
+    /// A plug-in that declares `appearanceOutput` can return a piece with a transparent Bitmap of its own.
+    #[test]
+    fn flatten_coverage_keeps_bitmaps_on_pieces_returned_by_live_plugins() {
+        let region = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let mut doc = Document::new(region.width(), region.height());
+        let mut plugin = Node::path(doc.alloc_id(), shapes::rectangle(region), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        plugin.appearance.fill_mut().unwrap().opacity = 0.4;
+
+        let mut results = Vec::new();
+        for ppi in [72.0, 2400.0] {
+            let id = format!("test.flatten.coverage.piece-bitmap-{ppi}");
+            // The piece keeps the translucent fill it was given.
+            let output = json!({"objects": [{"path": shapes::rectangle(region), "effects": [transparent_bitmap_for_coverage(ppi)]}]}).to_string();
+            let manifest = format!(
+                r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+            );
+            let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output)).unwrap();
+            vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+            let plugins = vectorcraft_plugins::steady::steady_plugins();
+            plugin.appearance.effects = vec![vectorcraft_doc::Effect { id: format!("plugin.{id}"), params: json!({}), visible: true }];
+            let live = vectorcraft_render::Renderer::new().render_region(&isolated_doc(&doc, vec![plugin.clone()]), region, 1.0, false);
+            let detected = uses_transparent_bitmap(&doc, std::slice::from_ref(&plugin));
+            let png = flatten_coverage_png(&doc, std::slice::from_ref(&plugin), region);
+            drop(plugins);
+            assert!(vectorcraft_plugins::registry::remove(&id));
+            results.push((ppi, live.pixel(10, 5), detected, png.get_pixel(11, 6).0));
+        }
+        for (ppi, live, detected, flattened) in results {
+            assert_eq!(live[3], 0, "{ppi} ppi: the live Bitmap on the returned piece clears its translucent fill");
+            assert_eq!(flattened[3], 0, "{ppi} ppi: the flattened pixel stays clear where the live Bitmap is clear, got {flattened:?}");
+            assert!(detected, "{ppi} ppi: the plug-in can return a piece that draws a transparent Bitmap");
         }
     }
 
