@@ -194,8 +194,9 @@ pub(crate) const SUBJECT_CHECK_LIMIT: usize = 16;
 /// The objects step `label` acted on, with the step name they were found for, when the step is
 /// one of [`SUBJECT_STEPS`] and acted on whole selected objects: each object selected before a
 /// step that changes or removes art was changed or removed by it, and each object selected after a
-/// step that adds art is new. A change step can also name newly selected copies when the originals
-/// are untouched. A container counts as changed when its own fields differ or every member changed.
+/// step that adds art is new and the selection covers all added nodes. A change step can also name
+/// newly selected copies when the originals are untouched. A container counts as changed when its
+/// own fields differ or every member changed.
 /// Returns `None` for other steps, steps that add artboards, partial-object selections, selections
 /// that include both a container and its descendant, and selections of more than
 /// [`SUBJECT_CHECK_LIMIT`] objects.
@@ -239,16 +240,23 @@ pub(crate) fn step_subject(
             paths = subject_paths(sel, |id| after.index_path(id))?;
             was = before_nodes(before, &sel.objects, &paths);
         }
+        let mut added_nodes = 0;
         for (path, was) in paths.iter().zip(was) {
-            let now = after.node_at(path);
+            let now = after.node_at(path)?;
             let fits = match acted {
-                Acted::Added => was.is_none() && now.is_some(),
-                _ => matches!((was, now), (Some(a), Some(b)) if changed(a, b)),
+                Acted::Added => was.is_none(),
+                _ => was.is_some_and(|was| changed(was, now)),
             };
             if !fits {
                 return None;
             }
-            shown = now;
+            if acted == Acted::Added {
+                added_nodes += subtree_node_count(now);
+            }
+            shown = Some(now);
+        }
+        if acted == Acted::Added && after.peek_next_id().checked_sub(before.peek_next_id()) != Some(added_nodes) {
+            return None;
         }
     }
     let subject = match sel.objects.len() {
@@ -265,6 +273,18 @@ pub(crate) fn step_subject(
         n => StepSubject::Many(n),
     };
     Some((step, subject, acted))
+}
+
+/// Count the nodes given fresh IDs when a subtree is copied, including its opacity masks.
+fn subtree_node_count(node: &Node) -> u64 {
+    let mut count = 0;
+    node.walk(&mut |n| {
+        count += 1;
+        if let Some(mask) = &n.extras().mask {
+            count += subtree_node_count(&mask.art);
+        }
+    });
+    count
 }
 
 /// Whether the selection contains a bounded number of whole objects.

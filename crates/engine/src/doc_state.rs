@@ -980,16 +980,15 @@ impl DocState {
         if let Some(g) = &mut self.undo_group {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
             if g.first.as_ref().is_some_and(recorded) {
-                // The step names its objects while each edit of the group changes the same ones;
-                // objects added or removed by a later edit are others.
+                // The step names its objects while each edit has the same step name and changes the same objects.
                 if let Some(l) = self.history.undo.last()
-                    && let Some((_, kept, acted)) = &l.subject
+                    && let Some((kept_step, kept, acted)) = &l.subject
                 {
                     let same = !suppress_subject
                         && *acted == crate::history::Acted::Changed
                         && l.selection.objects == selection.objects
                         && crate::history::step_subject(&label, &doc, &selection, &self.doc, &self.selection)
-                            .is_some_and(|(_, subject, acted)| acted == crate::history::Acted::Changed && subject == *kept);
+                            .is_some_and(|(step, subject, acted)| step == *kept_step && acted == crate::history::Acted::Changed && subject == *kept);
                     if !same && let Some(l) = self.history.undo.last_mut() {
                         l.subject = None;
                     }

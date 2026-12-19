@@ -285,6 +285,33 @@ fn a_preview_that_pastes_twice_keeps_a_plain_label() {
     assert_eq!(last(&s), ("Paste".into(), "Paste".into()));
 }
 
+/// A paste preview that keeps only one of two pasted rectangles selected keeps the plain label.
+#[test]
+fn a_paste_preview_with_only_one_copy_selected_keeps_a_plain_label() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 50.0));
+    select(&mut s, &[a, b]);
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "select.none", json!({}));
+    let first = s.doc().unwrap().doc.peek_next_id();
+    s.begin_interaction("Paste").unwrap();
+    let reply = s
+        .preview(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "edit.paste", "params": {}},
+                {"command": "select.set", "params": {"ids": [first]}}
+            ]}),
+        )
+        .unwrap();
+    let pasted = reply["results"][0]["ids"].as_array().unwrap();
+    assert_eq!(pasted.len(), 2);
+    assert_eq!(pasted[0].as_u64(), Some(first));
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(first)]);
+    assert_eq!(last(&s), ("Paste".into(), "Paste".into()));
+}
+
 /// A matrix preview names the rectangle changed or copied by the gesture.
 #[test]
 fn affine_gestures_name_their_rectangle() {
@@ -664,6 +691,19 @@ fn an_undo_group_names_its_objects_while_its_edits_agree() {
     assert_eq!(last(&s), ("Move".into(), "Move Rectangle".into()));
     select(&mut s, &[b]);
     run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+    s.end_undo_group(false);
+    assert_eq!(last(&s), ("Move".into(), "Move".into()));
+}
+
+/// An undo group that moves and recolors the same rectangle keeps the plain label.
+#[test]
+fn an_undo_group_with_different_actions_keeps_a_plain_label() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    select(&mut s, &[a]);
+    s.begin_undo_group();
+    run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     s.end_undo_group(false);
     assert_eq!(last(&s), ("Move".into(), "Move".into()));
 }
