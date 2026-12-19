@@ -283,14 +283,21 @@ impl<'a> Writer<'a> {
     }
 
     fn group(&mut self, children: &[Arc<Node>], clip: bool, isolate: bool, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Group {
-        let mut out = Vec::new();
-        for c in children {
-            let mut lost = Vec::new();
-            out.extend(self.node(c, knockout, mode, &mut lost));
-            own.extend(lost);
-        }
         // A clip group whose clipping path draws nothing on the page clips nothing away.
         let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let mut out = Vec::new();
+        for (i, c) in children.iter().enumerate() {
+            let mut lost = Vec::new();
+            if i == 0 && clip_path.is_some() && matches!(c.kind, NodeKind::Text(_)) && c.projection().is_some() {
+                // Type on a perspective plane clips by its flat outlines, as the canvas draws the clip.
+                let mut flat = (**c).clone();
+                flat.extras_mut().perspective = None;
+                out.extend(self.node(&flat, knockout, mode, &mut lost));
+            } else {
+                out.extend(self.node(c, knockout, mode, &mut lost));
+            }
+            own.extend(lost);
+        }
         if let Some(c) = clip_path {
             // The core never draws the clipping path, and clips to the union of a group's members.
             let paint = c.clip_paint();

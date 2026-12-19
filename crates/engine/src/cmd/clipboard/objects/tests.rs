@@ -656,22 +656,23 @@ fn objects_in_perspective_with_effects_copy_as_drawn_on_their_plane() {
 /// the clip.
 #[test]
 fn type_in_perspective_that_clips_copies_flat() {
-    let (s, _, text) = in_perspective();
-    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
-    let mut mask = clip.nodes[0].clone();
-    mask.set_clipping_path(true);
+    let (mut s, _, text) = in_perspective();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 900, "height": 900})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, text.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let doc = &s.doc().unwrap().doc;
+    let mask = doc.node(group).unwrap().children().unwrap()[0].clone();
+    assert_eq!(mask.id, text);
+    assert!(mask.is_clipping_path() && mask.projection().is_some());
     let flat_box = {
-        let mut flat = mask.clone();
+        let mut flat = (*mask).clone();
         flat.extras_mut().perspective = None;
         crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap()
     };
     assert!(mask.geometric_bounds().unwrap() != flat_box);
-    let art = path(9001, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::BLACK))]);
-    let mut group = Node::group(NodeId(9002), vec![Arc::new(mask), Arc::new(art)]);
-    if let NodeKind::Group { clip, .. } = &mut group.kind {
-        *clip = true;
-    }
-    let (back, _) = round_trip(&Clipboard { nodes: vec![group], ..clip });
+    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[group], false));
     let mut masks = vec![];
     back.nodes[0].walk(&mut |c| {
         if let NodeKind::Group { children, clip: true } = &c.kind {
