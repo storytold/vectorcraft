@@ -2912,6 +2912,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             Some(side) => {
                 let from = if side == Side::A { sx } else { sy };
                 r.style.fill = from.fill.clone();
+                r.style.fill_plate_source = from.fill_plate_source.clone();
                 r.style.overprint_fill = from.overprint_fill;
                 r.style.fill_source_inks = from.fill_source_inks.clone();
             }
@@ -2924,6 +2925,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         ) {
             Some(Side::B) => {
                 r.style.stroke = sy.stroke.clone();
+                r.style.stroke_plate_source = sy.stroke_plate_source.clone();
                 r.style.stroke_width = sy.stroke_width * t;
                 r.style.stroke_cap = sy.stroke_cap;
                 r.style.stroke_join = sy.stroke_join;
@@ -2935,6 +2937,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             }
             Some(Side::A) => {
                 r.style.stroke = Paint::None;
+                r.style.stroke_plate_source = None;
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 r.style.stroke_source_inks = Default::default();
             }
@@ -5118,6 +5121,37 @@ mod tests {
         assert_eq!((&late.fill, &late.stroke, late.stroke_width), (&red, &blue, 1.5));
         let swapped = style(&Lerp::new(&b, &a, (None, None)).at(0.25));
         assert_eq!((&swapped.fill, &swapped.stroke), (&red, &Paint::None));
+    }
+
+    /// On a separation plate that clears overprinting runs, a step takes the plate source of each
+    /// fill and stroke from the key that supplies it, and a hidden stroke has none.
+    #[test]
+    fn text_steps_take_each_plate_source_from_the_key_that_supplies_the_paint() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let text = |x: f64, style: crate::CharStyle| {
+            Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 50.0), "Hi", style))))
+        };
+        let empty = text(0.0, crate::CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() });
+        let cleared = text(
+            100.0,
+            crate::CharStyle {
+                fill: Paint::None,
+                fill_plate_source: Some(Box::new(red.clone())),
+                stroke: Paint::None,
+                stroke_plate_source: Some(Box::new(blue.clone())),
+                ..Default::default()
+            },
+        );
+        let sources = |a: &Node, b: &Node, t: f64| {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let NodeKind::Text(text) = &step.kind else { panic!("a text step") };
+            let style = &text.runs[0].style;
+            (style.fill_plate_source.as_deref().cloned(), style.stroke_plate_source.as_deref().cloned())
+        };
+        for t in [0.25, 0.75] {
+            assert_eq!(sources(&empty, &cleared, t), (Some(red.clone()), Some(blue.clone())), "the front key supplies both at {t}");
+            assert_eq!(sources(&cleared, &empty, t), (Some(red.clone()), None), "the back key's stroke is hidden at {t}");
+        }
     }
 
     /// A step that draws the front key's stroke against a back key with no stroke paint puts the
