@@ -13570,8 +13570,10 @@ extension. It uses the current artboard names, numbered in the order the step ex
 names without case. It skips names reserved for saves
 or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
 linked images and image maps. An export that writes one file compares only that file's name, so after an export that
-wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
-`document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
+wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
+directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
+`file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
+whose stem would write such a name moves to the next free suffix. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
 skips the names of the original input file and both files of every open drawing (its own file and the file it was read
 from) when those files are in the destination folder. Batch estimates output names
