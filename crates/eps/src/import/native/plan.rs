@@ -661,7 +661,7 @@ type PageRects = Vec<(usize, Rect)>;
 fn apply_counted_reservations(
     objects: &mut [(PageRects, Placed, bool)],
     holders: &[Vec<PageHolder>],
-    unknown_held: &mut [bool],
+    allocation_unresolved: &mut [bool],
     takes: &mut std::collections::HashMap<usize, Takes>,
     order: &[usize],
     budget: &mut usize,
@@ -669,7 +669,7 @@ fn apply_counted_reservations(
     let mut eligible = vec![vec![]; objects.len()];
     let mut labels = std::collections::HashMap::new();
     for (j, (_, words, _)) in objects.iter().enumerate() {
-        if unknown_held[j] || words.is_empty() {
+        if allocation_unresolved[j] || words.is_empty() {
             continue;
         }
         for page in &holders[j] {
@@ -697,7 +697,7 @@ fn apply_counted_reservations(
             ThreadReservation::Matched => objects[j].1.clear(),
             ThreadReservation::Unchecked => {
                 uncertain.extend(eligible[j].iter().copied());
-                unknown_held[j] = true;
+                allocation_unresolved[j] = true;
                 unchecked = true;
             }
             ThreadReservation::Unmatched | ThreadReservation::Unmanaged => {}
@@ -798,7 +798,7 @@ fn compare_page_type_measured(
         (0..objects.len()).collect()
     };
     let mut seen_slots = Vec::new();
-    let mut unknown_held = vec![false; objects.len()];
+    let mut allocation_unresolved = vec![false; objects.len()];
     // The geometry retry must still know which pieces contain words, without comparing
     // their spellings to the holders. Clear these flags as the geometry is found.
     let mut missing_pieces: Vec<Vec<bool>> = shown
@@ -915,9 +915,9 @@ fn compare_page_type_measured(
     // Completed original path-box transactions spend their available occurrences first. The connected allocation can then
     // reserve direct words across every counted holder, including glyph-only regions.
     let allocation_unchecked = if count.is_some() {
-        let unlimited = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
-        let (threaded, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut unknown_held, &mut takes, &order, &mut budget);
-        let remaining = reserve_page_objects(&mut objects, &holders, &unknown_held, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
+        let unlimited = reserve_page_objects(&mut objects, &holders, &allocation_unresolved, &order, &mut takes, MatchPass::Unlimited, &mut budget)?;
+        let (threaded, uncertain) = apply_counted_reservations(&mut objects, &holders, &mut allocation_unresolved, &mut takes, &order, &mut budget);
+        let remaining = reserve_page_objects(&mut objects, &holders, &allocation_unresolved, &order, &mut takes, MatchPass::All(&uncertain), &mut budget)?;
         unlimited || threaded || remaining
     } else {
         false
@@ -930,7 +930,7 @@ fn compare_page_type_measured(
     }
     let left_out = objects
         .iter()
-        .zip(unknown_held)
+        .zip(allocation_unresolved)
         .zip(missing_pieces)
         .filter(|(((_, words, held), unknown), missing)| !held || (!words.is_empty() && !unknown) || missing.iter().any(|&piece| piece))
         .count();
@@ -1849,7 +1849,7 @@ fn restore_object(takes: &mut std::collections::HashMap<usize, Takes>, undo: Obj
 fn reserve_page_objects(
     objects: &mut [(PageRects, Placed, bool)],
     holders: &[Vec<PageHolder>],
-    unknown_held: &[bool],
+    allocation_unresolved: &[bool],
     order: &[usize],
     takes: &mut std::collections::HashMap<usize, Takes>,
     pass: MatchPass<'_>,
@@ -1863,7 +1863,7 @@ fn reserve_page_objects(
     let mut unchecked = false;
     for &index in order {
         let (_, words, _) = &mut objects[index];
-        if words.is_empty() || unknown_held[index] {
+        if words.is_empty() || allocation_unresolved[index] {
             continue;
         }
         let has_counted = holders[index].iter().any(|h| h.counted);
