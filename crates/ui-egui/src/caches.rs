@@ -343,9 +343,12 @@ pub struct CanvasCache {
 pub(crate) struct PatchCache {
     /// Allocated on demand so timing a patch does not create a renderer.
     pub renderer: Option<Box<vectorcraft_render::Renderer>>,
-    /// Milliseconds spent measuring and drawing the last patch over the worker's frame.
-    /// Zero after its cooldown is consumed; `None` before the first attempt in this cache.
+    /// Milliseconds spent measuring and drawing the last patch over the worker's frame. `None`
+    /// before the first attempt in this cache. A time over budget keeps patches on the worker.
     pub last_ms: Option<f64>,
+    /// The whole frame under that patch was slow too. Once the worker draws whole frames within
+    /// the budget, one patch is measured again.
+    pub slow_frame: bool,
 }
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.
