@@ -906,6 +906,7 @@ pub(crate) mod testutil {
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,
+            snap_scope: Default::default(),
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
             type_path_angle_ticks: false,

@@ -117,10 +117,12 @@ impl TangentLine {
             _ => None,
         };
         // The subpaths under the press: at most as many segments as Smart Guides gather.
+        // Within the Snapping Scope, as the subpaths the line may end on.
+        let art = cx.snap_art();
         let mut on: Option<(f64, (NodeId, usize))> = None;
         let mut budget = BUDGET;
-        walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
-            if budget == 0 || !closed(n).is_some_and(|b| b.inflate(tol, tol).contains(start)) {
+        walk_but(art.roots(), &HashSet::new(), &mut |n| {
+            if budget == 0 || !closed(n).is_some_and(|b| art.keeps(b) && b.inflate(tol, tol).contains(start)) {
                 return;
             }
             for (si, sp) in closed_subpaths(cx, n.id) {
@@ -146,12 +148,13 @@ impl TangentLine {
         let from_key = from.0;
         self.from = Some(from);
         // The subpaths the line may end on: closed ones with a curve, of the paths in the window,
-        // at most as many segments as Smart Guides gather.
+        // at most as many segments as Smart Guides gather, within the Snapping Scope.
         let window = visible(cx);
         let listed = &mut self.listed;
         let mut budget = BUDGET;
-        walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
-            if budget == 0 || !closed(n).is_some_and(|b| window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center()))) {
+        walk_but(art.roots(), &HashSet::new(), &mut |n| {
+            if budget == 0 || !closed(n).is_some_and(|b| art.keeps(b) && window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center())))
+            {
                 return;
             }
             for (si, sp) in closed_subpaths(cx, n.id) {
