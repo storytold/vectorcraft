@@ -719,11 +719,8 @@ struct Holder<'a> {
 /// there once and made up of words or runs of several end to end ([`made_of_parts`]), and the regions
 /// with those hold at least as many characters and cover at least half of `r` in all.
 fn have_type_together(near: &[&Region], r: Rect, page: &Spelling, checks: &mut Checks) -> Result<bool, &'static str> {
-    let mut holders: Vec<Holder<'_>> = near
-        .iter()
-        .map(|region| Holder { region, inside: region.rect.intersect(r), has_piece: false })
-        .filter(|h| h.inside.area() > 0.0)
-        .collect();
+    let mut holders: Vec<Holder<'_>> =
+        near.iter().map(|region| Holder { region, inside: region.rect.intersect(r), has_piece: false }).filter(|h| h.inside.area() > 0.0).collect();
     if holders.len() < 2 {
         return Ok(false);
     }
