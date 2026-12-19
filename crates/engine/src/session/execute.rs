@@ -2,6 +2,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
     cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
 /// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
@@ -229,8 +230,10 @@ impl Session {
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
-        // journaled (`Session::journal_query`), so it is one too.
-        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        // journaled (`Session::journal_query`), so it is one too, and so is a font export that
+        // writes a file at `path`.
+        let writes_file = journaled_file_query(id, params);
+        let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let execute = |s: &mut Session| s.execute_spec(spec, id, params, run_spec, preview);

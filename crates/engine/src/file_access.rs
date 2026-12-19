@@ -633,9 +633,15 @@ fn check_write_guard(path: &Path) -> Result<(), String> {
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
-    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)?;
+    check_write_unguarded(path)?;
     check_write_guard(Path::new(path))
+}
+
+/// [`check_write_unrecorded`] without the write guard in force ([`with_write_guard`]), for finding
+/// which names are taken. The write itself is still checked by the guard.
+pub(crate) fn check_write_unguarded(path: &str) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
+    check_gate(path, Access::Write)
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been

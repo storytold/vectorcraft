@@ -47,6 +47,7 @@ mod pen_space_handle;
 mod preflight;
 mod print_queue_copies;
 mod repeater;
+mod retype_rtl_point;
 mod ruler_guide_nodes;
 mod ruler_guide_perf;
 mod ruler_origin;
