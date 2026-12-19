@@ -16419,7 +16419,9 @@ in front as File › Save does, when it has unsaved changes, a file, and the nat
 converted from an older version, restored by Data Recovery nor a mail attachment's temporary copy. A round waits while a drag, an undo group, a dialog or file
 picker, a Close or Quit, an action recording, a script, a plug-in run or another save of the document is under way; text being typed is
 saved, as by File › Save. As with File › Save, a file another app changed since VectorCraft read or wrote it is asked
-about before it is replaced. A location that refuses the write is reported once, without File › Save's Save As offer, and that document
+about before it is replaced. Once that question is canceled, for an automatic save or for File › Save, the document is
+not saved automatically while the file stays the version it was asked about; a newer change to the file is asked about
+again. A location that refuses the write is reported once, without File › Save's Save As offer, and that document
 is not saved automatically to that file again until a save the user or an agent asks for; a
 save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
 of those begins, or the preference is turned off; the next round compares the file again. The web version
