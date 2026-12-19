@@ -235,6 +235,7 @@ mod slices;
 mod smartguides;
 mod smooth_path;
 mod spelling;
+mod step_subjects;
 mod store;
 mod stored_path;
 mod strokegeom;
@@ -2710,6 +2711,24 @@ fn inspect_lists_everything() {
     let v = s.execute("document.inspect", &json!({})).unwrap();
     assert_eq!(v["layers"][0]["children"][0]["kind"], "Rectangle");
     assert!(s.commands().len() > 100);
+}
+
+#[test]
+fn inspect_point_ruby_keeps_the_existing_point_text_shape() {
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "漢字", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢字".len(), "かんじ")];
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": "漢字".len(), "insert": "漢字", "ruby": ruby})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text.create returns point text") };
+    assert_eq!(text.plain_text(), "漢字");
+    assert_eq!(text.ruby, ruby, "the fixture's benign annotation is stored");
+
+    let v = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
+    let summary = &v["nodes"][0];
+    assert_eq!(summary["text"], "漢字");
+    assert!(summary.get("overflow").is_none(), "point text keeps its existing summary fields: {summary}");
+    assert!(summary.get("fitScale").is_none(), "point text has no fit scale: {summary}");
+    assert!(summary.get("rubyOmitted").is_none(), "ordinary Ruby remains present in layout: {summary}");
 }
 
 /// A compound path reports the paint that lives on it, and any node reports a blend other than Normal.

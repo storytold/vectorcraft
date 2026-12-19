@@ -88,6 +88,22 @@ pub(super) fn batch_with(s: &mut Session, p: &Value, hook: impl FnMut(Step<'_>))
     batch_impl(s, p, false, hook)
 }
 
+/// Whether the command `id` can open a document or make another open one active.
+pub(super) fn opens_or_activates(id: &str) -> bool {
+    matches!(
+        id,
+        "document.activate"
+            | "file.new"
+            | "document.open"
+            | "file.newFromTemplate"
+            | "edit.newDocumentFromState"
+            | "file.newProfiles.edit"
+            | "stroke.arrowheads.edit"
+            | "threeD.bevels.edit"
+            | "addon.document.batchTraceFolder"
+    )
+}
+
 /// A trail is only the basic shape steps the Backtick gesture sends (copies plus the last shape).
 pub(crate) fn is_shape_trail(p: &Value) -> bool {
     shape_trail_steps(p).is_some()
@@ -663,19 +679,7 @@ fn run_steps(
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
-        s.batch_step_prefix = matches!(
-            id.as_str(),
-            "document.activate"
-                | "file.new"
-                | "document.open"
-                | "file.newFromTemplate"
-                | "edit.newDocumentFromState"
-                | "file.newProfiles.edit"
-                | "stroke.arrowheads.edit"
-                | "threeD.bevels.edit"
-                | "addon.document.batchTraceFolder"
-        )
-        .then(Vec::new);
+        s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {

@@ -486,7 +486,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
     enc.warnings.extend(band.map(str::to_owned));
     Ok(enc)
 }
