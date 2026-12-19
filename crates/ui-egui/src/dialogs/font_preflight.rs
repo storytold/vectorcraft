@@ -97,6 +97,9 @@ fn message(report: &Value) -> Result<(String, String, String), String> {
         if !features.is_empty() {
             let tags = features.iter().filter_map(Value::as_str).take(32).collect::<Vec<_>>().join(", ");
             details.push(format!("{} {tags}", tl!("Layout feature tags:")));
+            if features.len() > 32 {
+                details.push(format!("{} {}", tl!("Additional layout feature tags not shown:"), features.len() - 32));
+            }
         }
         let warnings = report["warnings"].as_array().ok_or_else(incomplete)?;
         details.extend(warnings.iter().filter_map(Value::as_str).map(str::to_owned));
@@ -146,5 +149,16 @@ mod tests {
         assert_eq!(title, "Font file needs attention");
         assert!(summary.contains("Example.woff2") && summary.contains("Differences 1"));
         assert!(details.contains("kern") && details.contains("U+0041 horizontal advance"));
+    }
+
+    #[test]
+    fn long_layout_feature_lists_report_how_many_tags_are_omitted() {
+        let report = json!({"name":"Example.ttf", "valid":true, "format":"ttf", "glyphs":3, "tables":10,
+            "family":"Example", "style":"Regular", "postscriptName":"Example-Regular", "unitsPerEm":1000,
+            "mappedCharacters":2, "layoutFeatures": (0..40).map(|i| format!("t{i:03}")).collect::<Vec<_>>(), "warnings":[]});
+        let (_, summary, details) = message(&report).unwrap();
+        assert!(summary.contains("Layout features 40"));
+        assert!(details.contains("t031") && !details.contains("t032"));
+        assert!(details.contains("Additional layout feature tags not shown: 8"));
     }
 }
