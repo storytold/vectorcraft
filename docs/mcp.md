@@ -17512,7 +17512,9 @@ Assets are pieces of art collected for export on their own (Window › Asset Exp
 Layers panel ≡ menu and row menu, File › Export Selection…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
-under it (sublayers included). Art already collected keeps its asset. Assets name their objects, so they follow edits:
+under it (sublayers included). An object inside another collected object is part of that object's asset and gets none
+of its own, and a path of a compound path stands for the whole compound path. Art already collected keeps its asset.
+Assets name their objects, so they follow edits:
 moving the art moves the crop, and deleting it removes it from its asset (an asset left with nothing goes).
 `assets.list` gives each asset's id, name, objects and crop (`bounds`); `assets.rename {asset, name}` and
 `assets.remove {assets}` are undo steps. Object › Collect for Export and the Layers panel's Collect for Export entries

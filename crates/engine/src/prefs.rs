@@ -415,8 +415,9 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object. The default for `multiple` when
-    /// File › Export Selection is invoked without that parameter. Off by default.
+    /// File Handling › Export Selection: one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when File › Export
+    /// Selection is invoked without that parameter. Off by default.
     #[serde(deserialize_with = "export_selection_per_object")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
