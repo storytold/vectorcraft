@@ -21132,7 +21132,8 @@ the same. Line endpoints, fits outside the bound and verification past its work 
 changing the mesh. Preview uses the original gesture snapshot; release makes one undo step and Escape cancels.
 The nearer line is chosen before endpoints are checked, so a drag nearer a line the point ends is refused. A
 command run during the slide is its own undo step and the slide goes on from the document it leaves; a command
-that adds or removes rows or columns of that mesh cancels the slide at the next pointer event.
+that adds or removes rows or columns of that mesh ends the slide without an edit of its own. The same holds for a
+drag of mesh points or handles. `command.batch` keeps a drag in progress as its own undo step before it runs.
 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points

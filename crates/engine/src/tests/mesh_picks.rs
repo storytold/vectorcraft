@@ -128,6 +128,78 @@ fn mesh_slide_is_canceled_when_an_outside_command_renumbers_the_points() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "only the command is a step");
 }
 
+/// Commands from outside the tool renumber a mesh's points during a slide or an ordinary point
+/// drag: one adds a row, or a row is added and the first one removed, which leaves as many rows as
+/// before. The drag ends without an edit of its own, whether it is released or another tool is
+/// chosen first.
+#[test]
+fn mesh_drags_end_when_outside_commands_renumber_the_points() {
+    let edits = |id: NodeId| {
+        let add = ("object.mesh.addLine", json!({"id": id.0, "x": 10, "y": 20}));
+        let remove = ("object.mesh.deletePoint", json!({"id": id.0, "index": 6}));
+        [vec![add.clone()], vec![add, remove]]
+    };
+    for (case, shift, real_time, switch) in (0..2).flat_map(|c| (0..8).map(move |b| (c, b & 1 == 0, b & 2 == 0, b & 4 == 0))) {
+        let at = format!("edits {case}, shift {shift}, real time {real_time}, switch tools {switch}");
+        let (mut reference, rid) = mesh_session();
+        reference.execute("object.mesh.addLine", &json!({"id": rid.0, "x": 35, "y": 35})).unwrap();
+        let (mut s, id) = mesh_session();
+        s.prefs.real_time_drawing = real_time;
+        s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+        let v = ViewInfo::default();
+        s.select_tool("mesh", v).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        let mods = Mods { shift, ..Mods::default() };
+        for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), v).unwrap();
+        }
+        assert!(s.doc().unwrap().interaction.is_some(), "{at}: the drag is under way");
+        for (cmd, p) in &edits(rid)[case] {
+            reference.execute(cmd, p).unwrap();
+        }
+        let steps = edits(id)[case].len();
+        for (cmd, p) in &edits(id)[case] {
+            s.execute(cmd, p).unwrap();
+        }
+        let expected = sliding_mesh(&reference, rid);
+        assert_eq!(expected.rows, if case == 0 { 3 } else { 2 }, "{at}");
+        assert!((expected.points[4].p.y - 20.0).abs() < 0.5, "{at}: the dragged index names a point of the new row");
+        if switch {
+            s.select_tool("selection", v).unwrap();
+        } else {
+            for (kind, x, y) in [(PointerKind::Drag, 46.0, 37.0), (PointerKind::Up, 46.0, 37.0)] {
+                s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), v).unwrap();
+            }
+        }
+        assert_eq!(sliding_mesh(&s, id).points, expected.points, "{at}: no point of the renumbered mesh moves");
+        assert!(s.doc().unwrap().interaction.is_none(), "{at}: no interaction stays open");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + steps, "{at}: only the commands are steps");
+    }
+}
+
+/// A command from outside the tool that moves the whole mesh during a slide leaves the points
+/// numbered as they were, so the slide goes on from the moved mesh.
+#[test]
+fn a_mesh_slide_goes_on_when_an_outside_command_moves_the_mesh() {
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let before = sliding_mesh(&s, id);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let shifted = Mods { shift: true, ..Mods::default() };
+    for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 3})).unwrap();
+    for (kind, x, y) in [(PointerKind::Drag, 46.0, 38.0), (PointerKind::Up, 46.0, 38.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    let after = sliding_mesh(&s, id);
+    assert!(after.points[4].p.x > before.points[4].p.x + 5.0, "the slide moves the same point");
+    assert!((after.points[4].p.y - before.points[4].p.y - 3.0).abs() < 0.1, "the slide stays on the moved row");
+    assert!(s.doc().unwrap().interaction.is_none());
+}
+
 #[test]
 fn mesh_slide_refusals_restore_the_interaction_baseline_and_history() {
     let (mut s, id) = mesh_session();

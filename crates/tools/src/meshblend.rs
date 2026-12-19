@@ -576,8 +576,9 @@ impl Tool for MeshTool {
     }
     /// An edit made outside the tool may change the grid a Shift-press captured, so a press that has
     /// not begun its slide is dropped. A drag already under way stays on: the engine keeps its
-    /// interaction, so the release still commits it and Escape still cancels it. A slide whose mesh
-    /// gained or lost lines is canceled at the next pointer event.
+    /// interaction, so the release still commits it and Escape still cancels it. The engine ends the
+    /// interaction of a drag whose mesh gained or lost lines, so its release, or a change of tool,
+    /// commits nothing.
     fn history_moved(&mut self) {
         if self.slide.as_ref().is_some_and(|s| !s.started) {
             self.slide = None;
