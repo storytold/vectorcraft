@@ -353,6 +353,16 @@ pub(crate) fn shortcut_paste_text(ctx: &egui::Context, arrival: f64) -> Option<O
     shortcut_offer(ctx, arrival).map(|offer| offer(&[TEXT]))
 }
 
+/// Where a paste went as it came ([`VectorcraftApp::paste_origin`]), for a host that reads its file later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteOrigin {
+    /// The document shown then ([`vectorcraft_engine::DocState::uid`]); `None` with no document open or behind the Home
+    /// screen.
+    pub(crate) document: Option<u64>,
+    /// Whether a drawing tool's open value box had the keyboard.
+    pub(crate) value_box: bool,
+}
+
 /// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after
 /// a failed write changed.
 pub(crate) type MakeFlavour = Box<dyn FnOnce() -> (Result<Option<SystemPaste>, String>, bool) + Send>;
@@ -1291,20 +1301,31 @@ impl VectorcraftApp {
                 && craft::ui::runtime::focus::focused_rec(ctx).is_none_or(|rec| rec.stop.keys.edits.contains(craft::behavior::EditCommand::Paste)))
     }
 
-    /// Whether a drawing tool's open value box had the keyboard after the window's last pass, for a host that reads a
-    /// paste between passes ([`Self::paste_from_host`]).
-    pub fn value_box_has_keys(ctx: &egui::Context) -> bool {
-        crate::canvas::value_box::had_keys(ctx)
+    /// After the window's pass: saves where a paste that comes before the next pass goes ([`Self::paste_origin`]).
+    pub(crate) fn note_paste_origin(&mut self, ctx: &egui::Context) {
+        crate::canvas::value_box::note_has_keys(self, ctx);
+        let document = crate::menus::shown_document(self);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.shown-document"), document));
+    }
+
+    /// Where a paste that comes now goes, as the window's last pass left it, for a host that takes a paste between passes
+    /// and reads its file later ([`Self::paste_from_host`]).
+    pub fn paste_origin(ctx: &egui::Context) -> PasteOrigin {
+        PasteOrigin {
+            document: ctx.data(|data| data.get_temp::<Option<u64>>(egui::Id::unique("clipboard.shown-document"))).flatten(),
+            value_box: crate::canvas::value_box::had_keys(ctx),
+        }
     }
 
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys. While the Home screen covers the
-    /// document, nothing is pasted, as with the paste keys ([`crate::menus::hidden_by_home`]). When a drawing tool's open
-    /// value box had the keyboard as the paste came (`value_box`, from [`Self::value_box_has_keys`] then) or has it now,
-    /// Paste and Paste Without Formatting take no art, as with their keys, even if the box closed while the host read the
-    /// paste; Paste in Place still pastes.
-    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, value_box: bool) {
+    /// unless a field or the Type tool has the keyboard, as with the paste keys. `origin` is [`Self::paste_origin`] as
+    /// the paste came. While the Home screen covers the document, nothing is pasted, as with the paste keys
+    /// ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
+    /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
+    /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
+    /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
+    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, origin: PasteOrigin) {
         if self.pastes_into_text(ctx) {
             return;
         }
@@ -1317,8 +1338,15 @@ impl VectorcraftApp {
         if crate::menus::hidden_by_home(self, &command) {
             return;
         }
+        if origin.document != crate::menus::shown_document(self) {
+            // A paste on the Home screen is not for a document that shows since, so there is nothing to say.
+            if origin.document.is_some() {
+                self.status("Couldn't paste: the document it was pasted in is no longer shown");
+            }
+            return;
+        }
         // The box may also have taken the keys since the paste came, from input before it.
-        if crate::canvas::value_box::takes_paste(&command) && (value_box || crate::canvas::value_box::has_keys(self, ctx)) {
+        if crate::canvas::value_box::takes_paste(&command) && (origin.value_box || crate::canvas::value_box::has_keys(self, ctx)) {
             self.status(crate::canvas::value_box::NO_TEXT);
             return;
         }
