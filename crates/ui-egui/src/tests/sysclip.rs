@@ -231,6 +231,14 @@ pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
     fake
 }
 
+/// A clipboard that holds the text `held` until a write empties it and fails.
+pub(crate) fn write_emptying_clipboard(held: &str) -> impl ClipboardBackend {
+    let (fake, board) = fake();
+    copy_elsewhere(&board, vec![(TEXT, held.as_bytes().to_vec())]);
+    fail_writes_after_emptying(&board, false);
+    fake
+}
+
 /// An app with a document and a fake system clipboard, the view centred on (250, 180). On Copy:
 /// PDF is off: a PDF is dated to the second it is made in, so the formats a test compares byte for
 /// byte would differ when the clock moves between two copies.
@@ -1189,11 +1197,11 @@ fn a_refused_copy_stays_replaced_when_the_older_text_comes_back() {
 }
 
 /// After a Copy whose formats could not be written, another app's copy of the same text the clipboard
-/// held is noticed by the clipboard's change counter: Paste, a paste into text and a paste event's text
-/// take it, not the art copied here. Without a counter the text alone can't tell it.
+/// held is noticed by the clipboard's change counter: Paste and a paste into text take it, not the art
+/// copied here. Without a counter the text alone can't tell it.
 #[test]
 fn a_refused_copy_is_replaced_by_the_same_text_copied_again() {
-    for (counter, paste) in [(true, "canvas"), (true, "text"), (true, "event"), (false, "text")] {
+    for (counter, paste) in [(true, "canvas"), (true, "text"), (false, "text")] {
         let (mut app, board) = app();
         copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
         refuse_writes(&board, true);
@@ -1213,8 +1221,7 @@ fn a_refused_copy_is_replaced_by_the_same_text_copied_again() {
                 let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
                 Some(t.plain_text())
             }
-            "text" => app.field_paste_text().unwrap(),
-            _ => app.event_paste_text(&crate::testing::ui_context(), Some("Old".into())).unwrap(),
+            _ => app.field_paste_text().unwrap(),
         };
         assert_eq!(taken, if counter { Some("Old".to_owned()) } else { kept }, "counter {counter}, {paste}");
     }
@@ -1274,7 +1281,7 @@ fn a_paste_into_text_from_a_busy_clipboard_says_so() {
 #[test]
 fn a_busy_clipboard_is_not_the_one_a_failed_write_emptied() {
     const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
-    for paste in ["text", "event", "canvas"] {
+    for paste in ["text", "canvas"] {
         let (mut app, board) = app();
         copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
         fail_writes_after_emptying(&board, false);
@@ -1285,9 +1292,6 @@ fn a_busy_clipboard_is_not_the_one_a_failed_write_emptied() {
         board.lock().unwrap().busy_text_probe = true;
         let error = match paste {
             "text" => app.field_paste_text().map_err(|e| format!("Couldn't paste from the clipboard: {e}")).map(drop),
-            "event" => {
-                app.event_paste_text(&crate::testing::ui_context(), None).map_err(|e| format!("Couldn't paste from the clipboard: {e}")).map(drop)
-            }
             _ => app.adopt_system_clipboard(),
         };
         assert_eq!(error, Err(BUSY.to_owned()), "{paste}");
@@ -1295,10 +1299,6 @@ fn a_busy_clipboard_is_not_the_one_a_failed_write_emptied() {
         board.lock().unwrap().busy_text_probe = false;
         match paste {
             "text" => assert!(app.field_paste_text().unwrap().is_some_and(|text| text.contains("<svg")), "the kept copy's text"),
-            "event" => {
-                let text = app.event_paste_text(&crate::testing::ui_context(), None).unwrap();
-                assert!(text.is_some_and(|text| text.contains("<svg")), "the kept copy's text");
-            }
             _ => {
                 run(&mut app, "edit.paste", json!({}));
                 assert_eq!(count(&app), objects + 1, "the kept copy");

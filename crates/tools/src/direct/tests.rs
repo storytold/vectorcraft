@@ -4361,6 +4361,7 @@ fn over_selected_part_measures_only_the_paths_near_the_pointer() {
 #[test]
 fn select_behind_is_measured_once_for_a_point() {
     use vectorcraft_doc::{Appearance, Node};
+    let _held = hold_outside_inputs();
     let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();

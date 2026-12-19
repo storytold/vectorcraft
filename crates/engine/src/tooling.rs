@@ -1858,6 +1858,22 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.hover_object(cx, p, mods))
     }
 
+    /// The topmost editable object of the active document under `p` with `options`, kept with the
+    /// hit of the Selection tool's hover at the same point ([`vectorcraft_tools::select::selection_hit`]).
+    /// `smart_guides`: Smart Guides are on, so with the Selection tool the tool's hover may look inside
+    /// unfilled closed paths next.
+    pub fn selection_hit(&self, p: Point, options: vectorcraft_doc::hit::HitOptions, smart_guides: bool) -> Option<vectorcraft_doc::hit::Hit> {
+        let st = self.active()?;
+        let note_interiors = smart_guides && self.tool_id() == "selection";
+        vectorcraft_tools::select::selection_hit(Some(&self.preview_memo), &st.doc, (st.uid, st.revision), p, options, note_interiors).0
+    }
+
+    /// How many times [`Self::selection_hit`] and the Selection tool's hover hit-tested a document
+    /// ([`vectorcraft_tools::select::PreviewMemo::hit_tests`]).
+    pub fn selection_hit_tests(&self) -> u64 {
+        self.preview_memo.hit_tests()
+    }
+
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }
@@ -2322,6 +2338,7 @@ impl Session {
                     // symbol's 9-slice guide being dragged.
                     if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
                         self.clear_deferred_overlay_cache();
+                        self.journal_dropped_preview_commands();
                         let menu = self.menu.clone();
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {

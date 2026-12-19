@@ -14,6 +14,7 @@ impl VectorcraftApp {
             self.session.clear_lent_selection_override();
             self.canvas.hover_cursor = None;
         }
+        crate::canvas::value_box::settle_focus(self, ctx);
         #[cfg(any(windows, test))]
         if let Some((raw, modifiers)) =
             ctx.data_mut(|data| data.remove_temp::<(egui::RawInput, egui::Modifiers)>(egui::Id::unique("vectorcraft.value-box.routed")))

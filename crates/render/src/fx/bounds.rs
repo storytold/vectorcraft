@@ -1223,9 +1223,27 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
 /// steps; `n`'s own effects run on the placed whole and are measured by the caller.
 fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    // With Distorted on, the boundary's geometry effects run on the copies as one group, clipped
+    // or not, so they can move the copies past the boundary.
+    let distorted = matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid)
+        if grid.distorted && grid.boundary_distortion.as_ref().is_some_and(|d| d.effects.iter().any(|e| e.visible))));
     match &n.kind {
         NodeKind::Blend { spec, .. } if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath => {}
-        NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => return None,
+        NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => {
+            if !distorted {
+                return None;
+            }
+            // The clipped copies stay inside the boundary, so the boundary filled and carrying the
+            // effects holds everything the group draws, without copying the source. The group
+            // takes the Repeater's id, as the drawn clip group does, which seeds Random in a
+            // Transform effect.
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind else { return None };
+            let mut filled = (**r.boundary()?).clone();
+            filled.appearance = vectorcraft_doc::Appearance::default_art().into();
+            let mut group = Node::group(n.id, vec![std::sync::Arc::new(filled)]);
+            group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);
+            return cull_bounds(symbols, &group);
+        }
         NodeKind::Repeat(r)
             if matches!(
                 r.kind,
@@ -1233,7 +1251,7 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             ) => {}
         _ => return None,
     }
-    let mut has_effects = false;
+    let mut has_effects = distorted;
     n.walk_art(&mut |c| {
         has_effects |= !std::ptr::eq(c, n)
             && (has_fx(c)
@@ -1456,5 +1474,54 @@ mod tests {
         assert!(placed.contains_rect(expanded_bounds), "{placed:?} holds the expanded art's {expanded_bounds:?}");
         let culled = cull_bounds(&symbols, &live).unwrap();
         assert!(culled.contains_rect(expanded_bounds), "{culled:?} holds the expanded art's {expanded_bounds:?}");
+    }
+
+    #[test]
+    fn distorted_repeater_bounds_include_the_boundary_effects_on_its_copies() {
+        let doc = Document::new(400.0, 200.0);
+        let source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let symbols = doc.symbol_boxes();
+        for clipped in [false, true] {
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], Arc::new(boundary.clone()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.clipped = clipped;
+            grid.distorted = true;
+            let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true }];
+            grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+            let expanded = Node::group(NodeId(4), spec.expand(Some(&doc)).into_iter().map(Arc::new).collect());
+            let live = Node::new(NodeId(3), NodeKind::Repeat(spec));
+            let expanded_bounds = cull_bounds(&symbols, &expanded).unwrap();
+            assert!(expanded_bounds.x1 > 200.0, "the boundary's effect moves the copies: {expanded_bounds:?}");
+            let culled = cull_bounds(&symbols, &live).unwrap();
+            assert!(culled.contains_rect(expanded_bounds), "clipped {clipped}: {culled:?} holds the expanded art's {expanded_bounds:?}");
+        }
+    }
+
+    #[test]
+    fn distorted_repeater_draws_culls_and_expands_random_effects_alike() {
+        let doc = Document::new(400.0, 200.0);
+        let source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let symbols = doc.symbol_boxes();
+        let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 1000, "random": true}), visible: true }];
+        for clipped in [false, true] {
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], Arc::new(boundary.clone()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.clipped = clipped;
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: effects.clone() }));
+            for id in 3..19 {
+                let live = Node::new(NodeId(id), NodeKind::Repeat(spec.clone()));
+                let drawn = crate::effects::expand_live_for_drawing(Some(&doc), &live)
+                    .iter()
+                    .fold(None, |acc, c| craft_geom::union_opt(acc, cull_bounds(&symbols, c)))
+                    .unwrap();
+                let expanded = cull_bounds(&symbols, &crate::effects::expanded_live_group(Some(&doc), &live)).unwrap();
+                assert_eq!(drawn, expanded, "clipped {clipped}, id {id}: Expand keeps the drawn copies");
+                let culled = cull_bounds(&symbols, &live).unwrap();
+                assert!(culled.contains_rect(drawn), "clipped {clipped}, id {id}: {culled:?} holds the drawn art's {drawn:?}");
+            }
+        }
     }
 }
