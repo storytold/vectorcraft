@@ -180,16 +180,6 @@ fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>, opaque_b
 
 type Gray16 = image::ImageBuffer<image::Luma<u16>, Vec<u16>>;
 
-fn decode_map(doc: &Document, surface: &SurfaceMaterial, role: Role) -> ReadResult<Option<craft_image_codecs::Image>> {
-    let Some(map) = surface.maps.get(&role) else { return Ok(None) };
-    let blob = doc.images.get(&map.key).ok_or("The material texture is missing")?;
-    let options = craft_image_codecs::DecodeOptions {
-        limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: MAX_MAP_ALLOC },
-        keep_orientation: true,
-    };
-    craft_image_codecs::decode_with(&blob.bytes, &options).map(Some).map_err(failure)
-}
-
 fn plane(image: &craft_image_codecs::Image, channel: usize) -> Gray16 {
     let (w, h) = image.dimensions();
     let channels = image.layout().channels();
@@ -219,7 +209,11 @@ fn standalone_alpha(doc: &Document, surface: &SurfaceMaterial) -> ReadResult<Opt
     if !format.caps().alpha {
         return Ok(None);
     }
-    let Some(base) = decode_map(doc, surface, Role::BaseColor)? else { return Ok(None) };
+    let options = craft_image_codecs::DecodeOptions {
+        limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: MAX_MAP_ALLOC },
+        keep_orientation: true,
+    };
+    let base = craft_image_codecs::decode_with(&blob.bytes, &options).map_err(failure)?;
     if !base.has_translucency() {
         return Ok(None);
     }
