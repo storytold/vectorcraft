@@ -2464,14 +2464,19 @@ fn add_anchor_points(s: &mut Session, _: &Value) -> Result<Value> {
 /// makes the total; otherwise it is `total`, or `extent` (the selection's) when neither is given.
 fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> Option<(f64, f64)> {
     let gutter = len_param(p, gutter).or_else(|| len_param(p, "gutter")).unwrap_or(12.0).max(0.0);
-    let total = match len_param(p, size) {
-        Some(size) => n * size + (n - 1.0) * gutter,
-        None => len_param(p, total).unwrap_or(extent),
-    };
+    let gutters = (n - 1.0) * gutter;
     // Check the requested space before adding the document origin: rounding a fractional
     // origin into a rectangle can otherwise make zero-sized cells look positive.
-    let room = total - (n - 1.0) * gutter;
-    (room.is_finite() && room > 0.0).then_some((gutter, total))
+    let (total, has_room) = match len_param(p, size) {
+        Some(size) => (n * size + gutters, size > 0.0),
+        None => {
+            let total = len_param(p, total).unwrap_or(extent);
+            // The total and the gutters are rounded too (3 * 0.3 is below 0.9), so room within a
+            // few roundings of the total is none.
+            (total, total - gutters > 4.0 * f64::EPSILON * total)
+        }
+    };
+    (total.is_finite() && has_room).then_some((gutter, total))
 }
 
 fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2502,7 +2507,10 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width()).ok_or_else(too_small)?;
     let (rows, cols) = (rows as usize, cols as usize);
     let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
-    if cells.is_empty() {
+    // A cell smaller than the rounding of the coordinates it lies at has edges that meet, so each
+    // column is checked in the first row and each row in its first cell, where the cells lie.
+    let has_size = |c: &PathData| c.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0);
+    if cells.is_empty() || !cells.iter().take(cols).chain(cells.iter().step_by(cols)).all(has_size) {
         return Err(too_small());
     }
     let mut edges: Vec<(bool, f64)> = Vec::new();
