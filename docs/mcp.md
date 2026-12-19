@@ -10483,7 +10483,8 @@ objects back as they are, without a group. `object.repeat.expand` keeps the
 effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
 stays the same and the effects stay live; Object › Expand Appearance expands them. The Object › Expand menu item is
 dimmed for a Repeat or group with effects until then, while the `object.expand` command expands the copies and the
-effects of a Repeat in one step. `object.repeat.expand` and Object ›
+effects of a Repeat in one step. An effect that Expand Appearance cannot expand, such as a plug-in effect in Safe Mode,
+stays live on the group. `object.repeat.expand` and Object ›
 Expand replace the Repeater with a group that keeps its id. With Clipped Content on, the group itself clips the
 copies to its first child, the boundary. With Clipped Content off, the group holds whole copies. A Repeater with no
 copies expands to an empty group.
