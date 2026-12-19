@@ -81,16 +81,23 @@ fn editable_guides(s: &Session) -> Result<Vec<vectorcraft_doc::Guide>> {
 }
 
 /// What a transform command scales besides geometry: Scale Strokes & Effects and Scale Corners from
-/// its `strokes` and `corners` params, else the preferences. The values join the command's journal
-/// entry, so replaying it scales the same way whatever the preferences are then.
+/// its `strokes` and `corners` params, else the preferences, and with strokes scaling, the strokes
+/// in symbol instances' art from its `symbolArtStrokes` param, else General › Scale Strokes in
+/// Symbol Instances for fresh commands. The values join the command's journal entry, including
+/// `symbolArtStrokes` whenever strokes scale. Older steps without it keep the symbol art's stroke
+/// weights on replay.
 pub(crate) fn scaling(s: &mut Session, p: &Value) -> Scaling {
     let sc = scaling_options(s, p);
     s.note_journal("strokes", json!(sc.strokes));
     s.note_journal("corners", json!(!sc.keep_corners));
+    if sc.strokes {
+        s.note_journal("symbolArtStrokes", json!(sc.symbol_art_strokes));
+    }
     sc
 }
 
-/// [`scaling`] without noting the values in the journal.
+/// [`scaling`] without noting the values in the journal. An omitted `symbolArtStrokes` defaults
+/// to false on replay and to the preference for fresh commands.
 pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
     let strokes = bool_or(p, "strokes", s.prefs.scale_strokes);
     let corners = bool_or(p, "corners", s.prefs.scale_corners);
@@ -98,6 +105,7 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
         strokes,
         effects: strokes.then_some(vectorcraft_render::effects::scale_effect),
         keep_type_strokes: !strokes,
+        symbol_art_strokes: strokes && bool_or(p, "symbolArtStrokes", s.prefs.scale_symbol_art_strokes && !s.replaying()),
         keep_corners: !corners,
         ..Scaling::default()
     }
@@ -145,7 +153,8 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 8] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 9] =
+    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -363,6 +372,9 @@ fn apply_transform_moving_guides(
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
             options["corners"] = json!(!sc.keep_corners);
+            if sc.strokes {
+                options["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+            }
         }
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);
@@ -776,6 +788,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
+    let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -787,6 +800,10 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // One without guideLines predates angled ruler guides: angled guides become guide paths as they did then.
         if legacy_guide_lines {
             options["guideLines"] = json!(false);
+        }
+        // One without symbolArtStrokes keeps the stroke weights in symbols' art.
+        if legacy_art_strokes {
+            options["symbolArtStrokes"] = json!(false);
         }
         options
     };

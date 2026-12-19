@@ -12681,6 +12681,22 @@ Group Selection drag that moved direct-selected anchors (`path.moveAnchors`), it
 objects selected whole by the same distance. Its journal entry records the `strokes`, `corners` and `patterns` it
 used, as a transform's does.
 
+Character strokes in a symbol's art already scale with the instance's transform. Other strokes, including type path
+strokes, keep their weight by default. With the preference `scaleSymbolArtStrokes` on (General › Scale Strokes in
+Symbol Instances, off by default) and strokes on, a scale by k also multiplies the instance's own art stroke scale
+by k. The instance uses that factor for the other stroke weights, dash lengths and dash offsets in drawing, bounds, hit testing,
+Break Link, Expand and the SVG, PDF, EPS and `.ai` exports. Other instances of the symbol and the symbol's art do not
+change, and a later scale that brings the instance's scale back to 1 clears it. `object.transform`, `object.scale`, `object.setBounds`,
+`object.transformEach`, `object.setLiveShape`, `artboard.setProps`, `addon.pathtools.shape.set` and
+`object.transformAgain` take `symbolArtStrokes?: bool` to choose it for one command (any value other than true or false
+is an error). When repeating a matrix transform or Transform Each, `object.transformAgain` reuses the recorded
+choice unless the caller supplies a boolean; a replayed step without the switch leaves the symbol's art strokes alone. `addon.arrange.swap`, `addon.arrange.replace`, `addon.arrange.size`,
+`addon.arrange.match` and `addon.arrange.sort` take the switch when resizing with `scaleStrokes` on.
+`addon.arrange.grid` and `addon.arrange.offset` validate the switch and move objects without resizing them.
+A journal entry that records `strokes` as true also records the `symbolArtStrokes` the command used.
+The native file saves the scale with the instance
+(`art_stroke_scale`).
+
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"strokes":true}}}
 {"name":"run_command","arguments":{"command":"object.transformEach","params":{"scaleH":50,"scaleV":50,"strokes":false}}}
@@ -13919,6 +13935,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   move with the art. `object.nudge` (the arrow keys) and `path.moveAnchors` (a Direct Selection drag of selected
   anchors, and a Direct Selection or Group Selection drag from an object while anchors are selected) take the same
   param, with the same default, for the objects they move whole.
+- `scaleSymbolArtStrokes` (General › Scale Strokes in Symbol Instances, off by default): with Scale Strokes & Effects
+  on, scaling a symbol instance also scales the path strokes in its symbol's art, including type path strokes, for
+  that instance only (see [Scale Strokes & Effects](#scale-strokes--effects)). Off, those strokes keep their weight.
+  Character strokes already scale with the instance's transform.
 - `transformAgainFollowsHistory` (General › Transform Again Follows Undo History, off by default): on, `edit.undo` and
   `edit.redo` also put back what `object.transformAgain` repeats (a transformation or a perspective move) as it was on
   the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
