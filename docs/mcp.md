@@ -22284,13 +22284,19 @@ the stem under a letter's bowl.
 The two junctions of an H stay separate when each joins exactly two stem runs and the bar,
 the stems run straight and roughly parallel, and the bar runs across both.
 Results have no fill and use the source fill as their stroke.
-Strokes have round caps and joins. Width is the mean sampled diameter, or sampled diameters along an open
-variable-width stroke when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
+Source-supported square ends and sharp corners are recovered before curve fitting, including corners on closed rings.
+A branch with matching end caps remains one editable path. Different free-end caps split into two adjoining paths only
+at a straight, constant-width seam; this requires a visible, opaque solid fill. An unsupported opposite end or
+insufficient room for a safe seam refuses the whole command. Recovered ends are placed so that the stroke ends at the
+source's faces at the width it uses. Corners need separated straight runs and enough samples to distinguish
+a point from rounding. Width is the mean recovered diameter, or sampled diameters along an open variable-width stroke
+when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.
 
 Limits per object are 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches and
-200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. Clipping boundaries and
+200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. End and corner recovery also has
+a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)). Clipping boundaries and
 components too small to produce a center path are refused. A contour with no interior sample, including a tiny hole,
 is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
 edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check
