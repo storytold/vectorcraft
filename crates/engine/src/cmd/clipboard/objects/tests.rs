@@ -652,35 +652,48 @@ fn objects_in_perspective_with_effects_copy_as_drawn_on_their_plane() {
     }
 }
 
-/// Type on a perspective plane that clips a group clips to its flat outlines, as the canvas draws
-/// the clip.
+/// Type on a perspective plane that clips a group, alone or in a group that is the clipping path,
+/// clips to its flat outlines, as the canvas draws the clip.
 #[test]
 fn type_in_perspective_that_clips_copies_flat() {
     let (mut s, _, text) = in_perspective();
     let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 900, "height": 900})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
-    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
-    s.execute("select.set", &json!({"ids": [art, text.0]})).unwrap();
-    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     let doc = &s.doc().unwrap().doc;
-    let mask = doc.node(group).unwrap().children().unwrap()[0].clone();
-    assert_eq!(mask.id, text);
-    assert!(mask.is_clipping_path() && mask.projection().is_some());
-    let flat_box = {
-        let mut flat = (*mask).clone();
-        flat.extras_mut().perspective = None;
-        crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap()
-    };
-    assert!(mask.geometric_bounds().unwrap() != flat_box);
-    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[group], false));
-    let mut masks = vec![];
-    back.nodes[0].walk(&mut |c| {
-        if let NodeKind::Group { children, clip: true } = &c.kind {
-            masks.push(children[0].geometric_bounds().unwrap());
+    let text = doc.node(text).unwrap();
+    let art = doc.node(NodeId(art)).unwrap();
+    assert!(text.projection().is_some());
+    let mut flat = text.clone();
+    flat.extras_mut().perspective = None;
+    let flat_box = crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap();
+
+    for grouped in [false, true] {
+        let mask = if grouped {
+            let mut mask = Node::group(NodeId(art.id.0 + 1), vec![Arc::new(text.clone())]);
+            mask.set_clipping_path(true);
+            mask
+        } else {
+            let mut mask = text.clone();
+            crate::cmd::object::as_clipping_path(&mut mask).unwrap();
+            mask
+        };
+        let mut group = Node::group(NodeId(art.id.0 + 2), vec![Arc::new(mask), Arc::new(art.clone())]);
+        if let NodeKind::Group { clip, .. } = &mut group.kind {
+            *clip = true;
         }
-    });
-    assert_eq!(masks.len(), 1, "{:?}", back.nodes[0].kind);
-    assert_bounds_near(masks[0], flat_box, 1e-6);
+        let (back, report) = round_trip(&Clipboard::gather(doc, vec![group]));
+        assert_eq!(back.nodes.len(), 1);
+        let NodeKind::Group { children, clip: true } = &back.nodes[0].kind else {
+            panic!("expected a clip group");
+        };
+        // The type in the clipping path is written without its perspective.
+        assert!(!report.dropped().contains(&Feature::Other("vectorcraft_perspective".into())), "grouped {grouped}: {:?}", report.dropped());
+        let mask = &children[0];
+        if grouped {
+            assert!(matches!(&mask.kind, NodeKind::Group { children, clip: false } if children.len() == 1), "{:?}", mask.kind);
+        }
+        let (outline, _) = vectorcraft_render::effects::clip_outline(mask).unwrap();
+        assert_bounds_near(craft_geom::kurbo::Shape::bounding_box(&outline), flat_box, 1e-6);
+    }
 }
 
 /// Written with the format's core kinds only, as the members of a fallback are, type on a

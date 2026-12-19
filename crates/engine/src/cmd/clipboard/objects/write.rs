@@ -94,6 +94,9 @@ pub(super) struct Writer<'a> {
     profiles: [Option<ProfileId>; 2],
     /// A session Object › Expand runs in for vector fallbacks, made on first use.
     session: Option<Session>,
+    /// How many clipping paths enclose the node being written. Type in a clipping path is written
+    /// with its flat outlines, which the canvas clips to.
+    pub(super) clipping: u32,
 }
 
 impl<'a> Writer<'a> {
@@ -107,6 +110,7 @@ impl<'a> Writer<'a> {
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
+            clipping: 0,
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
@@ -147,6 +151,16 @@ impl<'a> Writer<'a> {
     /// [`Mode::Full`] a node whose features the core can't carry lists them and gets a fallback;
     /// in [`Mode::Core`] they go to `lost`.
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
+        // Type in a clipping path is written, fallback included, without its perspective.
+        let flat;
+        let n = if self.clipping > 0 && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
+            let mut c = n.clone();
+            c.extras_mut().perspective = None;
+            flat = c;
+            &flat
+        } else {
+            n
+        };
         let mut own = Vec::new();
         let kind = self.kind(n, knockout, mode, &mut own)?;
         let mut node = co::Node::new(self.id(), kind);
@@ -288,14 +302,10 @@ impl<'a> Writer<'a> {
         let mut out = Vec::new();
         for (i, c) in children.iter().enumerate() {
             let mut lost = Vec::new();
-            if i == 0 && clip_path.is_some() && matches!(c.kind, NodeKind::Text(_)) && c.projection().is_some() {
-                // Type on a perspective plane clips by its flat outlines, as the canvas draws the clip.
-                let mut flat = (**c).clone();
-                flat.extras_mut().perspective = None;
-                out.extend(self.node(&flat, knockout, mode, &mut lost));
-            } else {
-                out.extend(self.node(c, knockout, mode, &mut lost));
-            }
+            let clipping = i == 0 && clip_path.is_some();
+            self.clipping += u32::from(clipping);
+            out.extend(self.node(c, knockout, mode, &mut lost));
+            self.clipping -= u32::from(clipping);
             own.extend(lost);
         }
         if let Some(c) = clip_path {
