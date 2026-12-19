@@ -5,7 +5,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const REV: &str = "5e48e120e97e767e599cebb6f8f7d7d9fff3e662";
+/// The craft-libs repository and commit the workspace pins (Cargo.toml).
+const REPO: &str = "https://github.com/storytold/craft-libs";
+const REV: &str = "2e305dca7a683df619a868c13ccb720244f51109";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
