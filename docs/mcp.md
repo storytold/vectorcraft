@@ -98,6 +98,29 @@ wide and 180 pixels tall per line. A multiline proof accepts up to 20
 lines of up to 80 characters. Single-line samples use the first 80
 characters. The proof clips text at the right edge.
 
+Use `document.exportFontSpecimen` for a printable PDF specimen of the same
+font. It takes the settings `document.exportFont` takes, without `format`,
+and optional `sizes`: 1 to 12 distinct point sizes from 4 to 288, by default
+`[72, 48, 36, 24, 18, 12]`. The US Letter pages draw the family name,
+headings, captions, code-point labels, and sample glyphs as vector outlines.
+The sample at each size wraps to the page width. The specimen shows the first
+sample line that is not blank at the minimum, default, and maximum of each variation axis and
+at each named weight instance, and includes a grid of every mapped glyph.
+The result gives `pages` and `glyphs` along with the file or `dataBase64`, and
+reports the sample point sizes as `sizes`. The axis comparisons use the largest of those sizes up to
+24 pt that fits or the smallest larger size that fits, reported as `comparisonSize`
+(`null` when there are no variation axes). The width check uses drawn outlines
+and glyph positions, including spacing between glyphs. The line width ends at
+the rightmost outline or drawn glyph position. Export skips defaults that do not fit
+the sample and fails if no default fits the sample, if any explicit size fails to
+fit the sample, or if the axis comparisons need a size and none of the sample sizes fit them. In
+**Create Font**, click **PDF Specimen** under **Export**. While an action records,
+a `document.exportFont` or `document.exportFontSpecimen` call that writes a file
+at `path` is a step of the action; a call that returns `dataBase64`, or that
+fails, is not. While a dialog shows a preview, a call with `path` writes the
+drawing without the preview, as the other file exports do, and a call without
+`path` returns the font of the drawing as previewed.
+
 Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
 `sample`, `baseline`, `autoSpace`, `margin` and `features` to replace the document settings.
 Omitted text fields default to empty strings. The baseline defaults to 800.
@@ -365,7 +388,7 @@ file names in `files`.
 
 Open **Type > Create Font** with or without a drawing. Under
 **Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a standalone TTF, OTF, or WOFF 1.0 file. The
+then choose a standalone TTF, OTF, WOFF 1.0, or WOFF2 file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
@@ -382,9 +405,16 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
-WOFF data may expand to at most 32 MiB.
-In the web build, **Choose TTF, OTF, or WOFF** checks the chosen file's
-size before reading it and refuses a file over 32 MiB.
+WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
+the table sizes in the WOFF2 table directory, the decompressed table data,
+and the most bytes the rebuilt font can take, which is checked before the
+font is rebuilt. The header's `totalSfntSize` value is not used. A WOFF2
+font collection is rejected, and so is a WOFF2 file that lists a table twice
+or gives a table a transform version the format does not define. A
+transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
+glyph bounds, and a font with short `loca` offsets keeps them.
+In the web build, **Choose TTF, OTF, WOFF, or WOFF2** checks the chosen
+file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires
@@ -795,6 +825,13 @@ the suite) keep the agent to the folders you give it:
 - `file.recentFiles` and the control channel's `ui.menu.list` leave out the recent files outside the read roots. The
   other File › Open Recent Files rows keep their ids (`file.openRecent3` still opens the third file), and
   `file.openRecentN` for a file outside the roots ends with `no such recent file`, as an empty slot does.
+  Opening a file removes the entries that resolve to the same file under another spelling (a `..` segment, a
+  link). An entry saved by an earlier version, which has no recorded resolved path, is checked only when its
+  file name matches the file name of the opened path or of the path it resolves to; other such entries stay
+  listed. That check runs in the background, so such an entry may still be listed in the reply to the open and
+  leaves the list when the check ends, and the rows below it move up by one. `file.recentFiles` gives paths without
+  their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
+  its path to `open_file`.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command.
@@ -8266,6 +8303,11 @@ already walks Image Trace. Short agent entry points:
   Such a Save or Save As step fails before it writes when one of its files, named with the artboard names it has
   when it runs, is a file that an export step pointed there wrote earlier in the batch, or that such a save step
   wrote for another file or data set.
+  `overrideExport` also points recorded `document.exportFont` steps there, ending the name in the step's `format`
+  (`ttf`, `otf`, `woff`, `woff2`, `svg`, `ufoz`, `png` or `csv`, and `.zip` for `web`), and `document.exportFontSpecimen` steps, ending it in
+  `.pdf`. A later redirected export in the same pass numbers its name past an earlier `web` package's `.zip`.
+  With `overrideExport` off, a recorded font or specimen export with a `path` writes the same file for every
+  source file or data set, and a Data Sets batch warns about it as it does for the other exports.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -8636,6 +8678,15 @@ already walks Image Trace. Short agent entry points:
   Expand keeps those face fills. Make, Merge and Gap Options stop with an error and leave the art unchanged when the
   paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where
   they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.  The paths include lines across the gaps when Gap Detection is on.
+  When the gap search passes its work limit, Gap Options stops with an error when it closes gaps (`closeGaps`) or
+  builds the faces with Gap Detection on, and so do `shapeBuilder.merge`, `shapeBuilder.regions` and
+  `shapeBuilder.copyRegion` with a `gap`. Gap Options still applies `detect: false` and a new `color`, and
+  `livePaint.info` still answers; both set `gapsLimited` to true. Their `gaps` then hold only the gaps of the part of
+  the search that stays within its own limit: the gaps from loose ends when the search between closed paths passes
+  its limit, the gaps between closed paths when the search from loose ends passes its limit, and none when both pass
+  theirs. A gap that a path
+  `closeGaps` added already crosses is not found again, so a second `closeGaps` does not add a path across the
+  same gap.
   `livePaint.expand` keeps each face and edge that draws, with all its fill and stroke rows: it is shown, its opacity
   is above 0, and a fill or stroke row is shown, has paint and an opacity above 0 (a stroke also a weight above 0),
   whichever row is on top. A painted lower row under an unpainted top row keeps the part; a part whose only painted
@@ -13361,7 +13412,20 @@ warning. For a Data Sets source,
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
 for existing callers; the dialog starts with File + Number, and shows and sends the choice only when Destination is
 Folder. A folder source ignores this parameter. The folder
-destination and overridden Save/Export paths use the chosen stem with the output format's extension. An empty data
+destination and overridden Save/Export paths use the chosen stem with the output format's extension. Save and Save As
+steps and the Folder destination's final output reserve the unnumbered name for their extensions, regardless of step
+order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
+extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
+names without case. It skips names reserved for saves
+or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
+linked images and image maps. An export that writes one file compares only that file's name, so after an export that
+wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
+`document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
+names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
+skips the names of the original input file and both files of every open drawing (its own file and the file it was read
+from) when those files are in the destination folder. Batch estimates output names
+up front when choosing stems for later sources and data sets, and moves a later source file or data set whose stem
+would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,
 `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters in the data set's name as `-`, and adds the next free `-2`,
 `-3` suffix to a stem already used in the batch (compared without case). An output already in a destination folder
@@ -13393,6 +13457,12 @@ without a command, with a command the engine does not have, with params its comm
 `command.batch`, `action.batch` (batches cannot nest) or `prefs.import`, and names it the same way, from 1: with
 `commands` of an Unlock All and a `prefs.import`, the error is
 ``invalid parameters for `action.batch`: action step 2 (`prefs.import`) failed: `prefs.import` runs on its own, not as a batch step``.
+Batch checks explicit options for `document.exportFont` and `document.exportFontSpecimen`, including the font format,
+specimen sizes, the line and length limits of an explicit sample, family names, kerning pair syntax, the preview weight
+(400 to 900), alternate index (0 to 32), width (75 to 100), slant (-12 to 0) and feature tags, the italic angle, the font
+metadata, and a blank `path` that Override Export does not replace, before opening a
+source file or selecting a data set. It reports the command's error with the step number. Each step checks saved font
+settings, glyphs, and the output path when it runs.
 Override Open skips `document.open` steps, and Override Save points `document.save` and `file.saveAs` steps at the
 destination folder. `file.open` and `file.save` are the app's commands, not the engine's, so a step with one is
 refused as an unknown command. An action recorded in the Actions panel leaves the artboard out,
@@ -13788,7 +13858,15 @@ Repeats from a held Escape leave the count alone. The canvas preference `boundin
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
-box. `highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
+box. The canvas preference `radialRepeatCenterHandle` (General › Repeat › Show a Center Handle on Radial Repeats,
+off by default) applies on the app's canvas. When enabled, a selected radial repeat whose radius is above 0 shows
+a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
+selection edges and the bounding box are visible (View › Show Edges, View › Show Bounding Box). A drag that moves the center takes one undo step (`object.repeat.options` with
+`center`), and the instance count and the radius stay the same. At a radius of 0, the center handle is hidden and
+the radius handle at the center takes the press. Where a shown center point (Attributes › Show Center)
+lies on the center handle, the point takes precedence over that handle, and a press it
+receives moves the repeat rather than the circle's center.
+`highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
 substituted — ligatures, contextual forms — on screen; Document Setup's Highlight Substituted Glyphs stays
 separate). `highlightSubstitutedFonts` (on by default: the canvas paints pink behind text drawn in a substitute for a
 missing font, in every document). `trimInnerStrokeLobes` (General › Trim Inner Stroke Lobes on Tight Curves,
@@ -13987,6 +14065,11 @@ Guides change where a snapped point lands:
 - `spacingGuides` (on by default): a moved selection (Selection tool / `pointer_gesture` with `selection`) snaps so
   the gap to a neighbour matches the equal spacing among other objects nearby; off, only alignment and construction
   guides pull.
+- `drawingSpacingGuides` (off by default): with Smart Guides and `spacingGuides` on, a `pointer_gesture` with
+  the Rectangle or Ellipse tool snaps the moving corner of a new page-aligned shape to match nearby gaps, marking
+  the equal gaps. The press stays fixed during sizing, and point, path, alignment, pixel and grid snaps keep
+  priority. Targets come from the art present at the press. Shift, Alt, Space, a rotated Constrain Angle and
+  perspective suspend drawing spacing. Space repositions the shape at its current size.
 - `distanceGuides` (Invoke Distance Guides, on by default): with Smart Guides on, something selected and the Selection
   tool hovering with `mods.alt` (a `pointer` event of kind `move`), the canvas measures the selection's bounds to the
   object under the pointer (the gap between their facing edges on an axis on which they lie apart, else the offsets

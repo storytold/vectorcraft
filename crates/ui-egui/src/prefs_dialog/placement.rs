@@ -69,6 +69,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
+            section("Repeat", &["radialRepeatCenterHandle"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -183,6 +184,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "alignmentGuides",
                     "transformToolsGuides",
                     "spacingGuides",
+                    "drawingSpacingGuides",
                     "distanceGuides",
                     "constructionGuides",
                     "constructionAngles",
