@@ -15967,8 +15967,8 @@ Unicode text on a worker and insert it only while the requesting editor retains 
 its insertion point. A failed editor Cut keeps the selection and reports the clipboard error. On Windows, a Paste on the canvas that reads
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
 clipboard: another app is using the clipboard. Try pasting again." So does a Paste into a text field, type or a drawing
-tool's value box, and `ui.menu.invoke` returns the message as its error for type and the value box. A copy whose formats
-could not be written is kept for the next paste. Windows carries every format both ways and pastes a bitmap from PNG, else
+tool's value box, and `ui.menu.invoke` returns the message as its error for type and the value box. Such a paste keeps the
+copy whose formats could not be written for the next paste, when the conditions above made Paste use that copy. Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
 throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one, checked on a bitmap's first 20 bytes (the whole bitmap if shorter) before any remaining data is copied); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the

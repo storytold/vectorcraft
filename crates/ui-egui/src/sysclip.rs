@@ -1004,7 +1004,10 @@ impl VectorcraftApp {
     /// clipboard holds. An error while another app holds the clipboard open.
     fn holds_unwritten_copy(&mut self) -> Result<bool, String> {
         self.drop_replaced_copy();
-        self.clipboard_publishing.holds_unwritten(&mut self.clipboard)
+        let holds = self.clipboard_publishing.holds_unwritten(&mut self.clipboard)?;
+        // Another app can copy the same text after the check above and before the read.
+        self.drop_replaced_copy();
+        Ok(holds && self.clipboard_publishing.unwritten.is_some())
     }
 
     /// Drops the record of the failed write once the clipboard's change counter has moved since: another app copied,
@@ -1437,13 +1440,12 @@ impl VectorcraftApp {
                 if publishing.unwritten.is_none() && self.take_own_copy() {
                     return Ok(None);
                 }
-                let publishing = &mut self.clipboard_publishing;
                 if defer && let Some(prepare) = &self.services.clipboard_read_later {
                     let Some(read) = prepare(&PASTE_ORDER) else { return Ok(None) };
-                    let held = publishing.unwritten.as_ref().map(|u| u.held.clone());
+                    let held = self.clipboard_publishing.unwritten.as_ref().map(|u| u.held.clone());
                     return Ok(Some(defer_system_flavour(read, held)));
                 }
-                if publishing.holds_unwritten(&mut self.clipboard).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
+                if self.holds_unwritten_copy().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
                     return Ok(None);
                 }
                 let read = if defer {

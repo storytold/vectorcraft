@@ -451,12 +451,11 @@ fn start_reads(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.clipboard_publishing.is_pending() {
         return;
     }
-    if app.canvas.value_reads.pending.iter().any(|paste| matches!(paste.stage, Stage::Waiting(_))) {
-        app.drop_replaced_copy();
-    }
     for at in 0..app.canvas.value_reads.pending.len() {
         if matches!(app.canvas.value_reads.pending[at].stage, Stage::Waiting(_)) {
             let read = app.read_text_later();
+            // After the read is prepared: a host can read the clipboard then.
+            app.drop_replaced_copy();
             let stage = app.canvas.value_reads.spawn(ctx, &*app.jobs(), read);
             app.canvas.value_reads.pending[at] = PendingPaste { stage, failed: FailedCopy::latest(app), canceled: false };
         }

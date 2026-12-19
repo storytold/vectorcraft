@@ -717,6 +717,63 @@ fn a_paste_types_the_same_text_copied_again_after_a_failed_copy() {
     }
 }
 
+/// A system clipboard where another app copies the text `99` again right before each read, which moves the counter.
+struct CopiedAgain(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl ClipboardBackend for CopiedAgain {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Err(ClipboardError::Other("another app has the clipboard open".into()))
+    }
+
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(mimes.contains(&TEXT).then(|| Flavor::text("99")))
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT)
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// Another app's copy of the same text, made while a paste key that waited behind another paste starts its read, replaces
+/// a failed Copy: the key types the clipboard's text.
+#[test]
+fn a_waiting_paste_types_the_same_text_copied_as_its_read_starts() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let changes = std::sync::Arc::new(AtomicU64::new(7));
+    let count = changes.clone();
+    let (mut app, ctx) = after_a_failed_copy_with(crate::Services {
+        clipboard: Some(Box::new(HeldOpen("99".into()))),
+        clipboard_changes: Some(Box::new(move || Some(count.load(Ordering::SeqCst)))),
+        ..Default::default()
+    });
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    press_paste(&mut app, &ctx, 10.0, "42", vec![]);
+    app.clipboard = craft::platform::clipboard::Clipboard::new(CopiedAgain(changes.clone()));
+    let latest = app.clipboard_publishing.latest();
+    app.canvas.value_reads.pending.push(PendingPaste { stage: Stage::Waiting(latest), failed: None, canceled: false });
+    start_reads(&mut app, &ctx);
+    assert!(changes.load(Ordering::SeqCst) > 7, "another app copied as the read started");
+    assert!(app.canvas.value_reads.pending[1].failed.is_none(), "the paste does not take the failed Copy's text");
+    assert!(jobs.run_all() > 0, "the clipboard reads were queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "14299");
+}
+
 /// What the status bar says when a paste finds the clipboard held open by another app.
 const BUSY_PASTE: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
 

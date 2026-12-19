@@ -54,6 +54,8 @@ pub(super) struct Board {
     copy_after_first_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of a bitmap alone.
     copy_before_bitmap_read: Option<Vec<Flavour>>,
+    /// Another app copies this right before the app's next read of text alone.
+    copy_before_text_read: Option<Vec<Flavour>>,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
@@ -137,6 +139,9 @@ impl ClipboardBackend for Fake {
             b.text_reads += 1;
             if b.busy_text_probe {
                 return Err(ClipboardError::Busy);
+            }
+            if let Some(copied) = b.copy_before_text_read.take() {
+                b.copy_elsewhere(copied);
             }
         }
         if mimes == [BITMAP] {
@@ -1224,6 +1229,30 @@ fn a_refused_copy_is_replaced_by_the_same_text_copied_again() {
             _ => app.field_paste_text().unwrap(),
         };
         assert_eq!(taken, if counter { Some("Old".to_owned()) } else { kept }, "counter {counter}, {paste}");
+    }
+}
+
+/// The same copy of the older text, made after a paste has checked the change counter and before it reads the
+/// clipboard's text, is noticed too: Paste and a paste into text take it, not the art copied here.
+#[test]
+fn a_refused_copy_is_replaced_by_the_same_text_copied_during_a_paste() {
+    for paste in ["canvas", "text"] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        refuse_writes(&board, false);
+        board.lock().unwrap().copy_before_text_read = Some(vec![Flavour { mime: TEXT, data: b"Old".to_vec() }]);
+        let taken = if paste == "canvas" {
+            run(&mut app, "edit.paste", json!({}));
+            let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
+            t.plain_text()
+        } else {
+            app.field_paste_text().unwrap().unwrap()
+        };
+        assert!(board.lock().unwrap().copy_before_text_read.is_none(), "{paste}: the other app copied during the paste");
+        assert_eq!(taken, "Old", "{paste}");
     }
 }
 
