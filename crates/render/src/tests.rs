@@ -21,6 +21,7 @@ pub(super) mod fontchange;
 mod framebuffer;
 mod freeform;
 mod fxzoom;
+mod guardband;
 mod isolation;
 mod keptpath;
 mod knockout;

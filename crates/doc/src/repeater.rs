@@ -1004,6 +1004,21 @@ fn recursion_instances(
     Some(result)
 }
 
+/// The largest scale and rotation the backdrop gives a Template copy.
+fn largest_template_modifiers(grid: &RepeaterGrid) -> (f64, f64) {
+    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
+    grid.backdrop.modifiers(darkest)
+}
+
+/// How far the art of a Template copy can reach from the center of its area: fitted art is
+/// centered and contained in its area, and the backdrop scales and turns it about that center.
+pub(crate) fn template_copy_reach(grid: &RepeaterGrid) -> Option<f64> {
+    let template = grid.template.as_deref()?;
+    let (max_scale, _) = largest_template_modifiers(grid);
+    let half_diagonal = template.areas().iter().fold(0.0_f64, |reach, area| reach.max(area.bounds.width().hypot(area.bounds.height()) / 2.0));
+    Some(max_scale.max(1.0) * half_diagonal)
+}
+
 fn template_instances(
     grid: &RepeaterGrid,
     region: Rect,
@@ -1013,8 +1028,7 @@ fn template_instances(
     shared: Option<&dyn Fn(u64) -> Option<()>>,
 ) -> Option<Vec<RepeatInstance>> {
     let template = grid.template.as_deref()?;
-    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
-    let (max_scale, max_rotation) = grid.backdrop.modifiers(darkest);
+    let (max_scale, max_rotation) = largest_template_modifiers(grid);
     let candidates = if grid.clipped && (max_scale > 1.0 || max_rotation != 0.0) {
         // Fitted art is centered and contained in its authored area. Account for
         // growth along each axis and for the other axis turning into it.
