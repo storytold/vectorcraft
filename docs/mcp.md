@@ -13725,17 +13725,23 @@ Shadow adds a copy of the art moved by its X and Y Offset and grown by its Blur,
 Blur and a Gaussian Blur by its Radius, a pixel filter by how far it paints, and Effect › Rasterize adds its image
 with Add Around Object. Create Clipping Mask clips the image and any earlier effects it contains to the art's
 outline, or after an earlier Rasterize with a white background, to that image. When the outline fills nothing, as a
-straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG filter add no reach. A later Transform effect that moves the image also moves that outline. Each Transform copy is measured
-with the effects it carries. A clipping group or layer clips the effects of its own fills and strokes as well as
-those of its members. Objects at 0% opacity retain their editing bounds, and a fill at 0% opacity adds no reach
-unless it has an SVG filter or a Rasterize with a white background. Inner Glow and Feather paint inside the
-object, and shadows and glows at 0% opacity add no reach. Raster effects in a symbol's art and in a repeat's source
-art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG
+filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
+room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
+effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
+the art outside its clipping path, and its editing box is added to that. A later Transform effect that moves the
+image also moves that outline. Each Transform copy is measured with the effects it carries. A clipping group or
+layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
+their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
+with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
+reach. Raster effects in a symbol's art and in a repeat's source art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
-the distance from the shadow's edge where blurring occurs. In one object, the art of at
+the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
+are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
+of the path. In one object, the art of at
 most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
 without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
@@ -22284,13 +22290,19 @@ the stem under a letter's bowl.
 The two junctions of an H stay separate when each joins exactly two stem runs and the bar,
 the stems run straight and roughly parallel, and the bar runs across both.
 Results have no fill and use the source fill as their stroke.
-Strokes have round caps and joins. Width is the mean sampled diameter, or sampled diameters along an open
-variable-width stroke when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
+Source-supported square ends and sharp corners are recovered before curve fitting, including corners on closed rings.
+A branch with matching end caps remains one editable path. Different free-end caps split into two adjoining paths only
+at a straight, constant-width seam; this requires a visible, opaque solid fill. An unsupported opposite end or
+insufficient room for a safe seam refuses the whole command. Recovered ends are placed so that the stroke ends at the
+source's faces at the width it uses. Corners need separated straight runs and enough samples to distinguish
+a point from rounding. Width is the mean recovered diameter, or sampled diameters along an open variable-width stroke
+when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.
 
 Limits per object are 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches and
-200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. Clipping boundaries and
+200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. End and corner recovery also has
+a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)). Clipping boundaries and
 components too small to produce a center path are refused. A contour with no interior sample, including a tiny hole,
 is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
 edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check

@@ -590,6 +590,36 @@ fn a_craft_objects_paste_names_what_it_dropped_in_the_status_bar() {
     assert!(app.ui.status.starts_with("Pasted without 1 feature: "), "{}", app.ui.status);
 }
 
+/// When a paste report drops tables, the status bar names them with the human-readable label "Tables".
+#[test]
+fn a_craft_objects_paste_names_a_table_in_words() {
+    use vectorcraft_engine::cmd::clipboard::{Feature, Report};
+    let (mut app, _) = app();
+    let mut report = Report::default();
+    report.drop_feature(Feature::Table);
+    report.drop_feature(Feature::MergedCells);
+    app.adopt_copy(InternalClipboard::default(), &report);
+    assert_eq!(app.ui.status, "Pasted without 2 features: Tables");
+    assert_eq!(crate::sysclip::feature_label(&Feature::MergedCells), "Merged cells");
+}
+
+/// A VectorCraft object part that pasted as its drawn copy is named in words, not as unknown.
+#[test]
+fn a_known_dropped_requirement_shows_its_label() {
+    use crate::sysclip::feature_label;
+    use vectorcraft_engine::cmd::clipboard::Feature;
+    assert_eq!(feature_label(&Feature::Other("vectorcraft_effects".into())), "Effects");
+    assert_eq!(feature_label(&Feature::Other("vectorcraft_contour_gradient".into())), "Contour gradients");
+}
+
+/// A feature the payload names but this version doesn't know shows its name, without control
+/// characters.
+#[test]
+fn an_unknown_dropped_feature_shows_its_name_without_control_characters() {
+    use vectorcraft_engine::cmd::clipboard::Feature;
+    assert_eq!(crate::sysclip::feature_label(&Feature::Other("outer\u{7}_glow\n".into())), "Unknown feature: outer_glow");
+}
+
 /// The clipboard leaves VectorCraft's copy and the objects out of a Copy when they are over its
 /// limit and writes the rest; a copy whose parts all make nothing leaves the clipboard as it was.
 #[test]
