@@ -19,6 +19,8 @@ pub(super) struct Geometry {
     pub straight: Vec<bool>,
     pub square_ends: [bool; 2],
     pub sharp_corner: bool,
+    /// Ends placed one local radius inside a probed source face.
+    pub faced: [bool; 2],
     pub seam: Option<usize>,
 }
 
@@ -274,6 +276,29 @@ fn tapered_cap(ink: &mut Ink<'_, impl FnMut() -> bool>, tip: Point, near: Point,
     Some((Sample { p: cap, diameter: 2.0 * cap_r }, Sample { p, diameter: 2.0 * near_r }))
 }
 
+// A branch has one cap style, so the square cap of its free end also projects at the junction
+// it is attached to. The junction's disc lies in the source, but a square of that diameter can
+// reach past it. Find the largest diameter up to the disc's whose projecting sides stay on ink.
+fn attached_square_diameter(ink: &mut Ink<'_, impl FnMut() -> bool>, p: Point, outward: Vec2, diameter: f64) -> Option<f64> {
+    let across = normal(outward);
+    let mut half = diameter * 0.5;
+    'shrink: for _ in 0..24 {
+        // Allow one pixel for the raster edge.
+        let inset = (half - 1.0).max(0.0);
+        for k in -8..=8 {
+            let t = f64::from(k) / 8.0;
+            // The projecting face, then the two sides that join it to the path's end.
+            let side = across * t.signum() + outward * t.abs();
+            if !ink.on(p + (outward + across * t) * inset)? || !ink.on(p + side * inset)? {
+                half *= 0.95;
+                continue 'shrink;
+            }
+        }
+        break;
+    }
+    Some(2.0 * half)
+}
+
 fn corner(ink: &mut Ink<'_, impl FnMut() -> bool>, run: &[Sample], lengths: &[f64], i: usize, interval: std::ops::Range<usize>) -> Option<Patch> {
     let s = lengths[i];
     let r = run[i].diameter * 0.5;
@@ -420,7 +445,7 @@ pub(super) fn recover(
         lengths.push(s);
         samples.push(Sample { p, diameter: (2.0 * d - 1.0).max(1.0) });
     }
-    let mut geometry = Geometry { samples, straight: vec![], square_ends: [false; 2], sharp_corner: false, seam: None };
+    let mut geometry = Geometry { samples, straight: vec![], square_ends: [false; 2], sharp_corner: false, faced: [false; 2], seam: None };
     if branch.closed {
         return ring::recover(ink, geometry);
     }
@@ -446,6 +471,7 @@ pub(super) fn recover(
         _ => None,
     };
     let caps = [cap(&left), cap(&right)];
+    geometry.faced = caps.map(|cap| cap.is_some());
     ink.checkpoint()?;
     if free == [true; 2] && matches!(caps, [Some(true), None] | [None, Some(true)]) {
         return Err(crate::TraceError::Decode(
@@ -570,6 +596,19 @@ pub(super) fn fit(
         width = widths.measured / widths.measured_length;
     }
     let mut widths = widths.points;
+    // The profile's value at the end sets the size of the projecting cap there.
+    let attached = match (geometry.square_ends, geometry.faced) {
+        ([true, true], [false, true]) => segments.first().zip(widths.first_mut()).map(|(&[a, b, c, d], w)| ([a, b, c, d], w)),
+        ([true, true], [true, false]) => segments.last().zip(widths.last_mut()).map(|(&[a, b, c, d], w)| ([d, c, b, a], w)),
+        _ => None,
+    };
+    if let Some(([p, inner @ ..], (_, diameter))) = attached
+        && let Some(outward) = inner.into_iter().find_map(|q| direction(q, p))
+        && let Some(fitting) = attached_square_diameter(ink, p, outward, *diameter)
+    {
+        *diameter = fitting;
+    }
+    ink.checkpoint()?;
     for (i, (t, f)) in widths.iter_mut().enumerate() {
         if i.is_multiple_of(64) {
             ink.checkpoint()?;
@@ -593,6 +632,7 @@ pub(super) fn fit(
         widths,
         square_ends: geometry.square_ends,
         sharp_corner: geometry.sharp_corner,
+        faced: geometry.faced,
         seam,
     })
 }

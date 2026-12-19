@@ -22123,8 +22123,9 @@ the stems run straight and roughly parallel, and the bar runs across both.
 Results have no fill and use the source fill as their stroke.
 Source-supported square ends and sharp corners are recovered before curve fitting, including corners on closed rings.
 A branch with matching end caps remains one editable path. Different free-end caps split into two adjoining paths only
-at a straight, constant-width seam; this requires an opaque solid fill. An unsupported opposite end or insufficient
-room for a safe seam refuses the whole command. Corners need separated straight runs and enough samples to distinguish
+at a straight, constant-width seam; this requires a visible, opaque solid fill. An unsupported opposite end or
+insufficient room for a safe seam refuses the whole command. Recovered ends are placed so that the stroke ends at the
+source's faces at the width it uses. Corners need separated straight runs and enough samples to distinguish
 a point from rounding. Width is the mean recovered diameter, or sampled diameters along an open variable-width stroke
 when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless

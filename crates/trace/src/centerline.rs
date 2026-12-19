@@ -49,11 +49,29 @@ pub struct CenterlineBranch {
     pub square_ends: [bool; 2],
     /// A source-supported sharp turn was pinned in the fit.
     pub sharp_corner: bool,
+    /// Ends placed one local radius inside a source face found by probing the mask.
+    faced: [bool; 2],
     /// Anchor index and fitted arc fraction at a validated straight, constant-width seam.
     seam: Option<(usize, f64)>,
 }
 
 impl CenterlineBranch {
+    /// Move each end recovered at a source face so that a stroke of the one mean `width` ends at
+    /// that face. A projecting cap reaches half the stroke's width past the path, and the path
+    /// was placed for the diameter recovered at the end. For a stroke that keeps `widths`, leave
+    /// the path as it is.
+    pub fn seat_ends_for_uniform_width(&mut self) {
+        let Some(sub) = self.path.subpaths.first_mut().filter(|sub| !sub.closed) else { return };
+        let factors = [self.widths.first(), self.widths.last()];
+        for (end, factor) in factors.into_iter().enumerate() {
+            if let Some(&(_, factor)) = factor
+                && self.faced[end]
+            {
+                move_end(sub, end == 1, (factor - 1.0) * self.width * 0.5);
+            }
+        }
+    }
+
     /// Divide a mixed-cap branch at its validated seam. Both pieces keep the base diameter.
     /// The profile is split through a plateau with equal knots on either side. The zero
     /// Hermite slopes at those knots and the seam are invariant under either affine remap.
@@ -95,15 +113,80 @@ impl CenterlineBranch {
         }
         let [a, b] = self.square_ends;
         self.square_ends = [a; 2];
+        let [left_faced, right_faced] = self.faced;
+        self.faced = [left_faced, false];
         let right = Self {
             path: PathData::single(craft_geom::SubPath::new(tail, false)),
             width: self.width,
             widths: right_widths,
             square_ends: [b; 2],
             sharp_corner: self.sharp_corner,
+            faced: [false, right_faced],
             seam: None,
         };
         Ok(Some([self, right]))
+    }
+}
+
+/// Lengthen an open subpath past its first (or `last`) anchor along its end segment, or shorten
+/// it when `by` is negative. The end segment of a recovered end is a straight line. Shortening
+/// stops where the path leaves that line, which keeps the end's direction and every corner.
+fn move_end(sub: &mut craft_geom::SubPath, last: bool, by: f64) {
+    use kurbo::{ParamCurve, ParamCurveArclen};
+
+    let n = sub.anchors.len();
+    if n < 2 || !sub.segment_is_line(if last { n - 2 } else { 0 }) {
+        return;
+    }
+    let (tip, from) = if last { (sub.anchors[n - 1].p, sub.anchors[n - 2].p) } else { (sub.anchors[0].p, sub.anchors[1].p) };
+    let length = tip.distance(from);
+    if length <= 1e-6 {
+        return;
+    }
+    let outward = (tip - from) / length;
+    if by >= 0.0 {
+        sub.anchors[if last { n - 1 } else { 0 }] = craft_geom::Anchor::corner(tip + outward * by);
+        return;
+    }
+    // Curve fitting may leave the axis of a straight run by about a pixel.
+    let on_axis = |curve: kurbo::CubicBez| [curve.p1, curve.p2, curve.p3, curve.p0].iter().all(|&p| (p - tip).cross(outward).abs() <= 1.5);
+    let mut excess = -by;
+    while sub.anchors.len() >= 2 {
+        let n = sub.anchors.len();
+        let (end, next, segment) = if last { (n - 1, n - 2, n - 2) } else { (0, 1, 0) };
+        let curve = sub.segment(segment);
+        let line = sub.segment_is_line(segment);
+        let length = if line { curve.p0.distance(curve.p3) } else { curve.arclen(1e-4) };
+        if excess >= length - 1e-6 && (n == 2 || !on_axis(sub.segment(if last { n - 3 } else { 1 }))) {
+            excess = (length - 1.0).max(length * 0.5);
+        }
+        if excess >= length - 1e-6 {
+            sub.anchors.drain(if last { end..n } else { 0..1 });
+            let n = sub.anchors.len();
+            let anchor = &mut sub.anchors[if last { n - 1 } else { 0 }];
+            let p = anchor.p;
+            if last {
+                anchor.h_out = p;
+            } else {
+                anchor.h_in = p;
+            }
+            excess -= length;
+            continue;
+        }
+        if line {
+            let t = excess / length;
+            let p = if last { curve.p3.lerp(curve.p0, t) } else { curve.p0.lerp(curve.p3, t) };
+            sub.anchors[end] = craft_geom::Anchor::corner(p);
+        } else if last {
+            let cut = curve.subsegment(0.0..curve.inv_arclen(length - excess, 1e-4));
+            sub.anchors[next].h_out = cut.p1;
+            sub.anchors[end] = craft_geom::Anchor { h_in: cut.p2, ..craft_geom::Anchor::corner(cut.p3) };
+        } else {
+            let cut = curve.subsegment(curve.inv_arclen(excess, 1e-4)..1.0);
+            sub.anchors[next].h_in = cut.p2;
+            sub.anchors[end] = craft_geom::Anchor { h_out: cut.p1, ..craft_geom::Anchor::corner(cut.p0) };
+        }
+        return;
     }
 }
 

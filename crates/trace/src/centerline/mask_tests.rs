@@ -295,6 +295,55 @@ fn a_flat_ended_taper_keeps_both_square_caps_and_a_varying_profile() {
 }
 
 #[test]
+fn uniform_width_ends_reach_the_faces_of_a_steady_taper() {
+    // The narrow end moves inward by more than its pinned straight segment.
+    for flip in [false, true] {
+        let tapered = mask(160, 100, |x, y| {
+            let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+            let x = if flip { 160.0 - x } else { x };
+            (10.0..140.0).contains(&x) && (y - 50.0).abs() < 4.0 + (x - 10.0) * 0.12
+        });
+        let mut lines = mask_centerlines(&tapered, 160, 100, 1.0, 0.0).unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &mut lines[0];
+        assert_eq!(line.square_ends, [true; 2], "both flat ends are recovered");
+        let before = line.path.bounds().unwrap();
+        line.seat_ends_for_uniform_width();
+        let after = line.path.bounds().unwrap();
+        let (near, far) = if flip { (20.0, 150.0) } else { (10.0, 140.0) };
+        let faces = (after.x0 - line.width * 0.5, after.x1 + line.width * 0.5);
+        assert!((faces.0 - near).abs() < 2.0 && (faces.1 - far).abs() < 2.0, "flip={flip}, {before:?} to {after:?}, faces {faces:?}");
+        assert!(after.y0 > 48.0 && after.y1 < 52.0, "the path stays on the bar's axis: {after:?}");
+    }
+}
+
+#[test]
+fn shortening_an_end_stops_before_a_turn_and_passes_collinear_anchors() {
+    use craft_geom::{Point, SubPath};
+
+    for last in [false, true] {
+        let path = |points: [(f64, f64); 3]| {
+            let mut points = points.map(Point::from);
+            if last {
+                points.reverse();
+            }
+            SubPath::polyline(&points, false)
+        };
+        let tip = |sub: &SubPath| if last { sub.anchors.last().unwrap().p } else { sub.anchors.first().unwrap().p };
+        let mut elbow = path([(0.0, 0.0), (5.0, 0.0), (5.0, 40.0)]);
+        super::move_end(&mut elbow, last, -12.0);
+        assert_eq!(elbow.anchors.len(), 3, "the corner stays: last={last}");
+        assert!(tip(&elbow).distance(Point::new(4.0, 0.0)) < 1e-9, "the end keeps its direction: {:?}", tip(&elbow));
+        let mut straight = path([(0.0, 0.0), (5.0, 0.0), (40.0, 0.0)]);
+        super::move_end(&mut straight, last, -12.0);
+        assert_eq!(straight.anchors.len(), 2);
+        assert!(tip(&straight).distance(Point::new(12.0, 0.0)) < 1e-9, "{:?}", tip(&straight));
+        super::move_end(&mut straight, last, 20.0);
+        assert!(tip(&straight).distance(Point::new(-8.0, 0.0)) < 1e-9, "{:?}", tip(&straight));
+    }
+}
+
+#[test]
 fn round_rings_do_not_acquire_source_sharp_corners() {
     for half_width in [3.0_f64, 4.0, 5.0, 6.0, 8.0] {
         let shape = mask(100, 100, |x, y| {

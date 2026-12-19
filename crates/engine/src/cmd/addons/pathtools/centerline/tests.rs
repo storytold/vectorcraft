@@ -489,6 +489,99 @@ fn mixed_gradient_paint_refuses_the_entire_edit() {
 }
 
 #[test]
+fn a_hidden_fill_row_refuses_mixed_caps_atomically() {
+    let mut s = session();
+    let mixed = mixed_outline(&mut s, 100.0);
+    let row = s.doc().unwrap().doc.node(NodeId(mixed)).unwrap().appearance.items.iter().rposition(|item| item.is_fill()).unwrap();
+    s.execute("appearance.setItem", &json!({"ids":[mixed],"index":row,"visible":false})).unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"ids":[mixed]})).unwrap_err().to_string();
+    assert!(error.contains("opaque solid fill"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+    s.execute("appearance.setItem", &json!({"ids":[mixed],"index":row,"visible":true})).unwrap();
+    assert_eq!(s.execute(COMMAND, &json!({"ids":[mixed]})).unwrap()["count"], 2, "the same outline splits once its fill is visible");
+}
+
+/// One filled outline made of the union of closed polygons.
+fn polygons(s: &mut Session, parts: &[&[(f64, f64)]]) -> u64 {
+    let ids: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            let anchors: Vec<_> = part.iter().map(|&(x, y)| json!({"x":x,"y":y})).collect();
+            s.execute("path.create", &json!({"anchors":anchors,"closed":true})).unwrap()["id"].as_u64().unwrap()
+        })
+        .collect();
+    match ids[..] {
+        [id] => id,
+        _ => s.execute("object.pathfinder.unite", &json!({"ids":ids})).unwrap()["ids"][0].as_u64().unwrap(),
+    }
+}
+
+#[test]
+fn a_tapered_bar_ends_at_its_source_faces_in_both_width_modes() {
+    use craft_geom::Point;
+
+    for flip in [false, true] {
+        for variable in [false, true] {
+            let mut s = session();
+            let at = |x: f64| if flip { 330.0 - x } else { x };
+            let outline: Vec<_> =
+                [(100.0, 92.0), (170.0, 92.0), (230.0, 83.0), (230.0, 117.0), (170.0, 108.0), (100.0, 108.0)].map(|(x, y)| (at(x), y)).to_vec();
+            let source = polygons(&mut s, &[&outline]);
+            let ink = expanded_centerline_ink(&mut s, source, variable);
+            for x in [101.2, 165.0, 228.8] {
+                assert!(painted_at(&ink, Point::new(at(x), 100.0)), "the stroke reaches both faces: flip={flip}, variable={variable}, x={x}");
+            }
+            for x in [98.8, 231.2] {
+                assert!(!painted_at(&ink, Point::new(at(x), 100.0)), "the stroke stops at both faces: flip={flip}, variable={variable}, x={x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_square_free_end_does_not_paint_outside_the_source_at_its_attached_end() {
+    use craft_geom::Point;
+
+    let stem: &[(f64, f64)] = &[(92.0, 60.0), (108.0, 60.0), (108.0, 240.0), (92.0, 240.0)];
+    let wide_arm: &[(f64, f64)] = &[(100.0, 134.0), (220.0, 134.0), (220.0, 166.0), (100.0, 166.0)];
+    let arm: &[(f64, f64)] = &[(100.0, 142.0), (200.0, 142.0), (200.0, 158.0), (100.0, 158.0)];
+    let top: &[(f64, f64)] = &[(92.0, 60.0), (200.0, 60.0), (200.0, 76.0), (92.0, 76.0)];
+    let foot: &[(f64, f64)] = &[(92.0, 224.0), (200.0, 224.0), (200.0, 240.0), (92.0, 240.0)];
+    // A 16 pt arm from the middle of the stem, 45 degrees above the horizontal.
+    let (c, h) = (std::f64::consts::FRAC_1_SQRT_2, 8.0);
+    let slanted = [(0.0, -h), (120.0, -h), (120.0, h), (0.0, h)].map(|(x, y)| (100.0 + c * (x + y), 170.0 + c * (y - x)));
+    for (name, parts) in [("wide arm", vec![stem, wide_arm]), ("E", vec![stem, top, arm, foot]), ("slanted arm", vec![stem, &slanted])] {
+        for variable in [false, true] {
+            let mut s = session();
+            let source = polygons(&mut s, &parts);
+            let original = s.doc().unwrap().doc.node(NodeId(source)).unwrap().clip_shapes(None);
+            let ink = expanded_centerline_ink(&mut s, source, variable);
+            // Curve fitting may move the outline by the 0.5 pt tolerance, so look past 1 pt.
+            let near_source =
+                |p: Point| (0..8).any(|k| painted_at(&original, p + craft_geom::Vec2::from_angle(f64::from(k) * std::f64::consts::FRAC_PI_4)));
+            let (mut outside, mut missed, mut area) = (vec![], 0, 0);
+            for y in 40..260 {
+                for x in 70..240 {
+                    let p = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                    let inside = painted_at(&original, p);
+                    area += usize::from(inside);
+                    match (inside, painted_at(&ink, p)) {
+                        (true, false) => missed += 1,
+                        (false, true) if !near_source(p) => outside.push(p),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(outside.is_empty(), "{name}, variable={variable}: painted outside the source at {outside:?}");
+            assert!(missed * 40 < area, "{name}, variable={variable}: {missed} of {area} source samples are unpainted");
+        }
+    }
+}
+
+#[test]
 fn mixed_caps_without_room_for_the_seam_refuse_atomically() {
     let mut s = session();
     let source = mixed_outline(&mut s, 47.0);
