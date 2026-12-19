@@ -1321,7 +1321,14 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(v) = num("cols") {
                         *cols = (v as u32).clamp(1, 500);
                     }
-                    if let Some(t) = grid_type {
+                    if let Some(mut t) = grid_type {
+                        // Without a `brickOffset` each brick grid keeps its own.
+                        if num("brickOffset").is_none()
+                            && let TileType::BrickByRow { offset: kept } | TileType::BrickByColumn { offset: kept } = *gt
+                            && let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = &mut t
+                        {
+                            *offset = kept;
+                        }
                         *gt = t;
                     } else if let (Some(v), TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = (num("brickOffset"), &mut *gt) {
                         *offset = v;
