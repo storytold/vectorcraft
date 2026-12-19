@@ -2796,6 +2796,61 @@ fn backquote_box_scale_and_rotate_use_pattern_matrix_at_release() {
     }
 }
 
+#[test]
+fn ctrl_shift_reserves_pattern_art_and_its_box_without_stealing_other_cmd_presses() {
+    let (mut d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let tool = SelectionTool::default();
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    assert!(!tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(150.0, 150.0), chord));
+    d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tiles"));
+    let c = cx(&d, &s, &p);
+    for at in [Point::new(150.0, 150.0), Point::new(200.0, 200.0), Point::new(210.0, 210.0)] {
+        assert!(tool.keeps_cmd_press(&c, at, chord), "the patterned art or its transform box at {at:?}");
+        assert!(!tool.keeps_cmd_press(&c, at, Mods { shift: false, ..chord }));
+        assert!(!tool.keeps_cmd_press(&c, at, Mods { alt: true, ..chord }));
+    }
+    assert!(!tool.keeps_cmd_press(&c, Point::new(350.0, 350.0), chord));
+    let mut mask = d.node(id).unwrap().clone();
+    mask.id = d.alloc_id();
+    let n = d.node_mut(id).unwrap();
+    n.appearance = vectorcraft_doc::Appearance::default_art().into();
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::node::OpacityMask::new(mask, true)));
+    assert!(tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
+    d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().linked = false;
+    assert!(!tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
+}
+
+#[test]
+fn ctrl_shift_links_patterns_during_move_scale_and_rotation_and_replays_release() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    for (from, to) in [((150.0, 150.0), (170.0, 150.0)), ((200.0, 200.0), (300.0, 300.0)), ((210.0, 210.0), (150.0, 230.0))] {
+        for release_chord in [true, false] {
+            let mut tool = SelectionTool::default();
+            tool.pointer(&c, &ev(PointerKind::Down, from.0, from.1));
+            let drag = tool.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(chord));
+            assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["patterns"] == true && v.get("objects").is_none())), "{drag:?}");
+            let mods = if release_chord { chord } else { Mods::default() };
+            let up = tool.pointer(&c, &ev(PointerKind::Up, to.0, to.1).with_mods(mods));
+            let [Action::Preview(_, params), Action::Commit] = up.as_slice() else { panic!("one final preview and commit: {up:?}") };
+            assert!(params.get("objects").is_none());
+            assert_eq!(params.get("patterns").and_then(Value::as_bool), release_chord.then_some(true));
+        }
+    }
+    // Backquote still moves just pattern tiles, even with the link chord held.
+    let mut tool = SelectionTool::default();
+    tool.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    let drag = tool.pointer(&c, &PointerEvent { backquote: true, ..ev(PointerKind::Drag, 170.0, 150.0).with_mods(chord) });
+    assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["patterns"] == true && v["objects"] == false)));
+}
+
 /// Escape during a bounding-box scale or rotation cancels it, and the release after it commits
 /// nothing.
 #[test]

@@ -123,25 +123,11 @@ pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> 
 fn transform_patterns_at(s: &mut Session, p: &Value, ids: &[NodeId], paths: &std::collections::HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     let d = &s.doc()?.doc;
-    let mut uses = false;
-    for n in ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)) {
-        uses |= uses_pattern_with_masks(n);
-    }
+    let uses = ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
     if uses {
         s.note_journal("patterns", json!(on));
     }
     Ok(on)
-}
-
-/// Whether `n`, a descendant or the art of a linked opacity mask among them (and theirs) has a
-/// pattern fill or stroke: what Transform Patterns moves when `n` is transformed.
-fn uses_pattern_with_masks(n: &vectorcraft_doc::Node) -> bool {
-    let mut uses = false;
-    n.walk(&mut |c| {
-        uses |= vectorcraft_doc::pattern::uses_pattern(c, None)
-            || c.extras().mask.as_deref().is_some_and(|m| m.linked && uses_pattern_with_masks(&m.art));
-    });
-    uses
 }
 
 /// Transform Objects (`objects` param, on unless it is false): off, a transform leaves the art
