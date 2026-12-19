@@ -127,14 +127,17 @@ pub struct BlendSpec {
 
 impl BlendSpec {
     /// Retarget stored matches after a copy assigns fresh IDs to the keys and their descendants.
+    /// For ambiguous old key IDs, use a complete match list by position when the key counts
+    /// agree; otherwise discard the matches.
     pub fn remap_matches(&mut self, before: &[Arc<Node>], after: &[Arc<Node>]) {
         if self.matches.is_empty() {
             return;
         }
-        if before.len() == after.len()
-            && self.matches.len() == before.len().saturating_sub(1)
-            && crate::blend::ambiguous_ids(before.iter().map(|key| key.id))
-        {
+        if crate::blend::ambiguous_ids(before.iter().map(|key| key.id)) {
+            if before.len() != after.len() || self.matches.len() != before.len().saturating_sub(1) {
+                self.matches.clear();
+                return;
+            }
             self.matches = std::mem::take(&mut self.matches)
                 .into_iter()
                 .zip(after.windows(2))
@@ -330,10 +333,12 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
 }
 
-/// Reading a native file never fails over matches that do not read: the blend then matches its
-/// contours when it is drawn.
+/// Reading a native file keeps each valid pair of matches. Invalid pairs are skipped, and a
+/// value that is not a list gives no matches. Missing matches are worked out when drawn.
 fn lenient_matches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BlendPairMatches>, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+    let value = serde_json::Value::deserialize(d)?;
+    let serde_json::Value::Array(pairs) = value else { return Ok(vec![]) };
+    Ok(pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect())
 }
 
 /// Reading the preferences never fails over an unknown Create Spine value: it becomes Auto.

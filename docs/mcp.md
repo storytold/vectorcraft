@@ -21728,10 +21728,11 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 
 How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
 `object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
-segments the contour with fewer anchors is split along. The blend keeps them when it is resized, reflected,
-repeated or expanded from a repeat, or when a key's anchors move. Adding or removing a contour, changing a
-contour's anchor count, or reordering the members of a group or compound path key matches the whole pair of keys
-again, and the edit stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
+segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
+changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
+or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
+stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
 on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again. When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,

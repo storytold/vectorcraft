@@ -2039,7 +2039,7 @@ impl PathPair {
             if matched {
                 let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
                 // A stored start indexes the anchors after its stored splits.
-                let stored = stored.filter(|m| drawn[0] == drawn[1] || (!parts.is_empty() && m.parts == parts));
+                let stored = stored.filter(|m| m.parts == parts && (drawn[0] == drawn[1] || !parts.is_empty()));
                 let r = stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb));
                 matcher.used.push(BlendMatch {
                     contour: at,
@@ -4416,18 +4416,20 @@ fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64) -> bool {
     }
 }
 
+/// True when any ID is zero or repeats.
 pub(crate) fn ambiguous_ids(ids: impl IntoIterator<Item = NodeId>) -> bool {
     let mut seen = HashSet::new();
     ids.into_iter().any(|id| id == NodeId(0) || !seen.insert(id))
 }
 
-/// Look up matches by ordered key IDs, keeping the first entry for duplicate stored pairs.
-/// Generated copies can have ambiguous key IDs. A complete match list can identify their pairs
-/// by position.
+/// Look up matches by unambiguous ordered key IDs, keeping the first entry for duplicate stored
+/// pairs. Generated copies can have ambiguous key IDs. Use a complete match list by position
+/// for those keys, or ignore an incomplete list.
 fn stored_matches<'a>(keys: &'a [Arc<Node>], spec: &'a BlendSpec) -> impl Fn(usize) -> Option<&'a BlendPairMatches> {
-    let by_position = !spec.matches.is_empty() && spec.matches.len() == keys.len().saturating_sub(1) && ambiguous_ids(keys.iter().map(|key| key.id));
+    let ambiguous = !spec.matches.is_empty() && ambiguous_ids(keys.iter().map(|key| key.id));
+    let by_position = ambiguous && spec.matches.len() == keys.len().saturating_sub(1);
     let mut index = HashMap::new();
-    if !by_position {
+    if !ambiguous {
         index.reserve(spec.matches.len());
         for pair in &spec.matches {
             index.entry(pair.keys).or_insert(pair);
@@ -4436,6 +4438,9 @@ fn stored_matches<'a>(keys: &'a [Arc<Node>], spec: &'a BlendSpec) -> impl Fn(usi
     move |i| {
         if by_position {
             return spec.matches.get(i);
+        }
+        if ambiguous {
+            return None;
         }
         let (a, b) = (keys.get(i)?, keys.get(i + 1)?);
         index.get(&[a.id, b.id]).copied()
@@ -5993,6 +5998,20 @@ mod tests {
         assert_eq!(blend_matches(children, spec), expected_matches);
     }
 
+    #[test]
+    fn reflecting_a_blend_with_invalid_winding_matches_it_again() {
+        let (keys, mut spec) = stretched_blend_with_stored_start();
+        spec.matches[0].contours[0].winding = Some([-128, 1]);
+        let mut blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.transform(Affine::scale_non_uniform(-1.0, 1.0), false);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(children, &plain);
+        assert_ne!(spec.matches[0].contours[0].start, fresh[0].contours[0].start);
+        assert_eq!(blend_matches(children, spec), fresh);
+        assert_eq!(middle_step(children, spec), middle_step(children, &plain));
+    }
+
     /// A square (4 anchors) blended to a hexagon gains 2 anchors, on its first two sides when it
     /// is made. Stretched to twice its width, its top and bottom sides are the longest, and a
     /// blend made at that size would split those instead. The stretched blend splits the sides it
@@ -6031,6 +6050,24 @@ mod tests {
             stored.parts = parts.clone();
             assert_eq!(blend_matches(&keys, &spec), fresh, "{parts:?}");
         }
+    }
+
+    #[test]
+    fn equal_count_contours_ignore_stored_matches_with_parts() {
+        let keys = [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(20.0, 0.0, 30.0, 10.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, rect)| Arc::new(Node::path(NodeId(i as u64 + 1), shapes::rectangle(rect), Appearance::default_art())))
+            .collect::<Vec<_>>();
+        let plain = BlendSpec::default();
+        let fresh = blend_matches(&keys, &plain);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
+        let stored = &mut spec.matches[0].contours[0];
+        stored.start = (stored.start + 1) % 4;
+        assert_ne!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+        spec.matches[0].contours[0].parts = vec![1; 4];
+        assert_eq!(blend_matches(&keys, &spec), fresh);
+        assert_eq!(middle_step(&keys, &spec), middle_step(&keys, &plain));
     }
 
     /// Stored matches go with the two keys they were made for. With the first two of four keys
@@ -6173,14 +6210,27 @@ mod tests {
     /// and winding normalization alone. Recompute its start and splits for the new fold.
     #[test]
     fn a_fold_direction_change_matches_the_contour_again() {
+        check_fold_direction_change(false);
+    }
+
+    #[test]
+    fn a_second_key_fold_direction_change_matches_the_contour_again() {
+        check_fold_direction_change(true);
+    }
+
+    fn check_fold_direction_change(open_second: bool) {
         let open = |first, last| {
             let points = [Point::new(first, 0.0), Point::new(40.0, 50.0), Point::new(last, 0.0)];
             Arc::new(Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, false)), Appearance::default_art()))
         };
         let points = [Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
         let closed = Arc::new(Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, true)), Appearance::default_art()));
-        let keys = [open(0.0, 100.0), closed.clone()];
-        let edited = [open(100.0, 0.0), closed];
+        let mut keys = [open(0.0, 100.0), closed.clone()];
+        let mut edited = [open(100.0, 0.0), closed];
+        if open_second {
+            keys.swap(0, 1);
+            edited.swap(0, 1);
+        }
         let plain = BlendSpec::default();
         let fresh = blend_matches(&edited, &plain);
         let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..Default::default() };
@@ -6188,8 +6238,9 @@ mod tests {
         let old = &mut spec.matches[0].contours[0];
         let best = &fresh[0].contours[0];
         assert_eq!((old.anchors, old.reversed), (best.anchors, best.reversed));
-        assert_eq!((old.fold, best.fold), (Some(BlendFold::First(false)), Some(BlendFold::First(true))));
-        old.start = (best.start + 1) % best.anchors[1];
+        let fold: fn(bool) -> BlendFold = if open_second { BlendFold::Second } else { BlendFold::First };
+        assert_eq!((old.fold, best.fold), (Some(fold(false)), Some(fold(true))));
+        old.start = (best.start + 1) % best.anchors[0].max(best.anchors[1]);
         old.parts = if best.parts == [2, 1, 1, 1] { vec![1, 2, 1, 1] } else { vec![2, 1, 1, 1] };
         assert_eq!(blend_matches(&edited, &spec), fresh);
         assert_eq!(middle_step(&edited, &spec), middle_step(&edited, &plain));
@@ -6359,6 +6410,67 @@ mod tests {
         let read = serde_json::from_value::<BlendSpec>(bad).unwrap();
         assert!(read.matches.is_empty());
         assert_eq!(read.spacing, BlendSpacing::Steps(5), "the rest of the blend still reads");
+    }
+
+    #[test]
+    fn a_native_blend_keeps_valid_pairs_alongside_malformed_matches() {
+        let mut keys = triangle_blend_keys();
+        let mut third = (*keys[0]).clone();
+        third.id = NodeId(3);
+        keys.push(Arc::new(third));
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        assert_eq!(spec.matches.len(), 2);
+        let mut json = serde_json::to_value(&spec).unwrap();
+        json["matches"][1]["contours"][0]["start"] = serde_json::json!("x");
+        let read = serde_json::from_value::<BlendSpec>(json).unwrap();
+        assert_eq!(read.matches, spec.matches[..1]);
+
+        let mut json = serde_json::to_value(&spec).unwrap();
+        json["matches"] = serde_json::json!({});
+        assert!(serde_json::from_value::<BlendSpec>(json).unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_keys_ignore_an_incomplete_match_list() {
+        let keys: Vec<_> = [0.0, 20.0, 40.0]
+            .into_iter()
+            .map(|x| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art())))
+            .collect();
+        let plain = BlendSpec::default();
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(fresh.len(), 2);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..plain.clone() };
+        spec.matches[0].contours[0].start = (fresh[0].contours[0].start + 1) % 4;
+        spec.matches[1].contours[0].start = (fresh[1].contours[0].start + 2) % 4;
+        assert_eq!(blend_matches(&keys, &spec), spec.matches);
+
+        spec.matches.remove(1);
+        assert_eq!(blend_matches(&keys, &spec), fresh);
+    }
+
+    #[test]
+    fn remapping_ambiguous_keys_discards_an_incomplete_match_list() {
+        let keys: Vec<_> = [1, 2, 1, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let x = i as f64 * 20.0;
+                Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()))
+            })
+            .collect();
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        assert_eq!(spec.matches.len(), 3);
+        spec.matches.truncate(1);
+        assert_eq!(spec.matches[0].keys, [NodeId(1), NodeId(2)]);
+        let mut blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.remap_blend_child_ids(|node| {
+            for (i, key) in node.children_mut().unwrap().iter_mut().enumerate() {
+                Arc::make_mut(key).id = NodeId(10 + i as u64);
+            }
+        });
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(10), NodeId(11), NodeId(12), NodeId(13)]);
+        assert!(spec.matches.is_empty());
     }
 
     #[test]
