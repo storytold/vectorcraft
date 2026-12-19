@@ -233,6 +233,31 @@ fn style_distorted_switch_applies_boundary_effects_to_the_repeated_art() {
 }
 
 #[test]
+fn pasting_geometry_keeps_the_distortion_a_plain_boundary_stored() {
+    let mut s = session();
+    let (boundary, art) = shapes(&mut s);
+    s.execute("effect.apply", &json!({ "ids": [boundary.0], "effect": "distort.transform", "params": { "moveH": 40 } })).unwrap();
+    select(&mut s, &[boundary, art]);
+    let id = id_of(&s.execute("object.repeater.make", &json!({ "distorted": true })).unwrap());
+    // A drawing can hold the stored distortion alone, without the effect on the boundary.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(boundary).unwrap().appearance.effects.clear();
+    let distortion = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("missing Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("missing Repeater geometry") };
+        grid.boundary_distortion.clone()
+    };
+    let stored = distortion(&s);
+    assert_eq!(stored.as_ref().unwrap().effects[0].id, "distort.transform");
+    let mut packet = s.execute("object.repeater.geometry.copy", &json!({ "id": id.0 })).unwrap();
+    let steps = undo_steps(&s);
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({ "id": id.0, "data": packet })).unwrap()["changed"], false);
+    assert_eq!((undo_steps(&s), distortion(&s)), (steps, stored.clone()));
+    packet["geometry"]["spaceX"] = json!(7);
+    assert_eq!(s.execute("object.repeater.geometry.paste", &json!({ "id": id.0, "data": packet })).unwrap()["changed"], true);
+    assert_eq!(distortion(&s), stored, "a changed geometry keeps the target's distortion too");
+}
+
+#[test]
 fn expand_keeps_the_random_boundary_effects_where_they_draw() {
     for clipped in [false, true] {
         let mut s = session();
