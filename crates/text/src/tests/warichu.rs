@@ -107,7 +107,8 @@ fn warichu_line_breaking_options_keep_characters_on_each_side_of_a_split() {
     // Narrow letters then a wide one: the even split leaves it alone on the last line.
     assert_eq!(with("iiiiW", 2, 1, 1), vec![4, 1]);
     assert_eq!(with("iiiiW", 2, 1, 2), vec![3, 2]);
-    // A line between two splits holds at least the larger of the two. The even split leaves the wide letter alone on the middle line, which either option fills.
+    // A line between two splits holds at least the larger of the two. The even split leaves the
+    // wide letter alone on the middle line, which either option fills.
     assert_eq!(with("iiiiWiiii", 3, 1, 1), vec![4, 1, 4]);
     let after = with("iiiiWiiii", 3, 1, 3);
     assert!(after.len() == 3 && after[1] >= 3 && after[2] >= 3, "{after:?}");
@@ -138,6 +139,43 @@ fn warichu_line_breaking_options_count_the_characters_of_a_ligature() {
     assert_eq!(lines(2), 2);
     // Three before the break: no split leaves three, so one line.
     assert_eq!(lines(3), 1);
+}
+
+/// A run that differs from the one before it only in one Line Breaking Option: `first` in
+/// `marked`, then `second` with Characters Before Break (or After Break) at 2, after "ab".
+fn runs_with_other_breaks(st: &CharStyle, (first, second): (&str, &str), before: bool) -> TextLayout {
+    let mut other = st.clone();
+    if before {
+        other.warichu_chars_before = 2;
+    } else {
+        other.warichu_chars_after = 2;
+    }
+    let mut t = with_block(first, st.clone());
+    t.runs.insert(2, TextRun::new(second, other));
+    layout(db(), &t)
+}
+
+/// Characters with other Line Breaking Options start a block of their own: each run stacks its own
+/// four characters on two lines, and the second block starts after the first.
+#[test]
+fn other_line_breaking_options_start_a_new_block() {
+    for before in [true, false] {
+        let l = runs_with_other_breaks(&marked(20.0), ("cdef", "cdef"), before);
+        assert_eq!(per_line(&l, 8), vec![2, 2, 2, 2], "before: {before}");
+        assert!(l.glyphs[6].origin.x > l.glyphs[2].origin.x, "before: {before}");
+    }
+}
+
+/// "f" and "i" with other Line Breaking Options belong to two blocks, so they are not drawn as one
+/// ligature.
+#[test]
+fn other_line_breaking_options_keep_a_ligature_apart() {
+    let st = CharStyle { font_family: "Source Serif 4".into(), ..marked(20.0) };
+    // "ab", "fi" in one block as one glyph, then "z".
+    assert_eq!(layout(db(), &with_block("fi", st.clone())).glyphs.len(), 4);
+    for before in [true, false] {
+        assert_eq!(runs_with_other_breaks(&st, ("f", "i"), before).glyphs.len(), 5, "before: {before}");
+    }
 }
 
 /// Alignment: the shorter line is set at the start of the block, centered, at its end or spread
