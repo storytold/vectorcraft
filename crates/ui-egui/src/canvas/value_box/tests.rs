@@ -545,7 +545,11 @@ impl ClipboardBackend for HeldOpen {
 /// The Circle tool before its first point after a Copy of the text `25` whose formats could not be written while the
 /// clipboard held `99`.
 fn after_a_failed_copy() -> (VectorcraftApp, egui::Context) {
-    let services = crate::Services { clipboard: Some(Box::new(HeldOpen("99".into()))), ..Default::default() };
+    after_a_failed_copy_with(crate::Services { clipboard: Some(Box::new(HeldOpen("99".into()))), ..Default::default() })
+}
+
+/// [`after_a_failed_copy`] with `services`, whose clipboard fails the Copy's write.
+fn after_a_failed_copy_with(services: crate::Services) -> (VectorcraftApp, egui::Context) {
     let (mut app, ctx) = circle_tool_with(services);
     let source = app.run("text.create", json!({"x": 300, "y": 250, "text": "25", "size": 12, "color": "#000000"})).unwrap()["id"].as_u64().unwrap();
     let v = app.view_info();
@@ -676,6 +680,174 @@ fn a_paste_event_takes_a_failed_copy_s_text() {
     step(&mut app, &ctx, vec![Event::Paste("99".into())]);
     assert_eq!(shown(&mut app).unwrap()[0].text, "1254299", "the failed Copy was dropped");
     assert_eq!(objects(&app), before);
+}
+
+/// After a failed Copy, another app's copy of the text the clipboard already held is noticed by the clipboard's change
+/// counter: a paste event, a paste key read by a job and a paste key read at once type it, not the failed Copy's text.
+/// While the counter stays, and without one, they type the failed Copy's text.
+#[test]
+fn a_paste_types_the_same_text_copied_again_after_a_failed_copy() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for (counter, copied, expected) in [(true, true, "199"), (true, false, "125"), (false, true, "125")] {
+        for paste in ["event", "offer", "key"] {
+            let changes = std::sync::Arc::new(AtomicU64::new(7));
+            let count = changes.clone();
+            let (mut app, ctx) = after_a_failed_copy_with(crate::Services {
+                clipboard: Some(Box::new(HeldOpen("99".into()))),
+                clipboard_changes: counter.then(|| Box::new(move || Some(count.load(Ordering::SeqCst))) as Box<dyn Fn() -> Option<u64>>),
+                ..Default::default()
+            });
+            place_first_point(&mut app, &ctx);
+            let jobs = manual_jobs(&ctx);
+            step(&mut app, &ctx, key(Key::Num1, "1"));
+            if copied {
+                changes.fetch_add(1, Ordering::SeqCst);
+            }
+            match paste {
+                "event" => drop(step(&mut app, &ctx, vec![Event::Paste("99".into())])),
+                "offer" => {
+                    press_paste(&mut app, &ctx, 10.0, "99", vec![]);
+                    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+                    step(&mut app, &ctx, vec![]);
+                }
+                _ => drop(step(&mut app, &ctx, chord(Key::V))),
+            }
+            assert_eq!(shown(&mut app).unwrap()[0].text, expected, "counter {counter}, copied again {copied}, {paste}");
+        }
+    }
+}
+
+/// A system clipboard where another app copies the text `99` again right before each read, which moves the counter.
+struct CopiedAgain(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl ClipboardBackend for CopiedAgain {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Err(ClipboardError::Other("another app has the clipboard open".into()))
+    }
+
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(mimes.contains(&TEXT).then(|| Flavor::text("99")))
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT)
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// Another app's copy of the same text, made while a paste key that waited behind another paste starts its read, replaces
+/// a failed Copy: the key types the clipboard's text.
+#[test]
+fn a_waiting_paste_types_the_same_text_copied_as_its_read_starts() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let changes = std::sync::Arc::new(AtomicU64::new(7));
+    let count = changes.clone();
+    let (mut app, ctx) = after_a_failed_copy_with(crate::Services {
+        clipboard: Some(Box::new(HeldOpen("99".into()))),
+        clipboard_changes: Some(Box::new(move || Some(count.load(Ordering::SeqCst)))),
+        ..Default::default()
+    });
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    press_paste(&mut app, &ctx, 10.0, "42", vec![]);
+    app.clipboard = craft::platform::clipboard::Clipboard::new(CopiedAgain(changes.clone()));
+    let latest = app.clipboard_publishing.latest();
+    app.canvas.value_reads.pending.push(PendingPaste { stage: Stage::Waiting(latest), failed: None, canceled: false });
+    start_reads(&mut app, &ctx);
+    assert!(changes.load(Ordering::SeqCst) > 7, "another app copied as the read started");
+    assert!(app.canvas.value_reads.pending[1].failed.is_none(), "the paste does not take the failed Copy's text");
+    assert!(jobs.run_all() > 0, "the clipboard reads were queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "14299");
+}
+
+/// What the status bar says when a paste finds the clipboard held open by another app.
+const BUSY_PASTE: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+
+/// While another app holds the clipboard open, a paste event after a failed Copy types nothing and says so when it
+/// brings the text the clipboard held, or no text: whether another app has copied since can't be told. The failed Copy
+/// is kept, so a paste once the clipboard is free types its text. Other text is another app's copy, and is typed.
+#[test]
+fn a_paste_event_from_a_busy_clipboard_keeps_a_failed_copy() {
+    let image = || Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::BLACK)));
+    let text = |text: &str| Event::Paste(text.into());
+    for (emptied, event, refused, free, expected) in [
+        (false, text("99"), true, text("99"), "125"),
+        (false, image(), true, text("99"), "125"),
+        (true, image(), true, image(), "125"),
+        (false, text("42"), false, text("99"), "14299"),
+    ] {
+        let clipboard: Box<dyn ClipboardBackend> =
+            if emptied { Box::new(crate::tests::sysclip::write_emptying_clipboard("99")) } else { Box::new(HeldOpen("99".into())) };
+        let (mut app, ctx) = after_a_failed_copy_with(crate::Services { clipboard: Some(clipboard), ..Default::default() });
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num1, "1"));
+        let free_clipboard = std::mem::replace(&mut app.clipboard, craft::platform::clipboard::Clipboard::new(Occupied));
+        app.status("");
+        let case = format!("emptied {emptied}, {event:?}");
+        step(&mut app, &ctx, vec![event]);
+        assert_eq!(shown(&mut app).unwrap()[0].text, if refused { "1" } else { "142" }, "{case}");
+        assert_eq!(app.ui.status, if refused { BUSY_PASTE } else { "" }, "{case}");
+        app.clipboard = free_clipboard;
+        step(&mut app, &ctx, vec![free]);
+        assert_eq!(shown(&mut app).unwrap()[0].text, expected, "{case}, then free");
+    }
+}
+
+/// A paste key types nothing and says that another app holds the clipboard open, whether the clipboard is read at the
+/// key, from the offer the key captured, or once a Copy has ended its write.
+#[test]
+fn a_paste_key_from_a_busy_clipboard_says_so() {
+    let busy = || ClipboardError::Busy.into();
+    for offer in [false, true] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        let jobs = manual_jobs(&ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        app.clipboard = craft::platform::clipboard::Clipboard::new(Occupied);
+        if offer {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+                time: Some(10.0),
+                events: chord(Key::V),
+                ..Default::default()
+            };
+            crate::sysclip::remember_shortcut_offer(&ctx, 10.0, move |_| Some(Box::new(move |_| Err(busy()))));
+            crate::testing::app_frame(&mut app, &ctx, raw);
+            crate::sysclip::clear_shortcut_offers(&ctx);
+            assert!(jobs.run_all() > 0, "the clipboard read was queued");
+            step(&mut app, &ctx, vec![]);
+        } else {
+            step(&mut app, &ctx, chord(Key::V));
+        }
+        assert_eq!(app.ui.status, BUSY_PASTE, "captured offer {offer}");
+        assert_eq!(shown(&mut app).unwrap()[0].text, "3", "captured offer {offer}");
+    }
+
+    let (mut app, ctx, hold) = while_a_copy_is_writing();
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, chord(Key::V));
+    drop(hold);
+    crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+    app.clipboard = craft::platform::clipboard::Clipboard::new(Occupied);
+    step(&mut app, &ctx, vec![]);
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(app.ui.status, BUSY_PASTE, "after the Copy's write");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1", "after the Copy's write");
 }
 
 #[test]
@@ -1050,6 +1222,58 @@ fn a_keyboard_paste_takes_a_copy_written_in_its_frame_s_tick() {
     assert!(jobs.run_all() > 0, "the clipboard read was queued");
     step(&mut app, &ctx, vec![]);
     assert_eq!(shown(&mut app).unwrap()[0].text, "125");
+}
+
+/// A system clipboard another app holds open: every read is `Busy`.
+struct Occupied;
+
+impl ClipboardBackend for Occupied {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+
+    fn has(&mut self, _: &[&str]) -> bool {
+        true
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// A menu's Paste while another app holds the clipboard open says so, not that the clipboard holds no text, and leaves
+/// the value alone; from the Edit menu and from an automation client alike.
+#[test]
+fn a_menu_paste_from_a_busy_clipboard_says_so() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    for automation in [false, true] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        app.clipboard = craft::platform::clipboard::Clipboard::new(Occupied);
+        if automation {
+            let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+            assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(BUSY)), "{r}");
+        } else {
+            let menu = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+            crate::shortcuts::run_fired(&mut app, &ctx, &menu);
+        }
+        assert_eq!(app.ui.status, BUSY, "automation {automation}");
+        assert_eq!(shown(&mut app).unwrap()[0].text, "3", "automation {automation}");
+    }
 }
 
 /// A clipboard read that fails leaves its message in English, and the status bar shows it in the interface's language.
