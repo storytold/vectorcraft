@@ -718,4 +718,6 @@ thread_local! {
     pub(super) static MAPS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The Shape Builder merges computed on this thread ([`merges_computed`]).
     pub(super) static MERGES_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The checked gap searches run on this thread ([`gap_searches`]).
+    pub(super) static GAP_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
