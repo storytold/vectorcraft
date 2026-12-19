@@ -13686,8 +13686,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   undo group or interaction is in progress, Cancel keeps the repeat and the status bar explains why. A make
   inside an open undo group joins the group's step and stays on Cancel. Calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
-  the repeat only. A canceled make leaves no step in a recorded Action only if nothing was journaled after the make,
-  since an intervening journaled selection change or other command keeps both the make and Cancel's Undo in the Action.
+  the repeat only. When Cancel takes the make and its Undo out of the recorded Action, it also removes the make from
+  the redo stack. An intervening journaled selection change or other command keeps the make and Cancel's Undo in the
+  Action and leaves the make available to redo.
 - `repeatPreviewRadialMirror` (General › Repeat › Preview in Radial and Mirror Repeat Options, off by default): on,
   Repeat Options for a radial or mirror repeat has a Preview checkbox, as Grid Repeat Options does: while it is on the
   repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one undo

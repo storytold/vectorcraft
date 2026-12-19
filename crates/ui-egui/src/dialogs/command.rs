@@ -349,14 +349,18 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         app.status(e);
         return;
     }
-    // Remove the make and Cancel's Undo only if nothing was journaled between them.
+    // When both commands can be removed from the journal, also discard the redo entry for the make.
+    // The history check above identifies the make. Undo gives it a fresh serial, so look for a new redo tip.
     if app.session.journal.len() == undo_at + 1
         && undo_at == journal.end
         && !journal.is_empty()
         && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command)
         && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
+        && app.session.take_back_journaled(journal.start, &command).is_some()
+        && let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
+        && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
     {
-        app.session.take_back_journaled(journal.start, &command);
+        st.history.redo.pop();
     }
 }
 
@@ -1659,8 +1663,7 @@ mod tests {
         assert!(options[0].1.get("ids").is_none(), "the action follows the playback selection");
     }
 
-    /// A make whose Repeat Options is canceled leaves neither the make nor Cancel's Undo in a recorded Action; OK
-    /// records the make and the options.
+    /// Cancel removes the repeat and its redo entry when it leaves no Action step. OK records the make and the options.
     #[test]
     fn repeat_make_records_action_steps_only_when_confirmed() {
         let mut app = windowed();
@@ -1670,8 +1673,14 @@ mod tests {
         app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
 
         let start = app.session.journal.len();
+        let st = app.session.doc().unwrap();
+        let before = st.doc.clone();
+        let redo_len = st.history.redo.len();
         crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
         answer_cancel(&mut app);
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc, before, "Cancel removes the repeat");
+        assert_eq!(st.history.redo.len(), redo_len, "the canceled make cannot be redone");
         let canceled = app.session.journal_for_action(start);
 
         app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
