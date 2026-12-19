@@ -303,6 +303,13 @@ impl<'a> SnapArt<'a> {
         self.doc.children(parent).and_then(|ch| ch.iter().find(|n| n.id == id)).map_or(all, std::slice::from_ref)
     }
 
+    /// [`Self::roots`] for targets that leave out `exclude`: none when the isolated node is inside
+    /// one of them, as it moves along with them.
+    pub(super) fn roots_but(&self, exclude: &[NodeId]) -> &'a [Arc<Node>] {
+        let moves = self.scope.isolated.and_then(|id| self.doc.ancestry(id)).is_some_and(|a| a.iter().any(|p| exclude.contains(p)));
+        if moves { &[] } else { self.roots() }
+    }
+
     /// The rect of the artboard the targets are limited to, if any.
     fn board(&self) -> Option<Rect> {
         self.scope.artboard.and_then(|i| self.doc.artboards.get(i)).map(|a| a.rect)
@@ -351,7 +358,7 @@ pub(super) fn object_boxes<'a>(art: impl Into<SnapArt<'a>>, moving: &[NodeId]) -
     let art = art.into();
     let holders: HashSet<NodeId> = moving.iter().filter_map(|id| art.doc.ancestry(*id)).flatten().collect();
     let mut out = vec![];
-    push(&art, art.roots(), &moving.iter().copied().collect(), &holders, &mut out);
+    push(&art, art.roots_but(moving), &moving.iter().copied().collect(), &holders, &mut out);
     out
 }
 
@@ -579,7 +586,7 @@ impl Targets {
         let kind = Kind::Glyph;
         let mut budget = BUDGET / 4;
         let (mut anchors, mut angular) = (BUDGET, BUDGET / 4);
-        walk_but(art.roots(), &skip, &mut |n| {
+        walk_but(art.roots_but(exclude), &skip, &mut |n| {
             if budget == 0 || !n.visible {
                 return;
             }
@@ -814,7 +821,7 @@ impl Targets {
         let (mut budget, mut segment_budget) = (BUDGET, BUDGET);
         // Topmost first, so when the budgets run out the objects in front, the newest, keep
         // their anchors, edges and centre (#8531).
-        walk_but_topmost_first(art.roots(), &exclude.iter().copied().collect(), &mut |n| {
+        walk_but_topmost_first(art.roots_but(exclude), &exclude.iter().copied().collect(), &mut |n| {
             if budget == 0 || n.is_container() || !n.visible {
                 return;
             }

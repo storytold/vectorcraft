@@ -1872,3 +1872,23 @@ fn snap_to_point_keeps_to_the_active_artboard() {
     assert_eq!(snapped(Some(0)), (at, at), "on: left where it is");
     assert_eq!(snapped(Some(1)), (anchor, anchor), "on, with that artboard active");
 }
+
+/// With Snap Only Inside the Isolated Group on, a selection holding the isolated node moves it
+/// along, so the node gives that move no targets and no spacing box; a selection beside it still
+/// snaps to it.
+#[test]
+fn an_isolated_node_inside_the_moved_selection_gives_it_no_targets() {
+    use std::sync::Arc;
+    let mut doc = Document::new(500.0, 500.0);
+    let (rect, group) = (doc.alloc_id(), doc.alloc_id());
+    let r = Node::path(rect, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), vectorcraft_doc::Appearance::default_art());
+    let g = Node::new(group, NodeKind::Group { children: vec![Arc::new(r)], clip: false });
+    doc.insert(Some(doc.layers[0].id), 0, g).unwrap();
+    let art = SnapArt { doc: &doc, scope: SnapScope { artboard: None, isolated: Some(rect) } };
+    let near = Point::new(101.0, 101.0);
+    let corner = Point::new(100.0, 100.0);
+    assert_eq!(Targets::collect(art, &[group], None).snap_point(near, 4.0).0, near, "the moved group carries the isolated rectangle");
+    assert!(object_boxes(art, &[group]).is_empty());
+    assert_eq!(Targets::collect(art, &[], None).snap_point(near, 4.0).0, corner, "moved beside it, its corner is a target");
+    assert!(!object_boxes(art, &[]).is_empty());
+}
