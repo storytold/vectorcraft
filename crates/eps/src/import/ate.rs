@@ -3532,8 +3532,8 @@ mod tests {
             crowded.line_to((61.0 + i as f64, 0.3));
         }
         let outline = turn_outline(&crowded);
-        assert!(outline.points.len() <= MAX_TURN_POINTS);
-        assert_eq!(outline.curves[0].end - outline.curves[0].first, 1);
+        assert_eq!(outline.points.len(), MAX_TURN_POINTS);
+        assert_eq!(outline.points[1], curve.p3);
         let total = *outline.along.last().unwrap();
         assert!((turn_under(&crowded, from * length / total, to * length / total) - expected).abs() < 1e-5);
     }
