@@ -1072,6 +1072,30 @@ fn the_home_screen_keeps_pastes_and_keys_out_of_the_open_box() {
     }
 }
 
+/// A digit that comes in the same frame as the click that closes the Home screen stays out of the open box under it.
+#[test]
+fn a_digit_in_the_frame_that_closes_the_home_screen_stays_out_of_the_box() {
+    let (mut app, ctx) = first_point();
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    app.run("app.home", json!({})).unwrap();
+    let out = step(&mut app, &ctx, vec![]);
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    let home = nodes.iter().find_map(|(_, n)| n.bounds().filter(|_| n.label() == Some("Home"))).expect("the title bar's Home");
+    let at = pos2(((home.x0 + home.x1) / 2.0) as f32, ((home.y0 + home.y1) / 2.0) as f32);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    step(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+    step(&mut app, &ctx, vec![button(true)]);
+    assert!(crate::menus::home_covers_document(&app), "the press leaves the Home screen up");
+    let mut events = key(Key::Num7, "7");
+    events.push(button(false));
+    step(&mut app, &ctx, events);
+    assert!(app.ui.home.is_none(), "the click shows the document");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+    step(&mut app, &ctx, key(Key::Num5, "5"));
+    assert_eq!(shown(&mut app).unwrap()[0].text, "35", "the box has the keys again");
+}
+
 /// The access tree has the box as a group named with its values, and a typed change is announced; a move of the
 /// pointer is not.
 #[test]

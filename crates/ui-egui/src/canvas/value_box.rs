@@ -104,10 +104,11 @@ fn delivered_paste(event: &Event) -> Option<PasteInput> {
 
 /// Keeps the keys of `raw` in order. Keys before any Enter, Escape or primary button event are kept only if the box
 /// is open; keys after one wait for its delivery by the tool host. Keys left while the host holds a press lead the
-/// next frame's keys while the box stays open. Otherwise, keys left at the end of the pass are dropped.
+/// next frame's keys while the box stays open. Otherwise, keys left at the end of the pass are dropped. No keys of a
+/// frame that starts with the Home screen over the document are kept, also when the frame closes it.
 pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egui::RawInput, mut modifiers: egui::Modifiers) {
     let host = WindowHost::of(ctx);
-    if raw.viewport_id != host.key_window() || host.typing() || app.dialog_has_keys() {
+    if raw.viewport_id != host.key_window() || host.typing() || app.dialog_has_keys() || crate::menus::home_covers_document(app) {
         #[cfg(any(windows, test))]
         app.canvas.value_reads.pending.clear();
         app.canvas.value_keys.clear();
@@ -265,8 +266,8 @@ const ON_CANVAS: &str = "vectorcraft.value-box.keys-on-canvas";
 
 /// Saves after the window's pass whether the box has the keys, for a paste the host takes between passes
 /// ([`had_keys`]), and, while the menu bar is neither open nor focused, whether the canvas has them, for a menu's Paste
-/// ([`keys_on_canvas`]). The keys [`note_keys`] kept while the Home screen covered the canvas are dropped, so the box does
-/// not take them once the document shows again.
+/// ([`keys_on_canvas`]). The keys [`note_keys`] kept in a pass that ends with the Home screen over the canvas are dropped,
+/// so the box does not take them once the document shows again.
 pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if crate::menus::home_covers_document(app) {
         app.canvas.value_keys.clear();
