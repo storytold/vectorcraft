@@ -85,12 +85,13 @@ impl Anchors {
     }
 
     pub(crate) fn validate_export(&self) -> Result<(), String> {
-        for &ch in self.marks.keys() {
-            if is_nonspacing_mark(ch) && !self.attaches(ch) {
-                return Err(format!("Add a matching base anchor for this combining mark.\n{ch}"));
-            }
-        }
-        Ok(())
+        self.unmatched_marks().next().map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// Each combining mark with an anchor that no base anchor matches, with the error export gives for it.
+    pub(crate) fn unmatched_marks(&self) -> impl Iterator<Item = (char, String)> + '_ {
+        let unmatched = self.marks.keys().copied().filter(|&ch| is_nonspacing_mark(ch) && !self.attaches(ch));
+        unmatched.map(|ch| (ch, format!("Add a matching base anchor for this combining mark.\n{ch}")))
     }
 
     fn active_classes(&self) -> Vec<AnchorClass> {

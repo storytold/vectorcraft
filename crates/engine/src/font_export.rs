@@ -2758,6 +2758,10 @@ fn build_outlines<E>(
     families.retain(|family| needs_shared_outline(family[0], sample) || !family.iter().any(|ch| unexportable_helpers.contains(ch)));
     apply_fitted_metric_origins(letters, fitted_origins, features, metric_outline, &families, sample);
     for (ch, origin) in artboard_origins {
+        // A glyph that could not be fitted has no outline, so nothing moved its anchors.
+        if letters[&ch].0.is_empty() {
+            continue;
+        }
         let shift = letters[&ch].0.control_box().x0 - origin;
         if shift != 0. && shift.is_finite() {
             letters.fitted_offsets.insert(ch, shift);
