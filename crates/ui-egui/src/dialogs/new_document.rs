@@ -108,8 +108,9 @@ pub(crate) struct VcNewDocument {
     units_chosen: bool,
 }
 
-/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, and
-/// `entry_units` and `units_chosen` only say which card the settings came from and how the cards show.
+/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, `entry_units`
+/// only says which card the settings came from, and `units_chosen` only governs the units of the cards shown and
+/// picked later.
 impl PartialEq for VcNewDocument {
     fn eq(&self, other: &Self) -> bool {
         (&self.title, &self.settings) == (&other.title, &other.settings)
@@ -439,8 +440,8 @@ impl DocumentSettings for VcNewDocument {
 
 /// The card of the built-in `preset`, turned to the picked `orientation` (a square has none). The card is in the units
 /// chosen in Preset Details when units were chosen there, and otherwise in the preset's own units: pixels for the
-/// screen presets, Preferences › Units › General for the others. A pixel preset in other units does not align new
-/// objects to the pixel grid.
+/// presets sized in pixels, Preferences › Units › General for the others. A pixel preset turned to other units does
+/// not align new objects to the pixel grid.
 fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Option<Orientation>) -> DocumentCard<VcNewDocument> {
     let mut s = preset.clone();
     if values.units_chosen {
@@ -1804,10 +1805,11 @@ mod tests {
         };
         panel.click(&card("A4", Unit::Points));
         panel.frame();
-        assert_eq!(fields(&panel.app())["units"], json!("Points"), "a print preset is in the general units");
+        let f = fields(&panel.app());
+        assert_eq!((f["basedOn"].clone(), f["units"].clone()), (json!("A4"), json!("Points")), "a print preset is in the general units");
         panel.click("Web");
         panel.frame();
-        panel.click(&card(WEB, Unit::Pixels));
+        panel.click("Web 1920×1080, 1920 × 1080 px");
         panel.frame();
         let f = fields(&panel.app());
         assert_eq!((f["basedOn"].clone(), f["units"].clone(), f[KEY].clone()), (json!(WEB), json!("Pixels"), json!(true)));
@@ -1818,14 +1820,22 @@ mod tests {
 
         open(&mut panel.app());
         panel.frame();
-        set(&panel.app(), "units", json!("Millimeters")).unwrap();
+        panel.click("Units");
+        panel.frame();
+        panel.click("Millimeters");
         panel.frame();
         panel.click("Web");
         panel.frame();
-        panel.click(&card(WEB, Unit::Millimeters));
+        let other_web = "Web 1440×900";
+        panel.click(&card(other_web, Unit::Millimeters));
         panel.frame();
         let f = fields(&panel.app());
+        assert_eq!(f["basedOn"], json!(other_web), "clicking the card changes the preset");
         assert_eq!((f["units"].clone(), f[KEY].clone()), (json!("Millimeters"), json!(false)), "chosen units apply to the card");
+        panel.click("Create");
+        panel.frame();
+        let made = panel.app().session.active().map(|d| (d.doc.units, d.doc.setup.align_new_objects_to_pixel_grid));
+        assert_eq!(made, Some((Unit::Millimeters, false)), "Create makes the document in the chosen units");
     }
 
     /// With Preferences › Units › General in millimeters, New Document opens on the most recent
