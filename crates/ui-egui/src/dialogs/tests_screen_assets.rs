@@ -151,3 +151,35 @@ fn the_assets_tab_leaves_3d_assets_out() {
     let names = Window::default().names(&mut app);
     assert!(shows(&names, "Flat") && !shows(&names, "Solid"), "{names:?}");
 }
+
+/// A saved opt-in controls collection across different groups, while an explicit command
+/// parameter takes precedence in either direction.
+#[test]
+fn export_selection_per_object_preference_and_explicit_override() {
+    for (saved, params, multiple) in [
+        (false, json!({}), false),
+        (true, json!({}), true),
+        (true, json!({"multiple": false}), false),
+        (false, json!({"multiple": true}), true),
+    ] {
+        let (mut app, _, ids) = app(true);
+        for id in ids {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("object.group", json!({})).unwrap();
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mut prefs = serde_json::to_value(&app.session.prefs).unwrap();
+        prefs["exportSelectionPerObject"] = json!(saved);
+        app.session.prefs = serde_json::from_value(prefs).unwrap();
+        let reply = app.run("file.exportSelection", params.clone()).unwrap();
+        let list = assets(&mut app);
+        let expected: Vec<Value> = if multiple { ids.iter().map(|id| json!([id])).collect() } else { vec![json!(ids)] };
+        let members: Vec<Value> = list.iter().map(|asset| asset["nodes"].clone()).collect();
+        assert_eq!(members, expected, "saved={saved}, params={params}: collected artwork grouping");
+        let collected: Vec<Value> = list.iter().map(|asset| asset["id"].clone()).collect();
+        assert_eq!(reply["assets"], json!(collected));
+        assert_eq!(field(&app, "assets"), json!(collected), "every collected asset is checked");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
+        cancel(&mut app);
+    }
+}
