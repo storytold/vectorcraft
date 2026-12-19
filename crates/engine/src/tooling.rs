@@ -720,6 +720,7 @@ impl Session {
             glyph_snap: self.prefs.glyph_snap,
             corner_widgets: view.corner_widgets,
             shape_widgets: view.shape_widgets,
+            radial_repeat_center: self.prefs.radial_repeat_center_handle,
             fill_active: self.fill_active,
             gradient_stop: pick_stop,
             tool_paints: self.tool_paints(!self.fill_active) || armed_for_tool,
@@ -741,6 +742,7 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
+            select_width_edited_paths: self.prefs.select_width_edited_paths,
             selection_tolerance: self.prefs.selection_tolerance,
             marquee_mode: match self.prefs.marquee_selection.as_str() {
                 "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
@@ -772,6 +774,7 @@ impl Session {
             measurement_labels: self.prefs.measurement_labels,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
+            drawing_spacing_guides: self.prefs.drawing_spacing_guides,
             distance_guides: self.prefs.distance_guides,
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             snap_to_last_location: self.prefs.snap_to_last_location,
