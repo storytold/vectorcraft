@@ -1641,7 +1641,7 @@ pub(super) fn measure_thread(
         let mut glyphs = None;
         // The last frame also has the story's overflow. On a visible path, the layout that identifies the
         // overflow also provides the glyph bounds, so it is measured just once.
-        if !text.is_empty() && (k == last || path.is_some()) {
+        if k == last || path.is_some() {
             let mut shown = (*frame).clone();
             shown.runs = slice.runs;
             shown.set_paragraph_styles(slice.paras);
