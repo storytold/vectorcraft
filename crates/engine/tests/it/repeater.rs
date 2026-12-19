@@ -1521,7 +1521,7 @@ fn rotated_symbol_keeps_wrap_in_definition_space() {
     let NodeKind::Text(text) = &children[0].kind else { panic!("area text") };
     let mut path = wrap_outline(&children[1]);
     path.transform(text.xf.inverse());
-    let expected = vec![WrapShape { path, wrap: children[1].extras().wrap.unwrap() }];
+    let expected = vec![WrapShape { member_ends: Vec::new(), path, wrap: children[1].extras().wrap.unwrap() }];
     assert_ne!(expected, before, "the definition-space outline changes");
     assert!(text.wrap == expected, "the shared text wraps around the definition-space outline");
 }

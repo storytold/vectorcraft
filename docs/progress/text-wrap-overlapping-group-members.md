@@ -1,0 +1,1 @@
+Text Wrap around a group now uses the combined filled area of its visible members. Text stays clear of overlapping shapes and can flow through holes that other members do not cover. Invert Wrap uses the same combined region. The layout keeps its geometry-work bound and can leave less room for text when a group is unusually complex.

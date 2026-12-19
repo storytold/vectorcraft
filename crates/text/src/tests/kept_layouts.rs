@@ -264,7 +264,7 @@ fn the_budget_counts_frames_paths_and_markers() {
     );
     area.kind = TextKind::Area { frame: PathData::from_bezpath(&wide) };
     let mut wrapped = t.clone();
-    wrapped.wrap = vec![WrapShape { path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
+    wrapped.wrap = vec![WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
     let mut paragraphs = t.clone();
     paragraphs.paras = vec![paragraphs.para.clone(); 100];
     let mut styled = t.clone();
