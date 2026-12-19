@@ -474,7 +474,7 @@ impl Session {
                 {
                     after.clone_from(&self.paint);
                     e.recost_paints();
-                    st.history.trim();
+                    st.history.trim_with_group(st.undo_group.as_ref());
                 }
             }
         }

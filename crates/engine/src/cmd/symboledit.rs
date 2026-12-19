@@ -140,7 +140,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.end_text_edit();
     let st = s.doc_mut()?;
-    let back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()) };
+    let back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None };
     let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
     let layer = s.edit(ENTER, |d, sel| {
@@ -274,12 +274,15 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
 }
 
 /// The redo steps entering symbol editing mode cleared, which leaving without an edit gives back,
-/// and the document entering started from, which tells the entering step apart from any other.
-/// Copies of the document's state share the redo steps.
+/// and the state and step that entered the mode. Copies of the document's state share the redo steps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Return {
+    /// The redo steps displaced by entering symbol editing.
     pub(crate) redo: Arc<Vec<crate::HistoryEntry>>,
+    /// The state that the entering step started from.
     pub(crate) before: Option<Arc<Document>>,
+    /// The original serial of the entering step, once recorded.
+    pub(crate) entry: Option<u64>,
 }
 
 /// Isolate the editing layer `layer` and draw into it.

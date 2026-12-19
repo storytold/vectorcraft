@@ -957,7 +957,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.push_redo(turned);
-    st.history.trim();
+    st.history.trim_with_group(st.undo_group.as_ref());
     st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
@@ -1034,7 +1034,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.push_undo(turned);
-    st.history.trim();
+    st.history.trim_with_group(st.undo_group.as_ref());
     st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;

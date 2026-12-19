@@ -133,6 +133,48 @@ fn undo_and_redo_of_symbol_edit_entry_after_a_grid_change_preserve_the_saved_red
     assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
 }
 
+/// Adding a bookmark after a perspective grid toggle keeps the redo saved by symbol editing.
+#[test]
+fn bookmarking_after_a_grid_toggle_preserves_the_redo_saved_by_symbol_editing() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("perspective.grid.show", &json!({})).unwrap();
+    let current = add(&mut s, json!({"name": "Before editing"}));
+    assert!(s.doc().unwrap().history.bookmark(id).is_some());
+
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+    assert_eq!(r["bookmarks"][1]["id"], json!(current));
+    assert_eq!(r["bookmarks"][1]["index"], r["current"]);
+}
+
+/// Trimming an undo step during a group keeps the bookmark that canceling the group can restore.
+#[test]
+fn canceling_a_group_at_the_history_state_limit_preserves_the_redo_saved_by_symbol_editing() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let st = s.doc_mut().unwrap();
+    st.history.limit = st.history.undo.len();
+    let oldest = st.history.undo.first().unwrap().serial();
+
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 10, "height": 10})).unwrap();
+    let st = s.doc().unwrap();
+    assert_ne!(st.history.undo.first().unwrap().serial(), oldest, "the oldest step was trimmed");
+    assert!(st.history.redo.is_empty());
+    assert!(st.history.bookmark(id).is_some());
+
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
 #[test]
 fn the_history_state_limit_discards_the_saved_redo_bookmark_when_it_trims_symbol_edit_entry() {
     let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
@@ -250,6 +292,31 @@ fn canceling_deletion_of_the_symbol_editing_layer_preserves_the_saved_redo_bookm
     let r = s.execute("history.bookmarks", &json!({})).unwrap();
     assert_eq!(r["bookmarks"][0]["id"], json!(id));
     assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
+/// An undo group that enters symbol editing and deletes the editing layer makes one step that no
+/// longer enters the mode, so the redo bookmark that entering set aside goes.
+#[test]
+fn a_group_that_enters_and_leaves_symbol_editing_drops_the_saved_redo_bookmark() {
+    let mut s = session_with_steps(1);
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 10, "height": 10})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let redo_row = s.doc().unwrap().history.undo.len() + 1;
+    let id = add(&mut s, json!({"index": redo_row, "name": "Rectangle"}));
+
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance["id"]})).unwrap();
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().layer;
+    s.execute("layer.delete", &json!({"id": layer.0})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+
+    let st = s.doc().unwrap();
+    let h = &st.history;
+    assert!(st.doc.symbol_edit.is_none());
+    assert!(h.undo.iter().chain(&h.redo).all(|e| e.doc.symbol_edit.is_none()));
+    assert!(h.bookmark(id).is_none());
+    assert_eq!(h.bytes(), h.undo.iter().chain(&h.redo).map(|e| e.bytes).sum::<usize>());
 }
 
 /// Leaving symbol editing without a change restores the state from before it and keeps a grid

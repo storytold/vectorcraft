@@ -888,7 +888,7 @@ impl Session {
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
-                st.history.trim();
+                st.history.trim_with_group(st.undo_group.as_ref());
             }
             if similar_turned_off {
                 super::globaledit::forget_similar(st);

@@ -954,7 +954,7 @@ impl DocState {
                     slot => *slot = Some(paints),
                 }
                 e.recost_paints();
-                self.history.trim();
+                self.history.trim_with_group(self.undo_group.as_ref());
             }
             self.revision += 1;
         }
@@ -988,7 +988,8 @@ impl DocState {
     /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. The step keeps
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
     /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
-    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]).
+    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]). When it enters
+    /// symbol editing, its original serial identifies the return to the saved redo steps.
     pub(crate) fn push_undo(
         &mut self,
         mut label: String,
@@ -1001,7 +1002,7 @@ impl DocState {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
             if g.first.as_ref().is_some_and(recorded) {
                 self.history.recost_last(&self.doc);
-                self.history.trim();
+                self.history.trim_with_group(self.undo_group.as_ref());
                 return;
             }
             g.first = Some(doc.clone());
@@ -1013,6 +1014,13 @@ impl DocState {
             }
         }
         let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
+        let back = &mut self.history.symbol_edit_return;
+        if back.entry.is_none()
+            && self.doc.symbol_edit.is_some()
+            && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc))
+        {
+            back.entry = Some(e.serial());
+        }
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
@@ -1030,7 +1038,7 @@ impl DocState {
         {
             group.undone_target = Some(target);
         }
-        self.history.trim();
+        self.history.trim_with_group(self.undo_group.as_ref());
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
     /// whose snapshot something held a `Weak` to when a later interaction was canceled is still known.

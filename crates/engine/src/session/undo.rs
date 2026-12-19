@@ -5,8 +5,14 @@ use crate::{BatchStepGroups, History, HistoryEntry, interaction::BatchUndoStep, 
 use super::{Arc, BatchSteps, Document, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
 impl UndoGroup {
+    /// The redo steps set aside while this group is open.
+    pub(crate) fn saved_redo(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.redo.iter().chain(&self.earlier_redo)
+    }
+
+    /// Whether a redo step set aside by this group holds the bookmarked state.
     pub(crate) fn keeps_bookmark(&self, bookmark: &crate::Bookmark) -> bool {
-        self.redo.iter().chain(&self.earlier_redo).any(|e| bookmark.marks(&e.doc))
+        self.saved_redo().any(|e| bookmark.marks(&e.doc))
     }
 
     fn has_undo_step(&self, history: &History) -> bool {
