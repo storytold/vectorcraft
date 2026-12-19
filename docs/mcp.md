@@ -13798,8 +13798,8 @@ by default) also needs the desktop app: on, with View › Show Bounding Box, the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
 box. The canvas preference `radialRepeatCenterHandle` (General › Repeat › Show a Center Handle on Radial Repeats,
-off by default) applies on the app's canvas. When enabled, a selected radial repeat whose radius is above 0 shows
-a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
+off by default) applies on the app's canvas. When enabled, a radial repeat that is the only selected object
+and has a radius above 0 shows a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
 selection edges and the bounding box are visible (View › Show Edges, View › Show Bounding Box). A drag that moves the center takes one undo step (`object.repeat.options` with
 `center`), and the instance count and the radius stay the same. At a radius of 0, the center handle is hidden and
 the radius handle at the center takes the press. Where a shown center point (Attributes › Show Center)
