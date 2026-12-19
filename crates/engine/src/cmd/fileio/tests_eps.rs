@@ -586,10 +586,12 @@ fn a_flattened_image_that_cant_be_decoded_gives_the_raster_note_once() {
     let rect = r["id"].as_u64().unwrap();
     s.execute("object.setProps", &json!({"ids": [rect], "opacity": 50})).unwrap();
     let flattened = |w: &[String]| w.iter().any(|w| w.starts_with("transparency is flattened"));
-    let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
-    let w = warnings(&r);
-    assert!(flattened(&w), "{w:?}");
-    assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{w:?}");
+    for p in [json!({"previewFormat": "none"}), json!({"previewFormat": "none", "editableEps": true})] {
+        let r = s.execute("document.exportEps", &p).unwrap();
+        let w = warnings(&r);
+        assert!(flattened(&w), "{p}: {w:?}");
+        assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{p}: {w:?}");
+    }
     let apart = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
     s.execute("object.move", &json!({"ids": [apart.0], "dx": 30, "dy": 30})).unwrap();
     let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();

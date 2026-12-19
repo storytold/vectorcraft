@@ -713,14 +713,11 @@ fn encode_carrying_at(
             notes.push(Note::loss(GRADIENTS_RASTERIZED));
         }
     }
-    if let Some(text) = undecoded
-        && !notes.iter().any(|n| n.text == text)
-    {
-        notes.push(Note::loss(text));
-    }
+    notes.extend(undecoded.map(Note::loss));
     let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), &regions);
     let r = super::super::rasterfx::export_pdf_with_report(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
-    // The flattener, the editing data, and the PDF pages can report the same fallback or decode failure.
+    // The flattener, the editing data and the PDF pages can report the same fallback, and the
+    // flattener and the PDF pages the same image that couldn't be decoded.
     for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {
         if (warning != STROKE_OUTLINE_LOBES && undecoded != Some(warning.as_str())) || !notes.iter().any(|n| n.text == warning) {
             notes.push(Note::loss(warning));

@@ -593,6 +593,88 @@ fn flattened_pdf_notes_only_images_missing_on_its_pages() {
     }
 }
 
+/// A print job whose flattener preset or Print as Bitmap draws an image that can't be decoded into
+/// an image warns once, and only when an artboard it prints shows that image.
+#[test]
+fn printing_warns_about_a_flattened_image_that_cant_be_decoded() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let rect = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let cut = crate::tests_menucmds::place_undecodable_png(&mut s);
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [rect.0], "opacity": 50})).unwrap();
+    // Both onto the second artboard, clear of the first.
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let (dx, dy) = (boards[1].x0 - boards[0].x0, boards[1].y0 - boards[0].y0);
+    s.execute("object.move", &json!({"ids": [rect.0, cut.0], "dx": dx, "dy": dy})).unwrap();
+    let placed = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!(boards[1].contains_rect(placed) && placed.intersect(boards[0]).area() <= 0.0, "{placed:?} {boards:?}");
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}}}),
+        json!({"format": "postscript"}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}),
+    ];
+    let notes = |s: &mut Session, job: &Value, range: Option<&str>| {
+        let mut p = job.clone();
+        if let Some(range) = range {
+            p["settings"]["artboards"] = json!("range");
+            p["settings"]["range"] = json!(range);
+        }
+        let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        warnings(&v).iter().filter(|w| *w == NOTE).count()
+    };
+    for job in &jobs {
+        for (range, count) in [(None, 1), (Some("1"), 0), (Some("2"), 1)] {
+            assert_eq!(notes(&mut s, job, range), count, "{job} range {range:?}");
+        }
+    }
+    // A second damaged image away from the see-through art stays an image on the page, so the
+    // flattener and the print writer both miss an image: the note still comes once.
+    let apart = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let at = s.doc().unwrap().doc.node(apart).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [apart.0], "dx": boards[1].x0 + 60.0 - at.x0, "dy": boards[1].y0 + 50.0 - at.y0})).unwrap();
+    let at = s.doc().unwrap().doc.node(apart).and_then(|n| n.geometric_bounds()).unwrap();
+    let see_through = s.doc().unwrap().doc.node(rect).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!(boards[1].contains_rect(at) && at.intersect(see_through).area() <= 0.0, "{at:?} {see_through:?}");
+    for job in &jobs {
+        assert_eq!(notes(&mut s, job, Some("2")), 1, "{job} with a second damaged image apart");
+    }
+}
+
+/// A tiled print job warns about a damaged image the flattener or Print as Bitmap draws only when
+/// a tile it prints shows that image.
+#[test]
+fn printing_notes_only_damaged_images_on_the_printed_tiles() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 75.0 - at.x0, "dy": board.y0 + 60.0 - at.y0})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": board.x0 + 70.0, "y": board.y0 + 55.0, "width": 25, "height": 20})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [r["id"].as_u64().unwrap()], "opacity": 50})).unwrap();
+    // 60 × 50 pt paper tiles the 100 × 80 pt artboard two across and two down: only the last tile
+    // shows the image and the see-through rectangle over it.
+    let tiled = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull"});
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}}}),
+        json!({"format": "postscript"}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}),
+    ];
+    for job in &jobs {
+        for (tiles, count) in [("1", 0), ("4", 1), ("", 1)] {
+            let mut p = job.clone();
+            for (k, v) in tiled.as_object().unwrap() {
+                p["settings"][k] = v.clone();
+            }
+            p["settings"]["tileRange"] = json!(tiles);
+            let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), count, "{job} tiles {tiles:?}: {}", v["warnings"]);
+        }
+    }
+}
+
 #[test]
 fn export_pdf_writes_a_path() {
     let mut s = session(2);
