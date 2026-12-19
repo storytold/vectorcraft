@@ -510,13 +510,13 @@ fn escape_puts_back_the_sides_after_another_tool_s_option_is_set() {
 fn alt_smooth_fidelity(s: &mut Session) -> Option<f64> {
     use vectorcraft_tools::{Action, Mods, PointerEvent, PointerKind};
     let mods = Mods { alt: true, ..Default::default() };
-    let mut last = vec![];
+    let mut sent = vec![];
     for (kind, x, y) in [(PointerKind::Down, 50.0, 150.0), (PointerKind::Drag, 150.0, 150.0), (PointerKind::Up, 250.0, 160.0)] {
         let ev = PointerEvent { mods, ..PointerEvent::new(kind, x, y) };
-        last = s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev));
+        sent.extend(s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev)));
     }
-    last.iter().find_map(|a| match a {
-        Action::Exec(c, v) if c == "path.smoothRegion" => v["fidelity"].as_f64(),
+    sent.iter().rev().find_map(|a| match a {
+        Action::Exec(c, v) | Action::Preview(c, v) if c == "path.smoothRegion" => v["fidelity"].as_f64(),
         _ => None,
     })
 }
@@ -545,13 +545,13 @@ fn alt_smoothing_takes_the_smooth_tools_fidelity() {
 fn alt_smoothness(s: &mut Session) -> Option<f64> {
     use vectorcraft_tools::Action;
     let mods = Mods { alt: true, ..Default::default() };
-    let mut last = vec![];
+    let mut sent = vec![];
     for (kind, x, y) in [(PointerKind::Down, 50.0, 150.0), (PointerKind::Drag, 150.0, 150.0), (PointerKind::Up, 250.0, 160.0)] {
         let ev = PointerEvent { mods, ..PointerEvent::new(kind, x, y) };
-        last = s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev));
+        sent.extend(s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev)));
     }
-    last.iter().find_map(|a| match a {
-        Action::Exec(c, v) if c == "path.smoothRegion" => v["smoothness"].as_f64(),
+    sent.iter().rev().find_map(|a| match a {
+        Action::Exec(c, v) | Action::Preview(c, v) if c == "path.smoothRegion" => v["smoothness"].as_f64(),
         _ => None,
     })
 }

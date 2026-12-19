@@ -17,12 +17,18 @@ mod presentation;
 
 pub(crate) use held_tool::{HeldTool, note_tool_use};
 pub(crate) use labels::{leave_to_labels, run_left_by_labels};
-use presentation::escape_resets_rotation;
-pub(crate) use presentation::presentation_step;
+pub(crate) use presentation::{RotationEscape, presentation_step};
+use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
-/// with the Artboard tool selects artboards, and every other command runs as its menu item does.
+/// with the Artboard tool selects artboards, Paste types in an open value box, and every other command runs as its menu
+/// item does.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
+    // ([`crate::canvas::value_box::paste_command`]).
+    if crate::canvas::value_box::paste_command(app, ctx, fired) {
+        return;
+    }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
     // field that has the keys, as Cmd+A does: it goes to the field as the framework's edit command. The Type tool's
     // text is selected by the app's own Select All.
@@ -79,6 +85,26 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    // Changing only the borrowed tool is safe between a drawing tool's clicks. Use the
+    // firing chord so a Cmd/Ctrl release before dispatch cannot turn it into a permanent switch.
+    if fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && command.id == "tool.switchSelectionTools"
+        && fired.mods.cmd
+        && app.session.prefs.keep_drawing_tool_during_selection_hold
+    {
+        let mods = vectorcraft_tools::Mods { cmd: true, ctrl: fired.mods.ctrl, shift: fired.mods.shift, alt: fired.mods.alt, space: false };
+        let hold_is_current = ctx.input(|input| {
+            input.focused
+                && input.modifiers.command
+                && !input.events.iter().skip(fired.place.map_or(0, |place| place.saturating_add(1))).any(selection_hold_ended)
+        });
+        if app.session.switch_lent_selection_tool(&mods, hold_is_current && fired.phase == FirePhase::Press).is_some() {
+            app.canvas.hover_cursor = None;
+            ctx.request_repaint();
+            return;
+        }
+    }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
     // commands did.
@@ -91,9 +117,6 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
             app.select_tool(&active);
         }
-        return;
-    }
-    if command.id == "tool.switchSelectionTools" && switch_pen_selection_loan(app, ctx, fired) {
         return;
     }
     // Cmd+Shift+= is Superscript with type selected and Zoom In otherwise: both defaults are in the catalog, so the
@@ -125,6 +148,10 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
             Ok(_) => crate::palette::record_pick(app, command),
             Err(e) => app.status(e),
         }
+        return;
+    }
+    // While the Home screen covers the document, a key that acts on the document does nothing.
+    if crate::menus::hidden_by_home(app, &command.id) {
         return;
     }
     if command.id == "select.all" && crate::panels::artboards::selects_all(app, ctx) {
@@ -159,37 +186,8 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
 }
 
-/// The switch stays on the temporary arrow while Cmd/Ctrl is held between Pen presses.
-/// Other invocations fall through to the permanent tool command.
-fn switch_pen_selection_loan(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
-    if fired.source != FireSource::Key || !fired.mods.cmd || fired.mods.alt {
-        return false;
-    }
-    if fired.phase == FirePhase::Repeat {
-        return app.session.has_pen_selection_loan();
-    }
-    if fired.phase != FirePhase::Press {
-        return false;
-    }
-    let held = crate::canvas::held_mods(ctx);
-    let pressed = vectorcraft_tools::Mods { cmd: true, ..held };
-    let view = app.view_info();
-    if !app.session.switch_pen_selection_loan(&pressed, view) {
-        return false;
-    }
-    if !held.cmd || ctx.input(|input| !input.focused || input.events.iter().any(ends_pen_selection_loan)) {
-        app.session.clear_pen_selection_loan();
-    } else {
-        // The active tool and modifiers stay the same, so view-motion throttling would keep the old arrow.
-        app.canvas.hover_cursor = None;
-    }
-    ctx.request_repaint();
-    true
-}
-
-/// A physical modifier release or focus loss ends the borrowed selection choice, even when
-/// Ctrl/Cmd is pressed again before the next canvas event.
-pub(crate) fn ends_pen_selection_loan(event: &egui::Event) -> bool {
+/// A physical release or loss of focus ends the current temporary selection-tool choice.
+pub(crate) fn selection_hold_ended(event: &egui::Event) -> bool {
     match event {
         egui::Event::WindowFocused(false) => true,
         egui::Event::ModifiersChanged(mods) => !mods.command,
@@ -259,17 +257,44 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
-/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
-/// Deselects on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture
-/// is running.
+/// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to
+/// the tool when the tool claims it, or else ends the first thing on: pattern editing, isolation, Global Edit, a
+/// rotated view or, for an unmodified Escape, a full screen mode. With a tool other than Rotate View, a rotated view
+/// comes after the full screen mode and resets on the second of two Escape presses in a row: the first does what Escape
+/// does with that tool or ends what is on, wherever it was taken. A click, another key, a change of document, tool
+/// or angle, or loss of window focus starts the count again. With Escape Deselects on, a plain Escape that ends
+/// none of these deselects. An active tool edit keeps both the rotation and selection when Escape reaches the window.
+/// While Home covers the document, Escape exits Presentation Mode or, when unmodified, a full screen mode.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let pass = take_rotation_escape(app, ctx);
+    window_escape(app, ctx, pass.first);
+    if pass.arm {
+        app.ui.rotation_escape = rotation_escape(app);
+    }
+}
+
+/// An Escape pressed while the menu bar is open or has the keys: the menu takes it, and it counts as the first of the
+/// two Escape presses in a row that reset a rotated view ([`escape`]).
+pub(crate) fn menu_bar_escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if take_rotation_escape(app, ctx).arm {
+        app.ui.rotation_escape = rotation_escape(app);
+    }
+}
+
+/// The Escape of [`escape`], after the press before it (`first_escape`) was read.
+fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Option<RotationEscape>) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
         return;
     }
     if app.ui.screen_mode == 3 {
         let _ = app.run("view.presentation", json!({}));
+        return;
+    }
+    if crate::menus::home_covers_document(app) {
+        if matches!(app.ui.screen_mode, 1 | 2) && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none()) {
+            let _ = app.run("view.screenMode", json!({ "mode": 0 }));
+        }
         return;
     }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
@@ -279,24 +304,29 @@ pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::canvas::apply_requests(app, r);
         return;
     }
-    escape_ends_one_thing(app, ctx);
+    escape_ends_one_thing(app, ctx, first_escape);
 }
 
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
-/// on to the main window: Escape ends one thing as there ([`escape`]), Enter is the canvas's tool's (in
-/// Presentation Mode it opens nothing), and a Copy or Cut that the window's labels copy nothing for runs on the art
-/// ([`leave_to_labels`]).
+/// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
+/// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
+/// can run on the art ([`leave_to_labels`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
     escape(app, ctx);
-    if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit)) && app.ui.screen_mode != 3 {
+    if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit))
+        && app.ui.screen_mode != 3
+        && !crate::menus::home_covers_document(app)
+    {
         let view = app.view_info();
         crate::canvas::tool_enter(app, vectorcraft_tools::Mods::default(), view);
     }
 }
 
-/// An Escape that nothing else took ends the first of these that is on.
-fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
+/// An Escape that nothing else took ends the first of these that is on. `first_escape` is the state the Escape press
+/// before it left, when no other input or loss of window focus came between. An active tool edit keeps the rotation
+/// and selection when Escape reaches the window.
+fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Option<RotationEscape>) {
     if app.session.active().is_some_and(|d| d.doc.pattern_edit.is_some()) {
         let _ = app.run("object.pattern.done", json!({}));
     } else if app.session.active().is_some_and(|d| d.isolation.is_some()) {
@@ -309,9 +339,15 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let _ = app.run("view.rotateReset", json!({}));
     } else if matches!(app.ui.screen_mode, 1 | 2) && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none()) {
         let _ = app.run("view.screenMode", json!({ "mode": 0 }));
-    } else if escape_resets_rotation(app, ctx) {
-        // An Escape that has nothing else to end resets a rotated view. A modified Escape does not leave a full
-        // screen mode, so it resets the view there.
+    } else if escape_resets_rotation(app, ctx)
+        && first_escape.is_some()
+        && first_escape == rotation_escape(app)
+        && !app.session.tool_busy()
+        && !app.session.tool_ends_on_escape(app.view_info())
+    {
+        // With another tool, the second of two Escape presses in a row resets a rotated view, in the same document,
+        // with the same tool and at the same angle as the first left. A modified Escape does not leave a full screen
+        // mode, so it counts there. The first press keeps the view's angle and goes on to Escape Deselects.
         let _ = app.run("view.rotateReset", json!({}));
     } else if app.session.prefs.escape_deselects
         && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())

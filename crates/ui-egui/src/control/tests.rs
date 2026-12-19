@@ -1401,6 +1401,24 @@ fn save_and_close_apply_a_merge_on_another_thread_first() {
     }
 }
 
+#[test]
+fn engine_commands_filters_the_ui_catalogue_without_changing_the_default() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let call = |app: &mut VectorcraftApp, options| input_request(app, "engine.commands", options)["result"].clone();
+    let full = call(&mut app, json!({}));
+    assert_eq!(full, super::all_commands(&app));
+    assert_eq!(call(&mut app, Value::Null), full);
+    assert!(full.as_array().unwrap().iter().any(|row| row["inputSchema"].is_object()));
+
+    let filtered = call(&mut app, json!({"filter": "TOOL.SELECTLASTSELECTION", "brief": true}));
+    let rows = filtered.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "tool.selectLastSelection");
+    assert_eq!(rows[0]["ui"], true);
+    assert!(rows[0].get("params").is_none());
+    assert_eq!(call(&mut app, json!({"filter": "vc-11818-no-such-command"})), json!([]));
+}
+
 /// `engine.commands` lists each UI command's default shortcut on this platform: Select Last
 /// Selection Tool shows Ctrl+` (`Cmd+~`) on Windows and Linux and none on macOS.
 #[test]
@@ -1446,4 +1464,95 @@ fn render_draws_every_stacks_pixels_after_a_canvas_frame_past_its_budget() {
         .render_options(vectorcraft_render::encode::RasterFormat::Png);
     let want = vectorcraft_render::Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 0.5, &opts).to_png().unwrap();
     assert!(got == want, "ui.render draws as a renderer with no budget does");
+}
+
+/// One host frame of `app` on `ctx` with `raw`: the input the host hands before the frame, then the
+/// UI passes. `pass` runs at the start of each pass.
+fn host_frame(app: &mut VectorcraftApp, ctx: &egui::Context, mut raw: egui::RawInput, mut pass: impl FnMut(&egui::Context)) {
+    app.adopt_context(ctx);
+    app.raw_input(ctx, &mut raw);
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+    let mut out = ctx.run_ui(raw, |ui| {
+        pass(ui.ctx());
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// The input the host hands before the next frame, which publishes the passes of the frame before.
+fn next_input(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+}
+
+/// A frame with a key records one sample of the work before its UI pass (`perf.inputRuns`), which
+/// `frameMs` leaves out, and the next frame's input reports a frame of one pass with no discards.
+#[test]
+fn a_frame_with_a_key_records_one_input_span() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    let before = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    let key = |pressed| egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![key(true), key(false)], ..Default::default() };
+    host_frame(&mut app, &ctx, raw, |_| {});
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    let runs = |perf: &Value| perf["inputRuns"].as_u64().unwrap_or_else(|| panic!("inputRuns is a count: {perf}"));
+    assert_eq!(runs(&perf), runs(&before) + 1, "{before} then {perf}");
+    next_input(&mut app, &ctx);
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(perf["passes"], 1, "{perf}");
+    assert_eq!(perf["discardReasons"], json!([]), "{perf}");
+    assert_eq!(perf["accesskit"], true, "the test window has the access tree on: {perf}");
+    for key in ["frameMs", "inputMs", "dockMs", "canvasMs", "passesMs"] {
+        assert!(perf[key].is_number(), "{key}: {perf}");
+    }
+}
+
+/// A frame whose first pass egui discards reports both passes and the reason once the next frame's
+/// input has run, and a frame that asks for a rerun in every pass lists the request egui denied.
+#[test]
+fn a_discarded_pass_counts_in_the_frame_and_names_its_reason() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            ctx.request_discard("perf test discard");
+        }
+    });
+    next_input(&mut app, &ctx);
+    let spans = &app.spans;
+    assert_eq!(spans.passes, 2, "{spans:?}");
+    assert_eq!(spans.discard_reasons.len(), 1, "{spans:?}");
+    assert!(spans.discard_reasons[0].ends_with(" perf test discard"), "{spans:?}");
+    assert!(spans.discard_reasons[0].starts_with("tests.rs:"), "the reason names the file without its folders: {spans:?}");
+    // The next frame without a discard reports one pass and no reasons.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    next_input(&mut app, &ctx);
+    assert_eq!((app.spans.passes, app.spans.discard_reasons.len()), (1, 0), "{:?}", app.spans);
+    // A request in every pass: the last one, which egui's pass limit denies, is listed too.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| ctx.request_discard("perf test discard"));
+    next_input(&mut app, &ctx);
+    assert!(app.spans.passes > 1, "{:?}", app.spans);
+    assert_eq!(app.spans.discard_reasons.len(), app.spans.passes, "{:?}", app.spans);
+}
+
+/// A window's canvas time adds up within one pass, a later pass of that window (a rerun) replaces
+/// it, and the frame's `canvasMs` adds up each window's last pass.
+#[test]
+fn canvas_time_keeps_each_windows_last_pass() {
+    let mut spans = crate::caches::FrameSpans::default();
+    let (main, floating) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("floating document"));
+    spans.add_canvas(main, 1, 2.0);
+    spans.add_canvas(main, 1, 1.0);
+    spans.add_canvas(floating, 4, 8.0);
+    spans.add_canvas(floating, 5, 0.5);
+    spans.next_passes = 1;
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
+    // A frame that ran no pass of the main window publishes nothing.
+    spans.add_canvas(main, 2, 9.0);
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
 }

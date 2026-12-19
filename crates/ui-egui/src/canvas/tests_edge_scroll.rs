@@ -121,6 +121,32 @@ fn a_rectangle_drag_held_near_the_bottom_edge_keeps_growing() {
     assert!((made.y1 - bottom).abs() < 0.5, "the rectangle reaches the pointer in the scrolled view: {} vs {bottom}", made.y1);
 }
 
+/// A drag held at the edge scrolls to art left of the first artboard and stops at that art's edge.
+#[test]
+fn a_drag_held_near_the_left_edge_scrolls_to_art_left_of_the_artboard() {
+    let (mut app, ctx, _) = zoomed_in("selection");
+    app.session.execute("shape.rectangle", &json!({"x": -300, "y": 50, "width": 100, "height": 100})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    // The first artboard's left edge is already in view; the art is left of what shows.
+    app.view_mut().unwrap().center = Point::new(0.0, 200.0);
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let left = |app: &VectorcraftApp| app.canvas_view().unwrap().visible().x0;
+    let before = left(&app);
+    assert!(before > -200.0 && before < 0.0, "the artboard's edge shows and the art does not: {before}");
+    let start = view.rect.center();
+    let edge = pos2(view.rect.left() - 40.0, start.y);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start - vec2(20.0, 0.0))]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(edge)]);
+    for _ in 0..400 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let after = left(&app);
+    assert!((after + 300.0).abs() < 1.0, "the view stops at the art's left edge: {before} then {after}");
+    frame(&mut app, &ctx, vec![button(edge, false)]);
+}
+
 /// The Hand tool's own drag is not a tool drag: held near the edge it pans with the pointer only.
 #[test]
 fn a_hand_drag_held_near_the_edge_does_not_scroll_on() {

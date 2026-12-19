@@ -36,9 +36,10 @@ pub struct SlideAnchorTool {
     drag: Option<(Grip, f64)>,
 }
 
-/// The anchor of an editable path nearest `p` within the point tolerance that can slide.
+/// The anchor of an editable path (in isolation mode, one in the isolated object) nearest `p` within
+/// the point tolerance that can slide.
 fn grip_at(cx: &ToolContext, p: Point) -> Option<Grip> {
-    let (tol, editable) = (cx.point_tol(), cx.doc.editable());
+    let (tol, editable) = (cx.point_tol(), cx.editable_in_isolation());
     let mut best: Option<(f64, NodeId, usize, usize, Point)> = None;
     cx.doc.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };

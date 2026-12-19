@@ -1,0 +1,5 @@
+Sampled symbol expansion preserves instance isolation. Copies in perspective or with visible effects on their fills or strokes stay linked, and both Expand commands report them, including copies in opacity masks and copies made by appearance expansion.
+
+Font refresh resamples backdrops that depend on text or changed stored artwork and updates dependent layout before publishing. When routing moves a connector in a Repeater boundary, the backdrop samples the new path. Text-only edits reuse matching wrap contours. Editing a symbol writes connector routes back in definition coordinates.
+
+SVG checks inline graphics before reusing a scaled symbol definition. PDF separations convert painted text-path frames and check remaining capacity before generating unsliced symbols. Rasterization uses process colors when text-frame blends or effects are incompatible with spot plates. Shadows and glows on spot-painted text frames keep their process color, including effects on fill and stroke rows. Bounded effects reserve compound members and blend wrappers before constructing them.

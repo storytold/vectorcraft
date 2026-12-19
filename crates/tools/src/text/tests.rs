@@ -800,6 +800,48 @@ fn select_all_and_styled_paste() {
 }
 
 #[test]
+fn a_styled_paste_over_the_same_text_takes_its_formatting() {
+    let (d, _, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let big = TextRun { text: "b".into(), style: CharStyle { size: 40.0, ..Default::default() }, inline: None };
+    tool.set_option("copy", &json!(vec![big.clone()]));
+    let acts = tool.text_input(&c, "b");
+    let Action::Preview(_, params) = acts.last().unwrap() else { panic!() };
+    assert_eq!((params["start"].as_u64(), params["end"].as_u64()), (Some(1), Some(2)));
+    assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
+}
+
+#[test]
+fn insert_font_applies_only_to_the_next_text_input() {
+    let (mut d, id, mut tool) = editing("abc");
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let own = TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs[0].style.clone();
+    tool.set_option("select", &json!({"start": 0, "end": 1}));
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "a");
+    apply(&mut d, &snapshot, &actions);
+    let c = cx(&d, &sel, &p);
+    let runs = &TypeTool::text(&c, id).unwrap().runs;
+    assert_eq!(runs[0].text, "a");
+    assert_eq!(runs[0].style.font_family, "Insertion Font");
+    assert_eq!(runs[0].style.font_style, "Bold");
+    assert_eq!(runs[1].style, own);
+
+    tool.set_option("select", &json!({"start": 3, "end": 3}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+    apply(&mut d, &snapshot, &actions);
+    let c = cx(&d, &sel, &p);
+    let runs = &TypeTool::text(&c, id).unwrap().runs;
+    assert_eq!(runs[0].style.font_family, "Insertion Font");
+    assert_eq!(runs[1].text, "bc!");
+    assert_eq!(runs[1].style, own);
+}
+
+#[test]
 fn common_affixes_are_char_safe() {
     assert_eq!(common_affixes("hello", "help", usize::MAX), (3, 0));
     assert_eq!(common_affixes("aXb", "ab", usize::MAX), (1, 1));
@@ -1052,6 +1094,100 @@ fn the_type_tool_makes_type_in_or_along_a_clicked_path() {
     let acts = gesture(&mut tool, &c, (100.0, 150.0), None, Mods::default(), Mods::default());
     assert!(made(&acts).is_none(), "{acts:?}");
     assert_eq!(tool.editing, Some(tid));
+}
+
+/// What hovering `at` with `mods` held shows: the path the click would use, and the tip of the arrow
+/// to the side type along it takes.
+fn hover(tool: &TypeTool, c: &ToolContext, at: (f64, f64), mods: Mods) -> Option<(NodeId, Option<Point>)> {
+    let target = tool.hover_object(c, Point::new(at.0, at.1), mods)?;
+    // The arrow's shaft comes first: from the path to the tip.
+    let tip = target.arrow.map(|a| match a.elements() {
+        [_, craft_geom::PathEl::LineTo(tip), ..] => *tip,
+        e => panic!("no shaft: {e:?}"),
+    });
+    Some((target.id, tip))
+}
+
+/// While the pointer hovers where a click sets type in or along a path, the tool names that path,
+/// selected or not, with an arrow to the pointer's side when the type goes along it. The path is the
+/// one the click then uses and the arrow's side the one it takes. Over empty canvas, inside a shape,
+/// over type and while type is being edited there is none.
+#[test]
+fn hovering_names_the_path_the_click_uses_and_the_side_the_type_takes() {
+    let (mut d, rect, line) = doc_with_rect_and_line();
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    // The line runs to the right, so its left is above it: there the click does not flip the type.
+    for (id, at, mods, path, above) in [
+        ("type", (250.0, 398.0), Mods::default(), line, Some(true)),
+        ("type", (250.0, 402.0), Mods::default(), line, Some(false)),
+        ("type", (250.0, 400.0), Mods::default(), line, Some(true)),
+        ("verticalType", (250.0, 402.0), Mods::default(), line, Some(false)),
+        ("areaType", (250.0, 402.0), ALT, line, Some(false)),
+        ("type", (100.0, 150.0), Mods::default(), rect, None),
+        ("typeOnPath", (100.0, 150.0), ALT, rect, None),
+    ] {
+        let mut tool = TypeTool::new(id);
+        let (hovered, tip) = hover(&tool, &c, at, mods).unwrap_or_else(|| panic!("{id} {at:?}"));
+        assert_eq!((hovered, tip.map(|t| t.y < 400.0)), (path, above), "{id} {at:?}");
+        let acts = gesture(&mut tool, &c, at, None, mods, Mods::default());
+        let (_, params) = made(&acts).unwrap_or_else(|| panic!("{acts:?}"));
+        assert_eq!((&params["path"], params["flip"].as_bool()), (&json!(path.0), above.map(|a| !a)), "{id} {at:?}");
+    }
+    for (id, at) in [("type", (450.0, 450.0)), ("typeOnPath", (150.0, 150.0)), ("areaType", (250.0, 400.0))] {
+        assert_eq!(hover(&TypeTool::new(id), &c, at, Mods::default()), None, "{id} {at:?}");
+    }
+    // Large type over the rectangle's left side, well above its baseline: a click on the characters edits them also
+    // with Type Object Selection by Path Only on.
+    let l = d.layers[0].id;
+    let tid = d.alloc_id();
+    let t = TextObject::point(Point::new(70.0, 175.0), "MMM", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 2, Node::new(tid, NodeKind::Text(Box::new(t)))).unwrap();
+    let mut c = cx(&d, &sel, &p);
+    c.type_path_only = true;
+    let mut tool = TypeTool::new("type");
+    assert_eq!(hover(&tool, &c, (100.0, 150.0), Mods::default()), None, "the click edits the type over the outline");
+    assert_eq!(tool.cursor(&c, Point::new(100.0, 150.0), Mods::default()), Cursor::Text);
+    assert!(made(&gesture(&mut TypeTool::new("type"), &c, (100.0, 150.0), None, Mods::default(), Mods::default())).is_none());
+    assert!(hover(&tool, &c, (250.0, 400.0), Mods::default()).is_some());
+    tool.start_editing(tid, 0);
+    assert_eq!(hover(&tool, &c, (250.0, 400.0), Mods::default()), None, "the click only ends the editing");
+}
+
+/// The arrow keeps its size on screen at any zoom, and points away from the corner of a path, between
+/// the directions its two segments give.
+#[test]
+fn the_side_arrow_keeps_its_screen_size_and_splits_a_corner() {
+    let corner = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M0 100 L100 100 L100 200").unwrap());
+    let outside = PathSide::of(&corner, Point::new(103.0, 97.0)).unwrap();
+    let inside = PathSide::of(&corner, Point::new(97.0, 110.0)).unwrap();
+    assert!(!outside.flip && inside.flip);
+    let shaft = |zoom: f64| {
+        let b = outside.arrow(zoom).bounding_box();
+        assert!(b.x1 > 100.0 && b.y0 < 100.0, "away from the corner: {b:?}");
+        assert!(((b.x1 - 100.0) - (100.0 - b.y0)).abs() < 1e-6, "between the two segments: {b:?}");
+        (b.x1 - 100.0) * zoom
+    };
+    assert!((shaft(1.0) - shaft(8.0)).abs() < 1e-6);
+}
+
+/// Which side of a sharp point the pointer is on does not depend on which of its two segments the
+/// nearest point is found on, also at the seam of a closed path and past an anchor doubled up on the
+/// point.
+#[test]
+fn the_side_at_a_sharp_point_is_the_outside() {
+    // A thin spike to the right, drawn clockwise: outside is the left of its direction.
+    for d in ["M0 0 L100 10 L0 20 Z", "M100 10 L0 20 L0 0 Z", "M0 0 L100 10 L100 10 L0 20 Z"] {
+        let spike = craft_geom::PathData::from_bezpath(&BezPath::from_svg(d).unwrap());
+        for p in [(103.0, 9.0), (103.0, 10.0), (103.0, 11.0)] {
+            assert!(!PathSide::of(&spike, p.into()).unwrap().flip, "{d} {p:?}");
+        }
+        assert!(PathSide::of(&spike, Point::new(50.0, 10.0)).unwrap().flip, "{d}: inside");
+    }
+    let point = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M5 5 L5 5").unwrap());
+    assert!(PathSide::of(&point, Point::new(6.0, 5.0)).is_none(), "a path with no length has no sides");
+    let after_a_point = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M100 100 L100 100 M100 100 L500 100").unwrap());
+    assert!(PathSide::of(&after_a_point, Point::new(99.0, 102.0)).unwrap().flip, "below the line, past the piece with no length");
 }
 
 /// A guide is no path to set type in or along while guides are hidden or locked: the click makes
@@ -2264,4 +2400,192 @@ fn generic_families_and_a_dropped_press_ask_nothing_more() {
     asked(&tool.pointer(&c, &PointerEvent::new(PointerKind::Down, to.x, to.y)));
     assert!(tool.drop_press(&c).is_empty());
     assert_eq!(tool.editing, Some(generic));
+}
+
+/// A deferred paste whose runs match the document still owns its paragraphs and ruby.
+#[test]
+fn deferred_paste_keeps_attributes_for_typing_and_deletion() {
+    for delete in [false, true] {
+        let (d, id, mut tool) = editing("ab");
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..t.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let fragment = TypeFragment { runs: t.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        tool.anchor = 0;
+        tool.caret = 2;
+        tool.replace(&c, "", Some(fragment));
+        assert_eq!(tool.current(&c).unwrap().para_at(0), &para);
+        assert_eq!(tool.current(&c).unwrap().ruby.as_slice(), std::slice::from_ref(&ruby));
+        let actions = if delete { tool.delete_ranges(&c, &[(1, 2)]) } else { tool.replace(&c, "!", None) };
+        let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::ParaStyle>>(params["paras"].clone()).unwrap(), [para]);
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), [ruby]);
+        // An external text edit invalidates the session.
+        let mut changed = d.clone();
+        let NodeKind::Text(t) = &mut changed.node_mut(id).unwrap().kind else { panic!("text") };
+        t.runs[0].text = "external".into();
+        let changed_cx = cx(&changed, &sel, &p);
+        tool.replace(&changed_cx, "?", None);
+        assert!(!tool.typing.as_ref().unwrap().pasted);
+        assert!(tool.current(&changed_cx).unwrap().ruby.is_empty());
+    }
+}
+
+/// Pending runs remain authoritative until their preview is applied; an outside edit still wins.
+#[test]
+fn deferred_typing_uses_pending_runs_but_rejects_stale_text() {
+    let (mut d, id, mut tool) = editing("ab");
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    tool.set_option("select", &json!({"start": 1, "end": 1}));
+    tool.text_input(&cx(&d, &sel, &p), "x");
+    let pending = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    assert_eq!(tool.plain(&pending), "axb");
+    assert_eq!(tool.plain_segments(&pending).unwrap().concat(), "axb");
+    assert_eq!(tool.current(&pending).unwrap().plain_text(), "axb");
+    let deletion = tool.ime_delete_surrounding(&pending, 1, 0, crate::SurroundingUnit::Bytes);
+    assert!(!deletion.iter().any(|a| matches!(a, Action::Commit | Action::Begin(_))));
+    assert_eq!(tool.plain(&pending), "ab");
+    tool.text_input(&pending, "x");
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&pending, "B");
+    assert!(!actions.iter().any(|a| matches!(a, Action::Commit | Action::Begin(_))));
+    apply(&mut d, &snapshot, &actions);
+    let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
+    assert_eq!(text.plain_text(), "axBb");
+    assert_eq!(text.runs[1].style.font_family, "Insertion Font");
+
+    let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    text.runs = vec![TextRun::new("q", CharStyle::default())];
+    let changed = d.clone();
+    assert_eq!(tool.plain(&cx(&d, &sel, &p)), "q");
+    assert_eq!(tool.plain_segments(&cx(&d, &sel, &p)).unwrap().concat(), "q");
+    assert_eq!(tool.ime_delete_surrounding(&cx(&d, &sel, &p), 1, 0, crate::SurroundingUnit::Bytes), vec![]);
+    let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+    assert!(actions.contains(&Action::Begin("Typing".into())));
+    apply(&mut d, &changed, &actions);
+    let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
+    assert_eq!(text.plain_text(), "q!");
+}
+
+/// Pending text cannot recreate a target removed from the document.
+#[test]
+fn deferred_typing_refuses_a_removed_target() {
+    let (mut d, id, mut tool) = editing("ab");
+    let (sel, p) = (Selection::default(), paint());
+    tool.text_input(&cx(&d, &sel, &p), "x");
+    let pending = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    assert_eq!(tool.current(&pending).unwrap().plain_text(), "xab");
+    d.remove(id).unwrap();
+    let pending = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    assert!(tool.current(&pending).is_none());
+    assert!(tool.plain_segments(&pending).is_none());
+    assert_eq!(tool.ime_delete_surrounding(&pending, 1, 0, crate::SurroundingUnit::Bytes), vec![]);
+    assert_eq!(tool.text_input(&pending, "B"), vec![]);
+    assert_eq!(tool.editing, None);
+    assert!(d.node(id).is_none());
+}
+
+/// Rejected text and malformed options cannot leak an insertion font into later typing.
+#[test]
+fn insert_font_does_not_survive_rejected_or_malformed_input() {
+    for rejected_text in [false, true] {
+        let (mut d, id, mut tool) = editing("abc");
+        let snapshot = d.clone();
+        let (sel, p) = (Selection::default(), paint());
+        let own = TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs[0].style.clone();
+        tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+        if rejected_text {
+            assert_eq!(tool.text_input(&cx(&d, &sel, &p), "\0"), vec![]);
+        } else {
+            tool.set_option("insertFont", &json!({"family": 12, "style": "Bold"}));
+        }
+        let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+        apply(&mut d, &snapshot, &actions);
+        let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
+        assert_eq!(text.runs, [TextRun::new("!abc", own)]);
+    }
+}
+
+#[test]
+fn ordinary_same_text_replacement_replays_paragraphs_and_ruby() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![
+        vectorcraft_doc::ParaStyle { left_indent: 10.0, ..Default::default() },
+        vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() },
+    ]);
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let ruby = t.ruby.clone();
+    let (sel, p) = (Selection::default(), paint());
+    tool.anchor = 1;
+    tool.caret = 2;
+    let actions = tool.replace(&cx(&d, &sel, &p), "\n", None);
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert!(params["end"].as_u64().unwrap() > params["start"].as_u64().unwrap(), "the repeated newline remains in the edit");
+    let paras: Vec<vectorcraft_doc::ParaStyle> = serde_json::from_value(params["paras"].clone()).unwrap();
+    assert_eq!(paras, tool.current(&cx(&d, &sel, &p)).unwrap().paragraph_styles());
+    assert_eq!(paras[0], paras[1]);
+    assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), ruby);
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle::default(), vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() }]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 1;
+    tool.caret = 2;
+    tool.replace(&c, "\n", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
+}
+
+#[test]
+fn canceling_composition_keeps_story_deletions() {
+    let (mut d, id, mut tool) = editing("abc");
+    let frame = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    let NodeKind::Text(first) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    first.kind = frame.clone();
+    let other = d.alloc_id();
+    let mut second = TextObject::point(Point::ZERO, "def", CharStyle::default());
+    second.kind = frame;
+    d.insert(Some(d.layers[0].id), 1, Node::new(other, NodeKind::Text(Box::new(second)))).unwrap();
+    d.text_threads = vec![vec![id, other]];
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.set_option("selectAll", &json!({"story": [id.0, other.0]}));
+    tool.replace(&c, "abc", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert_eq!(params["clear"], json!([other.0]));
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_ruby_edit() {
+    let (mut d, id, mut tool) = editing("ab");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let runs = t.runs.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 0;
+    tool.caret = 1;
+    tool.replace(&c, "", None);
+    tool.replace(&c, "a", None);
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
 }

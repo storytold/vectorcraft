@@ -2005,20 +2005,18 @@ fn repeat_commands_refuse_a_param_of_the_wrong_type() {
             ("object.repeat.mirror", json!({"offset": {}}), number("offset", json!({}))),
         ],
     );
-    // Null params keep the defaults: each repeat matches the one made with `{}`.
-    for (cmd, nulls) in [
-        ("object.repeat.radial", json!({"instances": null, "radius": null})),
-        ("object.repeat.grid", json!({"hSpacing": null, "vSpacing": null, "rows": null, "cols": null})),
-        ("object.repeat.mirror", json!({"angle": null, "offset": null})),
+    // A null param is refused and makes no repeat.
+    for (cmd, null) in [
+        ("object.repeat.radial", json!({"instances": null})),
+        ("object.repeat.grid", json!({"hSpacing": null})),
+        ("object.repeat.mirror", json!({"angle": null})),
     ] {
-        let made = |p: &Value| {
-            let mut s = session();
-            let r = rect(&mut s, 100.0, 100.0, 60.0, 80.0);
-            sel(&mut s, &[r]);
-            let id = id_of(&s.execute(cmd, p).unwrap());
-            node(&s, id)
-        };
-        assert_eq!(made(&nulls), made(&json!({})), "{cmd}");
+        let mut t = session();
+        let r = rect(&mut t, 100.0, 100.0, 60.0, 80.0);
+        sel(&mut t, &[r]);
+        let before = doc(&t).clone();
+        assert!(t.execute(cmd, &null).is_err(), "{cmd} {null}");
+        assert_eq!(*doc(&t), before, "{cmd} {null}");
     }
     // A grid's rows and cols take any number, as Repeat Options does: 2.5 rows are 2.
     let id = id_of(&s.execute("object.repeat.grid", &json!({"rows": 2.5, "cols": 4})).unwrap());
@@ -2065,16 +2063,22 @@ fn repeat_commands_refuse_a_param_of_the_wrong_type() {
             ("object.repeat.options", json!({"center": "0, 0"}), "center must be [x, y] with finite coordinates".into()),
         ],
     );
-    let all_null = json!({"instances": null, "radius": null, "startAngle": null, "endAngle": null, "reverseOverlap": null, "center": null});
-    s.execute("object.repeat.options", &all_null).unwrap();
-    assert_eq!(kind(&s), radial, "null params keep the options");
+    refused(
+        &mut s,
+        vec![
+            ("object.repeat.options", json!({"instances": null}), number("instances", json!(null))),
+            ("object.repeat.options", json!({"reverseOverlap": null}), switch("reverseOverlap")),
+        ],
+    );
+    s.execute("object.repeat.options", &json!({})).unwrap();
+    assert_eq!(kind(&s), radial, "params left out keep the options");
     s.execute("object.repeat.options", &json!({"instances": 6, "reverseOverlap": true, "center": [10, 20]})).unwrap();
     assert!(matches!(kind(&s), RepeatKind::Radial { instances: 6, reverse_overlap: true, .. }));
 }
 
 /// Make, Edit Pattern, Save a Copy, Pattern Options and Delete Pattern refuse a param of the wrong
 /// type (and Pattern Options an `overlap` side it doesn't know) with an error naming it, and change
-/// nothing. Null counts as a param left out, which keeps its default.
+/// nothing. A null is refused too; a param left out keeps its default.
 #[test]
 fn pattern_commands_refuse_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -2113,24 +2117,27 @@ fn pattern_commands_refuse_a_param_of_the_wrong_type() {
             ("pattern.delete", json!({"name": 5}), string("name")),
         ],
     );
-    // Null params keep the defaults: a new pattern named "New Pattern 1", a grid tile the size of
-    // the art, edited.
-    let made = s
-        .execute("object.pattern.make", &json!({"name": null, "tileType": null, "brickOffset": null, "width": null, "height": null, "edit": null}))
-        .unwrap();
+    // A null param is refused; params left out keep the defaults: a new pattern named
+    // "New Pattern 1", a grid tile the size of the art, edited.
+    assert!(s.execute("object.pattern.make", &json!({"brickOffset": null})).is_err());
+    let made = s.execute("object.pattern.make", &json!({})).unwrap();
     assert_eq!(made["name"], "New Pattern 1");
     let def = doc(&s).pattern("New Pattern 1").unwrap().clone();
     assert_eq!(def.tile_type, TileType::Grid);
     assert!((def.tile.width() - 10.0).abs() < 1e-6, "{:?}", def.tile);
     assert_eq!(doc(&s).pattern_edit.as_ref().map(|e| e.pattern.as_str()), Some("New Pattern 1"));
-    // In editing mode: Save a Copy refuses a name that isn't a string, and Pattern Options with
-    // null params keeps the edited pattern's options.
-    refused(&mut s, vec![("object.pattern.saveCopy", json!({"name": 5}), string("name"))]);
-    s.execute("pattern.options", &json!({"name": null, "overlap": {"h": null, "v": null}, "copies": null, "sizeTileToArt": null})).unwrap();
+    // In editing mode: Save a Copy refuses a name that isn't a string, Pattern Options refuses a
+    // null one, and Pattern Options with its params left out keeps the edited pattern's options.
+    refused(
+        &mut s,
+        vec![("object.pattern.saveCopy", json!({"name": 5}), string("name")), ("pattern.options", json!({"name": null}), string("name"))],
+    );
+    s.execute("pattern.options", &json!({})).unwrap();
     assert!(doc(&s).pattern("New Pattern 1").unwrap() == &def);
     s.execute("pattern.options", &json!({"overlap": {"h": "right"}})).unwrap();
     assert!(doc(&s).pattern("New Pattern 1").unwrap().overlap.right_in_front);
-    assert_eq!(s.execute("object.pattern.saveCopy", &json!({"name": null})).unwrap()["name"], "New Pattern 1 copy");
+    assert!(s.execute("object.pattern.saveCopy", &json!({"name": null})).is_err(), "a null name is refused");
+    assert_eq!(s.execute("object.pattern.saveCopy", &json!({})).unwrap()["name"], "New Pattern 1 copy");
     s.execute("object.pattern.done", &json!({})).unwrap();
     assert!(s.execute("pattern.delete", &json!({"name": null})).is_err(), "no name given");
 }

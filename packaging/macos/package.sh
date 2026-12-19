@@ -5,6 +5,7 @@
 #   $DIST/vectorcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
+# --skip-build uses prebuilt app and CLI binaries and builds the Finder extensions from this checkout.
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY   codesign identity (name or SHA-1). Default "-" = ad-hoc (local testing;
@@ -23,7 +24,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -55,11 +56,20 @@ fi
 echo "==> VectorCraft $VERSION for macOS ($ARCH), identity: $IDENTITY, notarize: $NOTARIZE"
 
 # ---- build -------------------------------------------------------------------------------------
+args=(-p vectorcraft-ql)
 if [[ "$SKIP_BUILD" = 0 ]]; then
-  args=()
-  for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
-  (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli "${args[@]}")
+  args+=(-p vectorcraft -p vectorcraft-cli)
 fi
+for t in "${TARGETS[@]}"; do
+  args+=(--target "$t")
+  # The split workflow supplies only the app and CLI. Require Cargo to materialize the
+  # extension executables for this checkout instead of accepting loose files by name.
+  if [[ "$SKIP_BUILD" = 1 ]]; then
+    dir="$CARGO_TARGET_DIR/$t/release"
+    rm -f "$dir/vectorcraft-ql-thumbnail" "$dir/vectorcraft-ql-preview"
+  fi
+done
+(cd "$ROOT" && cargo build --release --locked "${args[@]}")
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
@@ -68,7 +78,7 @@ case "$ARCH" in
   aarch64)   want_archs="arm64" ;;
   x86_64)    want_archs="x86_64" ;;
 esac
-for bin in vectorcraft vectorcraft-cli; do
+for bin in vectorcraft vectorcraft-cli vectorcraft-ql-thumbnail vectorcraft-ql-preview; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
   if [[ "${#inputs[@]}" -eq 1 ]]; then
@@ -140,10 +150,19 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
-# The licences of the craft-fonts fonts embedded in the binary (release builds).
+# The craft-fonts fonts' licenses go in Resources with the other documentation.
 copy_docs "$APP/Contents/Resources"
+# The fonts the programs in Contents/MacOS read from ../Resources/fonts.
+write_font_folder "$APP/Contents/Resources/fonts" "$APP/Contents/MacOS/VectorCraft" "$APP/Contents/MacOS/vectorcraft-cli"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
+bash "$HERE/quicklook/stage.sh" "$APP" "$WORK/bin" "$VERSION"
+for name in VectorCraftThumbnail VectorCraftPreview; do
+  appex="$APP/Contents/PlugIns/$name.appex"
+  sign --options runtime --entitlements "$HERE/quicklook/entitlements.plist" "$appex/Contents/MacOS/$name"
+  sign --options runtime --entitlements "$HERE/quicklook/entitlements.plist" "$appex"
+  codesign --verify --strict --verbose=2 "$appex"
+done
 # The bundled CLI is nested executable code; sign it before sealing the app bundle.
 sign --options runtime --identifier ai.storyteller.vectorcraft-cli "$APP/Contents/MacOS/vectorcraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/VectorCraft"
@@ -214,6 +233,8 @@ CLI_DIR="$WORK/vectorcraft-cli-$VERSION-macos-$ARCH"
 mkdir -p "$CLI_DIR"
 cp "$WORK/bin/vectorcraft-cli" "$CLI_DIR/"
 copy_docs "$CLI_DIR"
+# The fonts the CLI reads from the `fonts` folder beside it.
+cp -R "$APP/Contents/Resources/fonts" "$CLI_DIR/fonts"
 sign --options runtime "$CLI_DIR/vectorcraft-cli"
 codesign --verify --strict --verbose=2 "$CLI_DIR/vectorcraft-cli"
 rm -f "$CLI_ZIP"

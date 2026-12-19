@@ -1,0 +1,47 @@
+name: Windows tests
+
+# The workspace tests on Windows, for a release candidate. ci.yml runs them on Linux only. This
+# workflow runs on a push to the `release` branch, or by hand on any branch or tag
+# (`gh workflow run windows-tests.yml --ref <branch or tag>`). It does not run on pull requests,
+# on pushes to main or on a schedule, and release.yml does not wait for it.
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The tests of the five shards in ci.yml, on windows-latest, through the suite's shared gate. The
+  # `build (windows-latest)` job builds the tests once and writes one archive per shard; the five
+  # test legs run them. `gate (windows-latest)` passes when the build and every test leg passed.
+  # Formatting, clippy, the doctests and the other checks run in ci.yml on Linux.
+  gate:
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-latest"]'
+      # Same craft-fonts commit as ci.yml and release.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      # The longest a job may run on a GitHub-hosted runner. The gate stops no test and no command
+      # on a time limit of its own (gate-timeout-minutes stays 0).
+      timeout-minutes: 360
+      # As in ci.yml: test binaries without debug info or symbols, and workspace crates without
+      # line tables. A panic still names its file and line.
+      dev-strip: true
+      dev-debug: "0"
+      # The script raises the Windows commit limit for the test build. If it fails, Cargo runs
+      # two compiles at a time. This step sets CARGO_BUILD_JOBS after the cache restore because
+      # rust-cache keys on every CARGO_* variable.
+      setup-command: |
+        if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+        fi
+      # No wasm32 target: ci.yml checks the wasm build.
+      targets: ""
+      test-shards: 5
+      shard-command: cargo xtask ci shard
+      archive-command: cargo xtask ci archive
+      shard-archives: true
+      packages: ""

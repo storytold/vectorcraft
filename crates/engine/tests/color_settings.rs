@@ -1701,6 +1701,41 @@ fn paste_keeps_or_converts_colors_from_another_profile() {
     assert_eq!(same, blue0);
 }
 
+/// Into a document in CMYK mode, RGB colors from another profile take the profile step first and
+/// then become CMYK through the document's color settings: Preserve Numbers separates the copied
+/// numbers, Convert separates the converted color, and the reply still reports the profile choice.
+#[test]
+fn a_paste_into_a_cmyk_document_separates_after_the_profile_step() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let mut s = session();
+    let blue = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [blue.0], "color": "#3366cc"}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    select(&mut s, &[blue]);
+    exec(&mut s, "edit.copy", json!({}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    exec(&mut s, "object.convertDocumentColorMode", json!({"mode": "cmyk"}));
+    let blue0 = Color::from_hex("#3366cc").unwrap();
+    let separated = |c: Color| {
+        let cms = cms::active();
+        cms.convert(&c, cms::Model::Cmyk, cms.settings().intent)
+    };
+    let pasted = |s: &mut Session, p: serde_json::Value| {
+        let r = exec(s, "edit.paste", p);
+        let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
+        let c = s.doc().unwrap().doc.node(id).and_then(|n| n.appearance.fill()).and_then(|f| f.paint.color()).unwrap();
+        (r, c)
+    };
+    let (r, kept) = pasted(&mut s, json!({"profileMismatch": "preserveNumbers"}));
+    assert_eq!(r["profileMismatch"][0]["choice"], "preserveNumbers");
+    assert_eq!(kept, separated(blue0), "the copied numbers, separated");
+    let (r, moved) = pasted(&mut s, json!({"profileMismatch": "convert"}));
+    assert_eq!(r["profileMismatch"][0]["choice"], "convert");
+    assert!(matches!(moved, Color::Cmyk { .. }), "{moved:?}");
+    assert_ne!(moved, kept, "the converted color separates differently from the copied numbers");
+}
+
 /// A drag between documents is a paste for Profile Mismatches: clipboard.profileMismatch with
 /// `sourceDocument` and `ids` lists what the drop brings, edit.dropSelection takes `profileMismatch`
 /// and reports what it did, and a wrong choice drops nothing.
@@ -1813,6 +1848,117 @@ fn pasted_fill(s: &Session, r: &serde_json::Value) -> vectorcraft_color::Color {
     fill_of(s, vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap()))
 }
 
+fn cmyk_without_saturation_readback() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut bytes = cms::icc_bytes(cms::GENERIC_CMYK)?.to_vec();
+    let count = u32::from_be_bytes(bytes[128..132].try_into()?) as usize;
+    let (tags, _) = bytes[132..132 + 12 * count].as_chunks_mut::<12>();
+    let tag = tags.iter_mut().find(|tag| &tag[..4] == b"A2B2").ok_or("the profile has no A2B2 tag")?;
+    // Hide the readback table while retaining the Saturation separator and both Relative tables.
+    tag[..4].copy_from_slice(b"test");
+    Ok(bytes)
+}
+
+#[test]
+fn open_revert_and_paste_report_skipped_cmyk_black_point_compensation() {
+    const SOURCE: &str = "Test Complete CMYK";
+    const DEST: &str = "Test CMYK Without Saturation Readback";
+    let _g = settings();
+    let _reset_source = ColorSettingsReset { profile: Some(SOURCE), paths: vec![] };
+    let _reset_dest = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
+    let dir = fresh_dir("cmyk-compensation-unavailable");
+    let path = dir.join("tagged.vectorcraft");
+    let source = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let dest = cmyk_without_saturation_readback().unwrap();
+    cms::register_icc(&source, Some(SOURCE.into())).unwrap();
+    cms::register_icc(&dest, Some(DEST.into())).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": true, "cmykPolicy": "convert"}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": SOURCE}));
+    let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [id.0], "color": {"c": 1, "m": 0, "y": 0, "k": 0}}));
+    let original = fill_of(&s, id);
+    exec(&mut s, "file.saveAs", json!({"path": path.to_str().unwrap()}));
+    select(&mut s, &[id]);
+    exec(&mut s, "edit.copy", json!({}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+
+    let intent = cms::Intent::Saturation;
+    let without_bpc = cms::Cms::new(&cms::ColorSettings { bpc: false, ..cms::ColorSettings::default() }).unwrap();
+    let expected = without_bpc.with_cmyk_icc(&source).unwrap().convert_into(&without_bpc.with_cmyk_icc(&dest).unwrap(), &original, intent);
+    let warns_bpc = |warning: &serde_json::Value| warning.as_str().is_some_and(|w| w.contains("without black-point compensation"));
+    let paste = exec(&mut s, "edit.paste", json!({}));
+    assert_eq!(pasted_fill(&s, &paste), expected);
+    assert_eq!(paste["profileMismatch"][0]["blackPointCompensationSkipped"], true);
+    assert!(warns_bpc(&paste["warning"]), "{paste}");
+    let keep = exec(&mut s, "edit.paste", json!({"profileMismatch": "preserveNumbers"}));
+    assert_eq!(pasted_fill(&s, &keep), original);
+    assert!(keep.get("warning").is_none(), "{keep}");
+    let (opened, mut reopened) = open_with(&path, json!({}));
+    let opened = opened.unwrap();
+    assert_eq!(fill_of(&reopened, id), expected);
+    assert!(opened["warnings"].as_array().unwrap().iter().any(warns_bpc), "{opened}");
+
+    exec(&mut reopened, "paint.setFill", json!({"ids": [id.0], "color": "#000000"}));
+    let reverted = exec(&mut reopened, "file.revert", json!({"confirmed": true}));
+    assert_eq!(fill_of(&reopened, id), expected);
+    assert!(reverted["warnings"].as_array().unwrap().iter().any(warns_bpc), "{reverted}");
+}
+
+#[test]
+fn gradient_mesh_warns_when_cmyk_black_point_compensation_is_skipped() {
+    use image::ImageEncoder as _;
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    const DEST: &str = "Test Mesh CMYK Without Saturation Readback";
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
+    let dir = fresh_dir("mesh-compensation-unavailable");
+    let dest = cmyk_without_saturation_readback().unwrap();
+    cms::register_icc(&dest, Some(DEST.into())).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": true}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let without_bpc = cms::Cms::new(&cms::ColorSettings { bpc: false, ..cms::ColorSettings::default() }).unwrap().with_cmyk_icc(&dest).unwrap();
+    let multi_path = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.edit("Add subpath", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(multi_path).unwrap().kind else { panic!("expected a path") };
+        path.subpaths.push(path.subpaths[0].clone());
+        Ok(())
+    })
+    .unwrap();
+    let intent = cms::Intent::Saturation;
+    let rgb = [50u8, 200, 50];
+    let values = rgb.map(|v| f32::from(v) / 255.0);
+    for profile in [None, Some(cms::DISPLAY_P3)] {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        if let Some(name) = profile {
+            encoder.set_icc_profile(cms::icc_bytes(name).unwrap().to_vec()).unwrap();
+        }
+        encoder.write_image(&rgb, 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        let path = dir.join("image.png");
+        std::fs::write(&path, bytes).unwrap();
+        let placed = exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": false}));
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let result = exec(&mut s, "object.mesh.create", json!({"ids": [id.0, multi_path.0], "rows": 1, "cols": 1}));
+        let [compensation, skipped] = result["warningDetails"].as_array().unwrap().as_slice() else { panic!("two warnings: {result}") };
+        assert!(compensation.as_str().unwrap().contains("without black-point compensation"), "{result}");
+        assert_eq!(*skipped, result["skipped"][0]["reason"]);
+        assert_eq!(result["warning"], format!("{}; {}", compensation.as_str().unwrap(), skipped.as_str().unwrap()));
+        let [c, m, y, k] = match profile {
+            Some(name) => {
+                let source = cms::IccProfile::from_bytes(None, &cms::icc_bytes(name).unwrap()).unwrap();
+                without_bpc.profile_to_cmyk(&source, &values, intent).unwrap()
+            }
+            None => without_bpc.assumed_srgb_to_cmyk(values, intent),
+        };
+        let id = NodeId(result["ids"][0].as_u64().unwrap());
+        let NodeKind::Mesh(mesh) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected a mesh") };
+        assert_eq!(mesh.points[0].color, Color::cmyk(c, m, y, k), "{profile:?}");
+    }
+}
+
 /// A document assigned a profile that was removed since draws through the working space, and its
 /// copied colors come from the working space too: pasted into a document with another profile, they
 /// convert from it as `profileMismatch` says.
@@ -1867,6 +2013,35 @@ fn colors_from_a_profile_removed_after_the_copy_keep_their_numbers() {
     assert_eq!(pasted_fill(&s, &r), vectorcraft_color::Color::from_hex("#3366cc").unwrap());
 }
 
+/// Into a document in CMYK mode, colors whose source profile was removed after the copy skip the
+/// profile step and still become CMYK: the mismatch says they can't convert, and the paste keeps
+/// their numbers and separates them through the document's color settings.
+#[test]
+fn colors_from_a_removed_profile_still_separate_into_a_cmyk_document() {
+    const NAME: &str = "Separated Wide RGB";
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    cms::register_icc(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap(), Some(NAME.into())).unwrap();
+    let mut s = session();
+    let blue = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [blue.0], "color": "#3366cc"}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": NAME}));
+    select(&mut s, &[blue]);
+    exec(&mut s, "edit.copy", json!({}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    exec(&mut s, "object.convertDocumentColorMode", json!({"mode": "cmyk"}));
+    exec(&mut s, "color.removeProfile", json!({"name": NAME}));
+    let m = exec(&mut s, "clipboard.profileMismatch", json!({}))["mismatches"][0].clone();
+    assert_eq!((&m["clipboard"], &m["convertible"]), (&json!(NAME), &json!(false)), "{m}");
+    let r = exec(&mut s, "edit.paste", json!({"profileMismatch": "convert"}));
+    assert_eq!(r["profileMismatch"][0]["choice"], "preserveNumbers");
+    let blue0 = vectorcraft_color::Color::from_hex("#3366cc").unwrap();
+    let cms = cms::active();
+    let separated = cms.convert(&blue0, cms::Model::Cmyk, cms.settings().intent);
+    assert!(matches!(separated, vectorcraft_color::Color::Cmyk { .. }), "{separated:?}");
+    assert_eq!(pasted_fill(&s, &r), separated);
+}
+
 /// Paste on All Artboards leaves copied artboards behind, so their backgrounds raise no mismatch for
 /// it: clipboard.profileMismatch with allArtboards lists none, and the paste reports none. A plain
 /// paste, which brings the artboard, still lists the background's model.
@@ -1913,8 +2088,7 @@ fn swatch_conflicts_on_all_artboards_leave_artboard_backgrounds_out() {
     assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert"})), 1, "a plain paste converts the RGB background");
     assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert", "allArtboards": true})), 0);
     assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert", "allArtboards": false})), 1);
-    assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert", "allArtboards": null})), 1, "null is the default");
-    for bad in [json!("yes"), json!(1)] {
+    for bad in [json!("yes"), json!(1), json!(null)] {
         assert!(s.execute("clipboard.conflicts", &json!({ "allArtboards": bad })).is_err(), "{bad}");
     }
     let r = exec(&mut s, "edit.pasteOnAllArtboards", json!({"profileMismatch": "convert"}));

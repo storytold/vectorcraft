@@ -24,7 +24,9 @@ pub fn paint_face(gradient: &GradientPaint) -> FacePaint {
     FacePaint::new(hasher.finish(), move |cx, rect| gradient_mesh(cx, rect, &gradient))
 }
 
-fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientPaint) {
+/// Paints `gradient` into `rect` as [`paint_face`]'s face does, without building a keyed face
+/// (for a painter that draws it once and never caches it).
+pub fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientPaint) {
     let rect = rect.round_to_pixels(cx.painter.pixels_per_point());
     if !(rect.width() > 0.0 && rect.height() > 0.0) {
         return;
@@ -145,6 +147,19 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
         craft_geom::kurbo::Point::new(b.width() * i as f64 / cols as f64, b.height() * j as f64 / rows as f64)
     };
     let n = (cols + 1) * (rows + 1);
+    if let Some(contour) = gp.contour() {
+        let reach = b.width().min(b.height()) * 0.3;
+        let sample = gp.gradient.sampler();
+        return (0..n)
+            .map(|k| {
+                let p = at(k);
+                let from_edge = p.x.min(b.width() - p.x).min(p.y).min(b.height() - p.y);
+                let depth = (from_edge / reach).clamp(0.0, 1.0) as f32;
+                let t = if contour.direction == vectorcraft_color::ContourDirection::Inward { depth } else { 1.0 - depth };
+                rgba(sample(t))
+            })
+            .collect();
+    }
     if gp.gradient.kind == GradientKind::Freeform {
         let Some(painted) = vectorcraft_color::freeform::painted_box(b) else { return vec![Color32::TRANSPARENT; n] };
         let field = gp.freeform_on(painted).model_field(vectorcraft_color::freeform::spread_scale(painted));
@@ -163,10 +178,11 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
     if gp.gradient.kind == GradientKind::Conic && gp.geom.is_some_and(|g| g.is_mirrored()) {
         geom.aspect = -1.0;
     }
+    let sample = gp.gradient.sampler();
     (0..n)
         .map(|k| {
             let t = gp.gradient.spread_param(geom.param_at(gp.gradient.kind, at(k))).clamp(0.0, 1.0) as f32;
-            rgba(gp.gradient.sample(t))
+            rgba(sample(t))
         })
         .collect()
 }
