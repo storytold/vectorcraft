@@ -12784,8 +12784,10 @@ shear. A reflection across one axis is allowed.
 With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` without Alt) sets the first point of an axis, and a second
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
-Alt held when the second click is released, the transform has `copy: true` and reflects a copy. A second click whose snapped
-point is within 3 screen pixels of the first point's snapped point does nothing.
+Alt held when the second click is released, the transform has `copy: true` and reflects a copy. With Shift held then, the
+line turns about the first point to the nearest 45° step, as in a Shift-drag: the steps are counted from the selection's
+bounding box, or from the page's axes when anchors selected with Direct Selection reflect alone. A second click whose
+snapped point is within 3 screen pixels of the first point's snapped point does nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"sy":100}}}
