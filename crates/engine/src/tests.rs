@@ -292,6 +292,157 @@ fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     NodeId(r["id"].as_u64().unwrap())
 }
 
+/// Key-object transform mode is opt-in. When enabled, the key keeps its normal transform and
+/// every other selected root receives the same linear transform about its own geometric center.
+#[test]
+fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
+    let make = || {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("select.key", &json!({"id": a.0})).unwrap();
+        (s, a, b)
+    };
+    let bounds = |s: &Session, id| s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
+
+    let (mut off, a, b) = make();
+    assert!(!off.prefs.transform_key_object_each);
+    off.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
+    let off_b = bounds(&off, b);
+    assert_eq!(((off_b.x0 + off_b.x1) / 2.0, (off_b.y0 + off_b.y1) / 2.0), (10.0, 50.0));
+    assert_eq!(bounds(&off, a).width(), 20.0);
+
+    // A replayed tool record carries the mode it authored even if the live preference later changed.
+    let (mut replay, _, replay_b) = make();
+    replay.set_replaying(true);
+    replay.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
+    replay.set_replaying(false);
+    let replayed = bounds(&replay, replay_b);
+    assert_eq!(((replayed.x0 + replayed.x1) / 2.0, (replayed.y0 + replayed.y1) / 2.0), (50.0, 10.0));
+
+    let (mut on, a, b) = make();
+    on.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
+    on.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
+    let on_b = bounds(&on, b);
+    assert_eq!(((on_b.x0 + on_b.x1) / 2.0, (on_b.y0 + on_b.y1) / 2.0), (50.0, 10.0));
+    assert_eq!(on_b.width(), 20.0);
+    assert_eq!(on_b.height(), 20.0);
+    let on_a = bounds(&on, a);
+    assert_eq!(((on_a.x0 + on_a.x1) / 2.0, (on_a.y0 + on_a.y1) / 2.0), (10.0, 10.0));
+    assert_eq!(on.doc().unwrap().selection.objects, vec![a, b]);
+    assert_eq!(on.doc().unwrap().selection.key, Some(a));
+
+    // Undo restores both objects and keeps the same key selection. A nonuniform scale changes
+    // each object's size by the same factors while leaving the non-key object's center in place.
+    on.execute("edit.undo", &json!({})).unwrap();
+    let restored = bounds(&on, b);
+    assert_eq!((restored.x0, restored.y0, restored.x1, restored.y1), (40.0, 0.0, 60.0, 20.0));
+    on.execute("object.transform", &json!({"matrix": [2, 0, 0, 0.5, -10, 5], "keyObjectEach": true})).unwrap();
+    let scaled = bounds(&on, b);
+    assert_eq!((scaled.x1 - scaled.x0, scaled.y1 - scaled.y0), (40.0, 10.0));
+    assert_eq!(((scaled.x0 + scaled.x1) / 2.0, (scaled.y0 + scaled.y1) / 2.0), (50.0, 10.0));
+    on.execute("edit.undo", &json!({})).unwrap();
+    let restored = bounds(&on, b);
+    assert_eq!((restored.x0, restored.y0, restored.x1, restored.y1), (40.0, 0.0, 60.0, 20.0));
+    for matrix in [[1.0, 0.0, 0.5, 1.0, -5.0, 0.0], [-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]] {
+        on.execute("object.transform", &json!({"matrix": matrix, "keyObjectEach": true})).unwrap();
+        let bounds = bounds(&on, b);
+        assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
+    }
+}
+
+#[test]
+fn key_object_set_bounds_preview_fits_the_key_but_transforms_every_selected_root() {
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let other = rect(&mut s, 40.0, 0.0, 40.0, 20.0);
+    s.execute("select.set", &json!({"ids": [key.0, other.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
+    s.begin_interaction("Bounding Box").unwrap();
+    s.preview("object.setBounds", &json!({"width": 40.0, "keyObjectEach": true})).unwrap();
+
+    let key_bounds = s.doc().unwrap().doc.bounds_of(&[key], false).unwrap();
+    let other_bounds = s.doc().unwrap().doc.bounds_of(&[other], false).unwrap();
+    assert_eq!(key_bounds.width(), 40.0);
+    assert_eq!(other_bounds.width(), 80.0);
+    assert_eq!((other_bounds.x0 + other_bounds.x1) / 2.0, 60.0);
+    s.commit_interaction().unwrap();
+    assert!(s.execute("object.setBounds", &json!({"width": 40.0, "keyObjectEach": "true"})).is_err());
+    assert!(s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 1, 0], "keyObjectEach": "true"})).is_err());
+}
+
+#[test]
+fn named_transform_commands_keep_explicit_origins_while_tool_previews_use_key_centers() {
+    let make = |enabled: bool| {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("select.key", &json!({"id": a.0})).unwrap();
+        s.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": enabled})).unwrap();
+        (s, a, b)
+    };
+    for (cmd, params) in [
+        ("object.rotate", json!({"angle": 90, "origin": [10, 10]})),
+        ("object.scale", json!({"sx": 200, "sy": 50, "origin": [10, 10]})),
+        ("object.reflect", json!({"axis": "vertical", "origin": [10, 10]})),
+        ("object.shear", json!({"angle": 45, "axis": "horizontal", "origin": [10, 10]})),
+    ] {
+        let (mut s, _, b) = make(true);
+        let (mut baseline, _, baseline_b) = make(false);
+        s.execute(cmd, &params).unwrap();
+        baseline.execute(cmd, &params).unwrap();
+        let bounds = s.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+        let baseline_bounds = baseline.doc().unwrap().doc.bounds_of(&[baseline_b], false).unwrap();
+        assert_eq!(bounds, baseline_bounds, "named {cmd} preserves explicit-origin behavior");
+    }
+
+    // Selection-tool bounding-box drags send a matrix through the preview path.
+    let (mut preview, _, b) = make(true);
+    preview.begin_interaction("Bounding Box").unwrap();
+    preview.preview("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
+    let bounds = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
+    preview.commit_interaction().unwrap();
+
+    // Transform Again retains the committed preview's per-object mode after the preference changes.
+    let repeat = preview.doc().unwrap().last_transform.clone().unwrap();
+    assert!(matches!(repeat, LastTransform::Matrix(_, ref options) if options["keyObjectEach"] == true));
+    preview.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": false})).unwrap();
+    preview.execute("object.transformAgain", &json!({})).unwrap();
+    let repeated = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((repeated.x0 + repeated.x1) / 2.0, (repeated.y0 + repeated.y1) / 2.0), (50.0, 10.0));
+
+    // A direct-selected anchor keeps the unrelated selected object unchanged.
+    let (mut anchors, a, b) = make(true);
+    anchors.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]]})).unwrap();
+    anchors.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10]})).unwrap();
+    let bounds = anchors.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
+
+    // Pure moves retain their common delta, and explicit-ID transforms keep their command scope.
+    let (mut moved, _, b) = make(true);
+    moved.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 7]})).unwrap();
+    let bounds = moved.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (55.0, 17.0));
+    let (mut explicit, a, b) = make(true);
+    explicit.execute("object.transform", &json!({"ids": [a.0, b.0], "matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    let bounds = explicit.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
+
+    // Alt-copy style commands do not opt into per-root pivot behavior.
+    let (mut copy, _, b) = make(true);
+    let reply = copy.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10], "copy": true})).unwrap();
+    let ids = reply["ids"].as_array().unwrap();
+    let copied_b = NodeId(ids[1].as_u64().unwrap());
+    let bounds = copy.doc().unwrap().doc.bounds_of(&[copied_b], false).unwrap();
+    let copied_center = ((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0);
+    assert!((copied_center.0 - 10.0).abs() < 1e-9 && (copied_center.1 + 30.0).abs() < 1e-9, "{copied_center:?}");
+    assert_eq!(copy.doc().unwrap().doc.bounds_of(&[b], false).unwrap().x0, 40.0);
+}
+
 /// The active document's selected ruler guides, by their `guide.list` indexes.
 pub(crate) fn selected_guides(s: &Session) -> Vec<usize> {
     let st = s.doc().unwrap();

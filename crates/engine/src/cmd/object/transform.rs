@@ -226,6 +226,43 @@ fn apply_transform_moving_guides(
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
     sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
+    // Only an eligible transform-tool drag opts into Transform Each. Explicit commands without
+    // this preview marker, explicit-ID commands, copies, anchor edits and selections without a key
+    // retain the established single-matrix path.
+    let has_selected_anchors = objects && !copy && !s.doc()?.selection.anchors.is_empty();
+    let each_key = (s.replaying() || label == "Transform Again" || s.prefs.transform_key_object_each)
+        && bool_or(p, "keyObjectEach", false)
+        && objects
+        && p.get("ids").is_none_or(Value::is_null)
+        && !copy
+        && !has_selected_anchors
+        && ids.len() > 1
+        && s.doc()?.selection.key.is_some_and(|key| ids.contains(&key));
+    let each_xfs: std::collections::HashMap<NodeId, Affine> = if each_key {
+        let doc = &s.doc()?.doc;
+        let key = s.doc()?.selection.key.expect("checked above");
+        ids.iter()
+            .filter_map(|&id| {
+                let bounds = doc.oriented_bounds(&[id], false)?;
+                let center =
+                    bounds.to_doc() * craft_geom::Point::new((bounds.rect.x0 + bounds.rect.x1) / 2.0, (bounds.rect.y0 + bounds.rect.y1) / 2.0);
+                let target = if id == key {
+                    xf
+                } else {
+                    let c = xf.as_coeffs();
+                    if c[..4] == [1.0, 0.0, 0.0, 1.0] {
+                        xf
+                    } else {
+                        let linear = Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]);
+                        Affine::translate((center.x, center.y)) * linear * Affine::translate((-center.x, -center.y))
+                    }
+                };
+                Some((id, target))
+            })
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = guides.unwrap_or(Vec2::new(c[4], c[5]));
@@ -272,7 +309,11 @@ fn apply_transform_moving_guides(
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
         let transform_mesh = |doc: &Document, id| {
             let ancestors = doc.ancestry(id)?;
-            (objects && !copy && ids.iter().any(|id| ancestors.contains(id))).then_some((xf, sc))
+            if !objects || copy {
+                return None;
+            }
+            let root = ids.iter().find(|root| ancestors.contains(*root))?;
+            Some((*each_xfs.get(root).unwrap_or(&xf), sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let (targets, refreshed) = s.edit_reporting_snap(label, mesh_effect, |d, sel| {
@@ -305,11 +346,13 @@ fn apply_transform_moving_guides(
             // Transforms don't move nodes in the tree, so reuse the paths found for the no-copy
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
-            for id in &targets {
+            for (index, id) in targets.iter().enumerate() {
+                let source = if copy { ids.get(index) } else { Some(id) };
+                let target_xf = source.and_then(|source| each_xfs.get(source)).copied().unwrap_or(xf);
                 if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p))
-                    && !(objects && areas && resize_type_area(n, xf, sc.patterns))
+                    && !(objects && areas && resize_type_area(n, target_xf, sc.patterns))
                 {
-                    snapped |= transform_node(n, xf, sc, objects);
+                    snapped |= transform_node(n, target_xf, sc, objects);
                 }
             }
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
@@ -351,6 +394,11 @@ fn apply_transform_moving_guides(
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
+        // Preserve the mode for Transform Again. Its stored option is an authored result, while a
+        // fresh preview still requires the live preference at its tool entry point.
+        if bool_or(p, "keyObjectEach", false) {
+            options["keyObjectEach"] = json!(true);
+        }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);
@@ -491,7 +539,7 @@ pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 /// For a Set Bounds preview rewritten to a matrix, keep the warning context of the original edit.
 pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_snap: bool) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transform")?;
-    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind"], "object.transform")?;
+    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind", "keyObjectEach"], "object.transform")?;
     // An Alt-drag copy in Draw Behind goes directly below its original.
     let below = bool_or(p, "drawBehind", false) && bool_or(p, "copy", false) && s.draw_mode == crate::DrawMode::Behind;
     let m = matrix_param(p, "matrix").ok_or_else(|| bad("object.transform", "missing matrix [a,b,c,d,e,f]"))?;

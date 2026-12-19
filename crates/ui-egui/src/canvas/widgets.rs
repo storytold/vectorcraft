@@ -88,12 +88,22 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
     let st = app.session.active()?;
     let selected_whole = !st.selection.is_empty() && st.selection.anchors.is_empty();
     let first = st.selection.objects.first().map(|id| st.doc.layer_color(*id));
+    let key_box = (tool == "selection"
+        && app.session.prefs.transform_key_object_each
+        && st.selection.anchors.is_empty()
+        && st.selection.guides.is_empty()
+        && st.selection.objects.len() > 1)
+        .then(|| st.selection.key.filter(|key| st.selection.objects.contains(key)))
+        .flatten()
+        .and_then(|key| app.session.transform_box(&[key]).map(|bounds| (bounds, key)));
     let (obox, color) = if let Some((b, color)) = deferred {
         (b, Some(color))
     } else if !selected_whole || (drawing_boxed && app.session.interaction_unapplied()) {
         return None;
     } else if let Some(b) = move_box {
         (b, first)
+    } else if let Some((bounds, key)) = key_box {
+        (bounds, Some(st.doc.layer_color(key)))
     } else {
         (app.selection_box()?, first)
     };

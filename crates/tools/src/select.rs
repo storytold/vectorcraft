@@ -564,9 +564,13 @@ struct Measured {
     /// ([`vectorcraft_doc::hit::live_inputs`]).
     live: u64,
     objects: Vec<NodeId>,
+    key: Option<NodeId>,
+    transform_key_object_each: bool,
     measure: vectorcraft_effects::preview::Measure,
     bounds: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
+    key_bounds: Option<Option<Rect>>,
+    key_oriented: Option<Option<OrientedBox>>,
     by_object: HashMap<NodeId, Option<Option<Rect>>>,
     /// Visual source bounds by node address and optional appearance item, independent of Use Preview Bounds.
     raster_sources: HashMap<(usize, Option<usize>), Option<Rect>>,
@@ -694,6 +698,8 @@ impl Measured {
             && self.live == vectorcraft_doc::hit::live_inputs()
             && self.measure == cx.bounds_measure()
             && self.objects == cx.selection.objects
+            && self.key == cx.selection.key
+            && self.transform_key_object_each == cx.transform_key_object_each
     }
 }
 
@@ -717,9 +723,13 @@ impl PreviewMemo {
             revision: cx.revision,
             live: vectorcraft_doc::hit::live_inputs(),
             objects: cx.selection.objects.clone(),
+            key: cx.selection.key,
+            transform_key_object_each: cx.transform_key_object_each,
             measure: cx.bounds_measure(),
             bounds: None,
             oriented: None,
+            key_bounds: None,
+            key_oriented: None,
             by_object: HashMap::new(),
             raster_sources: HashMap::new(),
             raster_art: HashMap::new(),
@@ -779,6 +789,37 @@ pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
 /// shows and drags (rotated after a rotation).
 pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
     remembered(cx, |m| &mut m.oriented, || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, cx.bounds_measure()))
+}
+
+/// Whether the opt-in key-object behavior applies to an ordinary multi-object transform drag.
+pub fn key_object_each_enabled(cx: &ToolContext) -> bool {
+    cx.transform_key_object_each
+        && cx.selection.anchors.is_empty()
+        && cx.selection.guides.is_empty()
+        && cx.selection.objects.len() > 1
+        && cx.selection.key.is_some_and(|key| cx.selection.objects.contains(&key))
+}
+
+pub(crate) fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
+    match (key_object_each_enabled(cx), cx.selection.key) {
+        (true, Some(key)) => vec![key],
+        _ => cx.selection.objects.clone(),
+    }
+}
+
+/// Bounds for the Selection box and transform tools when key-object mode applies. Other consumers
+/// of [`selection_bounds`] keep the complete selected-object bounds.
+pub fn transform_selection_bounds(cx: &ToolContext) -> Option<Rect> {
+    remembered(cx, |m| &mut m.key_bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, &key_object_box_ids(cx), cx.bounds_measure()))
+}
+
+/// The key-aware box for the Selection handle and Rotate/Scale/Shear/Reflect tools only.
+pub fn transform_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
+    remembered(
+        cx,
+        |m| &mut m.key_oriented,
+        || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &key_object_box_ids(cx), cx.bounds_measure()),
+    )
 }
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art
@@ -898,6 +939,11 @@ pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::A
 /// The shape tools press it too (#5477).
 pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
     (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| selection_box(cx)).flatten()
+}
+
+/// The key-aware box used by the Selection tool's drawn and hit-tested transform handles.
+pub(crate) fn shown_transform_box(cx: &ToolContext) -> Option<OrientedBox> {
+    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| transform_selection_box(cx)).flatten()
 }
 
 /// The selected object whose centre point (Attributes panel › Show Center), drawn while it is
@@ -1412,12 +1458,12 @@ fn shear_strip(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Handle> {
 /// Whether the current selection's bounding-box handle is under `p`, using the same geometry as
 /// the Selection tool's press handling.
 pub fn bbox_handle_at(cx: &ToolContext, p: Point) -> bool {
-    shown_box(cx).is_some_and(|b| matches!(box_hit(cx, &b, p), Some(BoxHit::Handle(_))))
+    shown_transform_box(cx).is_some_and(|b| matches!(box_hit(cx, &b, p), Some(BoxHit::Handle(_))))
 }
 
 /// Where the shown bounding box's handles are, in document points: the places [`bbox_handle_at`] answers around.
 pub fn bbox_handle_points(cx: &ToolContext) -> Vec<Point> {
-    shown_box(cx).map(|b| crate::bbox::Handle::ALL.map(|h| b.to_doc() * h.pos(b.rect)).to_vec()).unwrap_or_default()
+    shown_transform_box(cx).map(|b| crate::bbox::Handle::ALL.map(|h| b.to_doc() * h.pos(b.rect)).to_vec()).unwrap_or_default()
 }
 
 /// How near (screen points) the pointer must come to an object's centre or anchor for Smart Guides
@@ -2073,6 +2119,9 @@ impl Tool for SelectionTool {
                 } else {
                     ("object.transform", json!({ "matrix": matrix_json(bx.conjugate(a)), "copy": false }))
                 };
+                if crate::select::key_object_each_enabled(cx) && !ev.backquote {
+                    params["keyObjectEach"] = json!(true);
+                }
                 if areas {
                     params["typeAreas"] = json!(true);
                 }
@@ -2094,6 +2143,9 @@ impl Tool for SelectionTool {
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
                 let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
+                if crate::select::key_object_each_enabled(cx) && !ev.backquote && !m.alt {
+                    params["keyObjectEach"] = json!(true);
+                }
                 if m.alt {
                     params["drawBehind"] = json!(true);
                 }
@@ -2122,6 +2174,9 @@ impl Tool for SelectionTool {
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
+                if crate::select::key_object_each_enabled(cx) && !ev.backquote {
+                    params["keyObjectEach"] = json!(true);
+                }
                 if ev.backquote {
                     params["objects"] = json!(false);
                     params["patterns"] = json!(true);
@@ -2345,7 +2400,7 @@ impl Tool for SelectionTool {
         if typewidget::over_widget(cx, p) {
             return Cursor::TypeWidget;
         }
-        let bx = shown_box(cx);
+        let bx = shown_transform_box(cx);
         if let Some(bx) = bx {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(h)) => return handle_cursor(h, bx.angle - cx.view_angle()),
@@ -2454,7 +2509,7 @@ impl SelectionTool {
     }
 
     fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
-        let bx = shown_box(cx)?;
+        let bx = shown_transform_box(cx)?;
         let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
         self.last_backquote = false;
         self.last_box_alt = false;
@@ -2533,7 +2588,7 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
     // there is lent.
     let live = vectorcraft_doc::hit::live_inputs();
     let behind = painted_bounds(cx).is_some_and(|b| b.inflate(tol, tol).contains(p))
-        && !shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
+        && !shown_transform_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
         && {
             let stack = under_pointer(cx, p);
             stack.len() > 1 && lowest_selected(&stack).is_some()
@@ -2907,7 +2962,7 @@ impl SelectionTool {
             self.state = State::Idle;
             return Some(vec![]);
         }
-        if let Some(bx) = shown_box(cx) {
+        if let Some(bx) = shown_transform_box(cx) {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(handle)) => {
                     let is_area = |id: &NodeId| cx.doc.node(*id).is_some_and(is_area_type);
@@ -2917,7 +2972,7 @@ impl SelectionTool {
                     // What the handle moves snaps as a dragged point does: to pixels or the
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
-                    self.targets = Some(PointSnap::scaling_selection(cx));
+                    self.targets = Some(PointSnap::scaling_key_selection(cx));
                     self.last_backquote = false;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, areas };

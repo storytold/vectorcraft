@@ -418,7 +418,7 @@ impl Tool for FreeTransformTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use vectorcraft_doc::Selection;
+    use vectorcraft_doc::{Appearance, Node, Selection};
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
         PointerEvent::new(kind, x, y)
@@ -441,6 +441,33 @@ mod tests {
         let a = t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 170.0));
         assert_eq!(a[0], Action::Begin("Move".into()));
         assert!(matches!(&a[1], Action::Preview(_, v) if v["matrix"][4] == 10.0 && v["matrix"][5] == 20.0));
+    }
+
+    #[test]
+    fn free_transform_keeps_the_selection_wide_box_in_key_object_mode() {
+        let (mut d, key) = doc_with_rect();
+        let second = d.alloc_id();
+        d.insert(
+            Some(d.layers[0].id),
+            1,
+            Node::path(second, craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art()),
+        )
+        .unwrap();
+        let mut selection = Selection::default();
+        selection.set([key, second]);
+        selection.key = Some(key);
+        let p = paint();
+        let c =
+            ToolContext { transform_key_object_each: true, smart_guides: false, snap_to_point: false, snap_to_grid: false, ..cx(&d, &selection, &p) };
+
+        assert_eq!(selection_box(&c).unwrap().center(), Point::new(250.0, 250.0));
+        let mut tool = FreeTransformTool::default();
+        assert!(tool.pointer(&c, &ev(PointerKind::Down, 400.0, 400.0)).is_empty());
+        let drag = tool.pointer(&c, &ev(PointerKind::Drag, 500.0, 500.0));
+        assert!(
+            matches!(drag.as_slice(), [Action::Begin(label), Action::Preview(command, params)] if label == "Scale" && command == "object.transform" && (params["matrix"][0].as_f64().unwrap() - 4.0 / 3.0).abs() < 1e-9),
+            "{drag:?}"
+        );
     }
 
     /// #12272: with Smart Guides › Angle Ticks While Rotating on, a Free Transform rotation shows the

@@ -66,10 +66,24 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
         }
     }
     let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
-    let fit = bounds_transform(s, params, selected_roots_to_transform(s)?, least, true)?;
+    let ids = selected_roots_to_transform(s)?;
+    let fit_ids = if (s.replaying() || s.prefs.transform_key_object_each)
+        && bool_or(params, "keyObjectEach", false)
+        && !bool_or(params, "copy", false)
+        && ids.len() > 1
+        && s.doc()?.selection.key.is_some_and(|key| ids.contains(&key))
+    {
+        vec![s.doc()?.selection.key.expect("checked above")]
+    } else {
+        ids.clone()
+    };
+    let mut fit = bounds_transform(s, params, fit_ids, least, true)?;
     if fit.anchors {
         return Ok(None);
     }
+    // Fit the requested dimensions to the key object, then apply that same matrix to every
+    // selected root. The key-aware transform path recenters each other root independently.
+    fit.ids = ids;
     let mut p = params.as_object().cloned().unwrap_or_default();
     for k in ["x", "y", "width", "height", "reference", "proportional", "basis", "origin", "clampPreview"] {
         p.remove(k);
@@ -292,7 +306,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional", "interpolate", "clampPreview"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate", "clampPreview", "keyObjectEach"], "object.setBounds")?;
     let page = page_basis(p)?;
     check_origin(p, "object.setBounds")?;
     let origin = point_param(p, "origin");
