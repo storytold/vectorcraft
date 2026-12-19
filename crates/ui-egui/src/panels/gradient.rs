@@ -52,7 +52,7 @@ use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::gradient::{MAX_REPEATS, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
+use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{
     Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
     GradientStop, Paint,
@@ -115,6 +115,8 @@ pub struct GradientUi {
     /// `Commit` or `Cancel`, or until the end of another edit's preview it joined. When its recorded interaction is
     /// no longer open, the record stays retired to discard the gesture's remaining events.
     pub(crate) location_scrub: Option<LocationScrub>,
+    /// The Location gesture on a midpoint, whose late events must not edit a newly selected marker.
+    midpoint_location: Option<MidpointLocation>,
     /// A Location gesture's stop was lost and the selection cleared outside a panel pass; the next pass announces it.
     pub(crate) location_lost: bool,
     /// View synchronization restored a stop; the next panel pass announces it once.
@@ -203,6 +205,15 @@ fn ramp_selection_unchanged(app: &VectorcraftApp, ramp: &RampGesture, selected: 
 
 /// Selects the stop or midpoint `selected` names, as the ramp shows it; `None` leaves the selection unchanged.
 fn select_ramp_stop(app: &mut VectorcraftApp, selected: Option<StopRef>) {
+    if let Some(location) = app.ui.gradient_panel.midpoint_location.as_ref()
+        && match selected {
+            Some(StopRef::Color(_)) => true,
+            Some(StopRef::Midpoint(_, i)) => i != location.index && midpoint_selectable(app),
+            _ => false,
+        }
+    {
+        settle_midpoint_location(app);
+    }
     match selected {
         // The diamonds are hidden while `gradient.selectMidpoint` would refuse, and a gesture begun on a diamond
         // before then selects nothing.
@@ -213,6 +224,31 @@ fn select_ramp_stop(app: &mut VectorcraftApp, selected: Option<StopRef>) {
             select_stop(app, Some(i));
         }
         _ => {}
+    }
+}
+
+/// The midpoint Location field's gesture target and the interaction receiving its updates, if any.
+#[derive(Clone, Debug)]
+struct MidpointLocation {
+    id: GestureId,
+    owner: StopOwner,
+    index: usize,
+    selection_watch: GradientSelections,
+    interaction: Option<(u64, u64)>,
+    preview: u64,
+}
+
+fn midpoint_location_interaction(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    let state = app.session.active()?;
+    Some((state.uid, state.interaction.as_ref()?.id))
+}
+
+/// Keep the last typed value before changing markers, but only end the preview this field opened
+/// and still owns. Even a gesture that joined another preview must discard its remaining values.
+fn settle_midpoint_location(app: &mut VectorcraftApp) {
+    if let Some(location) = app.ui.gradient_panel.midpoint_location.take() {
+        crate::edits::settle_open_preview(app, location.id);
+        app.settled_previews.insert(location.id);
     }
 }
 
@@ -317,6 +353,10 @@ pub(crate) fn inherits_location_preview(app: &VectorcraftApp, id: GestureId, pre
 /// edit's preview still open keeps its tracking and the selection while its moved stop is found, and so does a gesture
 /// whose preview another edit or a tool drag wrote to after the gesture's last write.
 pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.ui.gradient_panel.midpoint_location.as_ref().is_some_and(|location| removed.contains(&location.id)) {
+        // The generic removed-preview path commits only a preview still owned by this gesture.
+        app.ui.gradient_panel.midpoint_location = None;
+    }
     retire_selected_location_scrub(app);
     // When another edit continued the inherited preview, the replacement leaves it to that edit.
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| {
@@ -1148,6 +1188,7 @@ pub(crate) fn memo_pending(app: &VectorcraftApp) -> bool {
     let panel = &app.ui.gradient_panel;
     panel.ramp.is_some()
         || panel.location_scrub.as_ref().is_some_and(|scrub| !scrub.retired)
+        || panel.midpoint_location.is_some()
         || panel.location_lost
         || panel.location_restored
         || panel.location_restore.is_some()
@@ -1662,8 +1703,11 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 (None, Some(s)) => percent(s.offset),
                 _ => 0.0,
             };
+            // A diamond's Location takes the midpoint range, so a keystroke outside it ("6" on the way to "60") keeps
+            // its text while the field holds the value to the range.
+            let range = if mid.is_some() { percent(*MIDPOINT_RANGE.start())..=percent(*MIDPOINT_RANGE.end()) } else { 0.0..=100.0 };
             let location = NumberField::new(tl!("Location"), Bind::given(Some(loc)))
-                .range(0.0..=100.0)
+                .range(range)
                 .unit("%")
                 .enabled(shown_at.is_some() || mid.is_some())
                 .edit_target((target, selected, mid))
@@ -1682,6 +1726,65 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
     });
 }
 
+/// Route a midpoint gesture's events to its original marker, even if the field now shows a stop.
+fn apply_midpoint_location(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, is_grad: bool) -> bool {
+    if !matches!(event, EditEvent::Begin { .. })
+        && app.ui.gradient_panel.midpoint_location.as_ref().is_none_or(|location| event.id() != Some(location.id))
+    {
+        return false;
+    }
+    let stops = current(app).filter(|_| is_grad).map(|g| g.gradient.stops).unwrap_or_default();
+    let mid = selected_mid(app, stops.len());
+    if let EditEvent::Begin { id, .. } = event {
+        settle_midpoint_location(app);
+        if let Some(index) = mid {
+            let owner = app.session.gradient_owner();
+            app.ui.gradient_panel.midpoint_location = Some(MidpointLocation {
+                id: *id,
+                owner,
+                index,
+                selection_watch: app.session.gradient_selections_on(owner),
+                interaction: None,
+                preview: app.session.preview_count(),
+            });
+            return true;
+        }
+        return false;
+    }
+    let Some(location) = app.ui.gradient_panel.midpoint_location.clone().filter(|location| event.id() == Some(location.id)) else { return false };
+    let ends = matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. });
+    let owned = crate::edits::removed_preview_may_commit(app, location.id);
+    let target_matches = mid == Some(location.index) && app.session.gradient_owner() == location.owner && location.selection_watch.count() == 0;
+    let interaction_matches = location.interaction.is_none() || location.interaction == midpoint_location_interaction(app);
+    let continued = location.interaction.is_some() && location.preview != app.session.preview_count();
+    if !target_matches || !interaction_matches || continued {
+        if ends && matches!(event, EditEvent::Cancel { .. }) && owned {
+            crate::edits::apply_number_event(app, event, &mut |_, _, _| {});
+        } else {
+            settle_midpoint_location(app);
+            if ends {
+                app.settled_previews.remove(&location.id);
+            }
+        }
+    } else {
+        crate::edits::apply_number_event(app, event, &mut |app, v, phase| {
+            // A gesture that joined an existing interaction can preview its final value, but cannot close it.
+            let phase = if !owned && app.session.in_interaction() { Live::Dragging } else { phase };
+            set_stops(app, &set_midpoint(&stops, location.index, (v / 100.0) as f32), None, phase);
+        });
+        let interaction = midpoint_location_interaction(app);
+        let preview = app.session.preview_count();
+        if let Some(tracked) = app.ui.gradient_panel.midpoint_location.as_mut() {
+            tracked.interaction = interaction;
+            tracked.preview = preview;
+        }
+    }
+    if ends {
+        app.ui.gradient_panel.midpoint_location = None;
+    }
+    true
+}
+
 /// Apply the Location field's `events` in order to the gradient behind the active proxy: the selected stop's
 /// location, or the selected diamond's midpoint. Each event reads the stops and the selection that the events before
 /// it left. A gesture's values move the stop it began on wherever its preview has put it, so the stop passes its
@@ -1698,6 +1801,19 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
 /// own preview open until that gesture's `Commit` or `Cancel` ends it without changing the explicit selection.
 fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is_grad: bool) {
     for event in events.iter() {
+        if let Some(id) = event.id()
+            && app.settled_previews.contains(&id)
+            && app.ui.gradient_panel.location_scrub.as_ref().is_none_or(|s| s.id != id)
+        {
+            apply_event(app, event, &EditPath::Preview, &mut |_, _, _| {});
+            if app.ui.gradient_panel.midpoint_location.as_ref().is_some_and(|location| location.id == id) {
+                app.ui.gradient_panel.midpoint_location = None;
+            }
+            continue;
+        }
+        if apply_midpoint_location(app, event, is_grad) {
+            continue;
+        }
         retire_selected_location_scrub(app);
         if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.retired && event.id() == Some(s.id)) {
             if let EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } = event {
@@ -1952,7 +2068,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let midpoints = midpoint_selectable(app);
     let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
-        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
+        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap).midpoint_range(MIDPOINT_RANGE))
         .fields(false)
         .midpoints(midpoints)
         .sampler(&sampler)

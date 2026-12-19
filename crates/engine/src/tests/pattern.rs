@@ -1706,6 +1706,41 @@ fn grid_repeat_and_options() {
     assert_eq!(spec.expand(None).len(), 8);
 }
 
+/// A `gridType` without a `brickOffset` leaves each selected brick grid its own offset, also when it changes between the
+/// two brick types, and gives a plain grid an offset of 0.5. A `brickOffset` goes to every grid.
+#[test]
+fn a_grid_type_alone_keeps_each_brick_offset() {
+    let mut s = session();
+    let repeats = [None, Some(0.25), Some(0.75)].map(|offset| {
+        let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        sel(&mut s, &[r]);
+        let id = id_of(&s.execute("object.repeat.grid", &json!({})).unwrap());
+        if let Some(offset) = offset {
+            s.execute("object.repeat.options", &json!({"gridType": "brickByRow", "brickOffset": offset})).unwrap();
+        }
+        id
+    });
+    sel(&mut s, &repeats);
+    let grid_types = |s: &Session| {
+        repeats.map(|id| {
+            let NodeKind::Repeat(spec) = node(s, id).kind else { panic!("not a repeat") };
+            let RepeatKind::Grid { grid_type, .. } = spec.kind else { panic!("not a grid") };
+            grid_type
+        })
+    };
+    assert_eq!(grid_types(&s), [TileType::Grid, TileType::BrickByRow { offset: 0.25 }, TileType::BrickByRow { offset: 0.75 }]);
+    s.execute("object.repeat.options", &json!({"gridType": "brickByRow"})).unwrap();
+    assert_eq!(grid_types(&s), [0.5, 0.25, 0.75].map(|offset| TileType::BrickByRow { offset }));
+    s.execute("object.repeat.options", &json!({"gridType": "brickByColumn"})).unwrap();
+    assert_eq!(grid_types(&s), [0.5, 0.25, 0.75].map(|offset| TileType::BrickByColumn { offset }));
+    s.execute("object.repeat.options", &json!({"gridType": "brickByColumn", "brickOffset": 0.1})).unwrap();
+    assert_eq!(grid_types(&s), [TileType::BrickByColumn { offset: 0.1 }; 3]);
+    // A hex or plain grid stores no offset, so a brick type after one starts at 0.5.
+    s.execute("object.repeat.options", &json!({"gridType": "hexByRow"})).unwrap();
+    s.execute("object.repeat.options", &json!({"gridType": "brickByRow"})).unwrap();
+    assert_eq!(grid_types(&s), [TileType::BrickByRow { offset: 0.5 }; 3]);
+}
+
 #[test]
 fn mirror_repeat_reflects() {
     let mut s = session();

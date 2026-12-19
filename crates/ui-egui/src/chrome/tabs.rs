@@ -77,7 +77,7 @@ pub(super) fn reorder_target(app: &VectorcraftApp, from: usize, before: Option<W
 /// its view in a window; one from a floating window's strip docks here. A middle click closes a tab
 /// as its × does (#6506). On the Home screen no tab is the current one.
 pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let shown = doc_windows::tab_window(app).filter(|_| app.ui.home.is_none());
+    let shown = doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app));
     let tabs: Vec<DocumentTab<Win>> = doc_windows::docked_windows(app)
         .into_iter()
         .filter_map(|w| {
@@ -228,7 +228,7 @@ pub fn step_document(app: &mut VectorcraftApp, forward: bool) -> Result<serde_js
     if n == 0 {
         return Err("no document open".into());
     }
-    let current = crate::doc_windows::current(app).filter(|_| app.ui.home.is_none()).and_then(|c| all.iter().position(|w| *w == c));
+    let current = crate::doc_windows::current(app).filter(|_| !crate::menus::home_showing(app)).and_then(|c| all.iter().position(|w| *w == c));
     let k = match (current, forward) {
         (Some(a), true) => (a + 1) % n,
         (Some(a), false) => (a + n - 1) % n,

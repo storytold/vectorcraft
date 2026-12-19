@@ -15,6 +15,7 @@ use vectorcraft_effects::stroke;
 use crate::ai_ops::{self, unit};
 use crate::ps;
 
+mod assets;
 mod blends;
 mod brushes;
 mod envelopes;
@@ -40,6 +41,8 @@ pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, st
 pub(super) use styles::{PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, WARPED_IMAGES, same_appearance};
 pub(super) use texts::wraps_held;
 
+#[cfg(test)]
+pub(super) use assets::{ASSET_LIMITS, ASSETS};
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{COLORIZED, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
@@ -364,6 +367,14 @@ pub(super) struct Writer<'a> {
     blend_role: Option<(NodeId, String)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
+    /// The id each object an asset holds is written with ([`assets`]).
+    asset_ids: HashMap<NodeId, u64>,
+    /// The objects of assets written with their id, and the same in the order they were written,
+    /// so art taken back out takes its ids with it ([`Writer::assets_back`]).
+    asset_written: HashSet<NodeId>,
+    asset_order: Vec<NodeId>,
+    /// The objects of assets written without their id, past the ids the reader keeps.
+    asset_refused: HashSet<NodeId>,
 }
 
 impl<'a> Writer<'a> {
@@ -390,6 +401,10 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             bound: vec![],
+            asset_ids: assets::art_ids(doc),
+            asset_written: HashSet::new(),
+            asset_order: vec![],
+            asset_refused: HashSet::new(),
             texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
             wrapped_typed: false,
@@ -1059,7 +1074,8 @@ impl<'a> Writer<'a> {
             Some((id, _)) if *id == n.id => self.blend_role.take().map(|(_, e)| e),
             _ => None,
         };
-        if name.is_none() && mask.is_none() && bound.is_empty() && entries.is_none() && wrap.is_none() && role.is_none() {
+        let art_id = self.asset_id(n.id);
+        if name.is_none() && mask.is_none() && bound.is_empty() && entries.is_none() && wrap.is_none() && role.is_none() && art_id.is_none() {
             return mask_written;
         }
         let start = self.body.len();
@@ -1080,6 +1096,9 @@ impl<'a> Writer<'a> {
                 self.bound.push((n.id, id, bound));
             }
         }
+        if let Some(id) = art_id {
+            let _ = writeln!(self.body, "%_{id} /Real (artId) ,");
+        }
         let has_role = role.is_some();
         if let Some(r) = role {
             self.body.push_str(&r);
@@ -1091,7 +1110,7 @@ impl<'a> Writer<'a> {
         if let Some(m) = mask
             && !self.mask(m)
         {
-            if !has_id && !has_entries && wrap.is_none() && !has_role {
+            if !has_id && !has_entries && wrap.is_none() && !has_role && art_id.is_none() {
                 self.body.truncate(start);
                 return false;
             }
@@ -1146,7 +1165,7 @@ impl<'a> Writer<'a> {
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);
-        let (charges, bound) = (self.charges(), self.bound.len());
+        let (charges, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
@@ -1190,6 +1209,7 @@ impl<'a> Writer<'a> {
             // The art isn't written, nor are the variable bindings of its objects.
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             return false;
         }

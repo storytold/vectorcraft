@@ -1,9 +1,13 @@
 //! `document.open`: every readable format into a new document.
 
+use std::collections::{HashMap, HashSet};
+
 use craft_geom::Affine;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::text::MAX_FILE_FONTS;
+use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_render::effects::pixel::LoadedTexture;
+use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -298,21 +302,22 @@ fn from_editing_data_alone(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions)
         return None;
     }
     // A placeholder page's fonts aren't the art's.
-    Some(editing_copy_alone(&decoded_copy(opened)?, opts, Default::default()))
+    Some(editing_copy_alone(&decoded_copy(opened)?, opts, Default::default(), None))
 }
 
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
 /// can't be decoded, with `widths`, the widths the file's PDF part gives the characters of its
-/// fonts, which tell installed copies of a font apart ([`vectorcraft_eps::AiLayers::with_page_widths`]).
+/// fonts, which tell installed copies of a font apart, and any PDF fonts to use when fitting text.
 fn editing_copy_alone(
     decoded: &std::result::Result<Vec<u8>, String>,
     opts: &LoadOptions,
     widths: vectorcraft_pdf::PageWidths,
+    fonts: Option<&vectorcraft_eps::PageFonts>,
 ) -> Result<(Document, Vec<String>)> {
     decoded
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|data| vectorcraft_eps::ai_alone_decoded(data, opts.legacy_names, widths))
+        .and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts))
         .map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
 
@@ -343,6 +348,16 @@ fn reads_layers_alone(opts: &LoadOptions) -> bool {
 /// read it ([`reads_editing_copy`]).
 fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<std::result::Result<Vec<u8>, String>> {
     reads_editing_copy(opts).then(|| decoded_copy(opened)).flatten()
+}
+
+/// Refit the editing copy only when the PDF part supplied a subset its type can use.
+pub(super) fn refit_ai_layers(
+    doc: &Document,
+    page: &Document,
+    reread: impl FnOnce(&vectorcraft_eps::PageFonts) -> Option<(Document, Vec<String>)>,
+) -> Option<(Document, Vec<String>)> {
+    let fonts = vectorcraft_eps::PageFonts::of(page);
+    if fonts.can_bind_to(doc) { reread(&fonts) } else { None }
 }
 
 /// A `.ai`, or a PDF saved with the editing data, whose PDF part can't be read (`e`, the import's
@@ -399,7 +414,7 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         }
     });
     for t in texts {
-        let Some(o) = crate::cmd::flatten::outlined_text(&t) else { continue };
+        let Some(o) = crate::cmd::flatten::outlined_text_in_place(&doc, &t) else { continue };
         let o = Node { visible: t.visible, locked: t.locked, ..doc.reid(&o) };
         if let Some(slot) = doc.node_mut(t.id) {
             *slot = o;
@@ -434,9 +449,13 @@ pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Optio
     opened.editing().filter(|e| e.intact && vectorcraft_format::pdf_compatibility_preference(&e.data) == Some(false))
 }
 
-/// A new import flows its story through its frames. A restored document keeps its saved text and
-/// recomputes the frame properties that depend on the rest of the thread.
-fn initialize_file_threads(doc: &mut Document, restored: bool) {
+/// Imports use the first carried subset that covers the thread's text in a missing family and
+/// style. Native files use a covering subset when every active binding for that family and style
+/// names its key. A native frame whose text changes uses substitutes for missing families and
+/// styles without a measuring subset. A frame whose text stays the same keeps its other active bindings.
+/// A restored editing copy keeps its saved text and recomputes the frame properties that depend on
+/// the rest of the thread.
+pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, imported: bool) {
     if doc.text_threads.is_empty() {
         return;
     }
@@ -449,8 +468,266 @@ fn initialize_file_threads(doc: &mut Document, restored: bool) {
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
-        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), doc);
+        reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, imported, |_, _, _| true);
     }
+}
+
+/// Reflow the threads of `doc` that changed since `before` ([`crate::cmd::threads::reflow`]),
+/// using the native binding rules in [`initialize_file_threads`]. A frame whose text changes draws
+/// in the measuring subsets and substitutes used to fit it. A frame that keeps its text keeps
+/// its active bindings, including partial subsets. Unchanged threads keep their frames.
+pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Document) {
+    // Reflow's rule for a changed thread, read before any frame is prepared.
+    reflow_in_file_fonts(before, doc, false, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
+}
+
+/// Reflow the threads of `doc` that `flows` picks ([`carry_file_fonts_through_threads`]), each story
+/// measured in the subsets chosen for it, and bind those to the frames they set type in. A frame
+/// draws in at most [`MAX_FILE_FONTS`] of them: when one needs more, the threads flow again with at
+/// most that many chosen for its thread, whose type in the rest is measured and drawn in the
+/// substitute.
+fn reflow_in_file_fonts(before: &Document, doc: &mut Document, imported: bool, flows: impl Fn(&Document, &[NodeId], bool) -> bool) {
+    let many = doc.text_threads.iter().any(|thread| {
+        let texts = thread.iter().filter_map(|id| crate::cmd::threads::text_of(doc, *id));
+        texts.flat_map(TextObject::file_fonts_in_use).map(|f| (&f.family, &f.style)).collect::<HashSet<_>>().len() > MAX_FILE_FONTS
+    });
+    let original = many.then(|| doc.clone());
+    let mut carried = carry_file_fonts_through_threads(doc, imported, &HashSet::new(), &flows);
+    crate::cmd::threads::reflow(before, doc);
+    if let Some(original) = original {
+        let full: HashSet<_> =
+            carried.iter().flat_map(|(frames, _)| frames).map(|f| f.id).filter(|id| measuring_fonts(doc, *id) > MAX_FILE_FONTS).collect();
+        if !full.is_empty() {
+            *doc = original;
+            carried = carry_file_fonts_through_threads(doc, imported, &full, &flows);
+            crate::cmd::threads::reflow(before, doc);
+        }
+    }
+    rebind_threaded_file_fonts(doc, carried);
+}
+
+/// How many families and styles frame `id` sets type of in a measuring subset.
+fn measuring_fonts(doc: &Document, id: NodeId) -> usize {
+    let Some(t) = crate::cmd::threads::text_of(doc, id) else { return 0 };
+    let measured = t.runs.iter().filter(|r| !r.text.is_empty() && r.style.file_font_id.is_some());
+    measured.map(|r| (&r.style.font_family, &r.style.font_style)).collect::<HashSet<_>>().len()
+}
+
+/// A font a file carries for type of a thread: the frames' reference to it, its face, whether the
+/// family and style are installed, and the face ID if this subset is chosen for measurement.
+struct ThreadFont {
+    reference: FileFont,
+    face: std::sync::Arc<FontFace>,
+    available: bool,
+    measure: Option<u32>,
+}
+
+impl ThreadFont {
+    /// Is type in character style `style` set in this font's family and style?
+    fn matches(&self, style: &CharStyle) -> bool {
+        self.reference.family == style.font_family && self.reference.style == style.font_style
+    }
+
+    /// Does the face cover the glyphs `t` needs in this font's family and style?
+    fn covers(&self, t: &TextObject) -> bool {
+        file_font_covers(&self.reference, &self.face, t)
+    }
+}
+
+/// The characters a subset needs to cover, the capitals of All Caps and Small Caps type among them.
+/// Layout can take missing whitespace from a fallback face, and an inline graphic is drawn without a
+/// glyph.
+fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
+    let text = if run.inline.is_some() { "" } else { run.text.as_str() };
+    cased_chars(text, &run.style).filter(|ch| !ch.is_whitespace())
+}
+
+/// Does `t` set type in `font`'s family and style, and does `face` cover the glyphs it needs?
+fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
+    let mut runs = t.runs.iter().filter(|r| !r.text.is_empty() && r.style.font_family == font.family && r.style.font_style == font.style).peekable();
+    runs.peek().is_some() && runs.flat_map(subset_chars).all(|ch| face.covers(ch))
+}
+
+/// A thread frame with its text and active saved font keys from before native reflow.
+struct ThreadFrame {
+    id: NodeId,
+    original_text: Option<String>,
+    active_keys: HashSet<String>,
+}
+
+/// A thread's frames and the fonts its type is drawn in that the file carries.
+type ThreadFonts = (Vec<ThreadFrame>, Vec<ThreadFont>);
+
+/// The fonts the frames of `thread` are drawn in that the file carries, each face once, in the
+/// frames' order.
+fn thread_file_fonts(doc: &Document, thread: &[NodeId]) -> Vec<ThreadFont> {
+    let db = FontDb::global();
+    let mut seen = HashSet::new();
+    let mut fonts = vec![];
+    for id in thread {
+        let Some(t) = crate::cmd::threads::text_of(doc, *id) else { continue };
+        for reference in t.file_fonts_in_use() {
+            let Some(face) = doc.images.get(&reference.key).and_then(|blob| db.keep_file_font(blob)) else { continue };
+            if seen.insert((reference.family.clone(), reference.style.clone(), face.id())) {
+                let available = db.resolve(&reference.family, &reference.style).is_some_and(|(_, m)| m == FontMatch::Exact);
+                fonts.push(ThreadFont { reference: reference.clone(), face, available, measure: None });
+            }
+        }
+    }
+    fonts
+}
+
+/// Choose the first subset in frame order that covers all the thread's characters in each missing
+/// family and style. On native reopen all active saved bindings for that family and style must agree.
+/// At most `most` are chosen.
+fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut [ThreadFont], imported: bool, most: usize) {
+    let mut chars = HashMap::<_, HashSet<_>>::new();
+    // A stored None means frames named different keys for this family and style.
+    let mut saved_keys = HashMap::new();
+    for id in thread {
+        let Some(t) = crate::cmd::threads::text_of(doc, *id) else { continue };
+        if !imported {
+            for font in t.file_fonts_in_use() {
+                let key = Some(font.key.as_str());
+                let agreed = saved_keys.entry((font.family.as_str(), font.style.as_str())).or_insert(key);
+                if *agreed != key {
+                    *agreed = None;
+                }
+            }
+        }
+        for r in &t.runs {
+            let name = (r.style.font_family.as_str(), r.style.font_style.as_str());
+            chars.entry(name).or_default().extend(subset_chars(r));
+        }
+    }
+    let mut chosen = HashSet::new();
+    for f in fonts.iter_mut().filter(|f| !f.available) {
+        if chosen.len() >= most {
+            break;
+        }
+        let name = (f.reference.family.as_str(), f.reference.style.as_str());
+        if !chosen.contains(&name)
+            && (imported || saved_keys.get(&name).copied().flatten() == Some(f.reference.key.as_str()))
+            && chars.get(&name).is_some_and(|chars| chars.iter().all(|&ch| f.face.covers(ch)))
+        {
+            chosen.insert(name);
+            f.measure = Some(f.face.id());
+        }
+    }
+}
+
+/// While the story flows, name each chosen subset on the runs it measures. Clear all frame
+/// bindings on import, and only the bindings for chosen families and styles on native reopen.
+/// Record the native frames' text and active font keys so reflow can preserve active bindings.
+/// Only threads for which `flows` returns `true` are prepared; it gets the thread's frames
+/// listed there first and whether reflow drops a frame listed again. At most
+/// [`MAX_FILE_FONTS`] subsets are chosen for a thread with a frame in `full`.
+fn carry_file_fonts_through_threads(
+    doc: &mut Document,
+    imported: bool,
+    full: &HashSet<NodeId>,
+    flows: impl Fn(&Document, &[NodeId], bool) -> bool,
+) -> Vec<ThreadFonts> {
+    let mut out = vec![];
+    // Use reflow's first occurrence rule and frame filter for both measurement and rebinding.
+    let mut seen = HashSet::new();
+    for mut thread in doc.text_threads.clone() {
+        let listed = thread.len();
+        thread.retain(|id| seen.insert(*id));
+        if !flows(doc, &thread, thread.len() != listed) {
+            continue;
+        }
+        thread.retain(|id| crate::cmd::threads::text_of(doc, *id).is_some());
+        let mut fonts = thread_file_fonts(doc, &thread);
+        if fonts.is_empty() {
+            continue;
+        }
+        let most = if thread.iter().any(|id| full.contains(id)) { MAX_FILE_FONTS } else { usize::MAX };
+        choose_thread_measuring_fonts(doc, &thread, &mut fonts, imported, most);
+        if !imported {
+            fonts.retain(|f| f.measure.is_some());
+            if fonts.is_empty() {
+                continue;
+            }
+        }
+        let frames: Vec<_> = thread
+            .into_iter()
+            .filter_map(|id| {
+                let t = crate::cmd::threads::text_of(doc, id)?;
+                let active_keys = if imported { HashSet::new() } else { t.file_fonts_in_use().iter().map(|font| font.key.clone()).collect() };
+                Some(ThreadFrame { id, original_text: (!imported).then(|| t.plain_text()), active_keys })
+            })
+            .collect();
+        for frame in &frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(frame.id).map(|n| &mut n.kind) else { continue };
+            if imported {
+                t.file_fonts = None;
+            } else if let Some(saved) = &mut t.file_fonts {
+                saved.fonts.retain(|font| !fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
+                if saved.fonts.is_empty() {
+                    t.file_fonts = None;
+                }
+            }
+            for r in &mut t.runs {
+                r.style.file_font_id = fonts.iter().find(|f| f.measure.is_some() && f.matches(&r.style)).and_then(|f| f.measure);
+            }
+        }
+        out.push((frames, fonts));
+    }
+    out
+}
+
+/// After flow, clear the runs' temporary face IDs and bind the chosen subsets for the text each
+/// frame now holds. Imports also bind fallbacks for installed faces. When a native frame receives
+/// a chosen subset, keep previously active references for other families and styles only if the
+/// frame's text is unchanged. Without a chosen subset, its remaining saved bindings keep their
+/// old hash.
+fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>) {
+    if carried.is_empty() {
+        return;
+    }
+    let db = FontDb::global();
+    let images = std::mem::take(&mut doc.images);
+    for (frames, fonts) in carried {
+        for ThreadFrame { id, original_text, active_keys } in frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { continue };
+            for r in &mut t.runs {
+                r.style.file_font_id = None;
+            }
+            let mut fonts = file_fonts_for_frame(t, &fonts);
+            if !fonts.is_empty() {
+                let text = t.plain_text();
+                if original_text.as_deref() == Some(text.as_str())
+                    && let Some(saved) = t.file_fonts.take()
+                {
+                    fonts.extend(saved.fonts.into_iter().filter(|font| active_keys.contains(&font.key)));
+                }
+                t.file_fonts = Some(Box::new(FileFonts::new(fonts, &text)));
+                db.bind_file_fonts(t, |key| images.get(key));
+            }
+            // Bounds, baselines and ink are all measured again in the faces now bound.
+            let (lay, ink) = vectorcraft_text::layout_and_ink(db, t);
+            t.cached_bounds = Some(lay.bounds);
+            t.cached_baselines = lay.baselines();
+            t.cached_ink = Some((lay.bounds, ink));
+        }
+    }
+    doc.images = images;
+}
+
+/// Bind a missing family and style's measuring subset only in frames that set type in it.
+/// For installed faces, keep the first subset covering the frame's type as a fallback.
+fn file_fonts_for_frame(t: &TextObject, fonts: &[ThreadFont]) -> Vec<FileFont> {
+    let mut fallbacks = HashSet::new();
+    fonts
+        .iter()
+        .filter(|f| f.measure.is_some() && t.runs.iter().any(|r| !r.text.is_empty() && f.matches(&r.style)))
+        .chain(fonts.iter().filter(|f| {
+            let name = (&f.reference.family, &f.reference.style);
+            f.available && !fallbacks.contains(&name) && f.covers(t) && fallbacks.insert(name)
+        }))
+        .map(|f| f.reference.clone())
+        .collect()
 }
 
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
@@ -474,7 +751,7 @@ pub(crate) fn page_or_editing_data(
             if let Some(editing) = opened.and_then(editing_only_attachment) {
                 let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
                 notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
-                initialize_file_threads(&mut doc, true);
+                initialize_file_threads(&mut doc, true, true);
                 let fonts = doc.composite_fonts.clone();
                 let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
                 for note in Session::refresh_text_bounds(&mut doc) {
@@ -616,9 +893,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 // copies of a font apart: read once, when the editing copy is.
                 let page_widths = std::cell::OnceCell::new();
                 let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
-                // Type all from the text document and nothing that needs the PDF part: the layers
-                // alone, the PDF part not imported. Else what was read of the layers is kept for
-                // reading them with the PDF part.
+                // Read the layers alone when the editing copy supplies all the art. Import the
+                // PDF part if its resources name an embedded font the type needs. If the layers
+                // alone are incomplete, keep what was read for reading them with the PDF part.
                 let mut layers = None;
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
@@ -627,8 +904,28 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     let read = vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths());
                     vectorcraft_doc::cancel::check()?;
                     match read {
-                        Ok((mut doc, warnings)) => {
+                        Ok((mut doc, mut warnings)) => {
+                            // When the PDF resources name a matching embedded font, import the
+                            // PDF part to gather the fonts its type actually uses.
+                            if opts.embedded_fonts
+                                && vectorcraft_eps::PageFonts::wanted_by(&doc, widths().embedded())
+                                && let Ok(r) = imported()
+                                && let Some(refitted) = refit_ai_layers(&doc, &r.document, |fonts| {
+                                    vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
+                                        editing_copy(o, opts)?,
+                                        &pages.sizes,
+                                        pages.user_unit,
+                                        opts.legacy_names,
+                                        widths(),
+                                        Some(fonts),
+                                    )
+                                    .ok()
+                                })
+                            {
+                                (doc, warnings) = refitted;
+                            }
                             doc.setup.bleed = pages.bleed;
+                            vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
                         }
@@ -648,12 +945,18 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // A page is empty only when nothing on it was skipped (an image that can't be
                         // decoded draws nothing either): its notes are at most the page's own.
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
-                        let copy_alone = || match &private {
-                            Some(private) => Some(editing_copy_alone(private, opts, widths())),
-                            None if layers.is_some() => {
-                                opened.as_ref().ok().and_then(|o| editing_copy(o, opts)).map(|p| editing_copy_alone(&p, opts, widths()))
-                            }
-                            None => None,
+                        let copy_alone = || {
+                            let decoded;
+                            let private = match &private {
+                                Some(private) => private,
+                                None if layers.is_some() => {
+                                    decoded = editing_copy(opened.as_ref().ok()?, opts)?;
+                                    &decoded
+                                }
+                                None => return None,
+                            };
+                            let fonts = vectorcraft_eps::PageFonts::of(&r.document);
+                            Some(editing_copy_alone(private, opts, widths(), Some(&fonts)))
                         };
                         let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)
@@ -792,7 +1095,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
     doc.type_measured.set(fonts_generation);
-    initialize_file_threads(&mut doc, restored);
+    initialize_file_threads(&mut doc, restored, !matches!(format.id, "vectorcraft" | "template"));
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }

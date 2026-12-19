@@ -796,6 +796,21 @@ pub fn hit_test_with_unfilled_interior_origin(doc: &Document, p: Point, opt: Hit
     hit_test_skipping_with_unfilled_interior_origin(doc, p, opt, &|_| false, true)
 }
 
+/// [`hit_test`] without [`HitOptions::unfilled_interiors`], and whether it hit nothing but passed an
+/// unfilled closed path holding `p`. Only then can a hit test with that option hit something, and
+/// [`hit_test_in_unfilled_interiors`] finds it with the second walk alone.
+pub fn hit_test_noting_unfilled_interiors(doc: &Document, p: Point, opt: HitOptions) -> (Option<Hit>, bool) {
+    hit_test_walk_noting_interiors(doc, p, HitOptions { unfilled_interiors: true, ..opt }, &|_| false, true)
+}
+
+/// The second walk of a hit test with [`HitOptions::unfilled_interiors`], after
+/// [`hit_test_noting_unfilled_interiors`] passed an unfilled closed path holding `p`. It tests each
+/// object over that path again, its strokes as well as its interior: a compound shape's members are
+/// reached only once its unfilled area counts as hit.
+pub fn hit_test_in_unfilled_interiors(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
+    hit_test_walk(doc, p, HitOptions { unfilled_interiors: true, ..opt }, &|_| false, true)
+}
+
 /// Visibility of source anchors in the active view, sharing clip geometry and a work budget
 /// across the candidates for one hover.
 pub struct SourceAnchorVisibility<'d> {
@@ -986,7 +1001,14 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
     let symbols = doc.kept_symbol_boxes().keeping(&locks.symbols);
     selected.iter().rev().copied().find(|&id| {
         let Some(chain) = doc.ancestry(id) else { return false };
-        let nodes: Vec<&Node> = chain.iter().filter_map(|a| doc.node(*a)).collect();
+        let stored: Vec<&Node> = chain.iter().filter_map(|a| doc.node(*a)).collect();
+        // Only a container around it can hide it by its mask.
+        if !stored.iter().rev().skip(1).any(|n| n.clips()) {
+            return false;
+        }
+        // Inside a blend's key, where the blend draws it.
+        let placed = placed_chain(&stored);
+        let nodes: Vec<&Node> = placed.iter().map(|(n, _)| n.as_ref()).collect();
         if nodes.len() != chain.len()
             || nodes.iter().any(|n| !n.visible || n.locked || n.is_template())
             || opt.scope.is_some_and(|s| !chain.contains(&s))
@@ -1144,7 +1166,11 @@ fn objects_at_layer(layer: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         let mut chain = Vec::new();
         let hit = plain(i == 0 && layer.clips(), || match &c.kind {
             NodeKind::Group { .. } | NodeKind::Intertwine { .. } => hit_children(c, p, opt, symbols, &skip, &mut chain, true).is_some(),
-            NodeKind::Blend { .. } => hit_children(c, p, opt, symbols, &skip, &mut chain, true).is_some() || hit_leaf(c, p, opt, symbols).is_some(),
+            NodeKind::Blend { .. } => {
+                let placed = placed_keys(c);
+                hit_children(placed.as_deref().unwrap_or(c), p, opt, symbols, &skip, &mut chain, true).is_some()
+                    || hit_leaf(c, p, opt, symbols).is_some()
+            }
             _ => hit_leaf(c, p, opt, symbols).is_some(),
         });
         if hit && seen.insert(c.id) {
@@ -1231,13 +1257,15 @@ fn leaves_at_once(doc: &Document, p: Point, opt: HitOptions) -> Result<Vec<Hit>,
         if !doc.is_editable_with(&locks, scope) {
             return Ok(hits);
         }
+        // Inside a blend's key, or a blend itself, where the blend draws its keys.
         let whole = if isolated.is_container() {
-            leaves_in(isolated, p, opt, &symbols, &on_locked, &mut chain, &mut hits)
+            let Some(isolated) = placed_node(doc, scope) else { return Ok(hits) };
+            leaves_in(&isolated, p, opt, &symbols, &on_locked, &mut chain, &mut hits)
         } else {
             // A single object isolated: only it hits, among its siblings.
             chain.pop();
-            let Some(parent) = chain.last().and_then(|id| doc.node(*id)) else { return Ok(hits) };
-            leaves_in(parent, p, opt, &symbols, &|id| id != scope || on_locked(id), &mut chain, &mut hits)
+            let Some(parent) = chain.last().and_then(|id| placed_node(doc, *id)) else { return Ok(hits) };
+            leaves_in(&parent, p, opt, &symbols, &|id| id != scope || on_locked(id), &mut chain, &mut hits)
         };
         let hits = hits.into_iter().map(finish).collect();
         return if whole { Ok(hits) } else { Err(hits) };
@@ -1303,9 +1331,11 @@ fn leaves_in(
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => {
                 leaves_in(c, p, opt, symbols, skip, chain, hits)
             }
-            // A blend's key objects first; its steps hit as the blend.
+            // A blend's key objects first, where it draws them ([`placed_keys`]); its steps hit
+            // as the blend.
             NodeKind::Blend { .. } => {
-                let whole = leaves_in(c, p, opt, symbols, skip, chain, hits);
+                let placed = placed_keys(c);
+                let whole = leaves_in(placed.as_deref().unwrap_or(c), p, opt, symbols, skip, chain, hits);
                 if whole && hits.len() < MAX_LEAVES_AT {
                     leaf(hits, chain);
                 }
@@ -1347,9 +1377,11 @@ pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeI
     if let Some(scope) = opt.scope
         && let Some(isolated) = doc.node(scope)
     {
+        // Inside a blend's key, or a blend itself, where the blend draws its keys.
+        let Some(placed) = placed_node(doc, scope) else { return out };
         if isolated.is_container() {
-            locked_children(isolated, p, opt, &symbols, &mut out);
-        } else if isolated.visible && isolated.locked && locked_hit(isolated, p, opt, &symbols) {
+            locked_children(&placed, p, opt, &symbols, &mut out);
+        } else if isolated.visible && isolated.locked && locked_hit(&placed, p, opt, &symbols) {
             out.push(isolated.id);
         }
         return out;
@@ -1418,11 +1450,10 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
             NodeKind::Layer { preview: false, .. } if !opt.ignore_layer_preview => {
                 locked_children(c, p, HitOptions { outline: true, ..opt }, symbols, out)
             }
-            NodeKind::Layer { .. }
-            | NodeKind::Group { .. }
-            | NodeKind::Intertwine { .. }
-            | NodeKind::Blend { .. }
-            | NodeKind::Envelope { editing: true, .. } => locked_children(c, p, opt, symbols, out),
+            NodeKind::Blend { .. } => locked_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, out),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => {
+                locked_children(c, p, opt, symbols, out)
+            }
             _ => {}
         }
     }
@@ -1437,12 +1468,158 @@ fn locked_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> boo
 /// [`hit_test`] tries them (its own clipping mask, and with `editable_only` none of its hidden,
 /// locked or template contents).
 fn object_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> bool {
-    let inside = || hit_children(n, p, opt, symbols, &|_| false, &mut Vec::new(), editable_only).is_some();
+    let inside = |n: &Node| hit_children(n, p, opt, symbols, &|_| false, &mut Vec::new(), editable_only).is_some();
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => inside(),
-        NodeKind::Blend { .. } => inside() || hit_leaf(n, p, opt, symbols).is_some(),
+        NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => inside(n),
+        NodeKind::Blend { .. } => inside(placed_keys(n).as_deref().unwrap_or(n)) || hit_leaf(n, p, opt, symbols).is_some(),
         _ => hit_leaf(n, p, opt, symbols).is_some(),
     }
+}
+
+/// How many blends with their keys placed [`placed_keys`] keeps on each thread: the pointer
+/// moving over a blend tests its keys again and again.
+const PLACED_KEPT: usize = 4;
+
+/// A blend with its keys where it draws them ([`placed_blend`]).
+struct PlacedBlend {
+    /// The blend with its keys placed, `None` when no key moves.
+    node: Option<Rc<Node>>,
+    /// The transform of each key from where it is stored to where it is drawn, in key order.
+    transforms: Vec<craft_geom::Affine>,
+}
+
+thread_local! {
+    /// The blends [`placed_blend`] keeps, the latest first: each as stored, with its placed keys
+    /// and transforms and the size the entry counts against [`LIVE_KEPT_SIZE`].
+    static PLACED: RefCell<Vec<(Node, Rc<PlacedBlend>, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Blend `n` with its keys where it draws them, for testing clicks on the keys: a stored spine,
+/// or Align to Path, moves and turns each key from where it is stored
+/// ([`crate::blend::blend_key_transforms`], as [`crate::blend::blend_expand`] places them). The
+/// keys keep their ids, so Direct and Group Selection still pick them. `None` when no key moves,
+/// and for objects other than blends. Test the blend's own art ([`hit_leaf`]) on `n`, not on this
+/// copy. The placement is kept as [`placed_blend`] says.
+fn placed_keys(n: &Node) -> Option<Rc<Node>> {
+    placed_blend(n)?.node.clone()
+}
+
+/// Blend `n` with its keys placed and the transform of each key ([`PlacedBlend`]): `None` for
+/// objects other than blends and for a blend with neither a spine nor Align to Path, whose keys
+/// stay where they are stored. The last [`PLACED_KEPT`] blends placed are kept until they change,
+/// as long as they and their placed copies add up to [`LIVE_KEPT_SIZE`] at most ([`art_size`]).
+fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    // A stored spine or Align to Path can move the keys.
+    if (spec.spine.is_none() || spec.no_spine) && spec.orientation != crate::live::BlendOrientation::AlignToPath {
+        return None;
+    }
+    let kept = PLACED.with_borrow_mut(|kept| {
+        let i = kept.iter().position(|(stored, ..)| stored == n)?;
+        let e = kept.remove(i);
+        let placed = e.1.clone();
+        kept.insert(0, e);
+        Some(placed)
+    });
+    if let Some(placed) = kept {
+        return Some(placed);
+    }
+    let transforms = crate::blend::blend_key_transforms(children, spec);
+    let placed = (!transforms.iter().all(|m| *m == craft_geom::Affine::IDENTITY)).then(|| {
+        let mut placed = n.clone();
+        if let NodeKind::Blend { children, .. } = &mut placed.kind {
+            for (key, &m) in children.iter_mut().zip(&transforms) {
+                if m != craft_geom::Affine::IDENTITY {
+                    Arc::make_mut(key).transform(m, false);
+                }
+            }
+        }
+        Rc::new(placed)
+    });
+    let placed = Rc::new(PlacedBlend { node: placed, transforms });
+    // The blend as stored and its placed copy, keys and spine.
+    let spine = spec.spine.as_ref().map_or(0, |s| s.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+    let size = art_size(std::slice::from_ref(n)).saturating_add(spine).saturating_mul(2);
+    if size <= LIVE_KEPT_SIZE {
+        PLACED.with_borrow_mut(|kept| {
+            while kept.len() >= PLACED_KEPT || kept.iter().map(|e| e.2).sum::<usize>().saturating_add(size) > LIVE_KEPT_SIZE {
+                kept.pop();
+            }
+            kept.insert(0, (n.clone(), placed.clone(), size));
+        });
+    }
+    Some(placed)
+}
+
+/// `nodes`, an object's ancestry with the outermost first, with each node inside a blend's key
+/// where the blend draws it. Each blend carries the placement of its own keys separately.
+fn placed_chain<'a>(nodes: &[&'a Node]) -> Vec<(Cow<'a, Node>, Option<Rc<PlacedBlend>>)> {
+    let child = |parent: &Node, n: &'a Node| -> Cow<'a, Node> {
+        parent.children().and_then(|c| c.iter().find(|c| c.id == n.id)).map_or(Cow::Borrowed(n), |c| Cow::Owned((**c).clone()))
+    };
+    let mut out: Vec<(Cow<'a, Node>, Option<Rc<PlacedBlend>>)> = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let parent = out.last();
+        let blend = parent.and_then(|(_, placement)| placement.as_ref()).and_then(|placement| placement.node.as_deref());
+        let here = match (blend, parent) {
+            (Some(parent), _) => child(parent, n),
+            (None, Some((Cow::Owned(parent), _))) => child(parent, n),
+            _ => Cow::Borrowed(*n),
+        };
+        let placement = placed_blend(&here);
+        out.push((here, placement));
+    }
+    out
+}
+
+/// Object `id` of `doc` where it is drawn inside a blend's key, with its own keys placed when it
+/// is a blend ([`placed_keys`], [`placed_chain`]): where a hit test that starts at it, as in
+/// isolation mode, looks for what it holds. `None` for an id `doc` does not hold.
+fn placed_node(doc: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
+    let nodes = doc.ancestry(id)?.iter().map(|a| doc.node(*a)).collect::<Option<Vec<&Node>>>()?;
+    let (last, placement) = placed_chain(&nodes).pop()?;
+    let placed = placement.as_ref().and_then(|placement| placement.node.as_deref());
+    Some(placed.map_or(last, |placed| Cow::Owned(placed.clone())))
+}
+
+/// The transform of a key in the blend's current placement.
+fn placed_key_transform(blend: &Node, placement: &PlacedBlend, key: NodeId) -> Option<craft_geom::Affine> {
+    let NodeKind::Blend { children, .. } = &blend.kind else { return None };
+    let index = children.iter().position(|c| c.id == key)?;
+    placement.transforms.get(index).copied()
+}
+
+/// The transform from the stored coordinates of object `id` in `doc` to its drawn position
+/// after blend key placement. Returns the identity for a missing object or one unaffected by
+/// blend placement. A nested blend places its keys from where the outer blend draws them.
+pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
+    let Some(nodes) = doc.ancestry(id).and_then(|chain| chain.iter().map(|a| doc.node(*a)).collect::<Option<Vec<&Node>>>()) else {
+        return craft_geom::Affine::IDENTITY;
+    };
+    let placed = placed_chain(&nodes);
+    let mut m = craft_geom::Affine::IDENTITY;
+    for pair in placed.windows(2) {
+        let [(outer, placement), (key, _)] = pair else { continue };
+        if let Some(placement) = placement
+            && let Some(t) = placed_key_transform(outer, placement, key.id)
+        {
+            m = t * m;
+        }
+    }
+    m
+}
+
+/// [`compound_part_at`] for object `id` of `doc` hit at `p` where it is drawn: inside a blend's
+/// key that the blend moves, `p` is taken back to where the key is stored first
+/// ([`drawn_transform`]). Returns `None` if `id` does not name a compound path or no part is under `p`.
+pub fn compound_part_hit(doc: &Document, id: NodeId, p: Point, tol: f64) -> Option<NodeId> {
+    let n = doc.node(id)?;
+    if !matches!(n.kind, NodeKind::Compound { .. }) {
+        return None;
+    }
+    let m = drawn_transform(doc, id);
+    let p = if m == craft_geom::Affine::IDENTITY { p } else { m.inverse() * p };
+    compound_part_at(n, p, tol)
 }
 
 /// [`hit_test`] passing over the nodes `skip` names (and their contents), and with
@@ -1465,18 +1642,29 @@ fn hit_test_skipping_with_unfilled_interior_origin(
     skip: &dyn Fn(NodeId) -> bool,
     editable_only: bool,
 ) -> (Option<Hit>, bool) {
-    let probe = InteriorProbe::open(opt.unfilled_interiors && !opt.path_only && !opt.outline);
-    let painted = hit_test_walk(doc, p, HitOptions { unfilled_interiors: false, ..opt }, skip, editable_only);
-    if painted.is_some() {
+    let (painted, passed_interior) = hit_test_walk_noting_interiors(doc, p, opt, skip, editable_only);
+    if !passed_interior {
         return (painted, false);
     }
-    if !opt.unfilled_interiors || opt.path_only || opt.outline || !probe.seen() {
-        return (None, false);
-    }
-    drop(probe);
     let interior = hit_test_walk(doc, p, opt, skip, editable_only);
     let found_interior = interior.is_some();
     (interior, found_interior)
+}
+
+/// The walk of [`hit_test_skipping`] that does not look inside unfilled closed paths, and whether it
+/// hit nothing but passed one holding `p` that `opt` would hit inside ([`InteriorProbe`]).
+fn hit_test_walk_noting_interiors(
+    doc: &Document,
+    p: Point,
+    opt: HitOptions,
+    skip: &dyn Fn(NodeId) -> bool,
+    editable_only: bool,
+) -> (Option<Hit>, bool) {
+    let wanted = opt.unfilled_interiors && !opt.path_only && !opt.outline;
+    let probe = InteriorProbe::open(wanted);
+    let painted = hit_test_walk(doc, p, HitOptions { unfilled_interiors: false, ..opt }, skip, editable_only);
+    let passed_interior = wanted && painted.is_none() && probe.seen();
+    (painted, passed_interior)
 }
 
 /// One walk of [`hit_test_skipping`], with `opt` as given.
@@ -1509,13 +1697,15 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
         if !doc.is_editable_with(&locks, scope) {
             return None;
         }
+        // Inside a blend's key, or a blend itself, where the blend draws its keys.
         if isolated.is_container() {
-            return hit_children(isolated, p, opt, &symbols, skip, &mut chain, editable_only).map(finish);
+            let isolated = placed_node(doc, scope)?;
+            return hit_children(&isolated, p, opt, &symbols, skip, &mut chain, editable_only).map(finish);
         }
         // A single object isolated (a path, an image…): only it hits, among its siblings.
         chain.pop();
-        let parent = chain.last().and_then(|id| doc.node(*id))?;
-        return hit_children(parent, p, opt, &symbols, &|id| id != scope || skip(id), &mut chain, editable_only).map(finish);
+        let parent = placed_node(doc, *chain.last()?)?;
+        return hit_children(&parent, p, opt, &symbols, &|id| id != scope || skip(id), &mut chain, editable_only).map(finish);
     }
     let mut chain = Vec::new();
     for layer in doc.layers.iter().rev() {
@@ -2256,9 +2446,9 @@ fn hit_children(
             }
             // Edit Contents: the envelope's content hits, undistorted.
             NodeKind::Envelope { editing: true, .. } => hit_children(c, p, opt, symbols, skip, chain, editable_only),
-            // A blend's key objects first (Direct and Group Selection pick them); its steps hit
-            // as the blend.
-            NodeKind::Blend { .. } => hit_children(c, p, opt, symbols, skip, chain, editable_only)
+            // A blend's key objects first, where it draws them ([`placed_keys`]): Direct and
+            // Group Selection pick them. Its steps hit as the blend.
+            NodeKind::Blend { .. } => hit_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, skip, chain, editable_only)
                 .or_else(|| hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })),
             _ => hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 }),
         });

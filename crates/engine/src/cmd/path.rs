@@ -455,8 +455,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     let st = s.doc_mut()?;
     if !held && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
         let options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
-        st.last_transform = Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options));
-        st.last_perspective = None;
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
     }
     ok()
 }

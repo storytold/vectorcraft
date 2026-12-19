@@ -321,6 +321,24 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN).map(|r| r.4), Some(1.0));
 }
 
+/// The raster a shadow or glow is filtered in is at most `MAX_CONTEXT_SIDE` pixels a side, the
+/// largest drawing context the renderer makes, even when it holds few pixels: a long thin shadow
+/// across the widest view the renderer draws spreads past the view's edges.
+#[test]
+fn a_long_thin_blur_is_filtered_within_the_largest_context_side() {
+    use crate::options::MAX_CONTEXT_SIDE;
+
+    let side = MAX_CONTEXT_SIDE as u16;
+    let reach = Rect::new(-100.0, 1.0, 70_000.0, 3.0);
+    for budget in [PIXEL_BUDGET, DRAG_PIXEL_BUDGET] {
+        let (x0, _, w, h, k) = filter_region_within(reach, (side, 4), 2.0, budget).unwrap();
+        assert!(u32::from(w) <= MAX_CONTEXT_SIDE && u32::from(h) <= MAX_CONTEXT_SIDE, "{w} × {h} at {k} within {budget} pixels");
+        // It still covers the view and the blur's spread on both sides, at that scale, to within
+        // the last raster pixel's rounding.
+        assert!(k < 1.0 && x0 < 0.0 && (f64::from(w) + 1.0) / k >= f64::from(side) + 2.0 * 5.0, "{w} at {k}");
+    }
+}
+
 /// A Rasterize image composed into a raster one band at a time ([`super::raster::image_bands`])
 /// gives the pixels that composing the whole image gives, in a straight view and in a turned one;
 /// each band reads at most the budget's pixels of the image, and the bands cover every row that

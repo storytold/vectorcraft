@@ -9974,6 +9974,166 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
 }
 
+/// Closing a document lets go of the boxes kept for its objects, also when the one left open is not measured again,
+/// and when none is left.
+#[test]
+fn closing_a_document_lets_go_of_its_kept_boxes() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut uids = vec![];
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 15, "height": 10})).unwrap();
+        assert!(app.content_bounds().is_some());
+        uids.push(app.session.active().unwrap().uid);
+    }
+    let kept = |app: &VectorcraftApp| {
+        let mut sources: Vec<u64> = app.canvas.content_bounds_sources.keys().copied().collect();
+        let mut spans: Vec<u64> = app.canvas.content_bounds.iter().map(|((uid, _), _)| *uid).collect();
+        sources.sort_unstable();
+        spans.sort_unstable();
+        assert_eq!(sources, spans);
+        sources
+    };
+    assert_eq!(kept(&app), uids);
+    app.session.execute("file.close", &json!({"index": 1})).unwrap();
+    app.sync_views();
+    assert_eq!(kept(&app), uids[..1], "the open document keeps its boxes");
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.sync_views();
+    assert!(app.session.documents().is_empty());
+    assert!(kept(&app).is_empty(), "no document is open");
+}
+
+/// The span of the active drawing's art and artboards, every object measured.
+fn whole_span(app: &VectorcraftApp) -> Option<craft_geom::Rect> {
+    let doc = &app.session.active().unwrap().doc;
+    let boards = doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
+    craft_geom::union_opt(doc.art_bounds(), boards)
+}
+
+/// The canvas's scroll range after 20 moves of one object among 5,000 takes 20 measured objects, and one after a typed
+/// character.
+#[test]
+fn an_edit_measures_the_changed_objects_of_the_drawing() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let mut doc = vectorcraft_doc::Document::new(800.0, 600.0);
+    let layer = doc.layers[0].id;
+    for i in 0..5_000 {
+        let (x, y) = (f64::from(i % 100) * 8.0, f64::from(i / 100) * 12.0);
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 6.0, y + 9.0));
+        let n = Node::path(doc.alloc_id(), path, vectorcraft_doc::Appearance::default_art());
+        doc.insert(Some(layer), i as usize, n).unwrap();
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(doc, None);
+    let type_id = app.run("text.create", json!({"x": 700, "y": 590, "text": "Ab", "font": "Source Sans 3"})).unwrap()["id"].clone();
+    let measured = |app: &mut VectorcraftApp| {
+        let before = vectorcraft_doc::visual_boxes_measured();
+        let span = app.content_bounds();
+        let count = vectorcraft_doc::visual_boxes_measured() - before;
+        assert_eq!(span, whole_span(app));
+        count
+    };
+    assert_eq!(measured(&mut app), 5_001, "the first measure takes in every object");
+
+    let id = app.session.active().unwrap().doc.layers[0].children().unwrap()[2_500].id.0;
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let moves: usize = (0..20)
+        .map(|_| {
+            app.run("object.move", json!({"dx": 50, "dy": -9})).unwrap();
+            measured(&mut app)
+        })
+        .sum();
+    assert_eq!(moves, 20);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(measured(&mut app), 1, "Undo measures the object it moves back");
+    app.run("text.editRange", json!({"id": type_id, "start": 2, "end": 2, "insert": "c"})).unwrap();
+    assert_eq!(measured(&mut app), 1, "one more character measures the type alone");
+
+    app.run("select.set", json!({"ids": [type_id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 3, "end": 3}));
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The keymap builds in the first pass.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    measured(&mut app);
+    // The frame can measure the span before or after the type takes the character, and it measures the edited type for
+    // other marks too.
+    let before = vectorcraft_doc::visual_boxes_measured();
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("d".into())]);
+    let span = app.content_bounds();
+    let count = vectorcraft_doc::visual_boxes_measured() - before;
+    let type_id = vectorcraft_doc::NodeId(type_id.as_u64().unwrap());
+    let NodeKind::Text(typed) = &app.session.active().unwrap().doc.node(type_id).unwrap().kind else { panic!("type") };
+    assert_eq!(typed.plain_text(), "Abcd", "the document holds the typed character");
+    assert_eq!(span, whole_span(&app));
+    assert!(count < 1_000, "a typed character does not measure the drawing again: {count} objects");
+}
+
+/// The scroll range is that of the whole drawing after symbol, effect, clipping and envelope edits, undone and redone,
+/// and after a font that an envelope's type is set in is installed.
+#[test]
+fn the_kept_drawing_span_follows_every_kind_of_edit() {
+    use vectorcraft_text::test_fonts::{FULL_WIDTH_CHARS, FULL_WIDTH_FAMILY, full_width_font};
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady_fonts = vectorcraft_text::test_fonts::steady_fonts(fonts);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let check = |app: &mut VectorcraftApp, what: &str| {
+        let span = app.content_bounds();
+        assert_eq!(span, whole_span(app), "{what}");
+        span.unwrap()
+    };
+    let mut ids = vec![];
+    for i in 0..40 {
+        let made = app.run("shape.rectangle", json!({"x": 300 + i * 20, "y": 20, "width": 15, "height": 10})).unwrap();
+        ids.push(made["id"].as_u64().unwrap());
+    }
+    check(&mut app, "rectangles");
+    let step = |app: &mut VectorcraftApp, command: &str, p: serde_json::Value| {
+        let made = app.run(command, p).unwrap_or_else(|e| panic!("{command}: {e}"));
+        check(app, command);
+        made
+    };
+    step(&mut app, "select.set", json!({"ids": ids[..3]}));
+    step(&mut app, "symbol.new", json!({"name": "Mark"}));
+    step(&mut app, "symbol.place", json!({"name": "Mark", "x": 1500, "y": 900}));
+    step(&mut app, "object.scale", json!({"sx": 300, "sy": 120}));
+    step(&mut app, "object.rotate", json!({"angle": 30}));
+    step(&mut app, "symbol.options", json!({"name": "Mark", "nineSlice": true}));
+    step(&mut app, "symbol.edit", json!({"name": "Mark"}));
+    step(&mut app, "select.all", json!({}));
+    step(&mut app, "object.scale", json!({"sx": 250, "sy": 250}));
+    step(&mut app, "symbol.exitEditing", json!({}));
+    step(&mut app, "select.set", json!({"ids": ids[10..20]}));
+    step(&mut app, "object.group", json!({}));
+    step(&mut app, "effect.apply", json!({"effect": "stylize.dropShadow"}));
+    step(&mut app, "object.hide", json!({}));
+    step(&mut app, "select.set", json!({"ids": ids[20..30]}));
+    step(&mut app, "object.clippingMask.make", json!({}));
+    step(&mut app, "object.clippingMask.release", json!({}));
+    step(&mut app, "select.set", json!({"ids": [ids[35]]}));
+    step(&mut app, "object.arrange.sendToBack", json!({}));
+    step(&mut app, "edit.clear", json!({}));
+    step(&mut app, "text.create", json!({"x": -400, "y": 50, "text": FULL_WIDTH_CHARS, "font": FULL_WIDTH_FAMILY, "size": 60}));
+    step(&mut app, "object.envelope.makeWithWarp", json!({"style": "flag"}));
+
+    let steps = app.session.active().unwrap().history.undo.len();
+    for _ in 0..steps {
+        app.run("edit.undo", json!({})).unwrap();
+        check(&mut app, "undo");
+    }
+    for _ in 0..steps {
+        app.run("edit.redo", json!({})).unwrap();
+        check(&mut app, "redo");
+    }
+    let before = check(&mut app, "the last edit");
+    assert!(fonts.add_font(full_width_font().expect("the test font builds")) > 0, "the font is new");
+    assert_ne!(check(&mut app, "a font installed"), before, "the envelope draws its type in the new font");
+}
+
 #[test]
 fn the_canvas_measures_a_linked_image_again_when_the_file_grows() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -10076,6 +10236,56 @@ fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_p
         app_step(&mut app, &ctx, vec![]);
     }
     assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
+}
+
+/// With the Selection tool, Object Highlighting, the tool's hover and its cursor hit-test the document once for each
+/// point the pointer moves to, and once after an edit under a resting pointer, whether or not an object is selected.
+#[test]
+fn a_hover_hit_tests_the_document_once_for_each_point() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let mut counts = Vec::new();
+    for selected in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let shape = |app: &mut VectorcraftApp, x: i32| {
+            let id = app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"ids": [id], "color": "#ff0000"})).unwrap();
+            id
+        };
+        let under = shape(&mut app, 50);
+        let other = shape(&mut app, 280);
+        app.run("select.set", json!({"ids": if selected { vec![other] } else { vec![] }})).unwrap();
+        app.ui.task_bar = false;
+        app.select_tool("selection");
+        let ctx = crate::testing::ui_context();
+        for _ in 0..3 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let canvas = app.canvas_view().unwrap();
+        let at = |i: i32| egui::Event::PointerMoved(canvas.to_screen(Point::new(70.0 + f64::from(i), 130.0)));
+        // Empty frames advance the clock past HOVER_STILL_SECS, so the view is still.
+        app_step(&mut app, &ctx, vec![at(0)]);
+        for _ in 0..20 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let tested = |app: &mut VectorcraftApp, events: &dyn Fn(i32) -> Vec<egui::Event>| {
+            let before = app.session.selection_hit_tests();
+            for i in 1..=10 {
+                app_step(app, &ctx, events(i));
+            }
+            app.session.selection_hit_tests() - before
+        };
+        let mut blue = 0xa0;
+        let (moving, still) = crate::testing::without_placed_reads(|| {
+            let moving = tested(&mut app, &|i| vec![at(i)]);
+            // Another color in each run, so that every run edits the document.
+            blue += 1;
+            app.run("paint.setFill", json!({"ids": [under], "color": format!("#0000{blue:02x}")})).unwrap();
+            (moving, tested(&mut app, &|_| vec![]))
+        });
+        counts.push((selected, moving, still));
+    }
+    assert_eq!(counts, [(false, 10, 1), (true, 10, 1)], "(an object is selected, tests over ten moves, tests over ten still passes after an edit)");
 }
 
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the

@@ -10,6 +10,7 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+mod font_audit;
 pub mod font_collection;
 mod font_components;
 mod font_design;
@@ -19,6 +20,7 @@ mod font_import;
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;
+pub mod font_specimen;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
@@ -118,6 +120,8 @@ pub struct Session {
     pub fill_active: bool,
     /// Internal clipboard: the copied objects and the document resources they use.
     pub clipboard: Clipboard,
+    /// The geometry that Copy Repeater Geometry copied last, for Paste Repeater Geometry.
+    pub(crate) repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
@@ -213,6 +217,8 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
+    saved_files: Vec<cmd::fileio::SavedFile>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
     tool_panic: Option<EngineError>,
     /// How many times switching or closing documents, or replacing the active one, has started the
@@ -582,6 +588,11 @@ pub struct Session {
     /// dropped press selects again, with changes made by outside commands during the press
     /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
+    /// The last press took a dialog's live preview off the document
+    /// ([`Session::leave_dialog_preview`]). The marker lasts through release and a pending edit,
+    /// so an interaction the gesture begins, typing at the caret it placed included, is marked
+    /// [`crate::Interaction::over_dialog_preview`]. Choosing another tool clears it.
+    pub(crate) press_left_dialog_preview: bool,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
     /// The rulers' origin being dragged out of their corner ([`Session::ruler_origin_drag`]).
@@ -673,7 +684,9 @@ mod session;
 pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
-pub use command_sets::{DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
+pub use command_sets::{
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, waits_for_plugin_loads, waits_for_tool_edit,
+};
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
