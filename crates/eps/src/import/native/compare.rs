@@ -139,8 +139,10 @@ pub(super) fn comparison_render(
     scale: f64,
     samples: u32,
 ) -> vectorcraft_render::Rendered {
-    // Solid-painted PostScript image masks keep the same hard pixels as the editable layers.
-    let opts = vectorcraft_render::RenderOptions { skip_templates: true, ..Default::default() };
+    // A solid-painted PostScript mask is editable on both sides, but a flattened page or
+    // drawn envelope can still represent it as an ordinary image. Compare both with smooth
+    // sampling so differences at the original mask pixel edges do not reject live artwork.
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
     let rendered = renderer.render_region_with(doc, rect, scale * f64::from(samples), &opts);
     if samples == 1 {
         return rendered;
