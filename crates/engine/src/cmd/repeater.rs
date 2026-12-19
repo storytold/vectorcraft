@@ -220,6 +220,28 @@ fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Docum
     Ok(())
 }
 
+/// Check the Template Repeaters that hold the `edited` ones in `staged`, the document `doc` after
+/// the edit: each one that had a source to place in `doc` still has one. [`layouts_valid`] checks
+/// that every Repeater around the edited ones lays out.
+fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in edited.iter().flat_map(|id| staged.ancestry(*id).unwrap_or_default()) {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(NodeKind::Repeat(spec)) = staged.node(id).map(|n| &n.kind) else { continue };
+        let RepeatKind::Repeater(grid) = &spec.kind else { continue };
+        if validate_template_sources(spec, grid, staged, cmd).is_err()
+            && let Some(NodeKind::Repeat(was)) = doc.node(id).map(|n| &n.kind)
+            && let RepeatKind::Repeater(old) = &was.kind
+            && validate_template_sources(was, old, doc, cmd).is_ok()
+        {
+            return Err(bad(cmd, "the Template Repeater around this one needs a named source with positive width and height"));
+        }
+    }
+    Ok(())
+}
+
 struct BackdropSampler<'a> {
     source: &'a Document,
     // Build the rendering document only when a boundary actually needs a sample.
@@ -956,12 +978,13 @@ fn layouts_valid(staged: &Document, changed: &[NodeId]) -> bool {
     valid
 }
 
-/// [`layouts_valid`] for Repeater `id` of `doc` with `spec` in its place.
-fn replacement_valid(doc: &Document, id: NodeId, spec: &RepeatSpec) -> bool {
+/// `doc` with `spec` in place of Repeater `id`.
+fn replacing(doc: &Document, id: NodeId, spec: &RepeatSpec) -> Document {
     let mut staged = doc.clone();
-    let Some(node) = staged.node_mut(id) else { return false };
-    node.kind = NodeKind::Repeat(spec.clone());
-    layouts_valid(&staged, &[id])
+    if let Some(node) = staged.node_mut(id) {
+        node.kind = NodeKind::Repeat(spec.clone());
+    }
+    staged
 }
 
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1005,6 +1028,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     if changes.is_empty() {
         return Ok(json!({ "changed": 0 }));
     }
+    validate_containing(doc, &staged, &reps, C)?;
     if !layouts_valid(&staged, &reps) {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }

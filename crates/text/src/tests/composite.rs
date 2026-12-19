@@ -391,6 +391,25 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     assert_eq!(db.stored_family("No Such Kana Font", "Regular"), None);
 }
 
+/// Coverage in a case setting is checked on the characters drawn: the capitals in All Caps, and in
+/// place of the lowercase letters in Small Caps.
+#[test]
+fn composite_cased_coverage_checks_the_characters_drawn() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs = ['H', 'a'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = FileFontInfo { family: "Cased Roman Test".into(), style: "Regular".into(), ..Default::default() };
+    assert_eq!(db.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+    let mut f = mixed("Cased");
+    f.parts.roman.font = "Cased Roman Test".into();
+    db.set_composite_font(&f);
+    let lacking = |st: &CharStyle| db.composite_cased_coverage("Cased", &["hHa"], st).unwrap().lacking;
+    let plain = CharStyle::default();
+    assert_eq!(lacking(&plain), ['h']);
+    assert_eq!(lacking(&CharStyle { all_caps: true, ..plain.clone() }), ['A']);
+    assert_eq!(lacking(&CharStyle { small_caps: Some(70.0), ..plain }), ['A']);
+}
+
 /// A composite font resolves to its base font as an exact match, lists first in the font menus,
 /// and is gone from them once removed.
 #[test]

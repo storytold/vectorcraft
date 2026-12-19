@@ -1,3 +1,5 @@
+use vectorcraft_doc::{Node, NodeKind, RepeatSpec};
+
 use super::{Arc, Document, NodeId, Selection};
 
 #[cfg(test)]
@@ -34,6 +36,8 @@ pub struct HistoryEntry {
     /// The built-in effect the step applied or edited, when the step is named after it
     /// ([`Session::edit_effect`]).
     pub(crate) effect: Option<&'static str>,
+    /// The step name, its objects, and how the step acted on them ([`step_subject`]).
+    pub(crate) subject: Option<(&'static str, StepSubject, Acted)>,
     /// A number no other step takes ([`History::step`]).
     serial: u64,
     /// Original and changed new-art paints, only for steps that change them: a document color mode
@@ -162,6 +166,7 @@ impl Clone for HistoryEntry {
             next: self.next,
             named: self.named.clone(),
             effect: self.effect,
+            subject: self.subject.clone(),
             serial: self.serial,
             color_mode_paints: self.color_mode_paints.clone(),
             metadata_bytes: self.metadata_bytes,
@@ -206,6 +211,298 @@ impl NamedStep {
     }
 }
 
+/// The objects a step acted on, as its name in History and Edit › Undo and Redo says them
+/// ([`HistoryEntry::subject`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepSubject {
+    /// One object: its name as the Layers panel holds it, or its kind (`Rectangle`).
+    One {
+        /// The object's name, at most [`SUBJECT_NAME_CHARS`] characters, else its kind.
+        name: String,
+        /// `name` is the object's kind, which VectorCraft gives, not a name the user typed.
+        built_in: bool,
+    },
+    /// Two or more objects, by count.
+    Many(usize),
+}
+
+/// The most characters of an object's own name a step name shows; a longer name ends in `…`.
+pub const SUBJECT_NAME_CHARS: usize = 32;
+
+impl StepSubject {
+    /// The English step name for step `step` acting on these objects: `Nudge Rectangle`,
+    /// `Move “Logo”`, `Move 3 Objects`.
+    pub fn label(&self, step: &str) -> String {
+        match self {
+            StepSubject::One { name, built_in: true } => format!("{step} {name}"),
+            StepSubject::One { name, built_in: false } => format!("{step} “{name}”"),
+            StepSubject::Many(n) => format!("{step} {n} Objects"),
+        }
+    }
+}
+
+/// Where the objects a step names are found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Acted {
+    /// Selected before the step, and changed by it.
+    Changed,
+    /// Selected before the step, and gone after it.
+    Removed,
+    /// Selected after the step, and made by it.
+    Added,
+}
+
+/// The step names that also name the objects they acted on, and where those objects are.
+const SUBJECT_STEPS: [(&str, Acted); 17] = [
+    ("Nudge", Acted::Changed),
+    ("Move", Acted::Changed),
+    ("Transform", Acted::Changed),
+    ("Rotate", Acted::Changed),
+    ("Scale", Acted::Changed),
+    ("Reflect", Acted::Changed),
+    ("Shear", Acted::Changed),
+    ("Fill Color", Acted::Changed),
+    ("Stroke Color", Acted::Changed),
+    ("Clear", Acted::Removed),
+    ("Copy", Acted::Added),
+    ("Duplicate", Acted::Added),
+    ("Paste", Acted::Added),
+    ("Paste in Front", Acted::Added),
+    ("Paste in Back", Acted::Added),
+    ("Paste in Place", Acted::Added),
+    ("Paste on All Artboards", Acted::Added),
+];
+
+/// Whether the step names objects it added.
+pub(crate) fn names_added_objects(label: &str) -> bool {
+    SUBJECT_STEPS.contains(&(label, Acted::Added))
+}
+
+/// The most selected objects whose step is checked for [`step_subject`]: a step on more is named
+/// by its label alone, so that a large selection costs no lookups.
+pub(crate) const SUBJECT_CHECK_LIMIT: usize = 16;
+
+/// The objects step `label` acted on, with the step name they were found for, when the step is
+/// one of [`SUBJECT_STEPS`] and acted on whole selected objects: each object selected before a
+/// step that changes or removes art was changed or removed by it, and each object selected after a
+/// step that adds art is new and the selection covers all added nodes. A change step can also name
+/// newly selected copies when the originals are untouched. A container counts as changed when its
+/// own fields differ or every member changed.
+/// Returns `None` for other steps, steps that add artboards, partial-object selections, selections
+/// that include both a container and its descendant, and selections of more than
+/// [`SUBJECT_CHECK_LIMIT`] objects.
+pub(crate) fn step_subject(
+    label: &str,
+    before: &Document,
+    before_sel: &Selection,
+    after: &Document,
+    after_sel: &Selection,
+) -> Option<(&'static str, StepSubject, Acted)> {
+    if after.artboards.len() > before.artboards.len() {
+        return None;
+    }
+    let &(step, mut acted) = SUBJECT_STEPS.iter().find(|(s, _)| *s == label)?;
+    let mut sel = match acted {
+        Acted::Added => after_sel,
+        Acted::Changed | Acted::Removed => before_sel,
+    };
+    let path_doc = if matches!(acted, Acted::Removed) { before } else { after };
+    // Fresh IDs establish that the copies are new without searching for them in the old tree.
+    let copy_candidate =
+        matches!(acted, Acted::Changed) && valid_subject_selection(after_sel) && after_sel.objects.iter().all(|id| id.0 >= before.peek_next_id());
+    let mut paths = subject_paths(sel, |id| path_doc.index_path(id))?;
+    let mut shown = None;
+    if let Acted::Removed = acted {
+        for (&id, path) in sel.objects.iter().zip(&paths) {
+            if !removed(before, after, path, id) {
+                return None;
+            }
+            shown = before.node_at(path);
+        }
+    } else {
+        let mut was = before_nodes(before, &sel.objects, &paths);
+        if copy_candidate {
+            // Shared originals establish that no member of a selected container changed either.
+            if !paths.iter().zip(&was).all(|(p, was)| matches!((*was, after.node_at(p)), (Some(a), Some(b)) if std::ptr::eq(a, b))) {
+                return None;
+            }
+            acted = Acted::Added;
+            sel = after_sel;
+            paths = subject_paths(sel, |id| after.index_path(id))?;
+            was = before_nodes(before, &sel.objects, &paths);
+        }
+        let mut added_nodes = 0;
+        for (path, was) in paths.iter().zip(was) {
+            let now = after.node_at(path)?;
+            let fits = match acted {
+                Acted::Added => was.is_none(),
+                _ => was.is_some_and(|was| changed(was, now)),
+            };
+            if !fits {
+                return None;
+            }
+            if acted == Acted::Added {
+                added_nodes += subtree_node_count(now);
+            }
+            shown = Some(now);
+        }
+        if acted == Acted::Added && after.peek_next_id().checked_sub(before.peek_next_id()) != Some(added_nodes) {
+            return None;
+        }
+    }
+    let subject = match sel.objects.len() {
+        1 => {
+            let node = shown?;
+            match node.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) if name.chars().count() > SUBJECT_NAME_CHARS => {
+                    StepSubject::One { name: format!("{}…", name.chars().take(SUBJECT_NAME_CHARS - 1).collect::<String>()), built_in: false }
+                }
+                Some(name) => StepSubject::One { name: name.to_string(), built_in: false },
+                None => StepSubject::One { name: node.kind_label().to_string(), built_in: true },
+            }
+        }
+        n => StepSubject::Many(n),
+    };
+    Some((step, subject, acted))
+}
+
+/// Count the nodes given fresh IDs when a subtree is copied, including its opacity masks.
+fn subtree_node_count(node: &Node) -> u64 {
+    let mut count = 0;
+    node.walk(&mut |n| {
+        count += 1;
+        if let Some(mask) = &n.extras().mask {
+            count += subtree_node_count(&mask.art);
+        }
+    });
+    count
+}
+
+/// Whether the selection contains a bounded number of whole objects.
+fn valid_subject_selection(sel: &Selection) -> bool {
+    !sel.objects.is_empty() && sel.objects.len() <= SUBJECT_CHECK_LIMIT && !has_partial_picks(sel)
+}
+
+/// Paths to the selected objects when none contains another selected object.
+fn subject_paths(sel: &Selection, index_path: impl FnMut(NodeId) -> Option<Vec<usize>>) -> Option<Vec<Vec<usize>>> {
+    if !valid_subject_selection(sel) {
+        return None;
+    }
+    let paths: Vec<_> = sel.objects.iter().copied().map(index_path).collect::<Option<_>>()?;
+    for (i, path) in paths.iter().enumerate() {
+        if paths[..i].iter().any(|other| path.starts_with(other) || other.starts_with(path)) {
+            return None;
+        }
+    }
+    Some(paths)
+}
+
+/// Whether the object `id`, which `before` holds at `path`, is gone after the step: the group or
+/// layer that held it is gone, or no longer holds it. The holder is looked up rather than the
+/// object, since a lookup table finds an object that is gone only by walking the whole tree. A
+/// layer (a path one long) is never counted as removed.
+fn removed(before: &Document, after: &Document, path: &[usize], id: NodeId) -> bool {
+    let Some((_, parent)) = path.split_last() else { return false };
+    if parent.is_empty() {
+        return false;
+    }
+    let Some(parent) = before.node_at(parent) else { return false };
+    after.node(parent.id).is_none_or(|p| !p.children().is_some_and(|members| members.iter().any(|m| m.id == id)))
+}
+
+/// Whether the selection includes picks that a whole-object subject would not describe.
+pub(crate) fn has_partial_picks(sel: &Selection) -> bool {
+    !sel.anchors.is_empty()
+        || !sel.segments.is_empty()
+        || sel.symbol_part.is_some()
+        || sel.on_path_member.is_some()
+        || !sel.type_paths.is_empty()
+        || !sel.guides.is_empty()
+        || !sel.slices.is_empty()
+}
+
+/// Whether a node's own fields changed, or every member of a container changed in place.
+fn changed(a: &Node, b: &Node) -> bool {
+    if std::ptr::eq(a, b) || a.id != b.id {
+        return false;
+    }
+    match (a.children(), b.children()) {
+        // Comparing two masks can walk their art even when the snapshots share it.
+        (None, None) => (a.extras().mask.is_none() || b.extras().mask.is_none()) && a != b,
+        (Some(was), Some(now)) => {
+            container_fields_changed(a, b) || (!was.is_empty() && was.len() == now.len() && was.iter().zip(now).all(|(x, y)| changed(x, y)))
+        }
+        _ => true,
+    }
+}
+
+/// Whether extras can be compared without comparing two pieces of detached artwork.
+fn can_compare_extras(a: &Node, b: &Node) -> bool {
+    let (a, b) = (a.extras(), b.extras());
+    (a.mask.is_none() || b.mask.is_none()) && (a.mounted_live_source.is_none() || b.mounted_live_source.is_none())
+}
+
+/// Whether a container's fields other than its members changed.
+fn container_fields_changed(a: &Node, b: &Node) -> bool {
+    let Node { id: _, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
+    if *name != b.name
+        || *visible != b.visible
+        || *locked != b.locked
+        || *opacity != b.opacity
+        || *blend != b.blend
+        || *isolate != b.isolate
+        || *knockout != b.knockout
+        || *knockout_shape != b.knockout_shape
+        || *appearance != b.appearance
+        || *bbox_angle != b.bbox_angle
+        || (can_compare_extras(a, b) && *extras != b.extras)
+    {
+        return true;
+    }
+    match (kind, &b.kind) {
+        (
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pr, dim_images: d },
+        ) => (color, template, printable, clip, preview, dim_images) != (c, t, p, cl, pr, d),
+        (NodeKind::Group { children: _, clip: a }, NodeKind::Group { children: _, clip: b }) => a != b,
+        (NodeKind::Compound { children: _, rule: a }, NodeKind::Compound { children: _, rule: b }) => a != b,
+        (NodeKind::Blend { children: _, spec: a }, NodeKind::Blend { children: _, spec: b }) => a != b,
+        (
+            NodeKind::Envelope { content: _, kind, fidelity, editing, options, frame },
+            NodeKind::Envelope { content: _, kind: k, fidelity: f, editing: e, options: o, frame: fr },
+        ) => (kind, fidelity, editing, options, frame) != (k, f, e, o, fr),
+        (NodeKind::Repeat(RepeatSpec { kind: a, source: _ }), NodeKind::Repeat(RepeatSpec { kind: b, source: _ })) => a != b,
+        _ => std::mem::discriminant(kind) != std::mem::discriminant(&b.kind),
+    }
+}
+
+/// The nodes `ids` in `before`, `None` for each one it doesn't hold; the document after the step
+/// holds them at `paths`. Each is looked for first at that path, then by id without building a
+/// lookup table for `before`. IDs at or above the old allocation counter skip the lookup, and
+/// older IDs missing at their expected paths are looked up in one batch.
+fn before_nodes<'a>(before: &'a Document, ids: &[NodeId], paths: &[Vec<usize>]) -> Vec<Option<&'a Node>> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    for (&id, path) in ids.iter().zip(paths) {
+        let node = before.node_at(path).filter(|n| n.id == id);
+        if node.is_none() && id.0 < before.peek_next_id() {
+            missing.push(id);
+        }
+        out.push(node);
+    }
+    if !missing.is_empty() {
+        let paths = before.index_paths(missing);
+        for (slot, id) in out.iter_mut().zip(ids) {
+            if slot.is_none()
+                && let Some(p) = paths.get(id)
+            {
+                *slot = before.node_at(p);
+            }
+        }
+    }
+    out
+}
+
 impl HistoryEntry {
     /// A step keeping `doc` and `selection`, as they were before the edit that made `next`.
     pub(crate) fn kept(label: String, doc: Arc<Document>, selection: Arc<Selection>, next: &Document) -> Self {
@@ -222,6 +519,7 @@ impl HistoryEntry {
             next: std::ptr::from_ref(next) as usize,
             named: None,
             effect: None,
+            subject: None,
             serial: next_serial(),
             group_redo: false,
             color_mode_paints: None,
@@ -247,6 +545,19 @@ impl HistoryEntry {
     /// was recorded.
     pub fn effect(&self) -> Option<&'static str> {
         self.effect.filter(|id| effect_step_label(id) == Some(self.label.as_str()))
+    }
+
+    /// The objects the step acted on ([`step_subject`]), while the step's label is still the one
+    /// they were found for: `None` for any other step, and for one whose label was changed since
+    /// it was recorded.
+    pub fn subject(&self) -> Option<&StepSubject> {
+        self.subject.as_ref().filter(|(step, _, _)| *step == self.label).map(|(_, s, _)| s)
+    }
+
+    /// The step's English name: its label, with the objects it acted on when it names them
+    /// ([`HistoryEntry::subject`], `Nudge Rectangle`).
+    pub fn described(&self) -> String {
+        self.subject().map_or_else(|| self.label.clone(), |s| s.label(&self.label))
     }
 
     /// A number no other step takes ([`History::step`]). Undo and Redo make the step they move
@@ -277,6 +588,7 @@ impl HistoryEntry {
             next: Arc::as_ptr(now) as usize,
             named: None,
             effect: None,
+            subject: None,
             serial: next_serial(),
             group_redo: false,
             color_mode_paints: None,

@@ -312,7 +312,7 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         }],
         ..Default::default()
     };
-    let mut reported = None;
+    let mut asked = false;
     host_services::WindowsClipboardKeys::default().route(
         &ctx,
         &mut raw,
@@ -320,13 +320,13 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         || None,
         |offer| {
             assert!(offer.is_none());
-            let result = Err(craft::platform::clipboard::ClipboardError::Busy);
-            reported = result.as_ref().err().map(ToString::to_string);
-            result
+            asked = true;
+            Err(craft::platform::clipboard::ClipboardError::Busy)
         },
     );
-    assert_eq!(reported.as_deref(), Some(craft::platform::clipboard::ClipboardError::Busy.to_string().as_str()));
-    assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), reported);
+    assert!(asked, "the paste asked for the clipboard's text");
+    let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+    assert_eq!(reported.as_deref(), Some("another app is using the clipboard. Try pasting again."));
     assert!(raw.events.is_empty());
 }
 

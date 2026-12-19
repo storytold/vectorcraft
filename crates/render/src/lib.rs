@@ -25,7 +25,7 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
-pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use fx::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -270,7 +270,7 @@ pub struct Renderer {
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
-    type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
+    type_edges: FrameCache<(usize, Ink, bool, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
