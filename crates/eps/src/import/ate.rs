@@ -1732,8 +1732,8 @@ fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed:
     let count = elements.iter().flat_map(points_of).flatten().count() + elements.iter().filter(|el| matches!(el, PathEl::ClosePath)).count();
     // Reserve up to four points for each bracket segment; thin the remaining polygon.
     let every = count.div_ceil(MAX_TURN_POINTS - 9).max(1);
-    let near = 2.0 * ARC_ACCURACY + length * 1e-9;
-    let whole = closed && (brackets[1] - brackets[0]) * length >= length - near;
+    let (corner_near, near) = bracket_tolerances(length, (brackets[1] - brackets[0]) * length);
+    let whole = closed && (brackets[1] - brackets[0]) * length >= length - corner_near;
     let distance = |fraction: f64| if closed { (fraction * length).rem_euclid(length) } else { fraction * length };
     let [from, to] = brackets.map(distance);
     let from = if closed && from >= length - near { 0.0 } else { from };
@@ -1812,7 +1812,7 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
     // The brackets are placed by the segments' lengths ([`length_fraction`]) and the outline is
     // measured by the same lengths of the same segments ([`arc_length`], to [`ARC_ACCURACY`]), so a
     // corner within twice that of a bracket is at it.
-    let near = 2.0 * ARC_ACCURACY + length * 1e-9;
+    let (near, boundary_near) = bracket_tolerances(length, to - from);
     let whole = closed && to - from >= length - near;
     let laps = if closed { 2 } else { 1 };
     let mut total = 0.0;
@@ -1844,17 +1844,27 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
         let inside_end = (to - near).max((from + to) * 0.5);
         let on_path = |at: f64| if closed { at.rem_euclid(length) } else { at };
         let start_at = on_path(from);
-        let start_at = if closed && start_at >= length - near { 0.0 } else { start_at };
+        let start_at = if closed && start_at >= length - boundary_near { 0.0 } else { start_at };
         let end_at = on_path(to);
-        let end_at = if closed && end_at <= near { length } else { end_at };
-        if let Some((tangent, chord)) = boundary_directions(&outline, start_at, on_path(inside_start), true, true, near) {
+        let end_at = if closed && end_at <= boundary_near { length } else { end_at };
+        if let Some((tangent, chord)) = boundary_directions(&outline, start_at, on_path(inside_start), true, true, boundary_near) {
             total += tangent.cross(chord).atan2(tangent.dot(chord));
         }
-        if let Some((tangent, chord)) = boundary_directions(&outline, end_at, on_path(inside_end), false, inside_start == inside_end, near) {
+        if let Some((tangent, chord)) = boundary_directions(&outline, end_at, on_path(inside_end), false, inside_start == inside_end, boundary_near) {
             total += chord.cross(tangent).atan2(chord.dot(tangent));
         }
     }
     if total.is_finite() { total } else { 0.0 }
+}
+
+/// The corner tolerance allows for arc-length approximation, but must leave the
+/// middle of even a very short bracket span available. Curve boundaries use the
+/// measured arc tolerance and rounding of cumulative distances, without the much
+/// larger approximation tolerance of a distant long segment.
+fn bracket_tolerances(length: f64, span: f64) -> (f64, f64) {
+    let corner = (2.0 * ARC_ACCURACY + length * 1e-9).min(span.max(0.0) * 0.25);
+    let boundary = (2.0 * ARC_ACCURACY + length * f64::EPSILON * 8.0).min(corner);
+    (corner, boundary)
 }
 
 /// Stationary steps cannot supply a direction. The cutoff is independent of path extent.
@@ -3707,6 +3717,41 @@ mod tests {
             assert_eq!(corner(0.0, size), std::f64::consts::FRAC_PI_2);
             assert_eq!(corner(9e8, size), corner(0.0, size));
         }
+    }
+
+    #[test]
+    fn short_curve_brackets_survive_a_very_long_lead_in() {
+        let lead = 5e8;
+        let curve = CubicBez::new((lead, 0.0), (lead + 0.1, 0.0), (lead + 0.2, 0.02), (lead + 0.3, 0.06));
+        let curve_length = arc_length(PathSeg::Cubic(curve));
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        let length = lead + curve_length;
+        let expected = (curve.p3 - curve.p2).atan2() - (curve.p1 - curve.p0).atan2();
+        assert!((turn_under(&path, lead / length, 1.0) - expected).abs() < 1e-4);
+        assert!((turn_under(&path.reverse_subpaths(), 0.0, curve_length / length) + expected).abs() < 1e-4);
+        let fraction = |t| (lead + arc_length(PathSeg::Cubic(curve.subsegment(0.0..t)))) / length;
+        let partial = curve.deriv().eval(0.8).to_vec2().atan2() - curve.deriv().eval(0.2).to_vec2().atan2();
+        assert!((turn_under(&path, fraction(0.2), fraction(0.8)) - partial).abs() < 1e-3);
+    }
+
+    #[test]
+    fn coarse_outline_keeps_short_brackets_after_a_very_long_lead_in() {
+        let lead = 5e8;
+        let curve = CubicBez::new((lead, 0.0), (lead + 0.1, 0.0), (lead + 0.2, 0.02), (lead + 0.3, 0.06));
+        let curve_length = arc_length(PathSeg::Cubic(curve));
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        for i in 1..MAX_TURN_POINTS {
+            path.line_to((curve.p3.x + i as f64, curve.p3.y));
+        }
+        let length = lead + curve_length + (MAX_TURN_POINTS - 1) as f64;
+        let expected = (curve.p3 - curve.p2).atan2() - (curve.p1 - curve.p0).atan2();
+        assert!((turn_under(&path, lead / length, (lead + curve_length) / length) - expected).abs() < 1e-4);
     }
 
     #[test]
