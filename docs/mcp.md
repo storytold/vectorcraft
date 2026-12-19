@@ -16420,7 +16420,9 @@ converted from an older version, restored by Data Recovery nor a mail attachment
 picker, a Close or Quit, an action recording, a script, a plug-in run or another save of the document is under way; text being typed is
 saved, as by File › Save. As with File › Save, a file another app changed since VectorCraft read or wrote it is asked
 about before it is replaced. A location that refuses the write is reported once, without File › Save's Save As offer, and that document
-is not saved automatically to that file again until a save the user or an agent asks for; a
+is not saved automatically to that file again until a save the user or an agent asks for writes that file. File › Save
+and the saves that ask with a save panel resume it as they start; an agent's `file.save` or `document.save` that fails, or its
+`file.saveCopy` to another path, leaves the document skipped, and so does a `document.save` step of a `command.batch`. A
 save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
 of those begins, or the preference is turned off; the next round compares the file again. The web version
 makes no automatic saves, and agents save with `file.save`. A `file.save` the user or an agent asks for takes over an

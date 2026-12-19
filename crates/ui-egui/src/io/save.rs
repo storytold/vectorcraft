@@ -546,11 +546,32 @@ fn finish(
     }
 }
 
+/// The engine's `document.save`, which does not run through [`write_plan`], wrote document `uid` to
+/// `path`. When that is the document's own file, the next save compares the file with the version just
+/// written, and an automatic save that was pending or refused is the timer's to start again. A save
+/// panel or question open for the document stays.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn engine_wrote(app: &mut VectorcraftApp, uid: u64, path: &str) {
+    let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
+    let Some(own) = own.filter(|own| same_file(Path::new(path), Path::new(own))) else { return };
+    crate::autosave::hand_over(app, uid);
+    let own = Path::new(&own);
+    if may_read(ScopeHandle::capture(), own) {
+        app.saves.watch.known_now(save_key(uid), own);
+    } else {
+        app.saves.watch.known_stamp_only(save_key(uid), own);
+    }
+}
+
+/// The web has no automatic saves and no file comparisons.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn engine_wrote(_: &mut VectorcraftApp, _: u64, _: &str) {}
+
 /// Whether `a` and `b` name the same file: equal paths, or paths with the same file name that
 /// resolve to the same file (a relative path, `..` or a link). Paths whose file names differ in more
 /// than letter case are not resolved, so a copy saved under another name does not query either folder.
 #[cfg(not(target_arch = "wasm32"))]
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     a == b || name(a) == name(b) && matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
@@ -2254,6 +2275,7 @@ fn write_plan(
             prepend_save_note(&mut r, note);
         }
         let path = r["path"].as_str().unwrap_or_default().to_string();
+        crate::autosave::save_written(app, uid, &path);
         if retargets {
             asked_scope.run(|| note_recent(app, &path));
             // The files written beside the document's file, which its next save replaces.

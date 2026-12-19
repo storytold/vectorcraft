@@ -550,7 +550,18 @@ impl VectorcraftApp {
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
+        let saving = if id == "document.save" { self.session.active().map(|doc| doc.uid) } else { None };
         let mut r = self.execute_engine_command(id, &params, for_download);
+        if let (Some(uid), Ok(reply)) = (saving, &r)
+            && reply["bytes"].is_u64()
+            && reply["dataBase64"].is_null()
+        {
+            // The reply leaves out the path of the document's own file when the agent may not read it.
+            let own = || self.session.documents().iter().find(|doc| doc.uid == uid).and_then(|doc| doc.path.clone());
+            if let Some(path) = reply["path"].as_str().map(str::to_string).or_else(own) {
+                io::save::engine_wrote(self, uid, &path);
+            }
+        }
         let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);

@@ -13,7 +13,8 @@
 //! The one question a save can still ask is the one File → Save asks too: whether to replace a file
 //! another app changed since VectorCraft read or wrote it. A location that refuses the write is
 //! reported once, as any failed save is but without File → Save's Save As offer, and that document
-//! is not saved automatically to that file again until a save the user asks for. A round waits
+//! is not saved automatically to that file again until a save the user or an agent asks for writes
+//! that file, or File → Save or a save panel starts a save of it. A round waits
 //! while an agent's request runs, and says so once on the status bar. While the file of a save
 //! started here is compared, anything that would make the save wait (another document in front, a
 //! Close or Quit, a dialog or file picker, a recording, script, plug-in run or undo group) cancels
@@ -85,6 +86,28 @@ pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed:
     }
     timer.refused.push(refused);
     false
+}
+
+/// A save of document `uid` wrote the file at `path`: when its automatic save to that file was
+/// refused, the document is saved automatically to it again. Every save that the app's save plan
+/// writes ends here, so this covers the ones that do not start through [`hand_over`]: an agent's
+/// `file.save`, a save to a given path, and the saves of Close, Quit and Package. A copy written to
+/// another file leaves the refusal in place. The engine's `document.save` ends at
+/// [`io::save::engine_wrote`].
+pub(crate) fn save_written(app: &mut VectorcraftApp, uid: u64, path: &str) {
+    app.autosave.refused.retain(|(u, f)| *u != uid || !same_file(f, path));
+}
+
+/// Whether `a` and `b` name the same file, also through a relative path, `..` or a link.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_file(a: &str, b: &str) -> bool {
+    io::save::same_file(std::path::Path::new(a), std::path::Path::new(b))
+}
+
+/// The web version makes no automatic saves, so it refuses none.
+#[cfg(target_arch = "wasm32")]
+fn same_file(a: &str, b: &str) -> bool {
+    a == b
 }
 
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
