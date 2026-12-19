@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Cursor;
 
 use serde::{Deserialize, Serialize};
 use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialPreset, MaterialWrap, SurfaceMaterial};
@@ -6,6 +7,8 @@ use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, Material
 use super::formats::{Imported, ReadResult};
 
 const MANIFEST: &str = "vectorcraft-material.json";
+const COMBINED_OPACITY: &str = "maps/material_CombinedOpacity.png";
+const MAX_MAP_ALLOC: u64 = 256 << 20;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -79,23 +82,32 @@ fn color([r, g, b]: [f32; 3]) -> String {
 
 /// Export a standard MaterialX document alongside every original map and a versioned package
 /// manifest. The manifest preserves the source attribution and application mapping values.
-fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>) -> ReadResult<String> {
+fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>, opaque_base: Option<&str>) -> ReadResult<String> {
     use craft_xml::El;
     let s = &preset.surface;
     let [r, g, b, a] = s.base_color.unwrap_or([1.0; 4]);
     let mut root = El::new("materialx").with_attr("version", "1.39").with_attr("colorspace", "lin_rec709");
     let mut shader = El::new("gltf_pbr").with_attr("name", "Surface").with_attr("type", "surfaceshader");
     let mut add = |role: Role, input: &str, ty: &str, factor: String| -> ReadResult<()> {
-        let Some(map) = s.maps.get(&role) else {
-            shader.push(constant(input, ty, factor));
-            return Ok(());
+        let map = s.maps.get(&role);
+        let derived = match role {
+            Role::BaseColor => opaque_base,
+            Role::Opacity => opaque_base.map(|_| COMBINED_OPACITY),
+            _ => None,
         };
-        let file = files.get(&map.key).ok_or("The material is missing an image")?;
+        let file = match (derived, map) {
+            (Some(file), _) => file,
+            (None, Some(map)) => files.get(&map.key).ok_or("The material is missing an image")?,
+            (None, None) => {
+                shader.push(constant(input, ty, factor));
+                return Ok(());
+            }
+        };
         let name = format!("map_{input}");
         let mut image = El::new("tiledimage").with_attr("name", &name).with_attr("type", ty);
         let mut path = constant("file", "filename", file);
         if ty == "color3" {
-            path.set_attr("colorspace", if map.linear { "lin_rec709" } else { "srgb_texture" });
+            path.set_attr("colorspace", if map.is_some_and(|map| map.linear) { "lin_rec709" } else { "srgb_texture" });
         }
         image.push(path);
         image.push(constant("uvtiling", "vector2", format!("{}, {}", s.repeat[0], s.repeat[1])));
@@ -166,6 +178,86 @@ fn materialx(preset: &MaterialPreset, files: &BTreeMap<String, String>) -> ReadR
     Ok(craft_materialx::Document::from_root(root).map_err(failure)?.to_xml())
 }
 
+type Gray16 = image::ImageBuffer<image::Luma<u16>, Vec<u16>>;
+
+fn decode_map(doc: &Document, surface: &SurfaceMaterial, role: Role) -> ReadResult<Option<craft_image_codecs::Image>> {
+    let Some(map) = surface.maps.get(&role) else { return Ok(None) };
+    let blob = doc.images.get(&map.key).ok_or("The material texture is missing")?;
+    let options = craft_image_codecs::DecodeOptions {
+        limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: MAX_MAP_ALLOC },
+        keep_orientation: true,
+    };
+    craft_image_codecs::decode_with(&blob.bytes, &options).map(Some).map_err(failure)
+}
+
+fn plane(image: &craft_image_codecs::Image, channel: usize) -> Gray16 {
+    let (w, h) = image.dimensions();
+    let channels = image.layout().channels();
+    Gray16::from_fn(w, h, |x, y| {
+        let value = image.sample_normalized((y as usize * w as usize + x as usize) * channels + channel);
+        image::Luma([(value.clamp(0.0, 1.0) * 65535.0).round() as u16])
+    })
+}
+
+struct StandaloneAlpha {
+    base_name: String,
+    base: Vec<u8>,
+    opacity: Vec<u8>,
+    resized: bool,
+}
+
+/// MaterialX glTF PBR takes separate color3 and scalar alpha textures. The package keeps the
+/// original textures, while its standalone graph uses an opaque color copy and the combined
+/// base-color alpha and opacity map. This also prevents applying alpha twice on direct import.
+fn standalone_alpha(doc: &Document, surface: &SurfaceMaterial) -> ReadResult<Option<StandaloneAlpha>> {
+    if surface.alpha == MaterialAlpha::Opaque {
+        return Ok(None);
+    }
+    let Some(map) = surface.maps.get(&Role::BaseColor) else { return Ok(None) };
+    let blob = doc.images.get(&map.key).ok_or("The material texture is missing")?;
+    let format = craft_image_codecs::detect(&blob.bytes).ok_or("Unknown material texture format")?;
+    if !format.caps().alpha {
+        return Ok(None);
+    }
+    let Some(base) = decode_map(doc, surface, Role::BaseColor)? else { return Ok(None) };
+    if !base.has_translucency() {
+        return Ok(None);
+    }
+    let mut alpha = plane(&base, base.layout().channels() - 1);
+    let color = base.convert(base.layout().without_alpha(), base.sample_type());
+    drop(base);
+    let format = if color.sample_type().is_float()
+        || !matches!(color.layout(), craft_image_codecs::ChannelLayout::Rgb | craft_image_codecs::ChannelLayout::Gray)
+    {
+        craft_image_codecs::Format::Tiff
+    } else {
+        craft_image_codecs::Format::Png
+    };
+    let extension = format.extensions().first().ok_or("Unknown material texture extension")?;
+    let path = format!("maps/material_OpaqueBaseColor.{extension}");
+    let color = craft_image_codecs::encode(&color, format, &Default::default()).map_err(failure)?;
+    let mut resized = false;
+    if let Some(opacity) = decode_map(doc, surface, Role::Opacity)? {
+        let opacity = plane(&opacity, 0);
+        let (w, h) = (alpha.width().max(opacity.width()), alpha.height().max(opacity.height()));
+        // Use the same bounded export-plane size as glTF for differently-sized maps.
+        let longest = w.max(h);
+        let scale = f64::from(4096.min(longest)) / f64::from(longest);
+        let (w, h) = ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32);
+        let resize = |image: Gray16| {
+            if image.dimensions() == (w, h) { image } else { image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle) }
+        };
+        resized = alpha.dimensions() != (w, h) || opacity.dimensions() != (w, h);
+        alpha = resize(alpha);
+        for (base, opacity) in alpha.pixels_mut().zip(resize(opacity).pixels()) {
+            base.0[0] = ((u32::from(base.0[0]) * u32::from(opacity.0[0]) + 32767) / 65535) as u16;
+        }
+    }
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma16(alpha).write_to(&mut png, image::ImageFormat::Png).map_err(failure)?;
+    Ok(Some(StandaloneAlpha { base_name: path, base: color, opacity: png.into_inner(), resized }))
+}
+
 pub(super) fn package(doc: &Document, preset: &MaterialPreset) -> ReadResult<Exported> {
     let mut writer = craft_zip::Writer::new();
     let mut files = BTreeMap::new();
@@ -185,7 +277,22 @@ pub(super) fn package(doc: &Document, preset: &MaterialPreset) -> ReadResult<Exp
         writer.add(&path, &blob.bytes, craft_zip::Compression::Stored).map_err(failure)?;
         files.insert(map.key.clone(), path);
     }
-    let mtlx = materialx(preset, &files)?;
+    let mut warnings = vec![];
+    let derived = standalone_alpha(doc, &preset.surface)?;
+    if let Some(alpha) = &derived {
+        total = total.saturating_add(alpha.base.len() as u64).saturating_add(alpha.opacity.len() as u64);
+        if total > super::formats::MAX_BYTES as u64 {
+            return Err("The material exceeds the export size limit".into());
+        }
+        writer.add(&alpha.base_name, &alpha.base, craft_zip::Compression::Stored).map_err(failure)?;
+        writer.add(COMBINED_OPACITY, &alpha.opacity, craft_zip::Compression::Stored).map_err(failure)?;
+        if alpha.resized {
+            warnings.push(
+                "MaterialX combines base-color alpha and opacity into a common-sized texture; the original maps are preserved in the package.".into(),
+            );
+        }
+    }
+    let mtlx = materialx(preset, &files, derived.as_ref().map(|alpha| alpha.base_name.as_str()))?;
     writer.add("material.mtlx", mtlx.as_bytes(), craft_zip::Compression::Deflated).map_err(failure)?;
     let mut material = preset.clone();
     let mut canonical_files = BTreeMap::new();
@@ -202,7 +309,6 @@ pub(super) fn package(doc: &Document, preset: &MaterialPreset) -> ReadResult<Exp
     if bytes.len() > super::formats::MAX_BYTES {
         return Err("The material exceeds the export size limit".into());
     }
-    let mut warnings = vec![];
     if preset.surface.normal_y_down {
         warnings.push(
             "The MaterialX normal texture uses DirectX green-down values. The original convention is preserved in the package manifest.".into(),
