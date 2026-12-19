@@ -156,7 +156,6 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
-    p!("repeaterOptionsDialog", "General", "Repeat", "Repeater Options in a Dialog", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),

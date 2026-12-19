@@ -83,10 +83,6 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
-    /// General › Repeat › Repeater Options in a Dialog (off by default).
-    /// Options… opens a dialog when the only repeat target is a Repeater. With several
-    /// repeat targets including a Repeater, Options… shows the Repeater panel.
-    pub repeater_options_dialog: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -758,7 +754,6 @@ impl Default for Prefs {
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeat_preview_radial_mirror: false,
-            repeater_options_dialog: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,

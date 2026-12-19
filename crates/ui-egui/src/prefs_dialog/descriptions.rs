@@ -92,10 +92,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
-        "repeaterOptionsDialog",
-        "Object › Repeat › Options… opens a dialog with a Preview checkbox when the only repeat target is a Repeater. If the selection includes a Repeater and this preference is off or there are multiple repeat targets, Options… shows the Repeater panel.",
-    ),
-    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
