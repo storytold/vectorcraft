@@ -182,6 +182,56 @@ fn mesh_drags_end_when_outside_commands_renumber_the_points() {
     }
 }
 
+/// One `command.batch` that adds a row and removes another leaves the grid the size it was. The
+/// batch keeps the drag as a step before its own edits, so the rest of the gesture moves no point
+/// of the renumbered mesh, whether the drag has previewed yet or is only pressed.
+#[test]
+fn a_batch_that_renumbers_the_points_keeps_the_mesh_drag_first() {
+    let batch = |id: NodeId| {
+        json!({"commands": [
+            {"command": "object.mesh.addLine", "params": {"id": id.0, "x": 10, "y": 20}},
+            {"command": "object.mesh.deletePoint", "params": {"id": id.0, "index": 6}},
+        ]})
+    };
+    let v = ViewInfo::default();
+    for bits in 0..8 {
+        let [shift, previewed, direct] = [1, 2, 4].map(|bit| bits & bit == 0);
+        let tool = if direct { "directSelection" } else { "mesh" };
+        let at = format!("{tool}, shift {shift}, previewed {previewed}");
+        let mods = Mods { shift, ..Mods::default() };
+        let pressed = || {
+            let (mut s, id) = mesh_session();
+            s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+            s.select_tool(tool, v).unwrap();
+            if previewed {
+                for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0)] {
+                    s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), v).unwrap();
+                }
+            }
+            (s, id)
+        };
+        let (mut reference, rid) = pressed();
+        if previewed {
+            reference.pointer(&PointerEvent::new(PointerKind::Up, 45.0, 37.0).with_mods(mods), v).unwrap();
+        }
+        reference.execute("command.batch", &batch(rid)).unwrap();
+        let expected = sliding_mesh(&reference, rid);
+        assert_eq!(expected.rows, 2, "{at}");
+        let (mut s, id) = pressed();
+        if !previewed {
+            s.pointer(&PointerEvent::new(PointerKind::Down, 35.0, 35.0).with_mods(mods), v).unwrap();
+        }
+        s.execute("command.batch", &batch(id)).unwrap();
+        assert!(s.doc().unwrap().interaction.is_none(), "{at}: the batch ends the drag");
+        for (kind, x, y) in [(PointerKind::Drag, 46.0, 37.0), (PointerKind::Up, 46.0, 37.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), v).unwrap();
+        }
+        assert_eq!(sliding_mesh(&s, id).points, expected.points, "{at}: no point of the renumbered mesh moves");
+        assert!(s.doc().unwrap().interaction.is_none(), "{at}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), reference.doc().unwrap().history.undo.len(), "{at}");
+    }
+}
+
 /// A second press during a drag picks a point of another mesh while the preview still names the
 /// first one. A command that adds a row to the first mesh ends the drag, so its preview moves no
 /// point of the renumbered mesh.

@@ -1313,16 +1313,7 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        // The tool names the meshes it drags points of from the press on, before the drag's first
-        // preview. After a second press during a drag, the preview can still name points of another mesh.
-        let mesh_renumbered = !it.dialog && {
-            let mut meshes = self.tool.dragged_meshes();
-            if let Some((cmd, p)) = &it.preview {
-                meshes.extend(previewed_meshes(cmd, p));
-            }
-            mesh_points_renumbered(&meshes, &it.doc, &st.doc)
-        };
-        let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_renumbered || field_changed;
+        let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc) || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art));
         if ends {
@@ -2196,13 +2187,20 @@ fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
     std::iter::once(params).chain(items).filter_map(|p| p.get("id")?.as_u64()).map(NodeId).collect()
 }
 
-/// Whether one of `meshes`, the meshes and envelopes whose points a drag names by index, has other
-/// rows or columns in `doc` than in `began`, the document the drag began from, or a grid in only one
-/// of them.
-fn mesh_points_renumbered(meshes: &[NodeId], began: &Document, doc: &Document) -> bool {
-    meshes.iter().any(|id| {
-        let size = |d: &Document| d.node(*id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
-        size(began) != size(doc)
+/// Whether a mesh or an envelope whose points the drag `it` names by index has other rows or columns
+/// in `doc` than in the document the drag began from, or a grid in only one of them. The tool gives
+/// the meshes it drags points of (`dragged`) from the press on, before the drag's first preview.
+/// After a second press during a drag, the preview can still name points of another mesh.
+fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Document) -> bool {
+    if it.dialog {
+        return false;
+    }
+    if let Some((cmd, p)) = &it.preview {
+        dragged.extend(previewed_meshes(cmd, p));
+    }
+    dragged.into_iter().any(|id| {
+        let size = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
+        size(&it.doc) != size(doc)
     })
 }
 
