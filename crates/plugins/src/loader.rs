@@ -23,8 +23,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use web_time::Instant;
-
 use crate::safe_mode::{self, Item};
 use crate::{Error, Result};
 
@@ -145,8 +143,14 @@ impl<T: Send + 'static> Loads<T> {
 
     /// [`Loads::deferred`] on `workers` threads (at least one).
     pub(crate) fn deferred_on(jobs: Vec<Job<T>>, workers: usize) -> Self {
-        let origin = Instant::now();
-        Self::with(jobs, workers, LOAD_DEADLINE, Arc::new(move || origin.elapsed()))
+        // Where there is no clock ([`crate::clock`]) every job takes no time, so none fails its deadline.
+        let origin = crate::clock::now();
+        Self::with(
+            jobs,
+            workers,
+            LOAD_DEADLINE,
+            Arc::new(move || origin.zip(crate::clock::now()).map_or(Duration::ZERO, |(at, now)| now.saturating_duration_since(at))),
+        )
     }
 
     /// Starts the jobs, unless they started already.

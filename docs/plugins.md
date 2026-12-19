@@ -403,8 +403,13 @@ host's own commands from its `commandAllowlist`, rather than to commands the plu
 ## The sandbox
 
 The host is [`wasmi`](https://github.com/wasmi-labs/wasmi), a pure-Rust WebAssembly interpreter (MIT OR Apache-2.0). It
-builds for `wasm32-unknown-unknown` too, so plug-ins also run in the web build. Limits (`vectorcraft_plugins::Limits`,
-defaults):
+builds for `wasm32-unknown-unknown` too, so plug-ins also run in the web build. The web UI and the separately
+built plug-in worker enable the `vectorcraft-plugins` feature `web-clock` to enforce deadlines with
+`performance.now()`. Other browser embedders must enable it too. On `wasm32-unknown-unknown` without
+`web-clock`, the time limits below do not apply. Cancellation and the instruction, memory, output and
+command-call limits still apply. The first view [defers uncached live effects](#live-effects-while-a-document-opens).
+
+Limits (`vectorcraft_plugins::Limits`, defaults):
 
 | Limit | Default | On violation |
 |---|---|---|
@@ -413,7 +418,7 @@ defaults):
 | Linear memory | 512 MiB per instance (input and parameters: at most half) | `memory.grow` returns -1; oversized input or initial memory fails |
 | Output | 64 MiB of JSON | `Limit("output size")` |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; [storage calls](#settings-and-cache) take one more for every 64 bytes they move | `Limit("instruction budget")` |
-| Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions and after each [storage call](#settings-and-cache); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
+| Wall clock (when available) | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions and after each [storage call](#settings-and-cache); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Import input | 128 MiB of the file (`vectorcraft_plugins::import::MAX_INPUT_BYTES`) | the file doesn't open; a larger file named by `path` is not read past that |
 | Call depth | 1,024 frames | trap |
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
@@ -444,7 +449,7 @@ value; a saved preferences file with another value reads as Normal.
 
 ### Live effects while a document opens
 
-While the app draws a document on screen, the live-effect runs of its first view share a 2,000 ms budget
+With a clock, the live-effect runs of a document's first view share a 2,000 ms budget
 (`vectorcraft_plugins::deferred::OPENING_BUDGET_MS`, VectorCraft's own value), measured from the first run. Each run
 takes the lesser of its 5 s limit and what is left of the budget; once the budget is spent no run starts, and a result
 that comes back after it is not used. A stage left out this way, or one that times out, traps, returns output the host
@@ -454,6 +459,16 @@ Deferred Effects (`effect.refreshDeferred`) runs them again with a fresh budget,
 them with the reason (`budget`, `timeout`, `missing`, `failed`, `safeMode`). Each document has its own budget.
 Exports, Expand Appearance and commands run every stage under the 5 s limit. The web build has the same budget,
 measured with the page's `performance.now()`.
+
+On `wasm32-unknown-unknown` without `web-clock`, the first view starts no live-effect plug-ins.
+In Safe Mode, the host reports `safeMode` and skips the cache. Otherwise, it reports `missing` if
+the plug-in is unavailable and `failed` if its parameters are invalid. For stages that pass these
+checks, the host reuses a cached result or keeps the reason for a cached failure.
+
+Without a cached entry, a stage that passes those checks draws its input art and is listed as
+`budget`. Effect › Refresh Deferred Effects retries these stages without a time limit for the refresh or
+for individual calls. Exports and commands also have no per-call deadline. Each call still has
+its own instruction budget and the other [sandbox limits](#the-sandbox).
 
 ### Heavy filters
 
