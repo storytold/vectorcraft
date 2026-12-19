@@ -54,17 +54,18 @@ impl Kept {
 
 #[derive(Clone)]
 pub(super) enum KeptImage {
-    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and image and opacity
-    /// mask decode failures counted again on each draw.
+    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
+    /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
+    /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
     /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
     /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space. The remaining values record decode failures, omitted images, draft fallback
     /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
     /// depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -88,8 +89,9 @@ pub(crate) struct ShadowEntry {
     /// Made for the object before it moved ([`Renderer::move_shadow`]), or made over rasters
     /// made before their objects moved: only a frame rendered while interacting draws it.
     pub(super) moved: bool,
-    /// Image and opacity mask decode failures in the silhouette, as [`PixelEntry::failed`].
-    pub(super) failed: crate::paint::DecodeFailures,
+    /// How many images in the silhouette failed to decode while the raster was made, as
+    /// [`PixelEntry::failed`].
+    pub(super) failed: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each reuse of this shadow reports.

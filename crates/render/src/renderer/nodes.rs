@@ -760,15 +760,13 @@ impl Renderer {
             ..*f
         };
         self.draw_kept_node(&mut mctx, &frame, &m.art);
-        let undecoded = !f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures;
-        let incomplete = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out || undecoded;
+        let incomplete = self.image_left_out.unwrap_or(false)
+            || crate::pattern::images_left_out() > pattern_images_left_out
+            || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
         if incomplete {
-            if undecoded {
-                crate::paint::note_mask_decode_failure();
-            }
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
             }

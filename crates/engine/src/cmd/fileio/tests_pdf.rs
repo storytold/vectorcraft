@@ -707,8 +707,8 @@ fn printing_warns_on_every_tile_of_an_opacity_mask_with_a_damaged_image() {
     }
 }
 
-/// The same opacity mask inside a symbol: Print as Bitmap drops the instance as a whole, so a
-/// tile that doesn't show the image still gets the warning.
+/// A masked rectangle inside a symbol reaches all four tiles, so a tile that does not show
+/// the damaged image still gets the warning.
 #[test]
 fn printing_warns_on_a_tile_of_a_symbol_with_a_damaged_image_in_its_opacity_mask() {
     const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
@@ -723,8 +723,8 @@ fn printing_warns_on_a_tile_of_a_symbol_with_a_damaged_image_in_its_opacity_mask
     let mask = s.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
     s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
     s.execute("symbol.new", &json!({"name": "Masked rectangle", "ids": [art], "keepArt": false})).unwrap();
-    // The image is on the last tile, and the symbol instance reaches all four tiles. Print as
-    // Bitmap draws the whole artboard into one image, so the instance is left out of every tile.
+    // The image is on the last tile, and the masked rectangle reaches all four tiles. Print as
+    // Bitmap draws the whole artboard into one image, so the rectangle is left out of every tile.
     let p = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true},
         "media": "custom", "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "1"}});
     let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
@@ -808,6 +808,76 @@ fn printing_notes_a_damaged_image_in_a_symbol_only_on_its_tile() {
     ];
     for job in &jobs {
         for (tiles, count) in [("1", 0), ("4", 1)] {
+            let mut p = job.clone();
+            for (k, v) in tiled.as_object().unwrap() {
+                p["settings"][k] = v.clone();
+            }
+            p["settings"]["tileRange"] = json!(tiles);
+            let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), count, "{job} tiles {tiles:?}: {}", v["warnings"]);
+        }
+    }
+}
+
+/// Only the tile reached by the masked member of a symbol is missing art.
+#[test]
+fn printing_notes_a_damaged_symbol_opacity_mask_only_on_its_tile() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let first = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let art = s.execute("shape.rectangle", &json!({"x": board.x0 + 70.0, "y": board.y0 + 55.0, "width": 25, "height": 20})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = s.execute("shape.rectangle", &json!({"x": board.x0 + 70.0, "y": board.y0 + 55.0, "width": 25, "height": 20})).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 75.0 - at.x0, "dy": board.y0 + 60.0 - at.y0})).unwrap();
+    let mask = s.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    let see_through =
+        s.execute("shape.rectangle", &json!({"x": board.x0 + 70.0, "y": board.y0 + 55.0, "width": 25, "height": 20})).unwrap()["id"].clone();
+    s.execute("object.setProps", &json!({"ids": [see_through], "opacity": 50})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mixed mask", "ids": [first, art, see_through], "keepArt": false})).unwrap();
+    let tiled = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull"});
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}}}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}),
+    ];
+    for job in &jobs {
+        for (tiles, count) in [("1", 0), ("4", 1)] {
+            let mut p = job.clone();
+            for (k, v) in tiled.as_object().unwrap() {
+                p["settings"][k] = v.clone();
+            }
+            p["settings"]["tileRange"] = json!(tiles);
+            let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), count, "{job} tiles {tiles:?}: {}", v["warnings"]);
+        }
+    }
+}
+
+/// A mirrored copy spans tiles 3 and 4, with its damaged mask image entirely on tile 4.
+#[test]
+fn printing_notes_a_damaged_repeat_opacity_mask_on_each_tile_its_copy_reaches() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let art = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 20, "height": 30})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 20, "height": 30})).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 8, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 8.0 - at.x0, "dy": board.y0 + 8.0 - at.y0})).unwrap();
+    let mask = s.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("object.repeat.mirror", &json!({"ids": [art], "angle": -45, "offset": 40})).unwrap();
+    let tiled = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull"});
+    let jobs = [
+        json!({"format": "pdf", "settings": {"advanced": {"flattenerPreset": "High Resolution"}}}),
+        json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}),
+    ];
+    for job in &jobs {
+        for (tiles, count) in [("2", 0), ("3", 1), ("4", 1)] {
             let mut p = job.clone();
             for (k, v) in tiled.as_object().unwrap() {
                 p["settings"][k] = v.clone();

@@ -113,9 +113,6 @@ thread_local! {
     /// Images that couldn't be decoded (and so drew nothing) on this thread, counted for exports to
     /// report.
     static DECODE_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Opacity masks left out, with the art they mask, because an image in their art couldn't be
-    /// decoded, on this thread ([`mask_decode_failures`]).
-    static MASK_DECODE_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Images decoded, or tried, on this thread ([`image_decodes`]).
     static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -157,48 +154,6 @@ pub(crate) enum Undecoded {
 /// the canvas, thumbnails) fail to decode meanwhile are not counted.
 pub fn decode_failures() -> u64 {
     DECODE_FAILURES.with(std::cell::Cell::get)
-}
-
-/// How many opacity masks have been left out on this thread, with the art they mask, because an
-/// image in their art couldn't be decoded: a caller compares the count before and after it draws
-/// to tell such a mask from a damaged image elsewhere ([`decode_failures`] counts both).
-pub fn mask_decode_failures() -> u64 {
-    MASK_DECODE_FAILURES.with(std::cell::Cell::get)
-}
-
-/// Decode failure counts for images and opacity masks, including failures replayed from cached rasters.
-#[derive(Clone, Copy)]
-pub(crate) struct DecodeFailures {
-    images: u64,
-    masks: u64,
-}
-
-impl DecodeFailures {
-    /// Reads the current thread's failure counters.
-    pub(crate) fn current() -> Self {
-        Self { images: decode_failures(), masks: mask_decode_failures() }
-    }
-
-    /// Counts failures since this snapshot was taken.
-    pub(crate) fn since(self) -> Self {
-        Self { images: decode_failures() - self.images, masks: mask_decode_failures() - self.masks }
-    }
-
-    /// Counts the failures recorded when a cached raster was drawn.
-    pub(crate) fn replay(self) {
-        add_decode_failures(self.images);
-        MASK_DECODE_FAILURES.with(|c| c.set(c.get().saturating_add(self.masks)));
-    }
-}
-
-/// Counts one opacity mask left out because an image in its art couldn't be decoded.
-pub(crate) fn note_mask_decode_failure() {
-    MASK_DECODE_FAILURES.with(|c| c.set(c.get().saturating_add(1)));
-}
-
-/// Puts [`mask_decode_failures`] back to `n`, for a pass that is drawn again.
-pub(crate) fn restore_mask_decode_failures(n: u64) {
-    MASK_DECODE_FAILURES.with(|c| c.set(n));
 }
 
 /// How many images [`decode_pixmap_or_why`] and [`decode_pixmap_fit`] have decoded on this thread so
