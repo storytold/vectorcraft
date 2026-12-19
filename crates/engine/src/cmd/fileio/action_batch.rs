@@ -557,14 +557,13 @@ struct KeptFiles {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl KeptFiles {
-    /// None without a folder. Its links are followed only when the file access in force lets the
-    /// batch read or write it; otherwise the folder is taken as written, made absolute, so a
-    /// subfolder the batch may write is still checked. Paths are compared without the `\\?\` that
-    /// following links adds on Windows ([`crate::cmd::findfiles::plain`]).
+    /// None without a folder. Its links are followed, also when the file access in force does not let
+    /// the batch read or write it, so a subfolder the batch may write is still checked; a folder
+    /// whose links cannot be followed is taken as written, made absolute. Paths are compared without
+    /// the `\\?\` that following links adds on Windows ([`crate::cmd::findfiles::plain`]).
     fn of(folder: Option<&str>) -> Option<Self> {
         let folder = folder?;
-        let allowed = crate::file_access::check_write_unrecorded(folder).is_ok() || crate::file_access::check_read(folder).is_ok();
-        let folder = if allowed { std::fs::canonicalize(folder).ok()? } else { std::path::absolute(folder).ok()? };
+        let folder = std::fs::canonicalize(folder).or_else(|_| std::path::absolute(folder)).ok()?;
         Some(Self { folder: crate::cmd::findfiles::plain(folder), written: Default::default() })
     }
 
@@ -1142,7 +1141,9 @@ fn destination_output(run: &Run<'_>, doc: &vectorcraft_doc::Document, saved: &se
 /// without options, so the save takes the options the document remembers: its artboard files count
 /// when the document remembers `separateArtboards` on (`saved`; for EPS `useArtboards`, or artboards
 /// named without `useArtboards: false`; for AI also the legacy version), or when the last save step
-/// in that format that gives options (or `useRememberedOptions: false`) turns it on.
+/// in that format that gives options (or `useRememberedOptions: false`) turns it on. A save step
+/// after one that can make another document active may save that document instead, so it can turn
+/// them on but not off.
 #[cfg(not(target_arch = "wasm32"))]
 fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document, saved: &serde_json::Map<String, Value>, format_id: &str) -> bool {
     let (key, least) = match format_id {
@@ -1184,11 +1185,16 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
         };
         is_save(step) && format.is_none_or(|format| format == format_id)
     };
-    steps
-        .iter()
-        .rev()
-        .find(|step| in_format(step) && gives_options(step))
-        .map_or_else(|| selects(&|k: &str| saved.get(k).cloned()), |step| selects(&|k: &str| step_value(step, k).cloned()))
+    let mut artboards = selects(&|k: &str| saved.get(k).cloned());
+    let mut switched = false;
+    for step in steps {
+        let id = step.get("command").and_then(Value::as_str).unwrap_or("");
+        switched |= super::batch::opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll");
+        if in_format(step) && gives_options(step) {
+            artboards = selects(&|k: &str| step_value(step, k).cloned()) || (switched && artboards);
+        }
+    }
+    artboards
 }
 
 /// The unnumbered output of a step that Batch redirects.
@@ -2746,6 +2752,73 @@ mod tests {
         Session::new().execute("action.batch", &p).unwrap()
     }
 
+    /// A folder with `a.vectorcraft`, whose one artboard is the glyph `A` of a font.
+    fn font_source(tag: &str) -> std::path::PathBuf {
+        let src = tmp(tag);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 1000})).unwrap();
+        s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 50, "y": 200, "width": 450, "height": 600})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        src
+    }
+
+    /// A step saves the source file as `a.pdf` in the destination folder, so the specimen after it
+    /// takes a number. The number skips `a-2.pdf`, which was in the folder before the batch.
+    #[test]
+    fn batch_numbered_specimen_skips_a_file_already_in_the_destination_folder() {
+        let src = font_source("specimen-number-src");
+        let dest = tmp("specimen-number-out");
+        std::fs::write(dest.join("a-2.pdf"), b"keep").unwrap();
+        let commands = json!([
+            {"command": "document.save", "params": {"path": dest.join("a.pdf").to_string_lossy(), "format": "pdf"}},
+            {"command": crate::font_specimen::COMMAND, "params": {"family": "Proof", "sample": "A", "sizes": [12]}}
+        ]);
+        let r = batch_into(&src, &dest, json!({"overrideSave": false}), commands);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a-2.pdf")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), ["a-2.pdf", "a-3.pdf", "a.pdf"], "{r}");
+        assert!(std::fs::read(dest.join("a-3.pdf")).unwrap().starts_with(b"%PDF-"), "{r}");
+    }
+
+    /// With Override Export off, a specimen step keeps its recorded path: it fails instead of
+    /// replacing a file that was in the destination folder before the batch.
+    #[test]
+    fn batch_specimen_with_its_own_path_keeps_a_file_already_in_the_destination_folder() {
+        let src = font_source("specimen-own-path-src");
+        let dest = tmp("specimen-own-path-out");
+        std::fs::write(dest.join("proof.pdf"), b"keep").unwrap();
+        let params = json!({"family": "Proof", "sample": "A", "sizes": [12], "path": dest.join("proof.pdf").to_string_lossy()});
+        let commands = json!([{"command": crate::font_specimen::COMMAND, "params": params}]);
+        let r = batch_into(&src, &dest, json!({"overrideExport": false}), commands);
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("proof.pdf was in the destination folder before the batch"), "{r}");
+        assert_eq!(std::fs::read(dest.join("proof.pdf")).unwrap(), b"keep", "{r}");
+    }
+
+    /// The destination folder is a link to a folder the batch may write only a subfolder of: an
+    /// export into that subfolder fails instead of replacing a file that was there before the batch.
+    #[cfg(unix)]
+    #[test]
+    fn batch_keeps_a_file_in_the_writable_subfolder_of_a_linked_destination_folder() {
+        let src = tmp("linked-dest-src");
+        write_svg(&src, "a.svg", "#f00");
+        let real = tmp("linked-dest-real");
+        let sub = real.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.svg"), b"keep").unwrap();
+        let dest = tmp("linked-dest-links").join("out");
+        std::os::unix::fs::symlink(&real, &dest).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[src.as_path()], &[sub.as_path()]).unwrap();
+        let params = json!({"path": dest.join("sub").join("a.svg").to_string_lossy()});
+        let commands = json!([{"command": "document.export", "params": params}]);
+        let r = crate::file_access::confine(roots.as_ref(), || batch_into(&src, &dest, json!({"overrideExport": false}), commands));
+        assert_eq!(std::fs::read(sub.join("a.svg")).unwrap(), b"keep", "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("a.svg was in the destination folder before the batch"), "{r}");
+    }
+
     /// A step that renames an artboard changes the names of the artboard files a later export
     /// writes, after Batch picked the file's name: the export fails instead of replacing a file
     /// that was in the destination folder before the batch.
@@ -2942,6 +3015,22 @@ mod tests {
         }
         let r = s.execute("action.batch", &p).unwrap();
         (r, file_names(&dest))
+    }
+
+    /// A save step that gives options to another open document leaves the remembered options of the
+    /// data set document as they are, so an artboard file already in the destination folder numbers
+    /// the name.
+    #[test]
+    fn batch_folder_save_after_saving_another_document_counts_artboard_files() {
+        let other = tmp("another-document").join("other.vectorcraft");
+        let commands = json!([
+            {"command": "file.new", "params": {"width": 20, "height": 20}},
+            {"command": "document.save", "params": {"path": other.to_string_lossy(), "options": {"preview": null}}},
+            {"command": "document.activate", "params": {"index": 0}}
+        ]);
+        let (r, names) = remembered_artboards_batch("another", json!({"overrideSave": false}), commands);
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(names, ["Alpha-2-Artboard-1.vectorcraft", "Alpha-2.vectorcraft", "Alpha-Artboard-1.vectorcraft"], "{r}");
     }
 
     /// A save step with `useRememberedOptions: false` and no options leaves the Folder destination's
