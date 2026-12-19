@@ -189,3 +189,70 @@ fn a_renderer_keeps_the_member_boxes_of_two_documents_drawn_in_turn() {
     assert_eq!(looked_up.len(), 6);
     assert!(looked_up[2..].iter().all(|&n| n <= 30), "cull bounds looked up per frame: {looked_up:?}");
 }
+
+/// Add to `d`'s first layer, above its other art, a 1 × 1 pt square at the origin with a
+/// Rasterize effect on white at the document's raster effects resolution: at 1 ppi its image is
+/// one white pixel 72 pt wide.
+fn add_rasterized(d: &mut Document) {
+    let mut square = rect_node(d, Rect::new(0.0, 0.0, 1.0, 1.0), red(), Paint::None, 0.0);
+    square.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"background": "white"}),
+        visible: true,
+    });
+    let layer = d.layers[0].id;
+    d.children_mut(Some(layer)).unwrap().push(Arc::new(square));
+}
+
+#[test]
+fn a_wide_layer_draws_a_rasterized_member_that_a_new_document_resolution_brings_into_the_part() {
+    let _fonts = fonts_steady();
+    let (mut d, _) = wide_layer(1_600);
+    d.raster_effects_ppi = 72.0;
+    add_rasterized(&mut d);
+    let mut r = Renderer::new();
+    assert_eq!(part(&mut r, &d, &d, (20.0, 20.0)).pixel(4, 4), [0, 0, 0, 255]);
+    // The whole layer is out of view until the members' own bounds have been let go.
+    for _ in 0..5 {
+        r.render(&d, 40, 40, Affine::translate((-5_000.0, -5_000.0)), &RenderOptions::default());
+    }
+    let mut coarse = d.clone();
+    coarse.raster_effects_ppi = 1.0;
+    assert!(Arc::ptr_eq(&coarse.layers[0], &d.layers[0]));
+    assert_eq!(part(&mut r, &d, &coarse, (20.0, 20.0)).pixel(4, 4), [255; 4]);
+}
+
+#[test]
+fn a_new_document_resolution_brings_a_rasterized_object_of_a_small_layer_into_the_part() {
+    let _fonts = fonts_steady();
+    let (mut d, _) = wide_layer(100);
+    d.raster_effects_ppi = 72.0;
+    add_rasterized(&mut d);
+    let mut r = Renderer::new();
+    assert_eq!(part(&mut r, &d, &d, (20.0, 10.0)).pixel(4, 4), [0, 0, 0, 255]);
+    let mut coarse = d.clone();
+    coarse.raster_effects_ppi = 1.0;
+    assert_eq!(part(&mut r, &d, &coarse, (20.0, 10.0)).pixel(4, 4), [255; 4]);
+}
+
+#[test]
+fn a_renderer_keeps_at_most_131_072_member_boxes_of_one_layer_drawn_in_several_modes() {
+    let _fonts = fonts_steady();
+    let (mut d, _) = wide_layer(65_536);
+    let kept = with_bounds_kept(|| {
+        let mut r = Renderer::new();
+        let mut kept = vec![];
+        let mut opts = RenderOptions::default();
+        for (dim_templates, outline_images) in [(true, false), (false, false), (true, true), (false, true)] {
+            d.setup.outline_images = outline_images;
+            opts.dim_templates = dim_templates;
+            r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+            kept.push(r.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>());
+        }
+        // The last mode's boxes stay: its next frame looks at the 25 members in view.
+        r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+        assert!(r.stats.bounds_looked_up <= 30, "cull bounds looked up: {}", r.stats.bounds_looked_up);
+        kept
+    });
+    assert_eq!(kept, [65_536, 131_072, 131_072, 131_072]);
+}

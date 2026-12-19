@@ -422,10 +422,19 @@ impl Renderer {
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
-    /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// effect's art, and of the objects that hold them, when the brush library has changed. Drop
+    /// all cached bounds when `doc`'s raster effects resolution is not the one they were measured
+    /// at: the reach of Rasterize, Outer Glow and some other effects depends on it, in an object or
+    /// in the symbol or brush art it draws.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
+        let raster_ppi = doc.raster_ppi().to_bits();
+        if raster_ppi != self.raster_ppi {
+            self.raster_ppi = raster_ppi;
+            self.geom.clear();
+            self.forget_wide_layers(|_| true);
+        }
         if self
             .flat_layer_bounds
             .as_ref()
@@ -1260,7 +1269,8 @@ impl Renderer {
     /// renderer that draws two documents in turn keeps the boxes of each. All layers together keep
     /// up to [`WIDE_LAYER_BOXES`] boxes.
     fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>) {
-        let versions = self.wide_layers.entry((layer.id, mode_bits())).or_default();
+        let kept = (layer.id, mode_bits());
+        let versions = self.wide_layers.entry(kept).or_default();
         versions.retain(|e| Some(Arc::as_ptr(&e.layer) as usize) != from && !Arc::ptr_eq(&e.layer, layer));
         while versions.len() >= WIDE_LAYER_VERSIONS
             && let Some(oldest) = versions.iter().enumerate().min_by_key(|(_, e)| e.stamp).map(|(i, _)| i)
@@ -1268,13 +1278,14 @@ impl Renderer {
             versions.swap_remove(oldest);
         }
         versions.push(WideLayerBoxes { layer: layer.clone(), boxes: boxes.into(), stamp: self.stamp });
-        // All wide layers together keep at most WIDE_LAYER_BOXES boxes.
+        // All wide layers together keep at most WIDE_LAYER_BOXES boxes, this layer's in other modes
+        // included.
         while self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() > WIDE_LAYER_BOXES
             && let Some((key, at)) = self
                 .wide_layers
                 .iter()
                 .flat_map(|(key, versions)| versions.iter().enumerate().map(move |(at, e)| (*key, at, e)))
-                .filter(|(_, _, e)| !Arc::ptr_eq(&e.layer, layer))
+                .filter(|(key, _, e)| *key != kept || !Arc::ptr_eq(&e.layer, layer))
                 .min_by_key(|(_, _, e)| e.stamp)
                 .map(|(key, at, _)| (key, at))
             && let Some(versions) = self.wide_layers.get_mut(&key)

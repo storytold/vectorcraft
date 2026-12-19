@@ -190,6 +190,9 @@ pub struct Renderer {
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
     layout_fonts: u64,
+    /// The bits of the document raster effects resolution ([`Document::raster_ppi`]) that `geom`'s
+    /// bounds were measured at (see [`Self::check_symbols`]); 0 before the first check.
+    raster_ppi: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,

@@ -109,6 +109,7 @@ impl Renderer {
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),
+            raster_ppi: 0,
             painting_plugins: false,
             paint_names: 0,
             strokes: PtrMap::default(),
