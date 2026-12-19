@@ -336,8 +336,8 @@ fn reaches(fx: &RasterFx) -> bool {
     }
 }
 
-/// Whether `fx` paints only where its input has pixels: a shadow, glow, blur or Feather, or a
-/// Rasterize without a white background.
+/// Whether `fx` paints only where its input has pixels: a shadow, glow, blur or Feather, a
+/// Rasterize without a white background, or a pixel filter other than an SVG filter.
 fn needs_paint(fx: &RasterFx) -> bool {
     match fx {
         RasterFx::DropShadow { .. }
@@ -346,7 +346,7 @@ fn needs_paint(fx: &RasterFx) -> bool {
         | RasterFx::InnerGlow { .. }
         | RasterFx::Feather { .. } => true,
         RasterFx::Rasterize(z) => !z.white,
-        RasterFx::Pixel(_) => false,
+        RasterFx::Pixel(px) => px.needs_paint(),
     }
 }
 
@@ -378,8 +378,8 @@ fn own_raster(n: &Node) -> OwnRaster {
         .enumerate()
         .filter(|(_, i)| paints(i))
         .map(|(j, i)| (j, i, raster_effects(&item_effects_in(owner, i.effects()))))
-        // A fill at 0% opacity gives shadows, glows and blurs nothing to work on; a white Rasterize
-        // and a pixel filter can still paint.
+        // A fill at 0% opacity gives shadows, glows, blurs and pixel filters nothing to work on; a
+        // white Rasterize and an SVG filter can still paint.
         .filter(|(_, i, fx)| !(i.is_fill() && i.opacity() <= 0.0) || !fx.iter().all(needs_paint))
         .filter(|(_, _, fx)| fx.iter().any(reaches))
         .map(|(j, _, fx)| (j, fx))

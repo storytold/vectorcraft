@@ -463,12 +463,14 @@ fn a_fill_at_zero_opacity_casts_no_shadow_and_keeps_a_white_rasterize() {
     let rasterized = square_with(&mut s, 300.0, "rasterize", white, Some(0));
     let flood = json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##});
     let flooded = square_with(&mut s, 500.0, "svg.filter", flood, Some(0));
+    let blurred = square_with(&mut s, 700.0, "blur.smart", json!({"radius": 30}), Some(0));
     preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[blurred]).unwrap(), Rect::new(670.0, 70.0, 830.0, 230.0));
     let opaque_flood = s.transform_bounds(&[flooded]).unwrap();
     assert!(opaque_flood.x0 < 500.0, "{opaque_flood:?}");
     preview(&mut s, false);
     s.edit("Clear the fills", |d, _| {
-        for id in [shadowed, rasterized, flooded] {
+        for id in [shadowed, rasterized, flooded, blurred] {
             for item in &mut d.node_mut(id).unwrap().appearance.items {
                 if let vectorcraft_doc::AppearanceItem::Fill(f) = item {
                     f.opacity = 0.0;
@@ -480,6 +482,7 @@ fn a_fill_at_zero_opacity_casts_no_shadow_and_keeps_a_white_rasterize() {
     .unwrap();
     preview(&mut s, true);
     assert_eq!(s.transform_bounds(&[shadowed]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0));
+    assert_eq!(s.transform_bounds(&[blurred]).unwrap(), Rect::new(700.0, 100.0, 800.0, 200.0));
     // The white background paints the whole image, and the flood paints its whole region.
     assert_eq!(s.transform_bounds(&[rasterized]).unwrap(), Rect::new(280.0, 80.0, 420.0, 220.0));
     assert_eq!(s.transform_bounds(&[flooded]).unwrap(), opaque_flood);
@@ -702,6 +705,26 @@ fn a_rasterize_mask_to_an_outline_that_fills_nothing_leaves_later_shadows_nothin
         run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(0.0, 40.0, 0.0), "ids": [id.0]}));
         // A straight line fills nothing, so the mask clears the image and the shadow casts nothing.
         assert_eq!(s.transform_bounds(&[id]).unwrap(), stroked, "line to ({x2}, {y2})");
+    }
+}
+
+#[test]
+fn a_pixel_filter_adds_no_reach_to_an_emptied_image_unless_it_can_paint_without_pixels() {
+    let flood = json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##});
+    for (effect, params, paints) in [
+        ("blur.smart", json!({"radius": 30}), false),
+        ("blur.smart", json!({"radius": 30, "blurMode": "edgeOnly"}), false),
+        ("pixelate.crystallize", json!({"cellSize": 30}), false),
+        ("svg.filter", flood, true),
+    ] {
+        let mut s = session();
+        let id = stroked_line(&mut s, 300.0, 100.0);
+        preview(&mut s, true);
+        let stroked = s.transform_bounds(&[id]).unwrap();
+        rasterize(&mut s, id, json!({"clippingMask": true}));
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id.0]}));
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert_eq!(v != stroked, paints, "{effect} {params}: {v:?} vs {stroked:?}");
     }
 }
 
