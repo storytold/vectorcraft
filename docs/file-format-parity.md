@@ -346,8 +346,9 @@ private editing data. VectorCraft:
   or by black when that fill is not a solid color. VectorCraft's own rule is that the pixels that open black
   with ImageMask 0 take the color and the others are transparent.
   An image whose color space `XC` sets to one ink (`n [… (name) /Separation] XC`) comes in as a grayscale image of
-  its tints (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
-  as its opacity mask (#6350).
+  the ink (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
+  as its opacity mask (#6350). Its samples are read as the ink's tints (255 at 100 %), or as gray levels (0 at 100 %)
+  when the number in ImageMask's place is 2.
 - Estimate: **~65%** for real exchange with Illustrator users (open: ~75%; save: PDF-compatible with an editing copy of the art (`editingData`, on by default), or legacy
   version 7 with layers and groups; not yet tested by users who hand files back).
   Closing the open-side issues: 10–20 h with users' files.
