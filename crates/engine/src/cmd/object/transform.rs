@@ -83,8 +83,9 @@ fn editable_guides(s: &Session) -> Result<Vec<vectorcraft_doc::Guide>> {
 /// What a transform command scales besides geometry: Scale Strokes & Effects and Scale Corners from
 /// its `strokes` and `corners` params, else the preferences, and with strokes scaling, the strokes
 /// in symbol instances' art from its `symbolArtStrokes` param, else General › Scale Strokes in
-/// Symbol Instances. The values join the command's journal entry, so replaying it scales the same
-/// way whatever the preferences are then.
+/// Symbol Instances for fresh commands. The values join the command's journal entry, including
+/// `symbolArtStrokes` whenever strokes scale. Older steps without it keep the symbol art's stroke
+/// weights on replay.
 pub(crate) fn scaling(s: &mut Session, p: &Value) -> Scaling {
     let sc = scaling_options(s, p);
     s.note_journal("strokes", json!(sc.strokes));
@@ -95,7 +96,8 @@ pub(crate) fn scaling(s: &mut Session, p: &Value) -> Scaling {
     sc
 }
 
-/// [`scaling`] without noting the values in the journal.
+/// [`scaling`] without noting the values in the journal. An omitted `symbolArtStrokes` defaults
+/// to false on replay and to the preference for fresh commands.
 pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
     let strokes = bool_or(p, "strokes", s.prefs.scale_strokes);
     let corners = bool_or(p, "corners", s.prefs.scale_corners);
@@ -103,7 +105,7 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
         strokes,
         effects: strokes.then_some(vectorcraft_render::effects::scale_effect),
         keep_type_strokes: !strokes,
-        symbol_art_strokes: strokes && bool_or(p, "symbolArtStrokes", s.prefs.scale_symbol_art_strokes),
+        symbol_art_strokes: strokes && bool_or(p, "symbolArtStrokes", s.prefs.scale_symbol_art_strokes && !s.replaying()),
         keep_corners: !corners,
         ..Scaling::default()
     }

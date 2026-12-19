@@ -82,6 +82,18 @@ fn with_the_preference_on_a_scale_scales_the_art_strokes_of_that_instance() {
 }
 
 #[test]
+fn an_older_scale_step_keeps_symbol_art_strokes_with_the_preference_on() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key": "scaleSymbolArtStrokes", "value": true}));
+    let id = instance(&mut s);
+    let params = json!({"sx": 200, "strokes": true});
+    s.replay("object.scale", &params).unwrap();
+    assert_eq!(node(&s, id).art_stroke_scale(), 1.0);
+    s.execute("object.scale", &params).unwrap();
+    assert_eq!(node(&s, id).art_stroke_scale(), 2.0);
+}
+
+#[test]
 fn the_param_chooses_for_one_command_and_the_journal_records_it() {
     let mut s = session();
     let id = instance(&mut s);

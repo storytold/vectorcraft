@@ -568,8 +568,9 @@ impl<'a> SymbolBoxes<'a> {
     /// it, placed by `xf` as the canvas places it (through its 9-slice guides when it has them) and
     /// measured. Boxes made by [`Self::quick`] give an estimate instead: the art's box placed by
     /// `xf` and grown by the art's reach. The reach grows by the scale above 1 and keeps its full
-    /// value at smaller scales. The art is placed once for each linear part of `xf` and scale for
-    /// instances without overrides, and each placement is charged to
+    /// value at smaller scales. Quick boxes also include any bounds measured for nested 9-slice
+    /// art within the work limit, grown by the increase in reach. The art is placed once for each
+    /// linear part of `xf` and scale for instances without overrides, and each placement is charged to
     /// the measuring work ([`MAX_SYMBOL_NODES`]), the pieces placed through 9-slice guides included.
     /// Once that is spent, or when placing the art through its guides would make too many objects,
     /// the estimate is given and [`Self::bounds_work_limit_hit`] is set.
@@ -577,7 +578,12 @@ impl<'a> SymbolBoxes<'a> {
         let k = inst.art_stroke_scale();
         let estimate = || self.placement_bounds_estimate(name, ArtBox { reach: art.reach * k.max(1.0), ..art }, xf, Affine::IDENTITY, true);
         if self.quick.get() {
-            return estimate();
+            let mut bounds = estimate();
+            if art.sliced && let Some(placed) = self.sliced_visual(name, xf) {
+                let extra = art.reach * (k.max(1.0) - 1.0);
+                bounds = bounds.union(placed.inflate(extra, extra));
+            }
+            return bounds;
         }
         let [a, b, c, d, e, f] = xf.as_coeffs();
         let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
@@ -1951,6 +1957,10 @@ mod tests {
             let reach = n.reach_bounds_with(&d.symbol_boxes()).unwrap();
             assert_eq!(reach.union(exact), reach, "{reach:?} holds {exact:?}");
         }
+        let mut scaled_strokes = holder;
+        scaled_strokes.scale_art_strokes(2.0);
+        let quick = scaled_strokes.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        assert_eq!(quick.union(drawn), quick, "{quick:?} holds {drawn:?} with scaled strokes");
     }
 
     #[test]
