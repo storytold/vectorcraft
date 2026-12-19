@@ -59,6 +59,7 @@ impl Serialize for Node {
             e.colorize.is_none(),
             is_default(&e.colorize_overprint),
             is_default(&e.colorize_opaque),
+            is_default(&e.colorize_clear_on_screen),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
@@ -130,6 +131,7 @@ impl Serialize for Node {
         field!("colorize", &e.colorize);
         field!("colorize_overprint", &e.colorize_overprint);
         field!("colorize_opaque", &e.colorize_opaque);
+        field!("colorize_clear_on_screen", &e.colorize_clear_on_screen);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
@@ -300,6 +302,8 @@ pub(super) struct NodeWire {
     colorize_overprint: bool,
     #[serde(default)]
     colorize_opaque: bool,
+    #[serde(default)]
+    colorize_clear_on_screen: bool,
     #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
@@ -565,6 +569,7 @@ impl From<NodeWire> for Node {
             colorize: w.colorize,
             colorize_overprint: w.colorize_overprint,
             colorize_opaque: w.colorize_opaque,
+            colorize_clear_on_screen: w.colorize_clear_on_screen,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,

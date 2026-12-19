@@ -532,6 +532,9 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
             };
+            if zoom.is_some_and(|z| z <= 0.0) {
+                return Some(Err("`zoom` must be a percentage above 0".into()));
+            }
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
             match app.view_mut() {
                 Some(v) => {

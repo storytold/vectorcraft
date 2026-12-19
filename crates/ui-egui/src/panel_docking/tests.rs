@@ -12,6 +12,7 @@ use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
 mod color_flyout;
+mod tool_rail;
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
@@ -2197,18 +2198,18 @@ fn column_runs(h: &Harness) -> Vec<bool> {
     last_pass_memo_runs(&h.ctx).into_iter().filter(|(name, _, _)| name.contains("ColumnView<")).map(|(_, _, run)| run == MemoRun::Ran).collect()
 }
 
-/// While no panel changes, idle passes and pointer moves over the canvas replay the Properties column and the closed
-/// icon column: neither runs, the group's header does not run and the panel's menu rows are not built.
+/// While no panel changes, idle passes and pointer moves over the canvas replay the Tools column, the Properties column
+/// and the closed icon column: none runs, the group's header does not run and the panel's menu rows are not built.
 #[test]
 fn idle_passes_and_canvas_moves_replay_the_docked_columns() {
     let mut h = settled();
     assert_eq!(dock_runs_in(&mut h, |h| h.frames(10)), [0, 0], "idle passes replay the docked columns");
-    assert_eq!(column_runs(&h), [false, false], "the Properties column and the icon column replay in an idle pass");
+    assert_eq!(column_runs(&h), [false; 3], "the Tools, Properties and icon columns replay in an idle pass");
     let canvas = h.canvas();
     let moves = dock_runs_in(&mut h, |h| {
         for k in 0..10 {
             h.frame(vec![Event::PointerMoved(canvas.center() + vec2(k as f32 * 7.0, k as f32 * 3.0))]);
-            assert_eq!(column_runs(h), [false, false], "move {k} over the canvas replays both docked columns");
+            assert_eq!(column_runs(h), [false; 3], "move {k} over the canvas replays the three docked columns");
         }
     });
     assert_eq!(moves, [0, 0], "pointer moves over the canvas replay the docked columns");
@@ -2275,7 +2276,7 @@ fn a_replayed_docked_column_paints_what_its_last_run_painted() {
 fn a_right_click_on_a_replayed_icon_column_opens_the_icon_menu() {
     let mut h = settled();
     h.frames(5);
-    assert_eq!(column_runs(&h), [false, false], "both docked columns replay before the click");
+    assert_eq!(column_runs(&h), [false; 3], "the three docked columns replay before the click");
     let icon = h.icon("color").expect("the Color icon is drawn").center();
     let secondary = |pressed| Event::PointerButton { pos: icon, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
     h.frame(vec![Event::PointerMoved(icon), secondary(true)]);
@@ -2314,4 +2315,39 @@ fn a_passed_recently_added_deadline_runs_the_column_once() {
     let passed = dock_runs_in(&mut h, |h| h.frames(1));
     assert!(passed[1] > 0, "the passed recheck time runs the Properties column: {passed:?}");
     assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again after that run");
+}
+
+/// How many times `frames` runs the body of the Properties panel, the panel in front of the default workspace.
+fn properties_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> u64 {
+    let before = crate::dock::tests::runs();
+    frames(h);
+    crate::dock::tests::runs() - before
+}
+
+/// Text typed on the canvas runs the docked Properties panel once for each character, in the frame that shows it: the
+/// frame after it replays the body.
+#[test]
+fn a_character_typed_on_the_canvas_runs_the_docked_properties_panel_once() {
+    let mut h = settled();
+    let text = h.app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+    let text = text["id"].as_u64().expect("text.create answers the new type's id");
+    h.app.run("select.set", json!({"ids": [text]})).unwrap();
+    h.app.select_tool("type");
+    h.app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    h.frames(12);
+    // The first character also publishes the states the menus have while typing.
+    h.frame(vec![Event::Text("x".into())]);
+    h.frames(5);
+    let (mut on_keys, mut after_keys) = (0, 0);
+    for _ in 0..20 {
+        on_keys += properties_runs_in(&mut h, |h| h.frame(vec![Event::Text("x".into())]));
+        after_keys += properties_runs_in(&mut h, |h| h.frames(1));
+    }
+    let typed = match &h.app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    assert_eq!(typed, format!("HHHH{}", "x".repeat(21)), "the canvas took the keys");
+    assert!(on_keys >= 20, "each character runs the Properties body: {on_keys}");
+    assert_eq!(after_keys, 0, "the frames after a character replay it");
 }
