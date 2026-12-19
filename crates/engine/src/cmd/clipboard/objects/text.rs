@@ -621,15 +621,18 @@ fn frame_type(r: &mut Reader, text: &co::Text) -> TextObject {
 
 /// Area frame `path` with insets `i` as VectorCraft's frame and its one inset. A rectangle's
 /// smallest inset becomes the inset, and each side moves in by what its own inset has beyond it,
-/// so the text keeps its place. Any other frame keeps its path and the top inset; the other sides
-/// are dropped and reported.
+/// so the text keeps its place. Any other frame, and a negative smallest inset (layout reads a
+/// negative inset as 0), keeps its path and the top inset; the other sides are dropped and
+/// reported.
 fn area_frame(r: &mut Reader, path: &[SubPath], i: co::Insets) -> (Vec<SubPath>, f64) {
     let sides = [i.top, i.right, i.bottom, i.left];
     if sides.iter().all(|v| (v - i.top).abs() <= 1e-9) {
         return (path.to_vec(), i.top);
     }
     let inset = sides.into_iter().fold(f64::INFINITY, f64::min);
-    if let Some(moved) = rectangle_moved_in(path, i, inset) {
+    if inset >= 0.0
+        && let Some(moved) = rectangle_moved_in(path, i, inset)
+    {
         return (moved, inset);
     }
     r.report.drop_feature(Feature::TextInsets);
@@ -637,8 +640,8 @@ fn area_frame(r: &mut Reader, path: &[SubPath], i: co::Insets) -> (Vec<SubPath>,
 }
 
 /// `path` with its sides moved in by `i` less `inset` each, when it is a closed axis-aligned
-/// rectangle of straight segments (four corners, the first maybe repeated at the end) that keeps a
-/// size.
+/// rectangle of straight segments (four distinct corners in order round it, the first maybe
+/// repeated at the end) that keeps a size.
 fn rectangle_moved_in(path: &[SubPath], i: co::Insets, inset: f64) -> Option<Vec<SubPath>> {
     let [sp] = path else { return None };
     let mut corners = sp.anchors.iter().map(|a| (a.h_in == a.p && a.h_out == a.p).then_some(a.p)).collect::<Option<Vec<Point>>>()?;
@@ -647,10 +650,11 @@ fn rectangle_moved_in(path: &[SubPath], i: co::Insets, inset: f64) -> Option<Vec
     }
     let [a, b, c, d] = corners[..] else { return None };
     let rect = Rect::new(a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y));
-    let at_corners = [a, b, c, d].iter().all(|p| [rect.x0, rect.x1].contains(&p.x) && [rect.y0, rect.y1].contains(&p.y));
-    let sides = [(a, b), (b, c), (c, d), (d, a)].iter().all(|(p, q)| (p.x == q.x) != (p.y == q.y));
+    // `a` and `c` are opposite corners, so `b` and `d` must be the other two, one on each side.
+    let others = [Point::new(a.x, c.y), Point::new(c.x, a.y)];
+    let round = (b == others[0] && d == others[1]) || (b == others[1] && d == others[0]);
     let moved = Rect::new(rect.x0 + i.left - inset, rect.y0 + i.top - inset, rect.x1 - (i.right - inset), rect.y1 - (i.bottom - inset));
-    if !(sp.closed && at_corners && sides && rect.width() > 0.0 && rect.height() > 0.0 && moved.x0 < moved.x1 && moved.y0 < moved.y1) {
+    if !(sp.closed && round && rect.width() > 0.0 && rect.height() > 0.0 && moved.x0 < moved.x1 && moved.y0 < moved.y1) {
         return None;
     }
     let to_moved = |p: Point| {

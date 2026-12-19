@@ -609,3 +609,51 @@ fn a_tight_table_cell_pastes_with_its_text_shown_at_its_insets() {
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     assert!(!layout.overflow && layout.lines.len() == 1, "overset: {} lines, overflow {}", layout.lines.len(), layout.overflow);
 }
+
+/// An area frame of `corners` (closed, straight) with `insets`, pasted: its frame's bounds, its
+/// inset and whether the insets were reported as dropped.
+fn pasted_area_frame(corners: &[(f64, f64)], insets: craft_objects::model::Insets) -> (Rect, f64, bool) {
+    let text = "Ink";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    payload.stories = vec![Story {
+        text: text.into(),
+        paragraphs: vec![Paragraph::default()],
+        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
+        frames: vec![CoId(1)],
+    }];
+    let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+    let mut frame = Text::new(StoryId(0), Frame::Area { path });
+    frame.insets = insets;
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(frame))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut found = None;
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind
+                && let TextKind::Area { frame } = &t.kind
+            {
+                found = Some((frame.bounds().unwrap(), t.area.inset));
+            }
+        });
+    }
+    let (bounds, inset) = found.expect("one area type");
+    (bounds, inset, report.dropped().contains(&Feature::TextInsets))
+}
+
+/// Unequal insets move only a true rectangle's sides, and only when the smallest is not
+/// negative: a negative inset, or a path that retraces its sides, keeps its frame and the top
+/// inset and reports the rest.
+#[test]
+fn unequal_insets_keep_the_frame_unless_it_is_a_rectangle_with_no_negative_inset() {
+    use craft_objects::model::Insets;
+    let rect = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
+    assert!(!dropped && (inset - 2.0).abs() < 1e-9 && bounds == Rect::new(4.0, 2.0, 76.0, 40.0), "{bounds:?} {inset}");
+    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: -2.0, left: 6.0 });
+    assert!(dropped && (inset - 4.0).abs() < 1e-9 && bounds == Rect::new(0.0, 0.0, 80.0, 40.0), "{bounds:?} {inset}");
+    let retraced = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (80.0, 0.0)];
+    let (_, inset, dropped) = pasted_area_frame(&retraced, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
+    assert!(dropped && (inset - 4.0).abs() < 1e-9, "{inset}");
+}
