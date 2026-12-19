@@ -116,6 +116,9 @@ impl Writer<'_> {
         // Every writer below draws this one layout of the type.
         let db = vectorcraft_text::FontDb::global();
         let lay = vectorcraft_text::layout(db, t);
+        if lay.ruby_omitted {
+            self.warn("Ruby readings were omitted to keep text layout bounded");
+        }
         let chars = |w: &mut Self, n: &Node| if outlined { w.text_outlines(n, t, &lay) } else { w.text(n, t, &lay) };
         let painted = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the

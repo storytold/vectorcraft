@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +23,27 @@ type Resolved = Option<(Arc<FontFace>, FontMatch)>;
 
 /// The base class: type without characters and anything no part names takes its part.
 const KANJI: CompositeClass = CompositeClass::Fixed(CharClass::Kanji);
+
+/// The same consecutive grapheme-class ranges used to construct composite runs, without
+/// allocating or cloning their styles. Ruby's preflight uses the count to bound those clones.
+fn composite_run_ranges<'a>(text: &'a str, lookup: &'a CompositeClasses) -> impl Iterator<Item = (Range<usize>, CompositeClass)> + 'a {
+    let mut graphemes = text.grapheme_indices(true).peekable();
+    std::iter::from_fn(move || {
+        let (start, first) = graphemes.next()?;
+        let class = first.chars().next().map_or(KANJI, |c| lookup.of(c));
+        let mut end = start + first.len();
+        while let Some(&(at, next)) = graphemes.peek() {
+            let next_class = next.chars().next().map_or(KANJI, |c| lookup.of(c));
+            if next_class != class {
+                break;
+            }
+            let next_len = next.len();
+            graphemes.next();
+            end = at + next_len;
+        }
+        Some((start..end, class))
+    })
+}
 
 /// Lookups of the custom character sets of composite fonts, by the address of the font's `Arc`,
 /// each with a weak reference that tells when that font has gone and the address may be reused.
@@ -189,6 +211,19 @@ impl FontDb {
             return CompositeClass::Fixed(CharClass::of(c));
         }
         self.custom_lookup(f).of(c)
+    }
+
+    /// Number of runs `composite_split` would create for one nonempty reading piece. `None`
+    /// means the family is not an active composite font.
+    /// The number of runs for an already resolved font while a document loan keeps the provider
+    /// definition stable through Ruby preflight and the later composite split. Without that loan,
+    /// callers must use a conservative bound because the global setting can change in between.
+    pub(crate) fn composite_run_count_for_font(&self, f: &Arc<CompositeFont>, text: &str) -> Option<usize> {
+        if !self.lends() {
+            return None;
+        }
+        let lookup = self.custom_lookup(f);
+        Some(composite_run_ranges(text, &lookup).count().max(1))
     }
 
     /// The lookup of composite font `f`'s custom character sets, built when first asked for.
@@ -441,21 +476,17 @@ impl FontDb {
                 continue;
             };
             let lookup = self.custom_lookup(font);
-            let mut start = 0;
-            let mut class = None;
-            for (at, g) in r.text.grapheme_indices(true) {
-                let c = g.chars().next().map_or(KANJI, |c| lookup.of(c));
-                if let Some(k) = class
-                    && k != c
-                {
-                    runs.push(self.composite_run(r.text.get(start..at).unwrap_or_default(), r, font, k));
-                    from.push(i);
-                    start = at;
-                }
-                class = Some(c);
+            let ranges = composite_run_ranges(&r.text, &lookup);
+            let mut any = false;
+            for (range, class) in ranges {
+                any = true;
+                runs.push(self.composite_run(r.text.get(range).unwrap_or_default(), r, font, class));
+                from.push(i);
             }
-            runs.push(self.composite_run(r.text.get(start..).unwrap_or_default(), r, font, class.unwrap_or(KANJI)));
-            from.push(i);
+            if !any {
+                runs.push(self.composite_run("", r, font, KANJI));
+                from.push(i);
+            }
         }
         Some((TextObject { runs, ..t.clone() }, from))
     }

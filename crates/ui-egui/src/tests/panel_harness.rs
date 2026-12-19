@@ -834,6 +834,24 @@ impl Panel {
         tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
     }
 
+    /// The role, name, value text and automation key of each interactive node the latest frame shows to assistive
+    /// technology, sorted.
+    pub(crate) fn control_list(&self) -> Vec<String> {
+        let tree = self.fixture.tree();
+        let shown = |key| !tree.is_hidden(key) && craft::ui::testing::access::is_interactive(tree, key);
+        let described = |key| format!("{:?} {:?} {:?} {:?}", tree.role_of(key), tree.name_of(key), tree.value_of(key), tree.key_of(key));
+        let mut list: Vec<String> = tree.keys().into_iter().filter(|key| shown(*key)).map(described).collect();
+        list.sort();
+        list
+    }
+
+    /// The role and name of the node that has the keyboard focus in the latest frame.
+    pub(crate) fn focus_stop(&self) -> String {
+        let tree = self.fixture.tree();
+        let key = tree.focused_key();
+        format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
+    }
+
     /// The toggle state of the control named `name`.
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
     pub(crate) fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {

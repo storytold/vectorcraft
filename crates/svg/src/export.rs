@@ -457,9 +457,9 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
-    /// What each symbol's instances can share, by name, sampled Lab paint and applicable depth.
+    /// What each symbol's instances can share, by name, appearance and applicable depth.
     symbols: HashMap<SymbolKey, SymbolDef>,
-    /// Whether a sampled definition can write another symbol and is therefore depth-sensitive.
+    /// Whether a modified definition can write another symbol and is therefore depth-sensitive.
     symbol_has_placements: HashMap<String, bool>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
     /// independent of how many symbols the document holds.

@@ -192,7 +192,7 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
         && t.runs.iter().flat_map(run_paints).any(|p| pattern_name(p).is_some())
     {
         let ruby = ruby_runs(t);
-        out.extend(drawn_runs(t).0.into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+        out.extend(drawn_runs(t, false).0.into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
     }
     out
 }
@@ -202,7 +202,7 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
 fn inline_symbols(n: &Node) -> Vec<&str> {
     match &n.kind {
         NodeKind::Text(t) if t.runs.iter().any(draws_inline) => {
-            drawn_runs(t).0.into_iter().filter(|r| draws_inline(r)).filter_map(|r| r.inline.as_ref().map(|art| art.symbol.as_str())).collect()
+            drawn_runs(t, false).0.into_iter().filter(|r| draws_inline(r)).filter_map(|r| r.inline.as_ref().map(|art| art.symbol.as_str())).collect()
         }
         _ => vec![],
     }
@@ -564,12 +564,35 @@ pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas:
     super::typecmd::export_overflow_warning(&overflow)
 }
 
+/// Text warnings for an output area, including text rasterized before its writer lays it out.
+pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> Vec<String> {
+    export_text_warnings_in(d, layers, Some(areas))
+}
+
+/// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
+/// meaning a selected output with no regions.
+pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
+    let mut walk = Printed::new(d);
+    walk.check_ruby = true;
+    let areas = areas.map(PrintAreas::Sheet);
+    for layer in layers {
+        walk.node(layer, areas.as_ref());
+    }
+    let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
+    let mut warnings: Vec<String> = super::typecmd::export_overflow_warning(&overflow).into_iter().collect();
+    if !walk.ruby_omitted.is_empty() {
+        warnings.push("Ruby readings were omitted to keep text layout bounded".into());
+    }
+    warnings
+}
+
 /// The objects behind production findings. Resource art points to its first visible owner on
 /// the canvas, so a finding can be located without selecting an id outside the layer tree.
 #[derive(Default)]
 pub(super) struct PreflightType {
     pub fonts: BTreeMap<UsedFont, BTreeSet<NodeId>>,
     pub overflow: BTreeSet<NodeId>,
+    pub ruby_omitted: BTreeSet<NodeId>,
     pub images: BTreeMap<NodeId, NodeId>,
     pub fallbacks: PrintedFallbacks,
 }
@@ -595,10 +618,13 @@ struct Printed<'a> {
     fonts: BTreeSet<UsedFont>,
     /// The objects of the document whose text doesn't fit.
     overflow: BTreeSet<NodeId>,
+    /// The visible objects whose Ruby readings exceeded the layout work bound.
+    ruby_omitted: BTreeSet<NodeId>,
     /// The symbols and patterns whose art was walked.
     symbols: BTreeSet<(String, bool, bool)>,
     patterns: BTreeSet<(String, bool, bool)>,
     preflight: Option<PreflightType>,
+    check_ruby: bool,
     fallbacks: Option<PrintedFallbacks>,
     painting: bool,
     knockout: bool,
@@ -747,9 +773,11 @@ impl<'a> Printed<'a> {
             own: true,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),
+            ruby_omitted: BTreeSet::new(),
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
             preflight: None,
+            check_ruby: false,
             fallbacks: None,
             painting: true,
             knockout: d.page_knockout,
@@ -831,6 +859,28 @@ impl<'a> Printed<'a> {
         }
     }
 
+    fn overset_text_findings(&mut self, n: &Node, area: &PrintAreas<'_>) {
+        if !(self.preflight.is_some() || self.check_ruby) {
+            return;
+        }
+        let NodeKind::Text(t) = &n.kind else { return };
+        if !n.geometric_bounds().is_some_and(|bounds| area.meets(bounds)) {
+            return;
+        }
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
+            if layout.overflow {
+                report.overflow.insert(owner);
+            }
+            if layout.ruby_omitted {
+                report.ruby_omitted.insert(owner);
+            }
+        }
+        if self.check_ruby && layout.ruby_omitted {
+            self.ruby_omitted.insert(self.owner.unwrap_or(n.id));
+        }
+    }
+
     fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
@@ -847,21 +897,15 @@ impl<'a> Printed<'a> {
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
         {
-            // An entirely overset frame paints nothing, but is still a delivery problem. Keep
-            // the export walk unchanged; only preflight checks the frame itself in this case.
-            if let (Some(p), Some(owner), NodeKind::Text(t)) = (&mut self.preflight, self.owner, &n.kind)
-                && n.geometric_bounds().is_some_and(|b| a.meets(b))
-                && vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow
-            {
-                p.overflow.insert(owner);
-            }
+            // Overset text paints nothing, but retain its output findings without recursing.
+            self.overset_text_findings(n, a);
             return;
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        let (runs, overflows) = match &n.kind {
-            NodeKind::Text(t) => drawn_runs(t),
-            _ => (vec![], false),
+        let (runs, overflows, ruby_omitted) = match &n.kind {
+            NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
+            _ => (vec![], false, false),
         };
         let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| paints(i)).collect();
         let ruby = match &n.kind {
@@ -900,6 +944,14 @@ impl<'a> Printed<'a> {
         }
         match &n.kind {
             NodeKind::Text(t) => {
+                if ruby_omitted {
+                    if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
+                        p.ruby_omitted.insert(owner);
+                    }
+                    if self.check_ruby {
+                        self.ruby_omitted.insert(n.id);
+                    }
+                }
                 if overflows && self.own && !self.mask_only {
                     self.overflow.insert(n.id);
                 }
@@ -1073,13 +1125,16 @@ impl<'a> Printed<'a> {
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and
 /// type on a path that don't fit, the runs that their layout draws glyphs or inline graphics of.
-fn drawn_runs(t: &vectorcraft_doc::TextObject) -> (Vec<&TextRun>, bool) {
-    let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point))
-        .then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))
-        .filter(|lay| lay.overflow)
-        .map(|lay| lay.glyphs.iter().map(|g| g.run).chain(lay.inlines.iter().map(|i| i.run)).collect());
+fn drawn_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> (Vec<&TextRun>, bool, bool) {
+    if matches!(t.kind, TextKind::Point) && !check_ruby {
+        return (t.runs.iter().collect(), false, false);
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let ruby_omitted = layout.ruby_omitted;
+    let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point) && layout.overflow)
+        .then(|| layout.glyphs.iter().map(|g| g.run).chain(layout.inlines.iter().map(|i| i.run)).collect());
     let runs = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).map(|(_, r)| r).collect();
-    (runs, drawn.is_some())
+    (runs, drawn.is_some(), ruby_omitted)
 }
 
 /// What an export that draws type (as outlines, embedded fonts or pixels) says when `d` uses font
