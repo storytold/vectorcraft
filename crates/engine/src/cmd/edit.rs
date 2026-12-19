@@ -146,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Document from State",
             [],
             None,
-            "{index?: a row of the History panel (0: the oldest state kept; default: the current state), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches)} make a new document holding the art as it was at that state, and make it the active document (the History panel's New Document from State button). The new document is named with the next Untitled-N, has nothing selected and no steps to undo or redo, is marked unsaved and links to the same files. It is out of symbol, opacity-mask and pattern editing, with the art drawn in a pattern's tile stored in the pattern as object.pattern.done stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step, as edit.undo keeps it; `index` names the row as it was listed before that. An index that names no state is an error and changes nothing → {index: the new document's, title}",
+            "{index?: a row of the History panel (0: the oldest state kept; default: the current state), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches)} make a new document holding the art as it was at that state, and make it the active document (the History panel's New Document from State button). The new document is named with the next Untitled-N, has nothing selected and no steps to undo or redo, is marked unsaved and links to the same files. It is out of symbol, opacity-mask and pattern editing, with the art drawn in a pattern's tile stored in the pattern as object.pattern.done stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step, as edit.undo keeps it; `index` names the row as it was listed before that. A dialog preview is canceled, and the current row uses the confirmed art. An index that names no state is an error and changes nothing → {index: the new document's, title}",
             has_doc,
             new_document_from_state
         ),
@@ -495,6 +495,7 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     let (full, linked) = super::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
@@ -503,6 +504,9 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     // in another one), and linked files drawn from their previews.
     let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
     if let Some(w) = super::rasterfx::undecoded_warning(failed) {
+        warnings.push(w.into());
+    }
+    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
         warnings.push(w.into());
     }
     if let Some(w) = super::fonts::substitution_warning(&full) {
@@ -699,6 +703,11 @@ pub(crate) fn typing_in_progress(s: &Session) -> bool {
     s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.label == "Typing" && it.preview.is_some())
 }
 
+/// The active document's interaction is a dialog's live preview ([`crate::Interaction::dialog_preview`]).
+fn dialog_preview_open(s: &Session) -> bool {
+    s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
+}
+
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
     let label = match p.get("label") {
@@ -725,9 +734,14 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// document. A preview that Real-time Drawing off left unapplied is applied first, as the tool's own
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
-/// reports it ([`Session::note_settled_warning`]).
+/// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
+/// only the dialog's OK keeps its values. Commands that ran on the preview, such as Copy,
+/// stay in the journal for their effects outside the document.
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     s.put_back_interaction();
+    if !s.previewing && dialog_preview_open(s) {
+        return s.discard_dialog_preview();
+    }
     let typing = typing_in_progress(s);
     match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
@@ -1018,7 +1032,8 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(row) => {
             let v = &p["index"];
-            Some(st.history.state(&st.doc, row).ok_or_else(|| bad(C, format!("no history state {v}")))?.clone())
+            let now = st.interaction.as_ref().filter(|it| it.dialog_preview && !s.previewing).map_or(&st.doc, |it| &it.doc);
+            Some(st.history.state(now, row).ok_or_else(|| bad(C, format!("no history state {v}")))?.clone())
         }
     };
     settle_interaction(s)?;
@@ -1138,6 +1153,21 @@ pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
     Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
+}
+
+/// Shape Pathfinder can replace selected members of a Repeater's compound boundary in place.
+pub(crate) fn selected_roots_for_pathfinder(s: &Session) -> Result<Vec<NodeId>> {
+    refuse_symbol_part(s)?;
+    let st = s.doc()?;
+    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
+    Ok(roots_placed(&st.doc, ids, &paths, |compound, member| {
+        paths
+            .get(&member)
+            .and_then(|p| p.split_last())
+            .and_then(|(_, up)| up.split_last())
+            .and_then(|(_, above)| st.doc.node_at(above))
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == compound)))
+    }))
 }
 
 /// The objects of `objects` that are in `doc`, in paint order as

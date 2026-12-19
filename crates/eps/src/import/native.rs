@@ -67,6 +67,8 @@ pub(crate) use slots::MAX_TEXT;
 pub use slots::is_loss;
 #[cfg(test)]
 use slots::join_pieces;
+#[cfg(test)]
+pub(crate) use slots::with_mask_copies;
 
 #[cfg(test)]
 mod tests {

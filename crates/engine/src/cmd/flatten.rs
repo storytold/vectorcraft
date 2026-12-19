@@ -52,6 +52,8 @@ mod options;
 mod presets;
 mod report;
 
+#[cfg(feature = "craft-objects")]
+pub(crate) use analysis::instance_group;
 pub(crate) use analysis::{carry, outlined_text, see_through_images};
 #[cfg(test)]
 pub(crate) use apply::flatten_expanded;

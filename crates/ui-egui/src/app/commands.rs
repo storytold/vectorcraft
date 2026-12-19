@@ -109,6 +109,24 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
 
 #[cfg(test)]
 #[test]
+fn command_status_warning_stays_english_until_drawn() {
+    use crate::i18n::{self, Lang, LangExt};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let warning = "no document";
+    let german = Lang::from_code("de").unwrap();
+    i18n::set_current(german);
+    let translated = i18n::tr(german, warning);
+    assert_ne!(translated, warning);
+    app.set_command_warning("object.expand", "object.expand", &[warning]);
+    assert_eq!(app.ui.status, warning);
+    assert_eq!(i18n::msg(&app.ui.status), translated);
+    i18n::set_current(Lang::EN);
+    assert_eq!(i18n::msg(&app.ui.status), warning);
+}
+
+#[cfg(test)]
+#[test]
 fn svg_source_direct_save_status_preserves_a_newer_message() {
     let mut app = VectorcraftApp::new(Default::default(), Default::default());
     let before = app.ui.status_sets;
@@ -265,7 +283,8 @@ fn substitute_warnings_follow_current_font_inventory() {
 }
 
 impl VectorcraftApp {
-    /// Run a UI or engine command by id.
+    /// Run a UI or engine command by id. While the Home screen covers the active document, a command that changes that
+    /// document closes the Home screen, so the document shows with the change.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_command(id, params, false)
     }
@@ -316,7 +335,11 @@ impl VectorcraftApp {
         let status_sets = self.ui.status_sets;
         // A tool interaction can change the stops between commands, and this command may change them again.
         panels::tabs::retire_replaced_pick(self);
+        // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
+        // shows the document again.
+        let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
+        menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
@@ -514,7 +537,7 @@ impl VectorcraftApp {
         }
         let draft_note = if id == "document.save" {
             let note =
-                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
                     .map_err(|error| error.to_string())?;
             if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
                 self.set_command_error(id, &e);
@@ -528,6 +551,8 @@ impl VectorcraftApp {
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
         let mut r = self.execute_engine_command(id, &params, for_download);
+        // Also when the command failed: a batch's earlier step may have saved.
+        io::save::engine_saves(self);
         let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);

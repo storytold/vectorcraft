@@ -251,6 +251,48 @@ fn recording_with(app: &mut VectorcraftApp, filler: usize) {
 }
 
 #[test]
+fn a_full_recording_refuses_font_file_exports() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut doc = Document::new(600., 1000.);
+    doc.artboards[0].name = "A".into();
+    let layer = doc.layers[0].id;
+    let glyph = shapes::rectangle(Rect::new(50., 200., 500., 800.));
+    let node = Node::path(doc.alloc_id(), glyph, Appearance::default_art());
+    doc.insert(Some(layer), 0, node).unwrap();
+    let mut session = vectorcraft_engine::Session::new();
+    session.add_document(doc, None);
+    let mut app = VectorcraftApp::new(session, Default::default());
+    recording_with(&mut app, files::MAX_ACTION_STEPS);
+    let dir = vectorcraft_testkit::TempDir::new("full-font-export-recording");
+    let start = app.session.journal.len();
+
+    for preview in [false, true] {
+        if preview {
+            app.session.begin_interaction("Rename Artboard").unwrap();
+            app.session.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            app.session.preview("artboard.rename", &json!({"index": 0, "name": "B"})).unwrap();
+        }
+        for (id, name, params) in [
+            ("document.exportFont", "proof.ttf", json!({"family": "Proof", "format": "ttf"})),
+            (vectorcraft_engine::font_specimen::COMMAND, "proof.pdf", json!({"family": "Proof", "sizes": [12]})),
+        ] {
+            let path = dir.join(name);
+            let mut file_params = params.clone();
+            file_params["path"] = json!(path);
+            let result = app.run(id, file_params);
+            assert_eq!(result, Err("the action already has 10,000 steps".into()), "{id} with a path, preview: {preview}");
+            assert!(!path.exists(), "{id} writes no file, preview: {preview}");
+
+            let inline = app.run(id, params).unwrap();
+            assert!(inline["dataBase64"].as_str().is_some_and(|data| !data.is_empty()), "{id} returns bytes without a path");
+            assert_eq!(app.session.journal.len(), start, "{id} adds no step");
+        }
+    }
+}
+
+#[test]
 fn svg_source_save_rechecks_recording_capacity_after_applying_draft() {
     let (mut app, _) = app_with_three_moves();
     app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
@@ -772,6 +814,47 @@ fn a_set_renamed_while_it_records_is_measured_again() {
     assert_eq!(x(&app), 1.0, "only the first move ran");
     app.run(STOP_RECORDING, json!({})).unwrap();
     assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
+}
+
+/// Escape on an Alt press of an action's include cell puts its exclusions back, and the next
+/// recorded command measures the set's file with them: a step that fit only while the press
+/// included every step does not run.
+#[test]
+fn a_canceled_alt_include_is_measured_again_while_recording() {
+    use egui::{Key, Modifiers};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut app, x) = app_with_three_moves();
+    let moved = recorded_move(&mut app);
+    let added = files::step_bytes("object.move", &moved);
+    edit_set(&mut app, 0, |actions| actions[0].disabled = BTreeSet::from([0, 1, 2]));
+    pad_set_to(&mut app, 0, 2 * added - 1);
+    let into = set_actions(&app, 0).len() - 1;
+    app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
+
+    let app = Rc::new(RefCell::new(app));
+    let drawn = Rc::clone(&app);
+    let mut fixture = craft::ui::testing::Fixture::new(move |ui| show(&mut drawn.borrow_mut(), ui));
+    fixture.room(egui::vec2(520.0, 520.0));
+    app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
+    fixture.settle();
+    let cell =
+        |row: &str| fixture.by_label(&format!("Include in playback: {row}")).unwrap_or_else(|| panic!("missing include cell for {row}")).center();
+    let (from, to) = (cell("Three Moves"), cell("Pad"));
+
+    fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from);
+    assert!(set_actions(&app.borrow(), 0)[0].disabled.is_empty(), "the Alt press includes every step of the action");
+    app.borrow_mut().run("object.move", moved.clone()).unwrap();
+    fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+    fixture.release_at(to);
+    assert_eq!(set_actions(&app.borrow(), 0)[0].disabled, BTreeSet::from([0, 1, 2]), "Escape puts the exclusions back");
+
+    let mut app = app.borrow_mut();
+    assert_eq!(app.run("object.move", moved).unwrap_err(), "the action set would be larger than 8 MiB");
+    assert_eq!(x(&app), 1.0, "only the first move ran");
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(set_file(&app, 0).len() <= files::MAX_SET_FILE);
 }
 
 /// Steps recorded into an action are included in playback, also when the action holds an

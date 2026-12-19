@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -65,12 +65,14 @@ fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":draft_identity(st),"source":source}))
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":st.svg_source_draft_identity(),"source":source}))
 }
 
-/// Any of these snapshot replacements can give a numeric ID to a different object.
-fn draft_identity(st: &crate::DocState) -> String {
-    format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), st.uid, st.reverts, st.history_restores, st.rollbacks)
+impl crate::DocState {
+    /// Identity of an SVG Source draft's node IDs across document replacements and rollbacks.
+    pub fn svg_source_draft_identity(&self) -> String {
+        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), self.uid, self.reverts, self.history_restores, self.rollbacks)
+    }
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -86,7 +88,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stale = || bad(EDIT, "The document changed. Refresh SVG Source before editing.");
     let revision = p.get("revision").and_then(Value::as_u64).filter(|r| *r <= st.revision).ok_or_else(stale)?;
     let rebasing = revision != st.revision;
-    if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("identity").and_then(Value::as_str) != Some(draft_identity(st).as_str()) {
+    if p.get("uid").and_then(Value::as_u64) != Some(st.uid)
+        || p.get("identity").and_then(Value::as_str) != Some(st.svg_source_draft_identity().as_str())
+    {
         return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;

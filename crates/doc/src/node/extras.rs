@@ -32,6 +32,8 @@ pub struct NodeExtras {
     pub trace: Option<Box<serde_json::Value>>,
     /// Object → Text Wrap: area type below this object (in the same layer) flows around it.
     pub wrap: Option<crate::text::TextWrap>,
+    /// Number of an EPS-generated page layer while its name remains automatic.
+    pub auto_layer_name: Option<u64>,
     /// Graph object: the group's children are generated from this spec (Object → Graph).
     pub graph: Option<Box<crate::graph::GraphSpec>>,
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
@@ -104,6 +106,11 @@ pub struct NodeExtras {
     /// pixels knock out what is below instead of being clear. It counts only while
     /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
     pub colorize_opaque: bool,
+    /// An opaque colorized image ([`Self::colorize_opaque`]) that Object › Flatten Transparency
+    /// made opaque to keep its overprint: with Overprint Preview off the canvas draws its white
+    /// pixels clear, as it drew them before. Printing and export keep it opaque. It counts only
+    /// while the image is opaque and overprints ([`crate::Node::colorize_clear_on_screen`]).
+    pub colorize_clear_on_screen: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -112,11 +119,17 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
+    /// ordinary symbol staining so gradient paints follow direct copies too.
+    pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
+    /// print plate. Brush evaluation separates it for the sampled brush strokes.
+    pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// Source and rebased stroke geometry for brush seeds in mounted output.
     pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
@@ -178,6 +191,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask: None,
     trace: None,
     wrap: None,
+    auto_layer_name: None,
     graph: None,
     series_index: None,
     graph_design_art: false,
@@ -202,11 +216,14 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     colorize: None,
     colorize_overprint: false,
     colorize_opaque: false,
+    colorize_clear_on_screen: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    repeater_color: None,
     plate_override_strokes: None,
     plate_stain: None,
+    plate_repeater_color: None,
     mounted_stroke_path: None,
     mounted_source_xf: None,
     mounted_live_source: None,

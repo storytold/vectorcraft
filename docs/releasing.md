@@ -228,6 +228,19 @@ against riscv64 libraries from ports.ubuntu.com (so the floor there is glibc 2.3
 and AppImageLauncher then download only the changed blocks from the newest published,
 non-pre-release release. The job checks both are there.
 
+**AppImage entry point.** `packaging/linux/AppRun` is the AppImage's `AppRun` in stable and Nightly
+builds. A leading `--cli` starts the bundled `usr/bin/vectorcraft-cli` with the remaining
+arguments, and so does a symlink to the AppImage named `vectorcraft-cli` (the AppImage runtime
+passes that name in `ARGV0`). The AppImage runtime handles its own `--appimage-*` options before
+`AppRun`. Every other invocation that reaches `AppRun` starts `usr/bin/vectorcraft` with its
+arguments unchanged: the GUI, or in a Nightly the launcher `nightly-launch.sh`. A Nightly CLI uses the
+Nightly profile folder as `VECTORCRAFT_CONFIG_DIR` unless the caller set one, as the deb/rpm's
+`vectorcraft-nightly-cli` does. When this CLI starts the GUI through the AppImage, `AppRun` clears
+the profile folder override it set for the CLI. `packaging/linux/apprun-tests.py` checks
+the dispatch with stand-in binaries, and `packaging/check-app-specific.sh` runs it in the
+packaging-lint workflow. After a native AppImage build, `package.sh` runs
+`AppRun --cli --version` and checks for the CLI's version line. Cross-compilation skips this check.
+
 **Flatpak.** The `flatpak` jobs (x86_64 on `ubuntu-24.04`, aarch64 on `ubuntu-24.04-arm`) take the
 Linux job's tarball and repackage it with `packaging/linux/flatpak-bundle.sh` and
 `packaging/linux/flatpak/ai.storyteller.vectorcraft.bundle.yml` into a single-file bundle

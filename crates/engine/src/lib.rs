@@ -10,6 +10,7 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+pub mod font_collection;
 mod font_components;
 mod font_design;
 pub mod font_export;
@@ -18,6 +19,7 @@ mod font_import;
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;
+pub mod font_specimen;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
@@ -85,6 +87,16 @@ pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 pub(crate) enum BatchStepGroups {
     Command { documents: Vec<u64>, switched: Option<usize> },
     Selection(Option<u64>),
+}
+
+/// The values one action batch pass keeps for replay ([`Session::batch_input_notes`]).
+pub(crate) struct BatchInputNotes {
+    /// The batch depth whose steps are kept. Nested shape trails run deeper and keep their notes.
+    pub(crate) depth: u32,
+    /// What each step resolved beyond its requested params, in step order (null when nothing).
+    pub(crate) notes: Vec<Value>,
+    /// The estimated bytes the batch's kept values may still take; `None` once they exceeded it.
+    pub(crate) remaining: Option<usize>,
 }
 
 pub struct Session {
@@ -202,6 +214,8 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
+    saved_files: Vec<cmd::fileio::SavedFile>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
     tool_panic: Option<EngineError>,
     /// How many times switching or closing documents, or replacing the active one, has started the
@@ -214,6 +228,9 @@ pub struct Session {
     pub draw_mode: DrawMode,
     /// The path new art is drawn inside (Draw Inside).
     pub draw_inside: Option<NodeId>,
+    /// How many times `view.drawMode` picked a drawing mode. A document left in Draw Inside gets
+    /// it back when it is current again only while this is unchanged ([`DocState::draw_inside_left`]).
+    pub(crate) draw_mode_picks: u64,
     untitled_counter: u32,
     /// Session-level state of the menu commands (saved selections, guide lock).
     pub(crate) menu: cmd::menucmds::MenuState,
@@ -351,6 +368,8 @@ pub struct Session {
     /// Parameters the running top-level command resolved from the preferences or the clock, added
     /// to its journal entry so a replay does the same ([`Session::note_journal`]).
     journal_note: serde_json::Map<String, Value>,
+    /// The child parameters one action batch pass keeps for replay, at its batch depth.
+    pub(crate) batch_input_notes: Option<BatchInputNotes>,
     /// The depth of the command whose values [`Session::note_journal`] keeps: 1 (the top-level
     /// command), or a step's while a batch runs it ([`Session::execute_step`]).
     note_depth: u32,
@@ -561,6 +580,11 @@ pub struct Session {
     /// dropped press selects again, with changes made by outside commands during the press
     /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
+    /// The last press took a dialog's live preview off the document
+    /// ([`Session::leave_dialog_preview`]). The marker lasts through release and a pending edit,
+    /// so an interaction the gesture begins, typing at the caret it placed included, is marked
+    /// [`crate::Interaction::over_dialog_preview`]. Choosing another tool clears it.
+    pub(crate) press_left_dialog_preview: bool,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
     /// The rulers' origin being dragged out of their corner ([`Session::ruler_origin_drag`]).
@@ -652,7 +676,9 @@ mod session;
 pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
-pub use command_sets::{DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
+pub use command_sets::{
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, waits_for_plugin_loads, waits_for_tool_edit,
+};
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
