@@ -230,17 +230,19 @@ pub(crate) fn cmyk_document(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
 }
 
-/// The nearest CMYK reproduction of `c` as a working-RGB colour for a colour indicator, or `c`
-/// itself when it is in gamut or not an RGB colour. This is display only: the colour stored in the
-/// document keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
+/// The nearest CMYK reproduction of `c` as a display colour for a colour indicator, or `c` itself
+/// when it is in gamut or not an RGB colour. This is display only: the colour stored in the document
+/// keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
 pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
     if !cmyk_document(app) || !matches!(c, Color::Rgb { .. }) {
         return c;
     }
     let display = srgba(&c);
     let Some(mapped) = gamut(app).nearest(display) else { return c };
-    let [r, g, b] = cms::active().srgb_to_rgb([mapped.r, mapped.g, mapped.b]);
-    Color::rgb(r, g, b)
+    // Keep this as Lab so `to_rgb` shows the mapped sRGB directly: converting it into a working RGB
+    // profile narrower than sRGB would clamp it before it reaches the indicator.
+    let lab = cms::lab::srgb_to_lab([mapped.r, mapped.g, mapped.b]);
+    Color::lab(lab.l, lab.a, lab.b)
 }
 
 /// The paint a Fill/Stroke colour indicator shows in `app`'s document: a solid RGB colour in a
