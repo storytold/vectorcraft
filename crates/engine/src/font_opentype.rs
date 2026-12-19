@@ -278,6 +278,35 @@ impl Plan {
         self.masters.get(&ch).into_iter().chain(self.intermediate_masters.get(&ch).into_iter().flat_map(BTreeMap::values)).copied()
     }
 
+    /// Removes the weight masters of `ch` that `keep` rejects and returns them. When `keep` rejects
+    /// the heavy master, the lightest intermediate master that `keep` accepts takes its place, so the
+    /// remaining masters can still be compared with the glyph.
+    pub(crate) fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
+        if let Some(&heavy) = self.masters.get(&ch).filter(|&&heavy| !keep(heavy)) {
+            self.masters.remove(&ch);
+            let mut dropped = vec![heavy];
+            let mut kept = self.intermediate_masters.remove(&ch).unwrap_or_default();
+            dropped.extend(kept.values().copied().filter(|&master| !keep(master)));
+            kept.retain(|_, master| !dropped.contains(master));
+            if let Some((_, master)) = kept.pop_first() {
+                self.masters.insert(ch, master);
+            }
+            if !kept.is_empty() {
+                self.intermediate_masters.insert(ch, kept);
+            }
+            return dropped;
+        }
+        let Some(intermediate) = self.intermediate_masters.get_mut(&ch) else {
+            return Vec::new();
+        };
+        let dropped: Vec<char> = intermediate.values().copied().filter(|&master| !keep(master)).collect();
+        intermediate.retain(|_, master| !dropped.contains(master));
+        if intermediate.is_empty() {
+            self.intermediate_masters.remove(&ch);
+        }
+        dropped
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty()
             && self.alternates.is_empty()
@@ -925,16 +954,24 @@ impl Features {
             Some(ch) => self.character_masters(ch)?.map(|masters| (ch, masters)).into_iter().collect(),
             None => self.metric_masters()?,
         };
-        // Custom bearings measure the drawn weight masters together before components are joined.
-        for (base, masters) in families {
-            let family = || std::iter::once(base).chain(masters.iter().copied());
-            if family().any(|ch| self.glyph_metrics.contains_key(&ch))
-                && let Some(ch) = family().find(|ch| composed.contains(ch))
-            {
-                return Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}"));
-            }
+        let families = families.into_iter().map(|(base, masters)| std::iter::once(base).chain(masters).collect()).collect();
+        match self.composed_metric_masters(&composed, families).first() {
+            Some(ch) => Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}")),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first composed glyph of each weight family whose drawn glyphs have custom metrics. Custom bearings measure
+    /// the drawn weight masters together before components are joined. Metrics on a composed glyph are an error of their own.
+    pub(crate) fn composed_metric_masters(&self, composed: &BTreeSet<char>, families: Vec<Vec<char>>) -> Vec<char> {
+        if self.true_type_bearings == Some(false) {
+            return Vec::new();
+        }
+        families
+            .into_iter()
+            .filter(|family| family.iter().any(|ch| self.glyph_metrics.contains_key(ch) && !composed.contains(ch)))
+            .filter_map(|family| family.into_iter().find(|ch| composed.contains(ch)))
+            .collect()
     }
 
     fn component_plan(
@@ -1208,14 +1245,8 @@ impl Features {
             if letters[&ch].0.is_empty() {
                 continue;
             }
-            let reference = self.bearing_reference(letters, ch, plan.weight_sources(ch))?;
-            plan.bearing_placements.insert(
-                ch,
-                BearingPlacement {
-                    offset: i32::from(metric.left_bearing) - i32::from(reference),
-                    point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
-                },
-            );
+            let placement = self.bearing_placement(letters, ch, metric, plan.weight_sources(ch))?;
+            plan.bearing_placements.insert(ch, placement);
         }
         self.apply_advances(letters);
         // Components use their sources as placed in the font, after custom metrics.
@@ -1240,6 +1271,42 @@ impl Features {
         }
         letters.plan = plan;
         Ok(())
+    }
+
+    fn bearing_placement(
+        &self,
+        letters: &Letters,
+        ch: char,
+        metric: &GlyphMetrics,
+        masters: impl Iterator<Item = char>,
+    ) -> Result<BearingPlacement, String> {
+        let reference = self.bearing_reference(letters, ch, masters)?;
+        Ok(BearingPlacement {
+            offset: i32::from(metric.left_bearing) - i32::from(reference),
+            point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
+        })
+    }
+
+    /// How far export moves `ch` to its custom bearing, measured with the weight masters in `letters`' plan that
+    /// `usable` accepts. `None` when the glyph has no custom metrics or does not convert.
+    pub(crate) fn custom_offset(&self, letters: &Letters, ch: char, usable: impl Fn(char) -> bool) -> Option<i32> {
+        let metric = self.glyph_metrics.get(&ch)?;
+        let masters = letters.plan.weight_sources(ch).filter(|&master| usable(master));
+        self.bearing_placement(letters, ch, metric, masters).ok().map(|placement| placement.offset)
+    }
+
+    /// Converts `ch` at its custom bearing as TrueType export does, together with the weight masters in `letters`'
+    /// plan. Masters that do not convert with the glyph are left to the master comparison.
+    pub(crate) fn check_bearing(&self, letters: &mut Letters, ch: char) -> Result<(), String> {
+        let Some(metric) = self.glyph_metrics.get(&ch) else { return Ok(()) };
+        if base_outline(letters, ch).is_err() {
+            letters.plan.drop_weight_sources(ch, |_| false);
+        }
+        let placement = self.bearing_placement(letters, ch, metric, letters.plan.weight_sources(ch))?;
+        letters.plan.bearing_placements.insert(ch, placement);
+        let placed = base_outline(letters, ch).map(drop);
+        letters.plan.bearing_placements.remove(&ch);
+        placed
     }
 
     fn validate_metrics(&self, letters: &Letters) -> Result<(), String> {
@@ -1522,6 +1589,18 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
         std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::font_design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
     let regular = compiled.next().ok_or("Missing regular outline.")??;
     Ok((regular, compiled.collect::<Result<_, _>>()?))
+}
+
+/// Converts a glyph with its weight masters and compares their points as variable export does.
+pub(crate) fn check_weight_masters(letters: &Letters, ch: char) -> Result<(), String> {
+    let rules = || letters.plan.weight_sources(ch).map(|master| format!("{ch}={master}")).collect::<Vec<_>>().join(" ");
+    let (regular, compiled) =
+        converted_masters(letters, ch).map_err(|error| if error.contains('\n') { error } else { format!("{error}\n{}", rules()) })?;
+    let advance = letters[&ch].1;
+    for (master, outline) in letters.plan.weight_sources(ch).zip(&compiled) {
+        weight_deltas(&regular, outline, advance, letters[&master].1).map_err(|error| format!("{error}\n{ch}={master}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn base_outline(letters: &Letters, ch: char) -> Result<SimpleGlyph, String> {
