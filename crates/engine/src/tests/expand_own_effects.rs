@@ -1,0 +1,186 @@
+//! Expand and Release of a Repeat or an envelope with effects, transparency and attributes of its
+//! own: the art they make keeps them, so Expand leaves the drawing as it was.
+
+use serde_json::{Value, json};
+use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_render::Rendered;
+
+use super::clip::{id_of, render, select};
+use crate::*;
+
+const REPEATS: [&str; 5] = ["radial", "grid", "mirror", "clipped Repeater", "whole Repeater"];
+
+/// A live object of `kind` made of a 12×8 rectangle (and a 50×40 boundary for a Repeater),
+/// selected.
+fn live(kind: &str) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let art = rect(&mut s, 40, 20, 12, 8);
+    select(&mut s, &[art]);
+    let (command, params) = match kind {
+        "radial" => ("object.repeat.radial", json!({"instances": 4, "radius": 14})),
+        "grid" => ("object.repeat.grid", json!({"hSpacing": 3, "vSpacing": 3, "rows": 2, "cols": 2})),
+        "mirror" => ("object.repeat.mirror", json!({})),
+        "envelope" => ("object.envelope.makeWithWarp", json!({"style": "bulge", "bend": 40})),
+        _ => {
+            let boundary = rect(&mut s, 20, 10, 50, 40);
+            select(&mut s, &[art, boundary]);
+            ("object.repeater.make", json!({"clipped": kind == "clipped Repeater"}))
+        }
+    };
+    let id = id_of(&s.execute(command, &params).unwrap());
+    select(&mut s, &[id]);
+    if kind == "envelope" {
+        s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    }
+    (s, id)
+}
+
+fn rect(s: &mut Session, x: i32, y: i32, w: i32, h: i32) -> NodeId {
+    id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap())
+}
+
+fn node(s: &Session, id: NodeId) -> &Node {
+    s.doc().unwrap().doc.node(id).unwrap()
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// The largest difference between two drawings in one channel of one pixel.
+fn apart(a: &Rendered, b: &Rendered) -> u8 {
+    assert_eq!(a.pixels.len(), b.pixels.len());
+    a.pixels.iter().zip(&b.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// A Transform effect that turns, moves and copies; one that moves and turns at random; a
+/// distortion; and two raster effects.
+fn effects() -> [Value; 5] {
+    [
+        json!({"effect": "distort.transform", "item": null, "params": {"moveH": 15, "moveV": 20, "rotate": 20, "copies": 1}}),
+        json!({"effect": "distort.transform", "item": null, "params": {"moveH": 15, "rotate": 40, "random": true}}),
+        json!({"effect": "distort.puckerBloat", "item": null, "params": {"amount": 40}}),
+        json!({"effect": "stylize.dropShadow", "item": null, "params": {"x": 6, "y": 6, "blur": 2}}),
+        json!({"effect": "stylize.feather", "item": null, "params": {"radius": 4}}),
+    ]
+}
+
+/// `command` expands a live object of `kind` with each of [`effects`] in one undo step, with a
+/// drawing that differs by at most `most`.
+fn check_expand_keeps_effects(kind: &str, command: &str, params: &Value, most: u8) {
+    for effect in effects() {
+        let (mut s, id) = live(kind);
+        let plain = render(&s);
+        s.execute("effect.apply", &effect).unwrap();
+        let before = render(&s);
+        assert!(apart(&plain, &before) > 100, "{kind}: {effect} draws");
+        let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+        s.execute(command, params).unwrap();
+        let made = s.doc().unwrap().doc.node(id);
+        assert!(!made.is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Envelope { .. })), "{kind}: {command} leaves it live");
+        let off = apart(&before, &render(&s));
+        assert!(off <= most, "{kind}: {command} changes {effect} by {off}");
+        assert_eq!(undo_steps(&s), steps + 1, "{kind}: {command} is one step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.layers == doc.layers, "{kind}: Undo brings back the live object");
+    }
+}
+
+#[test]
+fn repeat_expand_keeps_the_repeats_own_effects() {
+    for kind in REPEATS {
+        check_expand_keeps_effects(kind, "object.repeat.expand", &json!({}), 1);
+    }
+}
+
+/// Object › Expand also bakes the effects: the raster ones into an image at the document's
+/// resolution, which draws a little off the live effect.
+#[test]
+fn object_expand_bakes_the_repeats_own_effects() {
+    for kind in REPEATS {
+        check_expand_keeps_effects(kind, "object.expand", &json!({"fill": false, "stroke": false}), 80);
+    }
+}
+
+#[test]
+fn envelope_expand_keeps_the_envelopes_own_effects() {
+    check_expand_keeps_effects("envelope", "object.envelope.expand", &json!({}), 1);
+}
+
+/// A Repeat in a Repeat: Object › Expand expands both, and the effects of the inner one stay with
+/// its copies.
+#[test]
+fn object_expand_keeps_the_effects_of_a_nested_repeat() {
+    let (mut s, inner) = live("mirror");
+    let effect = json!({"effect": "distort.transform", "item": null, "params": {"moveV": 12, "copies": 1}});
+    s.execute("effect.apply", &effect).unwrap();
+    let outer = id_of(&s.execute("object.repeat.grid", &json!({"ids": [inner.0], "rows": 1, "cols": 2, "hSpacing": 4})).unwrap());
+    let nested = &node(&s, outer).children().unwrap()[0];
+    assert!(outer != inner && matches!(nested.kind, NodeKind::Repeat(_)) && nested.appearance.effects.len() == 1);
+    let before = render(&s);
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    assert!(apart(&before, &render(&s)) <= 1);
+}
+
+/// Transparency and object attributes stay on the group, and a fill of the live object's own, which
+/// does not draw, stays undrawn.
+#[test]
+fn expand_keeps_transparency_and_attributes_and_draws_no_new_fill() {
+    for kind in REPEATS.into_iter().chain(["envelope"]) {
+        let command = if kind == "envelope" { "object.envelope.expand" } else { "object.repeat.expand" };
+        let (mut s, id) = live(kind);
+        s.execute("transparency.set", &json!({"opacity": 50, "blend": "multiply", "isolate": true, "knockout": "on"})).unwrap();
+        s.execute("object.textWrap.make", &json!({"offset": 7})).unwrap();
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        let (live, before) = (node(&s, id).clone(), render(&s));
+        assert!(live.extras().wrap.is_some() && !live.appearance.items.is_empty());
+        s.execute(command, &json!({})).unwrap();
+        let g = node(&s, id);
+        assert!(matches!(g.kind, NodeKind::Group { .. }), "{kind}");
+        assert_eq!((g.opacity, g.blend, g.isolate, g.knockout), (live.opacity, live.blend, live.isolate, live.knockout), "{kind}");
+        assert_eq!(g.extras(), live.extras(), "{kind}");
+        assert!(apart(&before, &render(&s)) <= 1, "{kind}");
+    }
+}
+
+/// Release gives the art back in a group that carries the effects and transparency, selected.
+#[test]
+fn release_keeps_the_effects_on_a_group_around_the_art() {
+    for kind in REPEATS.into_iter().chain(["envelope"]) {
+        let command = if kind == "envelope" { "object.envelope.release" } else { "object.repeat.release" };
+        let (mut s, id) = live(kind);
+        s.execute("effect.apply", &effects()[3]).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        let live = node(&s, id).clone();
+        let art: Vec<NodeId> = live.children().unwrap().iter().map(|c| c.id).collect();
+        let steps = undo_steps(&s);
+        let ids = s.execute(command, &json!({})).unwrap()["ids"].clone();
+        assert_eq!(ids[0], json!(id.0), "{kind}");
+        assert_eq!(json!(s.doc().unwrap().selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), ids, "{kind}");
+        let g = node(&s, id);
+        assert!(matches!(g.kind, NodeKind::Group { clip: false, .. }), "{kind}");
+        assert_eq!(g.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), art, "{kind}");
+        assert_eq!((&g.appearance.effects, g.opacity), (&live.appearance.effects, 0.5), "{kind}");
+        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+    }
+}
+
+/// Without effects, a Repeat's transparency goes to a single shape, or to a group around several.
+#[test]
+fn repeat_release_keeps_the_transparency() {
+    let (mut s, id) = live("grid");
+    let art = node(&s, id).children().unwrap()[0].id;
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    assert_eq!(s.execute("object.repeat.release", &json!({})).unwrap(), json!({"ids": [art.0]}));
+    assert_eq!(node(&s, art).opacity, 0.5);
+
+    let (mut s, id) = live("whole Repeater");
+    let art: Vec<NodeId> = node(&s, id).children().unwrap().iter().map(|c| c.id).collect();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let ids = s.execute("object.repeat.release", &json!({})).unwrap()["ids"].clone();
+    assert_eq!(ids.as_array().unwrap().len(), 1);
+    let g = node(&s, NodeId(ids[0].as_u64().unwrap()));
+    assert_eq!(g.opacity, 0.5);
+    assert_eq!(g.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), art);
+}

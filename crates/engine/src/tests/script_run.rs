@@ -1201,6 +1201,7 @@ fn between_slices_every_change_is_refused_and_readers_see_the_committed_art() {
         ("clipboard.importPdf", json!({})),
         ("clipboard.importEmf", json!({})),
         ("clipboard.importEps", json!({})),
+        ("object.repeater.geometry.copy", json!({})),
         ("edit.undo", json!({})),
         ("file.new", json!({})),
         ("file.close", json!({})),

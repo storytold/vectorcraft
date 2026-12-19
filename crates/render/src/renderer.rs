@@ -27,6 +27,8 @@ pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_
 mod images;
 pub(crate) use images::image_tint;
 mod nodes;
+#[cfg(test)]
+pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{min_display_width, uncached_outline};
 mod text;
@@ -109,7 +111,6 @@ impl Renderer {
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),
-            raster_ppi: 0,
             painting_plugins: false,
             paint_names: 0,
             strokes: PtrMap::default(),
@@ -587,8 +588,10 @@ impl Renderer {
         // the whole layer does not look at them.
         let geom = &self.geom;
         self.wide_layers.retain(|&(_, mode), versions| {
-            versions
-                .retain(|e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.layer) as usize | mode)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer)));
+            versions.retain(|e| {
+                let bounds = geom.get(&(Arc::as_ptr(&e.layer) as usize | mode));
+                g - e.stamp <= 3 || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
+            });
             !versions.is_empty()
         });
         self.outline_plain.retain(|_, e| g - e.2 <= 3);
