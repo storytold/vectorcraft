@@ -1577,7 +1577,7 @@ fn reserve_page_objects(
             continue;
         }
         let by: Vec<_> = holders[index].iter().collect();
-        if by.is_empty() {
+        if by.is_empty() || (unlimited_only && !by.iter().any(|page| !page.counted || !page.path_pieces.is_empty())) {
             continue;
         }
         let result = match_page_object(words.iter(), &by, takes, uncertain, budget, unlimited_only)?;
@@ -1604,13 +1604,17 @@ fn match_page_object<'a>(
     // The original path box spends its available words before glyph-only words, regardless of
     // the order in which the page paints its pieces. Both sets share one rollback log.
     let (mut priority, mut remaining) = (Vec::new(), Vec::new());
-    for entry @ (_, at) in words {
-        *budget = budget.checked_sub(by.len())?;
-        if by.iter().any(|page| page.counted && page.permissive(at)) {
-            priority.push(entry);
-        } else {
-            remaining.push(entry);
+    if by.iter().any(|page| !page.path_pieces.is_empty()) {
+        for entry @ (_, at) in words {
+            *budget = budget.checked_sub(by.len())?;
+            if by.iter().any(|page| page.counted && page.permissive(at)) {
+                priority.push(entry);
+            } else {
+                remaining.push(entry);
+            }
         }
+    } else {
+        remaining.extend(words);
     }
     let mut undo = ObjectUndo::new();
     let accepted = (|| {
