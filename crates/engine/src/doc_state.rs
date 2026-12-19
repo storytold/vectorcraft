@@ -1015,10 +1015,7 @@ impl DocState {
         }
         let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
         let back = &mut self.history.symbol_edit_return;
-        if back.entry.is_none()
-            && self.doc.symbol_edit.is_some()
-            && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc))
-        {
+        if back.entry.is_none() && self.doc.symbol_edit.is_some() && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc)) {
             back.entry = Some(e.serial());
         }
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));

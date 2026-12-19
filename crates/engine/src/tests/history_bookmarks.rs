@@ -304,6 +304,7 @@ fn a_group_that_enters_and_leaves_symbol_editing_drops_the_saved_redo_bookmark()
     s.execute("edit.undo", &json!({})).unwrap();
     let redo_row = s.doc().unwrap().history.undo.len() + 1;
     let id = add(&mut s, json!({"index": redo_row, "name": "Rectangle"}));
+    let depth = s.doc().unwrap().history.undo.len();
 
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();
     s.execute("symbol.edit", &json!({"id": instance["id"]})).unwrap();
@@ -314,6 +315,7 @@ fn a_group_that_enters_and_leaves_symbol_editing_drops_the_saved_redo_bookmark()
     let st = s.doc().unwrap();
     let h = &st.history;
     assert!(st.doc.symbol_edit.is_none());
+    assert_eq!(h.undo.len(), depth + 1, "the group made one step");
     assert!(h.undo.iter().chain(&h.redo).all(|e| e.doc.symbol_edit.is_none()));
     assert!(h.bookmark(id).is_none());
     assert_eq!(h.bytes(), h.undo.iter().chain(&h.redo).map(|e| e.bytes).sum::<usize>());

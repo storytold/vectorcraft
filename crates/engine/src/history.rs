@@ -896,9 +896,7 @@ impl History {
                 .bookmarks
                 .iter()
                 .filter(|b| {
-                    saved.iter().any(|e| b.marks(&e.doc))
-                        && !self.steps().any(|e| b.marks(&e.doc))
-                        && !group.is_some_and(|g| g.keeps_bookmark(b))
+                    saved.iter().any(|e| b.marks(&e.doc)) && !self.steps().any(|e| b.marks(&e.doc)) && !group.is_some_and(|g| g.keeps_bookmark(b))
                 })
                 .map(Bookmark::bytes)
                 .sum::<usize>();
