@@ -97,6 +97,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
             tool_set_since_reset: false,
@@ -202,6 +203,7 @@ impl Session {
             press_options_stored: false,
             press_type_selection: None,
             press_point: None,
+            press_left_dialog_preview: false,
             ruler_guide: None,
             ruler_origin: None,
             port_marks: Default::default(),
@@ -574,6 +576,8 @@ impl Session {
         // Ruler guides a reader left in the saved list become nodes on their layers.
         doc.guides_into_nodes();
         cmd::dimension::conform(&mut doc);
+        // Type in no thread numbers its list paragraphs from 1 (an edit checks only what it changed).
+        cmd::threads::restart_all_unthreaded_counts(&mut doc);
         // A plane held by Automatic Plane Positioning when the file was saved is back in its place.
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
         self.reset_tool_for_doc_switch();
@@ -607,6 +611,7 @@ impl Session {
         doc.resolve_inline_art();
         doc.guides_into_nodes();
         cmd::dimension::conform(&mut doc);
+        cmd::threads::restart_all_unthreaded_counts(&mut doc);
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
         // In the back, type set in a font named like a composite font is measured again below, in
         // the document's own composite fonts, not in the front document's.

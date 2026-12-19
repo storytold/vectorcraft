@@ -124,6 +124,30 @@ fn an_opaque_colorized_image_draws_its_white_pixels_as_paper() {
     }
 }
 
+/// An opaque overprinting colorized image that Flatten Transparency made opaque draws its white
+/// pixel clear with Overprint Preview off; one opaque of its own (as a PDF image in one ink) keeps
+/// drawing it as paper.
+#[test]
+fn an_opaque_colorized_image_clear_on_screen_shows_the_band_below_its_white_pixels() {
+    let ink = Color::rgb(1.0, 0.0, 0.0);
+    for clear in [false, true] {
+        let mut d = doc(ImageBlob::new("image/png", gray_png()), Some(Paint::solid(ink)));
+        let Some(id) = d.layers[0].children().and_then(|c| c.last()).map(|n| n.id) else { panic!("the image") };
+        {
+            let mut e = d.node_mut(id).unwrap().extras_mut();
+            (e.colorize_opaque, e.colorize_overprint, e.colorize_clear_on_screen) = (true, true, clear);
+        }
+        let out = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { smooth_images: false, ..Default::default() });
+        assert_eq!(out.pixel(10, 10), [255, 0, 0, 255], "clear {clear}: the black pixel takes the color");
+        let white = if clear { [0, 255, 0, 255] } else { [255, 255, 255, 255] };
+        assert_eq!(out.pixel(30, 10), white, "clear {clear}: the white pixel");
+        // A raster export draws it opaque either way.
+        let png = RenderOptions { smooth_images: false, ..encode::RasterExportOptions::default().render_options(encode::RasterFormat::Png) };
+        let exported = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &png);
+        assert_eq!(exported.pixel(30, 10), [255, 255, 255, 255], "clear {clear}: the exported white pixel hides the band below");
+    }
+}
+
 /// Separations Preview shows an opaque spot-colorized image knocking out a cyan square under its
 /// white pixel as well as under its black one.
 #[test]

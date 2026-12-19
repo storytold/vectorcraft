@@ -4013,49 +4013,61 @@ mod tests {
         assert_eq!(sample(360.0, 325.0), Some("#00ff00".into()));
     }
 
-    /// Align to Path turns a blend's keys and steps to its spine, past the keys' bounds: a click
-    /// there hits the blend and samples what it draws.
+    /// Align to Path turns a blend's keys and steps with its spine, past the keys' bounds: a click
+    /// there hits the turned key inside the blend and samples what the blend draws.
     #[test]
     fn shift_click_samples_blend_art_turned_past_its_bounds() {
-        use craft_geom::Rect;
+        use craft_geom::{PathData, Rect, SubPath};
         use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let green = solid_rect(&mut d, Rect::new(20.0, 20.0, 280.0, 280.0), Color::rgb(0.0, 1.0, 0.0));
         d.insert(Some(l), usize::MAX, green).unwrap();
-        // 100 × 10 keys centred on (100, 100) and (200, 200): Align to Path turns them 45°, and the
-        // red one reaches (70, 66), above the keys' bounds (y 95 to 205).
+        // 100 × 10 keys centered on (100, 100) and (200, 200), on a spine that runs right and then
+        // down to the blue key: Align to Path turns the blue key a quarter turn, upright, and it
+        // reaches (200, 240), below the keys' and the spine's bounds (y 95 to 205).
         let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
         let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
-        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
-        let id = d.alloc_id();
+        let bent = |points: &[Point]| Some(PathData::single(SubPath::polyline(points, false)));
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: bent(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)]),
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
+        let (id, blue_id) = (d.alloc_id(), blue.id);
         let blend = Node::new(id, NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) });
         d.insert(Some(l), usize::MAX, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
-        let at = Point::new(70.0, 66.0);
+        let at = Point::new(200.0, 240.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(at)));
-        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(id));
-        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#ff0000".into()));
+        // The turned key is hit where it is drawn, inside the blend.
+        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| (h.leaf, h.top_object(None))), Some((blue_id, id)));
+        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
         // Where the turned key leaves the point empty, the click passes the blend by.
-        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(60.0, 90.0)).map(|c| c.to_hex()), Some("#00ff00".into()));
-        // A hidden red key does not hit there.
+        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(240.0, 200.0)).map(|c| c.to_hex()), Some("#00ff00".into()));
+        // A hidden blue key does not hit there.
         if let Some(NodeKind::Blend { children, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-            std::sync::Arc::make_mut(&mut children[0]).visible = false;
+            std::sync::Arc::make_mut(&mut children[1]).visible = false;
         }
         assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(d.layers[0].children().unwrap()[1].id));
-        // A red key clipped to its right half, centred on (125, 100): the line to the blue key's
-        // centre turns it about 53°, and its hidden left half reaches (89, 52).
-        let mut clip = solid_rect(&mut d, Rect::new(100.0, 95.0, 150.0, 105.0), Color::BLACK);
+        // A blue key clipped to its right half, centered on (225, 200), which a spine arriving from
+        // the right turns a half turn: its hidden left half reaches (270, 200), right of the keys'
+        // and the spine's bounds (x 50 to 250).
+        let mut clip = solid_rect(&mut d, Rect::new(200.0, 195.0, 250.0, 205.0), Color::BLACK);
         clip.appearance = Default::default();
         if let NodeKind::Path { clipping, .. } = &mut clip.kind {
             *clipping = true;
         }
-        let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
-        let key = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(red)], clip: true });
-        if let Some(NodeKind::Blend { children, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-            children[0] = std::sync::Arc::new(key);
+        let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
+        let key = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(blue)], clip: true });
+        if let Some(NodeKind::Blend { children, spec }) = d.node_mut(id).map(|n| &mut n.kind) {
+            children[1] = std::sync::Arc::new(key);
+            spec.spine = bent(&[Point::new(100.0, 100.0), Point::new(250.0, 100.0), Point::new(250.0, 200.0), Point::new(225.0, 200.0)]);
+            spec.key_anchors = vec![0, 3];
         }
-        let hidden = Point::new(89.0, 52.0);
+        let hidden = Point::new(270.0, 200.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(hidden)));
         assert_eq!(hit_test(&d, hidden, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(d.layers[0].children().unwrap()[1].id));
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), hidden).map(|c| c.to_hex()), Some("#00ff00".into()));

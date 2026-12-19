@@ -65,12 +65,14 @@ fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":draft_identity(st),"source":source}))
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":st.svg_source_draft_identity(),"source":source}))
 }
 
-/// Any of these snapshot replacements can give a numeric ID to a different object.
-fn draft_identity(st: &crate::DocState) -> String {
-    format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), st.uid, st.reverts, st.history_restores, st.rollbacks)
+impl crate::DocState {
+    /// Identity of an SVG Source draft's node IDs across document replacements and rollbacks.
+    pub fn svg_source_draft_identity(&self) -> String {
+        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), self.uid, self.reverts, self.history_restores, self.rollbacks)
+    }
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -86,7 +88,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stale = || bad(EDIT, "The document changed. Refresh SVG Source before editing.");
     let revision = p.get("revision").and_then(Value::as_u64).filter(|r| *r <= st.revision).ok_or_else(stale)?;
     let rebasing = revision != st.revision;
-    if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("identity").and_then(Value::as_str) != Some(draft_identity(st).as_str()) {
+    if p.get("uid").and_then(Value::as_u64) != Some(st.uid)
+        || p.get("identity").and_then(Value::as_str) != Some(st.svg_source_draft_identity().as_str())
+    {
         return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
