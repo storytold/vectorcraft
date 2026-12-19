@@ -1115,7 +1115,7 @@ fn every_line_composer_balances_ragged_lines() {
 }
 
 /// The Balanced composers set ragged lines, the last one too, closer to the same length than
-/// Every-line does, in as many lines, with every line fitting. Justified lines fill the measure
+/// Every-line does, with every line fitting, and in these rectangular frames in as many lines. Justified lines fill the measure
 /// already: they break as Every-line breaks them.
 #[test]
 fn balanced_composer_evens_out_the_line_lengths() {
