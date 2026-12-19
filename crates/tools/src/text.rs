@@ -1008,23 +1008,24 @@ impl TypeTool {
     /// edit, selecting the type); None when no type is under `p` ([`Self::type_under`]). When the
     /// story of that type is drawn in a font that isn't available as named and is not the story
     /// being edited, nothing starts yet: the action asks the UI to open the [`MISSING_FONT_EDIT`]
-    /// question, and OK starts the edit ([`Self::resume_edit`]).
+    /// question, and OK starts the edit ([`Self::resume_edit`]). The edited text's layout stays then,
+    /// and the clicked type's is not kept.
     fn edit_at(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
         self.pending_edit = None;
         let (id, t) = Self::type_under(cx, p)?;
         let local = Self::layout_point(cx, id, t, p)?;
-        let lay = self.layout(t);
-        let byte = vectorcraft_text::hit_byte(&lay, local);
         let same_story = self.editing.is_some_and(|e| cx.doc.story_of(e).contains(&id));
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
             if !fonts.0.is_empty() {
+                let byte = vectorcraft_text::hit_byte(&vectorcraft_text::layout(FontDb::global(), t), local);
                 let token = next_edit_session();
                 self.pending_edit = Some(PendingEdit { token, revision: cx.revision, id, byte, accepted: false });
                 self.clicks = (None, 0);
                 return Some(vec![Action::Dialog(MISSING_FONT_EDIT.into(), missing::question(token, id, &fonts))]);
             }
         }
+        let byte = vectorcraft_text::hit_byte(&self.layout(t), local);
         Some(self.begin_edit(cx, id, byte, p))
     }
 

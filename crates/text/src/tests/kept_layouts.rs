@@ -407,6 +407,25 @@ fn a_layout_past_the_limits_is_not_shared() {
     assert!(shelf.shared(&t, at).is_some(), "within the budget");
 }
 
+/// A layout that is not shared still ends the one shared before it: nothing holds that one on.
+#[test]
+fn a_layout_that_is_not_shared_ends_the_one_before() {
+    let (at, later) = (stamp(1, true, 1), stamp(2, true, 1));
+    let (before, next) = (object("Type"), object("Types"));
+    let mut gradient = next.clone();
+    gradient.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let rejected = [("past the budget", &next, at, 0), ("memory not counted", &gradient, at, BUDGET), ("the fonts changed", &next, later, BUDGET)];
+    for (name, text, now, budget) in rejected {
+        let layout = Arc::new(laid_out(&before));
+        let mut shelf = TestShelf::default();
+        shelf.sharing_begin();
+        shelf.share(&before, at, at, &layout, BUDGET);
+        assert_eq!(Arc::strong_count(&layout), 2, "{name}: shared");
+        shelf.share(text, at, now, &Arc::new(laid_out(text)), budget);
+        assert_eq!(Arc::strong_count(&layout), 1, "{name}");
+    }
+}
+
 /// One layout is shared at a time, and only while a tool edits.
 #[test]
 fn the_shared_layout_goes_with_the_next_one_and_with_the_last_tool() {

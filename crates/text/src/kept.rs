@@ -162,13 +162,12 @@ impl Shelf {
         }
     }
 
-    /// Share `layout` of `text`, laid out at `stamp`, in place of the one shared before, when that
-    /// is still `now` and a [`LayoutSharing`] is held. As [`Self::keep`], it takes no layout larger
-    /// than `budget` and none whose memory is not counted ([`counts_its_memory`]).
+    /// Share `layout` of `text`, laid out at `stamp`, when that is still `now` and a
+    /// [`LayoutSharing`] is held. As [`Self::keep`], it takes no layout larger than `budget` and none
+    /// whose memory is not counted ([`counts_its_memory`]). The one shared before goes either way.
     fn share(&mut self, text: &TextObject, stamp: LayoutStamp, now: LayoutStamp, layout: &Arc<TextLayout>, budget: usize) {
-        if self.sharing > 0 && stamp == now && counts_its_memory(text, layout) && layout_bytes(layout) + text_bytes(text) <= budget {
-            self.shared = Some(Shared { stamp, text: text.clone(), layout: layout.clone() });
-        }
+        let takes = self.sharing > 0 && stamp == now && counts_its_memory(text, layout) && layout_bytes(layout) + text_bytes(text) <= budget;
+        self.shared = takes.then(|| Shared { stamp, text: text.clone(), layout: layout.clone() });
     }
 
     /// The layout shared for a text object equal to `text`.
@@ -340,7 +339,7 @@ impl Drop for LayoutSharing {
 /// lays `t` out next ([`shared_layout`]), in place of the layout shared before. `t` is the object as
 /// the document holds it. Nothing is shared while no tool holds a [`LayoutSharing`], when the
 /// fonts or the hyphenation exceptions have changed since `stamp`, or when the layout is past the
-/// limits of [`keep_layout`] ([`KEPT_LAYOUTS_BUDGET`]).
+/// limits of [`keep_layout`] ([`KEPT_LAYOUTS_BUDGET`]); the layout shared before goes then too.
 pub fn share_layout(t: &TextObject, stamp: LayoutStamp, layout: &Arc<TextLayout>) {
     let now = LayoutStamp::now();
     shelf().share(t, stamp, now, layout, KEPT_LAYOUTS_BUDGET);

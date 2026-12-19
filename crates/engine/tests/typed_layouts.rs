@@ -221,3 +221,31 @@ fn the_layout_goes_when_the_edit_ends() {
     canvas.session.execute("text.setText", &json!({"id": canvas.id.0, "text": "No tool"})).unwrap();
     assert!(vectorcraft_text::shared_layout(&canvas.text()).is_none(), "an edit without the tool");
 }
+
+/// A way an edit ends, and its name.
+type End = (&'static str, fn(&mut Session));
+
+/// The shared layout goes with the edit also when no frame is drawn after it ends.
+#[test]
+fn the_layout_goes_with_an_edit_a_command_ends() {
+    let _process = process();
+    let ends: [End; 4] = [
+        ("another tool", |s| s.select_tool("selection", view()).unwrap()),
+        ("Deselect", |s| drop(s.execute("select.none", &json!({})).unwrap())),
+        ("the document closed", |s| assert!(s.close_document(0))),
+        ("Undo past the type", |s| {
+            for _ in 0..2 {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }),
+    ];
+    for (name, end) in ends {
+        let mut canvas = Canvas::editing(&area(), 4);
+        canvas.session.tool_typed_text("a", view()).unwrap();
+        let t = canvas.text();
+        assert!(vectorcraft_text::shared_layout(&t).is_some(), "{name}: held while the tool edits");
+        end(&mut canvas.session);
+        assert!(!canvas.session.tool_wants_text(), "{name}");
+        assert!(vectorcraft_text::shared_layout(&t).is_none(), "{name}");
+    }
+}

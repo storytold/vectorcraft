@@ -1827,6 +1827,31 @@ fn the_edited_layout_goes_with_the_edit() {
     }
 }
 
+/// The question about missing fonts edits nothing, so the clicked type's layout is not kept, and the
+/// edit in progress keeps its own.
+#[test]
+fn the_missing_font_question_keeps_no_layout_of_the_clicked_type() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let mut d = Document::new(500.0, 500.0);
+    let edited = add_styled_text(&mut d, 100.0, &[("Edited", "Source Sans 3", "Regular")]);
+    let missing = add_styled_text(&mut d, 300.0, &[("Missing", NO_SUCH_FAMILY, "Regular")]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let at = caret_at(&c, missing, 2);
+
+    let mut tool = TypeTool::new("type");
+    let (token, _) = asked(&click(&mut tool, &c, at.x, at.y));
+    assert!(tool.cache.lock().unwrap().is_none(), "while the question is open");
+    tool.set_option("missingFontEdit", &json!({"token": token, "ok": false}));
+    assert!(tool.cache.lock().unwrap().is_none(), "after Cancel");
+
+    tool.start_editing(edited, 0);
+    tool.overlays(&c);
+    asked(&click(&mut tool, &c, at.x, at.y));
+    let (_, laid_out) = counted(|| tool.overlays(&c));
+    assert_eq!((tool.editing, laid_out), (Some(edited), 0), "the edit in progress");
+}
+
 /// A click that moves the edit to other type lays that type out once: the overlays read the layout
 /// the click was placed with.
 #[test]

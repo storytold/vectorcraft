@@ -676,7 +676,7 @@ impl Tool for TypeTool {
             }
         }
         let (Some(id), Some(t)) = (self.editing, self.current(cx)) else {
-            // Type laid out for a press that edits none, or removed from the document.
+            // The edited type is no longer in the document.
             *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return o;
         };
