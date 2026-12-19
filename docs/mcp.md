@@ -10522,7 +10522,9 @@ Template continues to place the source that matches each area's name.
 `object.repeater.geometry.save`, `.list`, and `.apply` with `scope` set to `style` for the drawing
 or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
-clipboard or the named style or preset. Apply accepts `data` in place of a name.
+clipboard or the named style or preset. Apply accepts `data` in place of a name. These commands,
+`object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
+the changed one without a source to place.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The Adjustment dialog previews edits before applying them in one step.
