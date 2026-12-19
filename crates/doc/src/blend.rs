@@ -4010,10 +4010,6 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
     let stroke_cost = |x: &StrokeLayer, y: &StrokeLayer| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
         let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
-        let sum = nx.saturating_add(ny);
-        if sum <= 2 * MAX_BLEND_PROFILE_POINTS {
-            return 0;
-        }
         // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
         // copied whole into every step, and a back key's stroke is hidden in the nearer key's row.
         match painted_against_none(source_paint(x), source_paint(y), 0.5) {
@@ -4024,6 +4020,10 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
             }
             Some(Side::A) => return profile_tuple_weight(nx.max(ny)),
             None => {}
+        }
+        let sum = nx.saturating_add(ny);
+        if sum <= 2 * MAX_BLEND_PROFILE_POINTS {
+            return 0;
         }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
@@ -4946,6 +4946,18 @@ mod tests {
             profile_tuple_weight(n),
             "a closed front key does not fold"
         );
+        // A profile short enough to cost nothing is charged once folding makes it longer than that.
+        let short = 2 * MAX_BLEND_PROFILE_POINTS - 1;
+        let mut folded = b.clone();
+        if let AppearanceItem::Stroke(s) = &mut folded.items[0]
+            && let Some(p) = &mut s.profile
+        {
+            p.points.truncate(short);
+        }
+        assert_eq!(appearance_profile_weight(&a, &folded, closed), 0);
+        let cost = appearance_profile_weight(&a, &folded, (StrokeClosure::Closed, StrokeClosure::Open));
+        assert!(cost > 0);
+        assert_eq!(cost, profile_tuple_weight(2 * short));
         // The back key's unpainted profile is replaced on every step, so it costs nothing.
         let (AppearanceItem::Stroke(dense), AppearanceItem::Stroke(plain)) = (&b.items[0], &a.items[0]) else { panic!("strokes") };
         let mut back = dense.clone();
