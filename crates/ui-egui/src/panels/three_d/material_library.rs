@@ -298,7 +298,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .with_text(|(_, preset)| Cow::Borrowed(preset.name.as_str()));
     let mut selection = app.three_d.library.selected.clone().map_or_else(Selection::default, Selection::single);
     let grid = TileGrid::new(tl!("Materials")).select(SelectMode::Single).activate(ActivateOn::Click);
-    grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
+    let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
         let Some((_, preset)) = presets.iter().find(|(builtin, preset)| *builtin == key.0 && preset.name == key.1) else {
             return Tile::new(key.1.clone());
         };
