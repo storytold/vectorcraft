@@ -1563,7 +1563,9 @@ pub(crate) fn import_feature_file(session: &mut crate::Session, p: &Value) -> cr
 }
 
 pub(crate) fn check_feature_file_options(p: &Value) -> crate::Result<()> {
-    parse_font_options(p, None, "document.exportFontFeatures", true, false).map(drop)
+    const CMD: &str = "document.exportFontFeatures";
+    let options = parse_font_options(p, None, CMD, true, false)?;
+    check_font_option_syntax(&FontOptions { family: None, ..options }, CMD)
 }
 
 /// Exports the supported feature rules from the current draft or saved font settings.

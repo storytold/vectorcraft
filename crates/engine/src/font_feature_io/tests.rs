@@ -74,6 +74,18 @@ fn supported_layout_rules_round_trip_using_exported_glyph_names() {
 }
 
 #[test]
+fn a_supported_compact_feature_field_keeps_its_full_rule_budget() {
+    let mut mapped: BTreeSet<char> = (0..600).map(|i| char::from_u32(0x4e00 + i).unwrap()).collect();
+    mapped.insert('A');
+    let small_caps = (0..600).map(|i| format!("{}=A", char::from_u32(0x4e00 + i).unwrap())).collect::<Vec<_>>().join(",");
+    assert_eq!(small_caps.len(), 3599);
+    let features = Features { small_caps, ..Default::default() };
+    let file = export(&features, "", &mapped).unwrap();
+    let restored = import(&file, &Features::default(), "", &mapped).unwrap();
+    assert_eq!(restored.features, features);
+}
+
+#[test]
 fn import_replaces_named_fields_and_keeps_other_font_settings() {
     let original = Features {
         ligatures: "fi=ﬁ".into(),

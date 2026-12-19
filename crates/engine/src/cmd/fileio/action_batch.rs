@@ -5355,6 +5355,11 @@ mod tests {
                 "Enter pairs as AV -60, To -30 using mapped characters.",
             ),
             (
+                "document.exportFontFeatures",
+                json!({"sequence": "A", "pairs": "AV nope"}),
+                "Enter pairs as AV -60, To -30 using mapped characters.",
+            ),
+            (
                 "document.exportFont",
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewWeight": 399}}),
                 "Use a preview weight from 400 to 900 and an alternate index from 0 to 32.",

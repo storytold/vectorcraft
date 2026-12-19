@@ -140,7 +140,7 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
             }
             rows.push(if tag == "kern" { format!("{input} {output}") } else { format!("{input}={output}") });
         }
-        let text = rows.join(", ");
+        let text = rows.join(if tag == "kern" { ", " } else { "," });
         if tag == "kern" {
             crate::font_design::parse_pairs(&text)?;
             result.pairs = text;

@@ -138,7 +138,9 @@ and unsupported rules are refused. Export writes production glyph names.
 
 Automation uses `document.importFontFeatures` with `source` text, `path`, or a
 file `name` and `dataBase64`. It returns the validated `features` and `pairs` for
-the draft; use `document.setFontSettings` with the remaining settings to save it.
+the draft; pass the returned `features` and `pairs` (and any other draft options)
+to subsequent imports or exports. Omitted options read the saved font settings.
+Use `document.setFontSettings` with the remaining settings to save the draft.
 `document.exportFontFeatures` reads the draft or saved settings, returns `source`
 and `bytes` when no `path` is given, or writes a feature file at that path.
 Export refuses unsupported authored layout rules rather than omitting them.
