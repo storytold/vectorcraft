@@ -5,7 +5,6 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use craft::behavior::{Selection, keyed};
 use craft::ui::buttons::Button;
-use craft::ui::choice::Checkbox;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
@@ -231,24 +230,27 @@ fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
             .shade(Shade::Faint)
             .show(ui);
     }
-    let source = keyed(&model.materials[..], |material: &Material| material.id().to_owned()).with_text(|material| Cow::Borrowed(material.title()));
     let mut selection = model.selected.clone().map_or_else(Selection::default, Selection::single);
-    TileGrid::new(tl!("AmbientCG results")).select(SelectMode::Single).activate(ActivateOn::Click).selection(Bind::bound(&mut selection)).show_items(
-        ui,
-        &source,
-        &mut |key, _| {
-            let Some(material) = model.materials.iter().find(|material| material.id() == key) else { return Tile::new(key.clone()) };
-            let tile = Tile::new(material.title().to_owned());
-            if let Some((id, bytes)) = &model.preview
-                && id == key
-            {
-                let (id, bytes) = (id.clone(), bytes.clone());
-                tile.thumb(ThumbAspect::new(1, 1), move |cx, bounds| super::material_library::paint_source_preview(cx, bounds, &id, &bytes))
-            } else {
-                tile
-            }
-        },
-    );
+    {
+        let source =
+            keyed(&model.materials[..], |material: &Material| material.id().to_owned()).with_text(|material| Cow::Borrowed(material.title()));
+        TileGrid::new(tl!("AmbientCG results"))
+            .select(SelectMode::Single)
+            .activate(ActivateOn::Click)
+            .selection(Bind::bound(&mut selection))
+            .show_items(ui, &source, &mut |key, _| {
+                let Some(material) = model.materials.iter().find(|material| material.id() == key) else { return Tile::new(key.clone()) };
+                let tile = Tile::new(material.title().to_owned());
+                if let Some((id, bytes)) = &model.preview
+                    && id == key
+                {
+                    let (id, bytes) = (id.clone(), bytes.clone());
+                    tile.thumb(ThumbAspect::new(1, 1), move |cx, bounds| super::material_library::paint_source_preview(cx, bounds, &id, &bytes))
+                } else {
+                    tile
+                }
+            });
+    }
     if model.selected != selection.lead {
         model.preview = None;
     }
