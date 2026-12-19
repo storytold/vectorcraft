@@ -5909,6 +5909,7 @@ fn threaded_later_frame_is_kept_when_another_text_slot_needs_page_art() {
     let texts = text_kinds(&r.document);
     assert_eq!(texts.iter().filter(|(_, kind)| *kind == "point").map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["NOTE"], "{:?}", r.warnings);
     assert!(!r.warnings.iter().any(|w| w.contains("some of the page's type has no text object")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("the page's type wasn't checked against the text objects")), "{:?}", r.warnings);
 }
 
 /// A word of the page's type in a later frame of a thread is that frame's type only when the frame
@@ -6080,8 +6081,24 @@ fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {
         .collect();
     let runs = vectorcraft_text::thread::story(&frames);
     let paras = vectorcraft_text::thread::story_paras(&frames, &[]);
-    let slices = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &frames, &runs, &paras);
-    slices.iter().map(|s| s.runs.iter().map(|r| r.text.as_str()).collect()).collect()
+    let db = vectorcraft_text::FontDb::global();
+    let slices = vectorcraft_text::thread::distribute(db, &frames, &runs, &paras);
+    let last = slices.len().saturating_sub(1);
+    slices.into_iter().zip(frames).enumerate().map(|(k, (slice, frame))| {
+        let mut text: String = slice.runs.iter().map(|r| r.text.as_str()).collect();
+        if k == last {
+            let mut shown = frame.clone();
+            shown.runs = slice.runs;
+            shown.set_paragraph_styles(slice.paras);
+            shown.first_para_continues = slice.continues;
+            shown.list_count = slice.list_count;
+            shown.list_level_counts = slice.list_level_counts;
+            let fits = vectorcraft_text::thread::shown_bytes(db, &shown);
+            assert!(text.is_char_boundary(fits));
+            text.truncate(fits);
+        }
+        text
+    }).collect()
 }
 
 /// A blank story in an area frame, hidden or shown, comes in as a text object that keeps its frame
