@@ -255,8 +255,23 @@ mod tests {
 
         h.get_by_label("Focal Stroke, Eyedropper Applies").click();
         h.run_steps(2);
-        h.get_by_label("Dash Pattern, Focal Stroke, Eyedropper Picks Up").click();
+        let dash_name = "Dash Pattern, Focal Stroke, Eyedropper Picks Up";
+        let dash_in_view = |shapes: &[egui::epaint::ClippedShape], point: egui::Pos2| {
+            crate::tests::labels::painted_shapes(shapes)
+                .into_iter()
+                .any(|(shape, _, clip)| clip.contains(point) && matches!(shape, egui::Shape::Text(text) if text.galley.text() == "Dash Pattern"))
+        };
+        if !dash_in_view(&h.output().shapes, h.get_by_label(dash_name).rect().center()) {
+            h.get_by_label("Focal Stroke, Eyedropper Picks Up").hover();
+            h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -96.0), modifiers: egui::Modifiers::NONE });
+            h.run_steps(8);
+        }
+        let dash = h.get_by_label(dash_name);
+        assert!(dash_in_view(&h.output().shapes, dash.rect().center()), "the Picks Up dash checkbox is in the dialog viewport");
+        dash.click();
         h.run_steps(2);
+        let pickup = field_of(h.state(), KIND, "pickUp");
+        assert_eq!(pickup.pointer("/appearance/stroke/dash").and_then(Value::as_bool), Some(false));
         h.get_by_label("OK").click();
         h.run_steps(3);
         let saved = h.state().session.prefs.eyedropper;
