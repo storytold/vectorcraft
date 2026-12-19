@@ -328,7 +328,12 @@ struct ThreadMatch<'a> {
 /// Has made type that shows and draws where the page's text object `object` lies every word of it
 /// ([`spelling`], each slot's in `spelled`), in any order? `None` once the answer cannot be checked.
 fn has_made_words(
-    object: &[Arc<Node>], content: &[Content], held: &[Option<Rect>], spelled: &[String], checks: &mut WordChecks, mut thread: Option<ThreadMatch<'_>>,
+    object: &[Arc<Node>],
+    content: &[Content],
+    held: &[Option<Rect>],
+    spelled: &[String],
+    checks: &mut WordChecks,
+    mut thread: Option<ThreadMatch<'_>>,
 ) -> Option<bool> {
     let Some(r) = extent(object) else { return Some(true) };
     if checks.spent() {
@@ -600,14 +605,22 @@ fn compare_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     // Establish stable repaint groups before any frame or glyph-only region spends an occurrence.
     let regions: Vec<_> = if count.is_some() {
-        content.iter().enumerate().filter_map(|(slot, c)| {
-            let Content::Made(node, region, _) = c else { return None };
-            if shares.unknown.contains(&slot) { return None; }
-            let drawn = region.or_else(|| node.visual_bounds())?;
-            let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
-            (shares.known.contains_key(&slot) || parts[0] != parts[1]).then_some(parts)
-        }).collect()
-    } else { vec![] };
+        content
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, c)| {
+                let Content::Made(node, region, _) = c else { return None };
+                if shares.unknown.contains(&slot) {
+                    return None;
+                }
+                let drawn = region.or_else(|| node.visual_bounds())?;
+                let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
+                (shares.known.contains_key(&slot) || parts[0] != parts[1]).then_some(parts)
+            })
+            .collect()
+    } else {
+        vec![]
+    };
     let order = if !regions.is_empty() {
         budget = budget.checked_sub(regions.len().checked_mul(pieces)?)?;
         for ((rects, words, _), object) in objects.iter_mut().zip(shown) {
