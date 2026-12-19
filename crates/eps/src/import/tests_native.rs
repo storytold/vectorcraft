@@ -5863,6 +5863,33 @@ fn type_on_a_path_takes_the_pages_type_where_its_glyphs_draw() {
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// The page paints the later frame's flowed text above its original path box. The visual check
+/// retains the editable layer when the only difference is the stored thread's unflowed text.
+#[test]
+fn visible_threaded_path_glyphs_keep_the_native_layer() {
+    let (a, b, c) = (canvas(10.0, 70.0), canvas(80.0, 70.0), canvas(90.0, 58.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let frames = [area_frame(5.0, 5.0, 95.0, 33.0), path];
+    let doc = document_of(&frames, &[story("ONE\\rTOP\\r", &[0, 1], "/0 0", "/0 0 /1 20.0")])
+        .replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 setrgbcolor /SourceSans3-Regular findfont 20 scalefont setfont 5 13 moveto (ONE) show 10 70 moveto (TOP) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TOP"]);
+    assert!(matches!(text_of(&r.document.layers[0])[1].kind, vectorcraft_doc::TextKind::OnPath { .. }));
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+
+    // An unrelated rectangle the native layer lacks still makes the page artwork differ.
+    let mismatched = format!("{page} 1 0 0 setrgbcolor 80 80 moveto 95 80 lineto 95 95 lineto 80 95 lineto closepath fill");
+    let r = import(&eps(&mismatched, &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+}
+
 /// Area type keeps the rows, columns, gutters and first baseline its frame keeps, and so does
 /// each frame of a thread; a frame without them keeps the defaults.
 #[test]
