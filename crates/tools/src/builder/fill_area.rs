@@ -57,8 +57,8 @@ pub struct AreaFinder {
     fits: bool,
     /// The map of every input, with the index of each of its shapes in `inputs`.
     full: Option<(BuilderMap, Vec<usize>)>,
-    /// The indexes in `inputs` of the shapes of the last map [`AreaFinder::find`] looked in.
-    searched: Vec<usize>,
+    /// Whether the last map's gap search passed a work limit.
+    gaps_limited: bool,
     /// The subpaths of clipped paths that a clipping mask could not cut ([`unmasked`]). They are in
     /// no map, and an area one of them can cut where its masks show it is not filled.
     unresolved: Vec<Unresolved>,
@@ -437,7 +437,7 @@ impl AreaFinder {
         let total = inputs.iter().map(|(_, b, _)| *b).reduce(|a, b| a.union(b));
         let gap = if gap.is_finite() { gap.clamp(0.0, SHAPE_BUILDER_MAX_GAP) } else { 0.0 };
         let segments: usize = inputs.iter().flat_map(|(s, ..)| &s.path.subpaths).map(|sp| sp.segment_count()).sum();
-        Self { inputs, total, gap, segments, fits: segments <= po::SHAPE_BUILDER_MAX_SEGMENTS, full: None, unresolved, searched: vec![] }
+        Self { inputs, total, gap, segments, fits: segments <= po::SHAPE_BUILDER_MAX_SEGMENTS, full: None, unresolved, gaps_limited: false }
     }
 
     /// The area under `p`: the smallest region of the map of the paths that holds `p`. None when
@@ -449,12 +449,10 @@ impl AreaFinder {
         (!self.unresolved_cuts(&area.path, p)).then_some(area)
     }
 
-    /// Does the gap search over the paths of the last map [`find`](Self::find) looked in pass its
-    /// work limit ([`gap_search_limited`])? The area it found, or missed, may then run past a gap up
-    /// to the gap length. This runs the search again.
+    /// Did the last map's gap search pass its work limit? The area it found, or missed,
+    /// may then run past a gap up to the gap length.
     pub fn gaps_limited(&self) -> bool {
-        let shapes: Vec<po::Shape> = self.searched.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
-        gap_search_limited(&shapes, self.gap)
+        self.gaps_limited
     }
 
     /// Does a subpath that a clipping mask could not cut cross the area with outline `area`, which
@@ -492,7 +490,7 @@ impl AreaFinder {
     /// [`AreaFinder::find`] among the paths in the maps.
     fn find_mapped(&mut self, p: Point) -> Option<EnclosedArea> {
         if let Some((map, picked)) = &self.full {
-            self.searched.clone_from(picked);
+            self.gaps_limited = map.gaps_limited();
             return self.area_in(map, picked, &[], p);
         }
         let total = self.total?;
@@ -537,7 +535,7 @@ impl AreaFinder {
             let every = picked.len() == self.inputs.len();
             let shapes: Vec<po::Shape> = picked.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
             let map = BuilderMap::of_shapes(shapes, false, self.gap);
-            self.searched.clone_from(&picked);
+            self.gaps_limited = map.gaps_limited();
             let face = map.region_at(p).and_then(|k| map.regions.get(k));
             let bounds = face.map(|(.., rb)| *rb);
             if every {
@@ -607,7 +605,7 @@ impl AreaFinder {
     /// shape the map gives.
     fn area_in(&self, map: &BuilderMap, picked: &[usize], left_out: &[bool], p: Point) -> Option<EnclosedArea> {
         let (region, ..) = map.region_at(p).and_then(|k| map.regions.get(k))?;
-        let path = po::FaceMerger::with_gap(&map.shapes, self.gap).merge(&[region]);
+        let path = map.face_merger(self.gap).merge(&[region]);
         if path.is_empty() {
             return None;
         }

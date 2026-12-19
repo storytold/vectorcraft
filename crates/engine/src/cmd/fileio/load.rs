@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
-use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars};
+use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -547,18 +547,17 @@ impl ThreadFont {
     }
 }
 
-/// The characters a subset needs to cover, the capitals of All Caps and Small Caps type among them.
-/// Layout can take missing whitespace from a fallback face, and an inline graphic is drawn without a
-/// glyph.
-fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
-    let text = if run.inline.is_some() { "" } else { run.text.as_str() };
-    cased_chars(text, &run.style).filter(|ch| !ch.is_whitespace())
+/// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
+/// Layout can take missing whitespace from a fallback face.
+fn subset_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
+    cased_chars(text, st).filter(|ch| !ch.is_whitespace())
 }
 
 /// Does `t` set type in `font`'s family and style, and does `face` cover the glyphs it needs?
 fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
-    let mut runs = t.runs.iter().filter(|r| !r.text.is_empty() && r.style.font_family == font.family && r.style.font_style == font.style).peekable();
-    runs.peek().is_some() && runs.flat_map(subset_chars).all(|ch| face.covers(ch))
+    let set_in = |st: &CharStyle| st.font_family == font.family && st.font_style == font.style;
+    t.runs.iter().any(|r| !r.text.is_empty() && set_in(&r.style))
+        && shaped_texts(&t.runs).iter().filter(|(st, _)| set_in(st)).all(|(st, text)| subset_chars(text, st).all(|ch| face.covers(ch)))
 }
 
 /// A thread frame with its text and active saved font keys from before native reflow.
@@ -609,8 +608,10 @@ fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut 
             }
         }
         for r in &t.runs {
-            let name = (r.style.font_family.as_str(), r.style.font_style.as_str());
-            chars.entry(name).or_default().extend(subset_chars(r));
+            chars.entry((r.style.font_family.as_str(), r.style.font_style.as_str())).or_default();
+        }
+        for (st, text) in shaped_texts(&t.runs) {
+            chars.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(subset_chars(&text, st));
         }
     }
     let mut chosen = HashSet::new();
@@ -1266,6 +1267,14 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
+/// Import reads linked placeholders before resolving their files. Keep the notice only while
+/// a picture still shows such a placeholder, after the linked files have been read.
+fn clear_resolved_placeholder_warning(loaded: &mut Loaded) {
+    if loaded.warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PLACEHOLDERS) && !crate::cmd::links::shows_linked_placeholder(&loaded.doc) {
+        loaded.warnings.retain(|w| w != vectorcraft_eps::LINKED_PLACEHOLDERS);
+    }
+}
+
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
 /// profiles the document `loaded` holds is tagged with, and their notes go to its warnings →
 /// whether they changed the document.
@@ -1446,6 +1455,7 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
+        clear_resolved_placeholder_warning(&mut self.loaded);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1572,6 +1582,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
+    clear_resolved_placeholder_warning(&mut loaded);
     open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 

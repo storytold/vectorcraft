@@ -338,7 +338,7 @@ struct Flat {
     height: f64,
     visible: bool,
     /// The art's bounds at its own size.
-    art: Option<(f64, f64)>,
+    art: Option<Rect>,
     doc: Option<std::sync::Arc<vectorcraft_doc::Document>>,
     revision: u64,
 }
@@ -455,7 +455,7 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
     let margin = f64::from(tokens.space.gap.item) * 2.0;
     let zoom = ((f64::from(room.width()) - margin) / width).min((f64::from(room.height()) - margin) / height).max(1e-6);
     let view = CanvasView::new(room, Point::ZERO, zoom);
-    let rect = flat.art.map(art_rect);
+    let rect = flat.art.map(|art| art_rect((art.width(), art.height())));
     let mut edited = map.clone();
     // The page's maps as a press finds them, which a canceled drag puts back as they were.
     let stored = json_field(fields, MAP_ART);
@@ -473,12 +473,11 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
         let mut state = held.as_ref().filter(|held| held.map == *m && held.rect == rect).map_or_else(|| map_box(m, rect), |held| held.state);
         let drawn = state;
         if m.rotation.abs() < 0.01
-            && let (Some(doc), Some((w, h))) = (flat.doc.as_ref(), flat.art)
+            && let (Some(doc), Some(art)) = (flat.doc.as_ref(), flat.art)
         {
             let keys = crate::panels::symbols::document_symbols(doc, flat.revision);
             let quad = map_box(m, rect).quad;
             let at = egui::Rect::from_two_pos(view.to_screen(quad[0]), view.to_screen(quad[2]));
-            let art = craft_geom::Rect::new(0.0, 0.0, w, h);
             let paint = |cx: &ContentPainterCx<'_>, rect: egui::Rect| crate::panels::symbols::paint_symbol_art(cx, rect, doc, &keys, &m.symbol, art);
             // Decorative: the Art box below is the surface's accessible control.
             Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
@@ -552,7 +551,6 @@ fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
             clear_all = Button::new(tl!("Clear All")).enabled(any_map).show(ui).clicked();
         });
         if let (true, Some(m), Some(art)) = (fit, map.as_ref(), flat.art) {
-            let art = craft_geom::Rect::new(0.0, 0.0, art.0, art.1);
             let (scale_x, scale_y) = m.fitting_scales(art, (flat.width, flat.height)).unwrap_or((m.scale_x, m.scale_y));
             store_map(fields, surface, Some(&SurfaceMap { x: 0.0, y: 0.0, scale_x, scale_y, ..m.clone() }));
         }
@@ -605,8 +603,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     } else {
         rows.push(Param::read_only_text(MAP_SYMBOL, tl!("Symbol"), tl!("None")));
     }
-    let art =
-        map.as_ref().and_then(|m| data.doc.as_ref().and_then(|d| vectorcraft_effects::graphic_bounds(d, &m.symbol))).map(|r| (r.width(), r.height()));
+    let art = map.as_ref().and_then(|m| data.doc.as_ref().and_then(|d| vectorcraft_effects::graphic_bounds(d, &m.symbol)));
     let flat = Flat { width: surface.width, height: surface.height, visible: surface.visible, art, doc: data.doc.clone(), revision: data.revision };
     let flat_row = flat.clone();
     rows.push(Param::custom("__mapFlat", "", move |ui, fields, _| flat_view(ui, fields, &flat_row)).full_width());
@@ -661,6 +658,92 @@ pub(crate) fn show_outline(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flat_symbol_picture(x: f64, y: f64) -> std::sync::Arc<egui::ColorImage> {
+        use craft::ui::dialog::StackDialog as _;
+
+        use crate::tests::panel_harness::Panel;
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        }
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400, "colorMode": "rgb"})).unwrap();
+        app.run("shape.rectangle", json!({"x": x, "y": y, "width": 60, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ee0099"})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        // An imported symbol may retain arbitrary art coordinates. Local symbol creation
+        // normalizes them, so build this original document fixture without normalizing it.
+        let shape = app.session.doc().unwrap().selection.objects[0];
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let original = doc.node(shape).expect("the fixture rectangle").clone();
+        let art = doc.reid_with_connectors(&original);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Bounds probe".into(), art: std::sync::Arc::new(art), dynamic: false });
+        let bounds = vectorcraft_effects::graphic_bounds(&app.session.doc().unwrap().doc, "Bounds probe").expect("the synthetic symbol has bounds");
+        assert_eq!((bounds.x0, bounds.y0, bounds.width(), bounds.height()), (x, y, 60.0, 40.0));
+        app.run("path.create", json!({"d": "M100 100L200 100L200 200L100 200Z"})).unwrap();
+        let mut panel = Panel::recording(app, draw);
+        panel.room(vec2(1440.0, 900.0));
+        panel.app().run("effect.dialog", json!({"effect": vectorcraft_effects::CLASSIC_REVOLVE, "item": null})).unwrap();
+        panel.frame();
+        let ctx = panel.ctx().clone();
+        for (key, value) in [(PAGE, json!(MAP_PAGE)), (MAP_SYMBOL, json!("Bounds probe"))] {
+            let set = super::super::three_d::with_fields(&mut panel.app(), |dialog| dialog.set_json_field(&ctx, key, value));
+            assert!(matches!(set, Some(Ok(()))), "the real Map Art field {key} accepts its fixture: {set:?}");
+            panel.frame();
+        }
+        for _ in 0..3 {
+            panel.frame();
+        }
+        let surface = panel.rect_role("Surface", craft::ui::contract::Role::CANVAS);
+        let mut output = panel.take_paint();
+        let images: std::collections::HashMap<_, _> =
+            output.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.clone()))).collect();
+        output.textures_delta.clear();
+        let mut pictures = std::collections::HashMap::new();
+        for shape in crate::tests_labels::flat_painted_shapes(&output.shapes) {
+            let egui::Shape::Mesh(mesh) = shape else { continue };
+            if mesh.texture_id == egui::TextureId::default() || !images.contains_key(&mesh.texture_id) {
+                continue;
+            }
+            let points: Vec<_> = mesh.vertices.iter().map(|vertex| vertex.pos).collect();
+            let rect = egui::Rect::from_points(&points);
+            if rect.width() > 4.0 && rect.height() > 4.0 && surface.contains_rect(rect) {
+                pictures.insert(mesh.texture_id, rect);
+            }
+        }
+        assert_eq!(pictures.len(), 1, "the flat surface paints one symbol picture: {pictures:?}");
+        let (texture, rect) = pictures.into_iter().next().expect("the symbol picture");
+        assert!(rect.center().distance(surface.center()) < 1.0, "a zero-offset map is centered independently of the symbol's coordinates");
+        let egui::ImageData::Color(image) = images[&texture].clone();
+        image
+    }
+
+    // Full app frames and the actual uploaded symbol picture distinguish clipping from correct box geometry.
+    #[test]
+    fn a_centered_map_symbol_fills_every_quadrant_of_its_preview() {
+        let image = flat_symbol_picture(-30.0, -20.0);
+        assert_symbol_picture_is_complete(&image);
+    }
+
+    #[test]
+    fn a_translated_map_symbol_fills_its_preview_without_moving_the_box() {
+        let image = flat_symbol_picture(130.0, 80.0);
+        assert_symbol_picture_is_complete(&image);
+    }
+
+    fn assert_symbol_picture_is_complete(image: &egui::ColorImage) {
+        let [width, height] = image.size;
+        assert!(width >= 8 && height >= 8, "the real preview has sampled pixels");
+        let samples = [(width / 4, height / 4), (3 * width / 4, height / 4), (width / 4, 3 * height / 4), (3 * width / 4, 3 * height / 4)]
+            .map(|(x, y)| image.pixels[y * width + x].to_array());
+        assert!(
+            samples.iter().all(|[r, g, b, a]| *r > 180 && *g < 60 && *b > 100 && *a > 200),
+            "the symbol fills all preview quadrants, rather than being clipped at its original origin: {samples:?}"
+        );
+    }
 
     fn map(rotation: f64) -> SurfaceMap {
         SurfaceMap { surface: 1, symbol: "S".into(), x: 10.0, y: 5.0, scale_x: 200.0, scale_y: 50.0, rotation }

@@ -101,6 +101,23 @@ pub const ALIGN: [(&str, &str, &str, &str); 6] = [
     ("dc-al-bottom", "Vertical Align Bottom", "vertical", "bottom"),
 ];
 
+/// The outside-edge align buttons, in [`ALIGN`]'s form: (icon, label, axis, value). The Align panel, the Control bar
+/// and the Properties panel show them while the General preference `alignOutsideEdges` is on, each pair around its
+/// axis's group.
+pub const ALIGN_OUTSIDE: [(&str, &str, &str, &str); 4] = [
+    ("dc-al-outside-left", "Horizontal Align Outside Left", "horizontal", "outsideLeft"),
+    ("dc-al-outside-right", "Horizontal Align Outside Right", "horizontal", "outsideRight"),
+    ("dc-al-outside-top", "Vertical Align Outside Top", "vertical", "outsideTop"),
+    ("dc-al-outside-bottom", "Vertical Align Outside Bottom", "vertical", "outsideBottom"),
+];
+
+/// The icon of an Align Objects button `b` as the Align panel draws it, from [`ALIGN`] or [`ALIGN_OUTSIDE`]; `None`
+/// for the other buttons.
+pub(crate) fn panel_glyph(b: Button) -> Option<&'static str> {
+    let Button::Align(axis, v) = b else { return None };
+    ALIGN.iter().chain(&ALIGN_OUTSIDE).find(|r| r.2 == axis && r.3 == v).map(|r| r.0)
+}
+
 /// The glyphs of [`ALIGN`]'s buttons, in its order, in the Control bar and the Properties panel: the reference app drew
 /// them there with Lucide's align glyphs, and only the Align panel with its own.
 const BAR_ALIGN: [&str; 6] = [
@@ -113,7 +130,7 @@ const BAR_ALIGN: [&str; 6] = [
 ];
 
 /// The glyph of align button `b` in the Control bar and the Properties panel ([`BAR_ALIGN`]); `None` for the other
-/// buttons, which draw the panel's glyph there too.
+/// buttons, the outside-edge ones included, which draw the panel's glyph there too.
 pub(crate) fn bar_glyph(b: Button) -> Option<&'static str> {
     let Button::Align(axis, v) = b else { return None };
     ALIGN.iter().position(|r| r.2 == axis && r.3 == v).map(|i| BAR_ALIGN[i])
@@ -209,14 +226,18 @@ fn run_on_artboards(app: &mut VectorcraftApp, b: Button) -> Result<Value, String
 /// The Align panel's buttons as UI commands ([`crate::menus::UI_COMMANDS`]), in the panel's order:
 /// (command id, button). Edit › Keyboard Shortcuts lists each under Align with its button's label,
 /// with no default shortcut, and a shortcut runs what a click on the button runs.
-pub const COMMANDS: [(&str, Button); 15] = [
+pub const COMMANDS: [(&str, Button); 19] = [
+    ("align.horizontalOutsideLeft", Button::Align("horizontal", "outsideLeft")),
     ("align.horizontalLeft", Button::Align("horizontal", "left")),
     ("align.horizontalCenter", Button::Align("horizontal", "center")),
     ("align.horizontalRight", Button::Align("horizontal", "right")),
+    ("align.horizontalOutsideRight", Button::Align("horizontal", "outsideRight")),
     ("align.horizontalVerticalCenter", Button::AlignCenters),
+    ("align.verticalOutsideTop", Button::Align("vertical", "outsideTop")),
     ("align.verticalTop", Button::Align("vertical", "top")),
     ("align.verticalCenter", Button::Align("vertical", "center")),
     ("align.verticalBottom", Button::Align("vertical", "bottom")),
+    ("align.verticalOutsideBottom", Button::Align("vertical", "outsideBottom")),
     ("align.distributeVerticalTop", Button::Distribute("vertical", "top")),
     ("align.distributeVerticalCenter", Button::Distribute("vertical", "center")),
     ("align.distributeVerticalBottom", Button::Distribute("vertical", "bottom")),
@@ -282,13 +303,25 @@ fn command_id(b: Button) -> Option<&'static str> {
     COMMANDS.iter().find(|c| c.1 == b).map(|c| c.0)
 }
 
-/// The Align Objects buttons in the panel's order, the Horizontal & Vertical Align Center button
-/// after the third: (icon, button).
-fn align_icons() -> impl Iterator<Item = (&'static str, Button)> {
-    ALIGN.iter().enumerate().flat_map(|(i, (icon, _, axis, v))| {
-        let centers = (i == 3).then_some(("dc-al-center", Button::AlignCenters));
-        centers.into_iter().chain([(*icon, Button::Align(axis, v))])
-    })
+/// The Align Objects buttons in the panel's three groups, (icon, button): the horizontal ones, the Horizontal &
+/// Vertical Align Center button, and the vertical ones. With `outside` (the `alignOutsideEdges` preference), each
+/// axis's group starts with its first outside-edge button and ends with its second ([`ALIGN_OUTSIDE`]).
+fn align_groups(outside: bool) -> [Vec<(&'static str, Button)>; 3] {
+    let group = |axis: &str| -> Vec<(&'static str, Button)> {
+        let edges = ALIGN_OUTSIDE.iter().filter(|r| outside && r.2 == axis).map(|r| (r.0, Button::Align(r.2, r.3)));
+        let mut edges: Vec<_> = edges.collect();
+        let after = edges.pop();
+        edges.extend(ALIGN.iter().filter(|r| r.2 == axis).map(|r| (r.0, Button::Align(r.2, r.3))));
+        edges.extend(after);
+        edges
+    };
+    [group("horizontal"), vec![("dc-al-center", Button::AlignCenters)], group("vertical")]
+}
+
+/// The Align Objects buttons in the panel's order ([`align_groups`]), the outside-edge ones while the
+/// `alignOutsideEdges` preference is on: (icon, button).
+fn align_icons(app: &VectorcraftApp) -> impl Iterator<Item = (&'static str, Button)> + use<> {
+    align_groups(app.session.prefs.align_outside_edges).into_iter().flatten()
 }
 
 /// The Distribute Objects buttons in the panel's order: (icon, button).
@@ -308,12 +341,13 @@ fn bar_items(buttons: impl Iterator<Item = Button>) -> BarItems {
     BarItems::new(buttons.filter_map(command_id).map(|id| BarItem::new(CommandRef::new(id))).collect())
 }
 
-/// The seven align buttons of the Control bar and the Properties panel. They align to what the
+/// The seven align buttons of the Control bar and the Properties panel, eleven with the outside-edge ones
+/// ([`align_icons`]). They align to what the
 /// Align panel's Align To says (the key object while there is one), as its own buttons do (#789),
 /// and the selected artboards with the Artboard tool chosen.
-pub(crate) fn align_buttons(_app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn align_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     Row::new().wrap(true).show(ui, |ui, _| {
-        for (icon, b) in align_icons() {
+        for (icon, b) in align_icons(app) {
             command_button(ui, bar_glyph(b).unwrap_or(icon), b);
         }
     });
@@ -363,7 +397,7 @@ pub(crate) fn control_bar_strip(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (icon, name) = align_to_icon_name(shown_align_to(app), key_is_anchor(app));
     let distributes = if on_artboards(app) { artboards_distribute(app) } else { objects_aligned(app) > 1 };
     Row::new().show(ui, |ui, _| {
-        bar_items(align_icons().map(|(_, b)| b)).show(ui);
+        bar_items(align_icons(app).map(|(_, b)| b)).show(ui);
         let button = IconButton::new(IconId::new(icon))
             .label(tl!("Align To:"))
             .choice(name)
@@ -528,8 +562,8 @@ pub(crate) fn run_align_to(app: &mut VectorcraftApp, v: AlignTo) -> Result<Value
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The reference app set the buttons apart in groups: left / centre / right of Align Objects
     // around the both-axes button, and the vertical and horizontal halves of Distribute Objects.
-    let align: Vec<_> = align_icons().collect();
-    crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| button_groups(ui, &[&align[..3], &align[3..4], &align[4..]]));
+    let [horizontal, centers, vertical] = align_groups(app.session.prefs.align_outside_edges);
+    crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| button_groups(ui, &[&horizontal, &centers, &vertical]));
     Divider::horizontal().show(ui);
     let distribute: Vec<_> = distribute_icons().collect();
     crate::panels::subheading(tl!("Distribute Objects:")).show(ui, |ui, _| button_groups(ui, &[&distribute[..3], &distribute[3..]]));
