@@ -13,11 +13,21 @@
 //! - `cursors/cursor-<kebab id>.svg`: one complete vector cursor per drawn variation;
 //! - `map.toml`: a proposed art map with every drawn variation pointing at its icon and hotspot;
 //! - `sheet.svg`: a grouped review sheet showing all variations and their hotspots;
-//! - `index.html`: the same set as a self-contained gallery (inline SVGs, no server needed).
+//! - `index.html`: the same set as a self-contained gallery on a mid-gray ground (inline SVGs,
+//!   no server needed).
+//!
+//! Each icon carries a white underlay: its strokes and fills are expanded to filled outlines and
+//! offset outward by one final-raster pixel (one unit of the 24-unit box at 24×24), painted under
+//! the black ink. The review sheet and gallery sit each cursor on a mid-gray cell so both the
+//! dark ink and light underlay read.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+
+use kurbo::Stroke as KurboStroke;
+use kurbo::{BezPath, Cap, Join, Shape};
+use kurbo::{Diagonal2, expand_path};
 
 use crate::cursors;
 
@@ -30,6 +40,9 @@ const INK: f32 = 1.5;
 const EDGE_CLEARANCE: f32 = INK;
 const SAFE_MIN: f32 = EDGE_CLEARANCE + INK / 2.0 + 0.02;
 const SAFE_MAX: f32 = ICON - SAFE_MIN;
+/// The white underlay extends one final-raster pixel outside the black ink. The final cursor
+/// raster is 24 × 24, matching the 24-unit box, so one raster pixel is one unit here.
+const UNDERLAY_OFFSET: f32 = 1.0;
 /// The stemless arrowhead pointer: the selection arrow with its tail removed, keeping the
 /// original angles — vertical left edge (2, 2)–(2, 18), 45° inner edge to (7, 13), horizontal
 /// right wing to (14, 13), and the slanted edge back to the tip at the hotspot (2, 2). The two
@@ -74,6 +87,7 @@ pub fn run(root: &Path, out: Option<&Path>) -> Result<(), String> {
         specs.push(spec);
     }
     fit_to_safe_box(&mut specs)?;
+    add_underlays(&mut specs)?;
     let dir = out.join("cursors");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut drawn = 0usize;
@@ -604,6 +618,14 @@ impl Affine {
         }
         out
     }
+
+    fn scale_factor(self) -> f32 {
+        (self.a * self.d - self.b * self.c).abs().sqrt()
+    }
+
+    fn to_kurbo(self) -> kurbo::Affine {
+        kurbo::Affine::new([f64::from(self.a), f64::from(self.c), f64::from(self.b), f64::from(self.d), f64::from(self.e), f64::from(self.f)])
+    }
 }
 
 fn parse_transform(src: &str) -> Affine {
@@ -1117,6 +1139,170 @@ fn scale_stroke_widths(markup: &str, factor: f32) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+struct ArtStyle {
+    fill: bool,
+    stroke: bool,
+    stroke_width: f32,
+}
+
+fn apply_art_style(style: &mut ArtStyle, tag: &str) {
+    for (key, value) in attrs(tag) {
+        match key.as_str() {
+            "fill" => style.fill = !value.is_empty() && value != "none" && value != "transparent",
+            "stroke" => style.stroke = !value.is_empty() && value != "none" && value != "transparent",
+            "stroke-width" => {
+                if let Ok(width) = value.parse::<f32>() {
+                    style.stroke_width = width;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shape_bez_path(tag: &str) -> Option<BezPath> {
+    let num = |key: &str| attr(tag, key).and_then(|value| value.parse::<f64>().ok());
+    match tag_name(tag) {
+        "path" => attr(tag, "d").and_then(|d| BezPath::from_svg(&d).ok()),
+        "circle" => {
+            let (Some(cx), Some(cy), Some(r)) = (num("cx"), num("cy"), num("r")) else {
+                return None;
+            };
+            (r > 0.0).then(|| kurbo::Circle::new(kurbo::Point::new(cx, cy), r).to_path(0.01))
+        }
+        "ellipse" => {
+            let (Some(cx), Some(cy), Some(rx), Some(ry)) = (num("cx"), num("cy"), num("rx"), num("ry")) else {
+                return None;
+            };
+            (rx > 0.0 && ry > 0.0).then(|| kurbo::Ellipse::new(kurbo::Point::new(cx, cy), kurbo::Vec2::new(rx, ry), 0.0).to_path(0.01))
+        }
+        "rect" => {
+            let x = num("x").unwrap_or(0.0);
+            let y = num("y").unwrap_or(0.0);
+            let w = num("width").unwrap_or(0.0);
+            let h = num("height").unwrap_or(0.0);
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let r = num("rx").or_else(|| num("ry")).unwrap_or(0.0);
+            Some(if r > 0.0 {
+                kurbo::RoundedRect::new(x, y, x + w, y + h, r).to_path(0.01)
+            } else {
+                kurbo::Rect::new(x, y, x + w, y + h).to_path(0.01)
+            })
+        }
+        "line" => {
+            let (Some(x1), Some(y1), Some(x2), Some(y2)) = (num("x1"), num("y1"), num("x2"), num("y2")) else {
+                return None;
+            };
+            let mut path = BezPath::new();
+            path.move_to((x1, y1));
+            path.line_to((x2, y2));
+            Some(path)
+        }
+        "polygon" | "polyline" => {
+            let values: Vec<f64> = attr(tag, "points")?
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if values.len() < 2 {
+                return None;
+            }
+            let mut path = BezPath::new();
+            path.move_to((values[0], values[1]));
+            for pair in values[2..].as_chunks::<2>().0 {
+                path.line_to((pair[0], pair[1]));
+            }
+            if tag_name(tag) == "polygon" {
+                path.close_path();
+            }
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+/// Build the white underlay for `art`: every stroked element is expanded to its filled outline
+/// (with round caps and joins) and every filled element is expanded as a fill, both offset
+/// outward by one final-raster pixel, then painted white beneath the black marks.
+fn underlay_markup(art: &str) -> String {
+    let mut stack = vec![(Affine::IDENTITY, ArtStyle { fill: false, stroke: true, stroke_width: INK })];
+    let mut paths: Vec<String> = Vec::new();
+    let mut at = 0;
+    while let Some(rel) = art[at..].find('<') {
+        let lt = at + rel;
+        if art[lt..].starts_with("<!--") {
+            at = art[lt..].find("-->").map(|i| lt + i + 3).unwrap_or(art.len());
+            continue;
+        }
+        let Some(end) = tag_end(art, lt) else { break };
+        let tag = &art[lt..end];
+        at = end;
+        if tag.starts_with("</") {
+            if tag_name(tag) == "g" && stack.len() > 1 {
+                stack.pop();
+            }
+            continue;
+        }
+        if tag.starts_with("<!") || tag.starts_with("<?") {
+            continue;
+        }
+        if tag_name(tag) == "g" {
+            let parent_affine = stack.last().map(|(a, _)| *a).unwrap_or(Affine::IDENTITY);
+            let mut style = stack.last().map(|(_, s)| *s).unwrap_or(ArtStyle { fill: false, stroke: true, stroke_width: INK });
+            apply_art_style(&mut style, tag);
+            let local = attr(tag, "transform").map(|s| parse_transform(&s)).unwrap_or(Affine::IDENTITY);
+            stack.push((parent_affine.mul(local), style));
+            continue;
+        }
+        let Some(local_path) = shape_bez_path(tag) else { continue };
+        let Some(&(affine, inherited)) = stack.last() else { continue };
+        let mut style = inherited;
+        apply_art_style(&mut style, tag);
+        let scale = affine.scale_factor().max(f32::EPSILON);
+        let local_offset = f64::from(UNDERLAY_OFFSET / scale);
+        let transform = affine.to_kurbo();
+        if style.fill {
+            let mut expanded = expand_path(local_path.clone(), Diagonal2::new(local_offset, local_offset), Join::Round, 4.0, 0.01);
+            expanded.apply_affine(transform);
+            if !expanded.is_empty() {
+                paths.push(expanded.to_svg());
+            }
+        }
+        if style.stroke && style.stroke_width > 0.0 {
+            let stroke = KurboStroke {
+                width: f64::from(style.stroke_width) + 2.0 * local_offset,
+                join: Join::Round,
+                start_cap: Cap::Round,
+                end_cap: Cap::Round,
+                ..KurboStroke::default()
+            };
+            let mut expanded = kurbo::stroke(local_path.iter(), &stroke, &Default::default(), 0.01);
+            expanded.apply_affine(transform);
+            if !expanded.is_empty() {
+                paths.push(expanded.to_svg());
+            }
+        }
+    }
+    let mut out = String::from("<g class=\"cursor-underlay\" fill=\"#fff\" stroke=\"none\" fill-rule=\"nonzero\">");
+    for d in paths {
+        let _ = write!(out, "<path d=\"{}\"/>", esc_attr(&d));
+    }
+    out.push_str("</g>");
+    out
+}
+
+fn add_underlays(specs: &mut [Spec]) -> Result<(), String> {
+    for spec in specs.iter_mut().filter(|s| !s.system) {
+        let underlay = underlay_markup(&spec.art);
+        let art = std::mem::take(&mut spec.art);
+        spec.art = format!("{underlay}{art}");
+    }
+    Ok(())
+}
+
 fn custom(root: &Path, id: &str) -> Result<(String, [f32; 2]), String> {
     Ok(match id {
         "Arrow" => (arrow_pointer(true), [2.0, 2.0]),
@@ -1603,10 +1789,10 @@ fn preview_html(specs: &[Spec]) -> String {
          section { margin-top: 20px; }\n\
          h2 { margin: 0 0 8px; font-size: 13px; font-weight: 650; color: #3d4651; }\n\
          .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; }\n\
-         figure { margin: 0; background: #fff; border: 1px solid #d5d9df; border-radius: 6px; padding: 8px 8px 6px; text-align: center; }\n\
+         figure { margin: 0; background: #808080; border: 1px solid #62666c; border-radius: 6px; padding: 8px 8px 6px; text-align: center; }\n\
          figure > svg { display: block; width: 96px; height: 96px; margin: 0 auto 4px; }\n\
-         figcaption { font-size: 11px; color: #3d4651; overflow-wrap: anywhere; }\n\
-         .system { display: flex; align-items: center; justify-content: center; width: 96px; height: 96px; margin: 0 auto 4px; border: 1px dashed #b8bec7; border-radius: 4px; color: #7b8490; font-size: 11px; }\n\
+         figcaption { font-size: 11px; color: #f2f3f5; overflow-wrap: anywhere; }\n\
+         .system { display: flex; align-items: center; justify-content: center; width: 96px; height: 96px; margin: 0 auto 4px; border: 1px dashed #d5d8dc; border-radius: 4px; color: #f2f3f5; font-size: 11px; }\n\
          </style>\n</head>\n<body>\n<header>\n<h1>Cursor kit proposal</h1>\n",
     );
     let _ = write!(
@@ -1660,7 +1846,7 @@ fn sheet(specs: &[Spec]) -> Result<String, String> {
             let x = 8.0 + (i % COLS) as f32 * CELL;
             let cy = y + HEAD + (i / COLS) as f32 * (CELL + LABEL);
             let _ = write!(cells, "<g id=\"{}\" transform=\"translate({},{})\">", spec.id, num(x), num(cy));
-            let _ = write!(cells, "<rect class=\"cell\" width=\"{0}\" height=\"{0}\" fill=\"#ffffff\" stroke=\"#d5d9df\"/>", num(ART));
+            let _ = write!(cells, "<rect class=\"cell\" width=\"{0}\" height=\"{0}\" fill=\"#808080\" stroke=\"#62666c\"/>", num(ART));
             if spec.system {
                 let _ = write!(
                     cells,
@@ -1697,7 +1883,7 @@ fn sheet(specs: &[Spec]) -> Result<String, String> {
     let width = 8.0 * 2.0 + COLS as f32 * CELL;
     Ok(format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" font-family=\"sans-serif\" shape-rendering=\"geometricPrecision\">\
-         <style>text{{font-size:8px;fill:#333}}.ghead{{font-size:11px;font-weight:bold}}.cell{{}}.hot{{stroke:#e0f;stroke-width:1;fill:none}}.sys{{font-size:9px;fill:#777}}.lbl{{}}</style>\
+         <style>text{{font-size:8px;fill:#333}}.ghead{{font-size:11px;font-weight:bold}}.cell{{}}.hot{{stroke:#e0f;stroke-width:1;fill:none}}.sys{{font-size:9px;fill:#f2f3f5}}.lbl{{}}</style>\
          <rect width=\"100%\" height=\"100%\" fill=\"#eef0f3\"/>{cells}</svg>\n",
         num(width),
         num(y)
@@ -1773,6 +1959,27 @@ mod tests {
         let r = markup_bounds(r##"<g transform="rotate(90 12 12)"><rect x="10" y="8" width="4" height="2"/></g>"##).unwrap();
         assert!((r.min_x - 14.0).abs() < 0.01 && (r.max_x - 16.0).abs() < 0.01, "{} {}", r.min_x, r.max_x);
         assert!((r.min_y - 10.0).abs() < 0.01 && (r.max_y - 14.0).abs() < 0.01, "{} {}", r.min_y, r.max_y);
+    }
+
+    #[test]
+    fn underlay_expands_a_stroke_by_one_unit() {
+        let art = r##"<path d="M12 12H18" fill="none" stroke="#000" stroke-width="1.5"/>"##;
+        let underlay = underlay_markup(art);
+        assert!(underlay.contains("fill=\"#fff\"") && underlay.contains("stroke=\"none\""), "{underlay}");
+        // The 1.5-wide stroke becomes 3.5 wide (1 unit over on each side): y spans 10.25..13.75.
+        assert!(underlay.contains("10.25") || underlay.contains("10.24"), "{underlay}");
+        assert!(underlay.contains("13.75") || underlay.contains("13.76"), "{underlay}");
+    }
+
+    #[test]
+    fn underlay_expands_a_filled_disc_by_one_unit() {
+        let art = r##"<circle cx="12" cy="12" r="2" fill="#000" stroke="none"/>"##;
+        let underlay = underlay_markup(art);
+        // A filled 2-unit disc becomes a 3-unit disc: the white edge sits at x=9 and x=15.
+        assert!(underlay.contains("fill=\"#fff\"") && underlay.contains("stroke=\"none\""), "{underlay}");
+        let b = markup_bounds(&underlay).unwrap();
+        assert!((b.min_x - 9.0).abs() < 0.05 && (b.max_x - 15.0).abs() < 0.05, "{underlay}");
+        assert!((b.min_y - 9.0).abs() < 0.05 && (b.max_y - 15.0).abs() < 0.05, "{underlay}");
     }
 
     #[test]
