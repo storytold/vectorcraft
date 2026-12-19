@@ -154,25 +154,53 @@ fn set_bounds_with_preview_bounds_fits_each_object_of_art_with_scaled_strokes() 
     }
 }
 
-/// The first scale of an instance whose art nests the two squares in a symbol of their own.
+/// The first scale of an instance whose art nests the two squares in a symbol of their own, and a
+/// resize without strokes when the nested instance already scales them.
 #[test]
 fn set_bounds_with_preview_bounds_fits_the_objects_of_nested_instances() {
+    for scaled in [false, true] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"values": {"usePreviewBounds": true, "scaleSymbolArtStrokes": true}}));
+        let wide = id_of(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10})));
+        run(&mut s, "stroke.set", json!({"weight": 20}));
+        let thin = id_of(&run(&mut s, "shape.rectangle", json!({"x": 120, "y": 100, "width": 10, "height": 10})));
+        run(&mut s, "stroke.set", json!({"weight": 2}));
+        run(&mut s, "select.set", json!({"ids": [wide.0, thin.0]}));
+        let inner = id_of(&run(&mut s, "symbol.new", json!({"name": "Pair"})));
+        let mut size = [22.5, 60.0];
+        if scaled {
+            run(&mut s, "object.scale", json!({"sx": 200, "strokes": true}));
+            size = [45.0, 120.0];
+        }
+        let dot = id_of(&run(&mut s, "shape.rectangle", json!({"x": 110, "y": 105, "width": 1, "height": 1})));
+        run(&mut s, "select.set", json!({"ids": [inner.0, dot.0]}));
+        let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Outer"})));
+        assert_eq!(node(&s, id).art_stroke_scale(), 1.0);
+        run(&mut s, "object.setBounds", json!({"width": size[0], "height": size[1], "strokes": !scaled}));
+        let d = &s.doc().unwrap().doc;
+        let b = d.node(id).unwrap().visual_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap();
+        assert!((b.width() - size[0]).abs() < 1e-6 && (b.height() - size[1]).abs() < 1e-6, "{scaled}: {b:?}");
+    }
+}
+
+/// A size equal to the one the instance has scales nothing, but its entry keeps the choice for a
+/// replay on an instance of another size.
+#[test]
+fn a_set_bounds_that_keeps_the_size_records_the_choice_for_a_replay() {
     let mut s = session();
-    run(&mut s, "prefs.set", json!({"values": {"usePreviewBounds": true, "scaleSymbolArtStrokes": true}}));
-    let wide = id_of(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10})));
-    run(&mut s, "stroke.set", json!({"weight": 20}));
-    let thin = id_of(&run(&mut s, "shape.rectangle", json!({"x": 120, "y": 100, "width": 10, "height": 10})));
-    run(&mut s, "stroke.set", json!({"weight": 2}));
-    run(&mut s, "select.set", json!({"ids": [wide.0, thin.0]}));
-    let inner = id_of(&run(&mut s, "symbol.new", json!({"name": "Pair"})));
-    let dot = id_of(&run(&mut s, "shape.rectangle", json!({"x": 110, "y": 105, "width": 1, "height": 1})));
-    run(&mut s, "select.set", json!({"ids": [inner.0, dot.0]}));
-    let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Outer"})));
+    run(&mut s, "prefs.set", json!({"values": {"scaleStrokes": true, "scaleSymbolArtStrokes": true}}));
+    let id = instance(&mut s);
+    run(&mut s, "object.setBounds", json!({"x": 130, "width": 50, "height": 50}));
     assert_eq!(node(&s, id).art_stroke_scale(), 1.0);
-    run(&mut s, "object.setBounds", json!({"width": 22.5, "height": 60, "strokes": true}));
-    let d = &s.doc().unwrap().doc;
-    let b = d.node(id).unwrap().visual_bounds_with(&d.symbol_boxes()).unwrap();
-    assert!((b.width() - 22.5).abs() < 1e-6 && (b.height() - 60.0).abs() < 1e-6, "{b:?}");
+    let (cmd, q) = s.journal.last().unwrap().clone();
+    assert_eq!((&q["strokes"], &q["symbolArtStrokes"]), (&json!(true), &json!(true)), "{q}");
+    run(&mut s, "object.scale", json!({"sx": 50, "strokes": false}));
+    run(&mut s, "prefs.set", json!({"values": {"scaleStrokes": false, "scaleSymbolArtStrokes": false}}));
+    s.replay(&cmd, &q).unwrap();
+    assert!((node(&s, id).art_stroke_scale() - 2.0).abs() < 1e-9);
+    // A move names no size, so its entry records no choice.
+    run(&mut s, "object.setBounds", json!({"x": 140}));
+    assert!(s.journal.last().unwrap().1.get("strokes").is_none());
 }
 
 #[test]

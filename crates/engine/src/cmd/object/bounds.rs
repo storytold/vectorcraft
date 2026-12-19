@@ -5,7 +5,7 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling_options, transform_node, transforms_objects,
+    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
 };
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
@@ -15,6 +15,10 @@ use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     let fit = bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)?;
+    // Replaying a size that scales nothing here can scale objects of another size.
+    if fit.sizing.is_some() {
+        scaling(s, p);
+    }
     apply_bounds_transform(s, fit.ids, fit.xf, p, fit.anchors, warns_on_snap(p))
 }
 
@@ -441,14 +445,10 @@ fn fitted_size(
     // instance nested in it, can set an edge at each scale.
     let scales_art_strokes = || {
         use std::ops::ControlFlow::{Break, Continue};
-        roots().any(|n| {
-            n.try_walk(&mut |part| {
-                let instance = matches!(part.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. });
-                let scales = options.symbol_art_strokes || vectorcraft_doc::symbol_overrides::scales_art_strokes(part);
-                if instance && scales { Break(()) } else { Continue(()) }
-            })
-            .is_break()
-        })
+        use vectorcraft_doc::{Node, NodeKind::SymbolInstance};
+        let has_instance =
+            |n: &Node| n.try_walk(&mut |part| if matches!(part.kind, SymbolInstance { .. }) { Break(()) } else { Continue(()) }).is_break();
+        roots().any(|n| options.symbol_art_strokes && has_instance(n) || symbols.scales_art_strokes(n))
     };
     // A scale can also tighten or open up a curve enough to change whether its stroke loses an
     // inner lobe, so such art is measured as drawn after each scale tried.

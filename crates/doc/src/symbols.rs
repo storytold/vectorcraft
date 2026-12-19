@@ -66,6 +66,9 @@ pub(crate) struct ArtBox {
     /// For nested instances, the reach grows by their [`Node::art_stroke_scale`] above 1 and
     /// keeps its full value at smaller scales.
     pub(crate) reach: f64,
+    /// Whether an instance in the art, at any depth, scales the strokes in its art
+    /// ([`crate::symbol_overrides::scales_art_strokes`]).
+    scales_art_strokes: bool,
     /// Whether the art, or the art of a symbol an instance in it shows, has a visible effect.
     pub(crate) effects: bool,
     /// The widest stroke of the objects with a visible brushed stroke in the art, or in the art
@@ -622,7 +625,7 @@ impl<'a> SymbolBoxes<'a> {
         }
         self.note(Reads::SharedWork);
         let [a, b, c, d, e, f] = xf.as_coeffs();
-        let linear =Affine::new([a, b, c, d, 0.0, 0.0]);
+        let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         let shared = inst.extras().symbol_overrides.is_empty();
         let key = ((name.to_string(), [a, b, c, d].map(f64::to_bits)), k.to_bits());
         let cached = if shared { self.stroke_scaled.borrow().get(&key).copied() } else { None };
@@ -779,6 +782,21 @@ impl<'a> SymbolBoxes<'a> {
                     && (art.needs_transformed_geometry([a, b, c, d]) || art.needs_transformed_geometry([a * scale, b * scale, c * scale, d * scale]))
             },
         )
+    }
+
+    /// Whether an instance in this subtree, or in the symbol art it shows, scales the strokes in its
+    /// art ([`crate::symbol_overrides::scales_art_strokes`]).
+    pub fn scales_art_strokes(&self, node: &Node) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        node.try_walk(&mut |part| match &part.kind {
+            NodeKind::SymbolInstance { symbol, .. }
+                if crate::symbol_overrides::scales_art_strokes(part) || self.art(symbol).is_some_and(|art| art.scales_art_strokes) =>
+            {
+                Break(())
+            }
+            _ => Continue(()),
+        })
+        .is_break()
     }
 
     /// Whether this subtree, including symbol art, has rounded rectangles whose stored unequal
@@ -1254,6 +1272,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let mut rebuilds_when_scaled = false;
     let mut uniform_minimum: f64 = 0.0;
     let mut legacy_corners = false;
+    let mut scales_art_strokes = false;
     art.walk(&mut |n| {
         if has_rebuilt_geometry(n) {
             rebuilds_when_scaled = true;
@@ -1285,7 +1304,9 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         }
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
+            scales_art_strokes |= crate::symbol_overrides::scales_art_strokes(n);
             if let Some(nested) = symbols.art(symbol) {
+                scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
                 if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
                     brush = Some(brush.map_or(w, |b| b.max(w)));
@@ -1319,6 +1340,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         has_legacy_corners: legacy_corners,
         visual,
         reach,
+        scales_art_strokes,
         effects,
         brush,
         sliced,
