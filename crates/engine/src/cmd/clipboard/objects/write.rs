@@ -173,10 +173,19 @@ impl<'a> Writer<'a> {
         }
         own.sort_unstable();
         own.dedup();
+        let text = matches!(node.kind, CoKind::Text(_));
         match mode {
             Mode::Core => lost.extend(own),
+            // Type and symbol instances on a perspective plane show as they are drawn there. Type
+            // with inline graphics, which the outlines there leave out, keeps the text fallback.
+            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) && !own.contains(&needs::INLINE_ART) => {
+                node.fallback = self.on_plane_fallback(n, node.transform, &own);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
             // Every text node carries its look for readers without editable text.
-            Mode::Full if matches!(node.kind, CoKind::Text(_)) => {
+            Mode::Full if text => {
                 node.fallback = own_space(n, node.transform).and_then(|(local, unit)| text::fallback(self, &local, &own, unit));
                 if node.fallback.is_some() {
                     node.requires = own.into_iter().map(String::from).collect();
@@ -246,10 +255,14 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Text(t) => return text::to_objects(self, n, t, mode, own),
             NodeKind::SymbolInstance { .. } => {
-                // Other apps have no symbols: the instance is the art it shows.
-                let Some(mut art) = crate::cmd::flatten::instance_group(&self.doc, n) else { return Some(CoKind::Group(Group::default())) };
-                // The instance's name, transparency, mask and effects are this node's.
+                // Other apps have no symbols: the instance is the art it shows, on its perspective
+                // plane when it has one.
+                let shown = on_plane(&self.doc, n).or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
+                // The outer node carries the instance's name, visibility, transparency, mask and
+                // effects.
                 art.name = None;
+                art.visible = true;
                 art.opacity = 1.0;
                 art.blend = BlendMode::Normal;
                 art.appearance.effects.clear();
@@ -524,11 +537,7 @@ impl<'a> Writer<'a> {
     /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
     /// `unit`: the points one unit of `n`'s space covers on the page.
     pub(super) fn fallback(&mut self, n: &Node, unit: f64) -> Option<Fallback> {
-        let mut plain = n.clone();
-        plain.opacity = 1.0;
-        plain.blend = BlendMode::Normal;
-        plain.visible = true;
-        plain.locked = false;
+        let plain = unshown(n);
         if let Some(expanded) = self.expanded(&plain) {
             let mut lost = Vec::new();
             let nodes: Vec<co::Node> = expanded.iter().filter_map(|e| self.node(e, false, Mode::Core, &mut lost)).collect();
@@ -537,6 +546,36 @@ impl<'a> Writer<'a> {
             }
         }
         self.rendered(plain, unit)
+    }
+
+    /// The fallback of type or a symbol instance `n` on a perspective plane, in the space
+    /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
+    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`) and the core
+    /// carries every member as it is; otherwise a PNG of `n` as drawn, which Object › Expand would
+    /// outline off the plane, or the node's flat fallback when the PNG cannot be made.
+    fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let plain = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK].contains(f));
+        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten()
+            && let Some((local, _)) = own_space(&drawn, transform)
+        {
+            let mut lost = Vec::new();
+            let nodes: Vec<co::Node> = local.children().into_iter().flatten().filter_map(|c| self.node(c, false, Mode::Core, &mut lost)).collect();
+            if lost.is_empty() && !nodes.is_empty() {
+                return Some(Fallback::Nodes(nodes));
+            }
+        }
+        // Drawn on the page, then placed in the node's space.
+        match self.rendered(unshown(n), 1.0) {
+            Some(Fallback::Image { asset, transform }) => Some(Fallback::Image { asset, transform: to_local * transform }),
+            Some(other) => Some(other),
+            None if matches!(n.kind, NodeKind::Text(_)) => own_space(n, transform).and_then(|(local, unit)| text::fallback(self, &local, own, unit)),
+            None => own_space(n, transform).and_then(|(local, unit)| self.fallback(&local, unit)),
+        }
     }
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
@@ -590,6 +629,36 @@ pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f6
         Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() },
     );
     Some((local, xf.determinant().abs().sqrt()))
+}
+
+/// Type or a symbol instance `n` of `doc` on a perspective plane, without its own effects, as the
+/// exporters draw it there ([`vectorcraft_render::effects::reshape`]): its outlines or art
+/// projected onto the plane. The node keeps its effects (and lists them in its `requires`) as it
+/// does for flat type and instances. A group with `n`'s transparency and opacity mask; `None` when
+/// `n` is not on a plane, when `doc` lacks the symbol of an instance, and for type with inline
+/// graphics, which the outlines leave out.
+pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
+    n.projection()?;
+    let art = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
+        }
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => return None,
+        _ => None,
+    };
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    vectorcraft_render::effects::reshape(Some(doc), &plain, art.as_ref())
+}
+
+/// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.
+fn unshown(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.opacity = 1.0;
+    plain.blend = BlendMode::Normal;
+    plain.visible = true;
+    plain.locked = false;
+    plain
 }
 
 pub(super) fn invertible(xf: Affine) -> bool {

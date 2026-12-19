@@ -568,3 +568,108 @@ fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
     let moved = inline_table_in_columns(30.0);
     assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
 }
+
+/// A session with a symbol instance and point type on the right plane of a two-point grid: the
+/// session, the instance's id and the type's id.
+fn in_perspective() -> (crate::Session, NodeId, NodeId) {
+    let (mut s, rect) = crate::tests_persp_select::persp_session();
+    s.execute("perspective.release", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    // The selection is the instance that replaced the square.
+    s.execute("edit.clear", &json!({})).unwrap();
+    let mut ids = vec![];
+    for (cmd, p) in
+        [("symbol.place", json!({"name": "Box", "x": 470, "y": 380})), ("text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))]
+    {
+        let id = s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap();
+        s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+        ids.push(NodeId(id));
+    }
+    (s, ids[0], ids[1])
+}
+
+/// The bounds of the art the exporters draw for `id` of `s`'s document, on its perspective plane.
+fn drawn_on_plane(s: &crate::Session, id: NodeId) -> Rect {
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(id).unwrap().projection().is_some());
+    vectorcraft_render::effects::bake_document(doc).unwrap().node(id).unwrap().geometric_bounds().unwrap()
+}
+
+fn assert_bounds_near(got: Rect, want: Rect, tol: f64) {
+    let near = (got.x0 - want.x0).abs() < tol && (got.y0 - want.y0).abs() < tol && (got.x1 - want.x1).abs() < tol && (got.y1 - want.y1).abs() < tol;
+    assert!(near, "{got:?} drawn {want:?}");
+}
+
+/// A symbol instance on a perspective plane, which other apps have no symbols for, copies as its
+/// art drawn on the plane.
+#[test]
+fn a_symbol_instance_in_perspective_copies_as_drawn_on_its_plane() {
+    let (s, instance, _) = in_perspective();
+    let want = drawn_on_plane(&s, instance);
+    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[instance], false));
+    assert_eq!(back.nodes.len(), 1);
+    let mut symbols = 0;
+    back.nodes[0].walk(&mut |c| symbols += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(symbols, 0);
+    assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// Type on a perspective plane pastes as the outlines drawn on the plane, which its fallback holds
+/// as paths.
+#[test]
+fn type_in_perspective_copies_as_drawn_on_its_plane() {
+    let (s, _, text) = in_perspective();
+    let want = drawn_on_plane(&s, text);
+    let (back, report) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false));
+    assert!(report.dropped().contains(&Feature::Other("vectorcraft_perspective".into())), "{:?}", report.dropped());
+    assert_eq!(back.nodes.len(), 1);
+    let (mut paths, mut others) = (0, 0);
+    back.nodes[0].walk(&mut |c| match c.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => paths += 1,
+        NodeKind::Group { .. } => {}
+        _ => others += 1,
+    });
+    assert!(paths > 0 && others == 0, "{paths} paths, {others} other objects");
+    assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// Type and a symbol instance on a perspective plane with an effect of their own paste as a picture
+/// of them drawn on the plane, which Object › Expand would outline off it.
+#[test]
+fn objects_in_perspective_with_effects_copy_as_drawn_on_their_plane() {
+    let (mut s, instance, text) = in_perspective();
+    for id in [instance, text] {
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "path.offsetPath", "params": {"offset": 2.0}, "item": null})).unwrap();
+        let st = s.doc().unwrap();
+        let want = vectorcraft_render::drawn_bounds(&st.doc, st.doc.node(id).unwrap()).unwrap();
+        let (back, report) = round_trip(&Clipboard::copy(st, &[id], false));
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_effects".into())), "{:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1);
+        assert!(matches!(back.nodes[0].kind, NodeKind::Image(_)), "{:?}", back.nodes[0].kind);
+        // The picture covers whole pixels at two a point.
+        assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 0.5);
+    }
+}
+
+/// Written with the format's core kinds only, as the members of a fallback are, type on a
+/// perspective plane is its outlines drawn on the plane.
+#[test]
+fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
+    let (s, _, text) = in_perspective();
+    let want = drawn_on_plane(&s, text);
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    let resources = Clipboard { nodes: vec![], ..clip.clone() };
+    let mut w = super::write::Writer::new(&resources);
+    let mut lost = vec![];
+    let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+    let mut payload = w.payload();
+    payload.nodes = vec![node];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut texts = 0;
+    back.nodes[0].walk(&mut |c| texts += usize::from(matches!(c.kind, NodeKind::Text(_))));
+    assert_eq!(texts, 0);
+    assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
