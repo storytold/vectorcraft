@@ -101,3 +101,21 @@ fn refreshing_fonts_keeps_the_whole_story_selected_after_select_all() {
     assert_eq!(session.tool_options()["story"], json!(frames));
     assert_eq!(frames.iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
 }
+
+#[test]
+fn refreshing_fonts_keeps_the_caret_at_the_same_character_in_the_story() {
+    let family = "Refresh Selection Caret Sans";
+    let (mut session, [a, b, c], story) = missing_font_story(family);
+    let middle = text(&mut session, b);
+    let word = middle.split_whitespace().last().unwrap();
+    let before = middle.find(word).unwrap() + 2;
+    session.set_tool_option("textSelection", &json!({"editing": b, "anchor": before, "caret": before}));
+    refresh(&mut Session::new(), family);
+    session.poll_fonts();
+    let last = text(&mut session, c);
+    let after = last.find(word).expect("the word flows to the last frame") + 2;
+    let options = session.tool_options();
+    assert_eq!(options["editing"], c);
+    assert_eq!((&options["anchor"], &options["caret"]), (&json!(after), &json!(after)));
+    assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
+}
