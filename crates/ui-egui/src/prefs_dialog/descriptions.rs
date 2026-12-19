@@ -39,6 +39,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
+        "alignOutsideEdges",
+        "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
+    ),
+    (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),

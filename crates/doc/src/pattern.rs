@@ -579,6 +579,18 @@ pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
     })
 }
 
+/// Whether the node, its descendants or recursively linked opacity-mask artwork uses a
+/// pattern fill or stroke that follows a transform of the node.
+pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
+    let mut uses = false;
+    n.walk(&mut |c| {
+        if !uses {
+            uses = uses_pattern(c, None) || c.extras().mask.as_deref().is_some_and(|m| m.linked && uses_pattern_with_linked_masks(&m.art));
+        }
+    });
+    uses
+}
+
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
 /// everything inside it, and the art stays where it is. A generated art object keeps the move, so
 /// its art drawn again has its tiles moved too.
@@ -3742,6 +3754,22 @@ mod tests {
         let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
         assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
         assert!(n.iter().all(|n| n.id == NodeId(0)));
+    }
+
+    #[test]
+    fn pattern_detection_follows_only_linked_masks_at_every_level() {
+        let mut paint = (*sq(0.0, 0.0, 5.0)).clone();
+        paint.appearance.set_fill(pattern_paint("tiles"));
+        let mut inner = (*sq(0.0, 0.0, 10.0)).clone();
+        inner.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(paint, true)));
+        let mut root = (*sq(0.0, 0.0, 20.0)).clone();
+        root.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner.clone(), true)));
+        assert!(uses_pattern_with_linked_masks(&root));
+        root.extras_mut().mask.as_mut().unwrap().linked = false;
+        assert!(!uses_pattern_with_linked_masks(&root));
+        inner.extras_mut().mask.as_mut().unwrap().linked = false;
+        root.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner, true)));
+        assert!(!uses_pattern_with_linked_masks(&root));
     }
 
     #[test]
