@@ -603,7 +603,11 @@ impl<'a> SymbolBoxes<'a> {
                         self.mark_preview_work_limit();
                         return None;
                     };
-                    placed.visual(Some(self))
+                    // Brush reach is added by the outer instance.
+                    let brush = self.brush_art.replace(false);
+                    let visual = placed.visual(Some(self));
+                    self.brush_art.set(brush);
+                    visual
                 })
                 .flatten();
             if shared && !self.geometric_work_limit_hit() && self.stroke_scaled.borrow().len() < MAX_MEASURED_PLACEMENTS {
@@ -2207,6 +2211,11 @@ mod tests {
             assert_eq!(n.visual_bounds_with(&brushed), Some(b.inflate(24.0, 24.0)), "{}", n.kind_label());
         }
         assert_eq!(nib.geometric_bounds_with(&brushed), nib.geometric_bounds_with(&plain));
+        // With its art strokes scaled 2 times, the holder adds one pad for a 2 pt stroke: 16 × 2 + 8.
+        let mut scaled = holder.clone();
+        scaled.scale_art_strokes(2.0);
+        let b = scaled.visual_bounds_with(&plain).unwrap();
+        assert_eq!(scaled.visual_bounds_with(&brushed), Some(b.inflate(40.0, 40.0)));
     }
 
     #[test]
