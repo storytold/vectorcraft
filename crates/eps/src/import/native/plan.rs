@@ -2343,7 +2343,7 @@ mod tests {
             vec![Arc::new(piece)]
         };
         let first = page(10, 150.0);
-        let single = compare_page_type(&mut make(), &[], &[first.clone()], Some(&infos)).unwrap();
+        let single = compare_page_type(&mut make(), &[], std::slice::from_ref(&first), Some(&infos)).unwrap();
         assert_eq!((single.left_out, single.unchecked), (0, false));
         let repaint = compare_page_type(&mut make(), &[], &[first.clone(), page(12, 150.0)], Some(&infos)).unwrap();
         assert_eq!((repaint.left_out, repaint.unchecked), (0, false));
