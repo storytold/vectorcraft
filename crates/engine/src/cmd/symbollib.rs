@@ -10,17 +10,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
-use serde_json::{Value, json};
+use craft_geom::{shapes, Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath};
+use serde_json::{json, Value};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
 
-use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
-use super::clipboard::Clipboard;
+use super::brushsym::{natural_size, normalize, place_xf, set_natural_size, Placement, CURRENT_SYMBOL};
 use super::clipboard::resources::SwatchChoices;
+use super::clipboard::Clipboard;
 use super::swatch::str_list;
-use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
+use super::swatchlib::{concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem, FileData, LibraryFile, LibraryInfo};
+use super::{always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req, CommandSpec, Result, Session};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -172,6 +172,7 @@ pub const BUILTIN: &[BuiltinSymbolLibrary] = &[
     BuiltinSymbolLibrary { id: "weather-icons", name: "Weather Icons", make: weather_icons },
     BuiltinSymbolLibrary { id: "nature-icons", name: "Nature Icons", make: nature_icons },
     BuiltinSymbolLibrary { id: "media-controls", name: "Media Controls", make: media_controls },
+    BuiltinSymbolLibrary { id: "element-icons", name: "Element Icons", make: element_icons },
     BuiltinSymbolLibrary { id: "currency-tokens", name: "Currency Tokens", make: currency_tokens },
     BuiltinSymbolLibrary { id: "world-props", name: "World Props", make: world_props },
     BuiltinSymbolLibrary { id: "party-roles", name: "Party Roles", make: party_roles },
@@ -740,6 +741,54 @@ fn copy_options(src: &Document, from: &str, d: &mut Document, to: &str) {
     d.set_symbol_export_type(to, src.symbol_export_type(from));
     d.set_symbol_nine_slice(to, src.symbol_nine_slice(from));
     d.set_symbol_pixel_aligned(to, src.symbol_pixel_aligned(from));
+}
+
+/// Element Icons: fire, water, earth, air, light and dark marks for RPG/UI art (original, no 9-slice).
+fn element_icons() -> SymbolLibrary {
+    let c = Point::ZERO;
+    solid_icons(
+        "Element Icons",
+        [
+            (
+                "Fire",
+                poly(&[
+                    (0.0, -20.0),
+                    (8.0, -8.0),
+                    (6.0, -2.0),
+                    (12.0, 6.0),
+                    (4.0, 4.0),
+                    (6.0, 18.0),
+                    (0.0, 12.0),
+                    (-6.0, 18.0),
+                    (-4.0, 4.0),
+                    (-12.0, 6.0),
+                    (-6.0, -2.0),
+                    (-8.0, -8.0),
+                ]),
+                "#e67e22",
+            ),
+            ("Water", poly(&[(0.0, -18.0), (10.0, -2.0), (12.0, 8.0), (6.0, 16.0), (-6.0, 16.0), (-12.0, 8.0), (-10.0, -2.0)]), "#3498db"),
+            ("Earth", poly(&[(-16.0, 14.0), (-6.0, -4.0), (0.0, 4.0), (6.0, -10.0), (16.0, 14.0)]), "#27ae60"),
+            ("Air", poly(&[(-18.0, -8.0), (8.0, -8.0), (14.0, -14.0), (18.0, -4.0), (10.0, 2.0), (8.0, -2.0), (-18.0, -2.0)]), "#85c1e9"),
+            ("Light", shapes::star(c, 18.0, 7.0, 6, 0.0), "#f7dc6f"),
+            (
+                "Dark",
+                poly(&[
+                    (4.0, -18.0),
+                    (14.0, -10.0),
+                    (16.0, 2.0),
+                    (10.0, 14.0),
+                    (-2.0, 18.0),
+                    (-14.0, 10.0),
+                    (-8.0, 2.0),
+                    (-2.0, -2.0),
+                    (6.0, -2.0),
+                    (8.0, -10.0),
+                ]),
+                "#5d6d7e",
+            ),
+        ],
+    )
 }
 
 /// Currency Tokens: original game/UI marks (no 9-slice).

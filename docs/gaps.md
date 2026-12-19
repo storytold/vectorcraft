@@ -788,11 +788,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   symbol static drops them; stored in the native format.
   Color eyedropper for scatter, art and pattern brushes (Hue Shift colorization; samples canvas art);
   symbol libraries ([public source](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/create-or-import-symbol-libraries.html)): Window › Symbol Libraries and the Symbols panel's Symbol
-  Libraries Menu open each library in a library panel of its own (twenty-two original libraries generated in code,
+  Libraries Menu open each library in a library panel of its own (twenty-three original libraries generated in code,
   Basic Shapes, UI Frames with default 9-slice guides on Panel, Button and Bar, Map Markers with Pin,
   Flag, Crosshair and Checkpoint, Inventory Icons with Sword, Shield, Potion, Key and Gem, Skill Icons with
   Attack, Defend, Heal, Buff and Ult, Weather Icons with Sun, Moon, Cloud, Rain, Thunder and Snow, Nature Icons with Leaf, Flower, Tree,
-  Mountain and Wave, Media Controls with Play, Pause, Stop, Skip Next, Shuffle and Repeat, Currency Tokens, World Props,
+  Mountain and Wave, Media Controls with Play, Pause, Stop, Skip Next, Shuffle and Repeat, Element Icons with
+  Fire, Water, Earth, Air, Light and Dark, Currency Tokens, World Props,
   Party Roles, Loot Chests, Resource Nodes, Quest Marks, Status Pips, Vehicle Icons, Dialogue UI, Crafting Stations,
   Arrow Marks, UI Badges, Hazard Signs and Tool Icons; User Defined; Other
   Library… reads the symbols of any document VectorCraft opens); a click
@@ -827,7 +828,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** more built-in brush libraries beyond the fourteen shipped (and further graphic-style libraries beyond the twelve shipped, and further symbol libraries beyond the twenty-two shipped; original, generated in code, never Adobe's); dynamic symbols' `.ai` read and write.
+- **Missing:** more built-in brush libraries beyond the fourteen shipped (and further graphic-style libraries beyond the twelve shipped, and further symbol libraries beyond the twenty-three shipped; original, generated in code, never Adobe's); dynamic symbols' `.ai` read and write.
 - **Estimate:** 3–13 h (estimated).
 
 ## G3 3D and Materials
