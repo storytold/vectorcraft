@@ -2929,7 +2929,7 @@ fn settling_a_deferred_preview_keeps_its_warning() {
 
     let mut s = deferred_bloat("Bloat", false, "selection");
     let r = s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(r, json!({"undone": "Bloat"}));
+    assert_eq!(r, json!({"undone": "Bloat", "name": "Bloat"}));
 }
 
 /// Typing kept as its own step when a tool's drag begins, or when a Cmd press lends the Selection

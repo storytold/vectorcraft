@@ -233,7 +233,15 @@ impl Session {
         let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
-        let execute = |s: &mut Session| s.execute_spec(spec, id, params, run_spec, preview);
+        let targeted = params.get("ids").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
+        // Restore the caller's suppression before an outside command resumes the preview.
+        let execute = |s: &mut Session| {
+            let outer_suppression = s.suppress_step_subject;
+            s.suppress_step_subject |= targeted;
+            let r = s.execute_spec(spec, id, params, run_spec, preview);
+            s.suppress_step_subject = outer_suppression;
+            r
+        };
         let r = if self.depth == 0 {
             self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
         } else {

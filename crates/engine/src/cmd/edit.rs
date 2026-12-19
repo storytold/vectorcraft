@@ -860,6 +860,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
         recorded
     });
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -874,6 +875,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -912,7 +914,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
-    Ok(json!({ "undone": label }))
+    Ok(json!({ "undone": label, "name": name }))
 }
 
 fn redo(s: &mut Session, _: &Value) -> Result<Value> {
@@ -928,6 +930,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -946,6 +949,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -982,7 +986,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
-    Ok(json!({ "redone": label }))
+    Ok(json!({ "redone": label, "name": name }))
 }
 
 /// History panel › Clear History: removes the steps after the current state and the steps before

@@ -704,6 +704,23 @@ fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The menu listing names the rectangle in both the Undo and Redo labels after a move.
+#[test]
+fn menu_list_names_the_object_in_undo_and_redo_labels() {
+    let (mut app, tx) = controlled();
+    let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    let label = |app: &mut VectorcraftApp, id: &str| {
+        let r = request(app, &tx, "ui.menu.list", json!({}));
+        let row = r["result"].as_array().unwrap().iter().find(|row| row["command"] == id).unwrap();
+        row["label"].as_str().unwrap().to_string()
+    };
+    assert_eq!(label(&mut app, "edit.undo"), "Undo Move Rectangle");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(label(&mut app, "edit.redo"), "Redo Move Rectangle");
+}
+
 /// Every File › Open Recent Files row `ui.menu.list` returns, disabled ones included: (id, label),
 /// the label of a disabled row starting "(disabled) ".
 fn recent_rows(entries: &Value) -> Vec<(String, String)> {

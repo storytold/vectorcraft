@@ -2888,7 +2888,7 @@ impl Session {
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks), false);
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
                     e.recost_paints();

@@ -402,6 +402,12 @@ impl Session {
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
             .map(|e| (e.appearance_item.clone(), e.appearance_item_changed));
         let row_remaps = st.history.undo.last().map_or(0, |e| e.appearance_item_remaps);
+        let subject = st
+            .undo_group
+            .as_ref()
+            .and_then(|g| g.first.as_ref())
+            .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
+            .and_then(|e| e.subject.clone());
         let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
@@ -422,6 +428,7 @@ impl Session {
             paint,
             color_mode_paints,
             swatch_edits,
+            subject,
         })
     }
 
@@ -574,6 +581,7 @@ impl Session {
                         e.appearance_item_remaps = scope.row_remaps;
                     }
                     e.color_mode_paints = scope.color_mode_paints;
+                    e.subject = scope.subject;
                     e.recost_paints();
                 }
             }
