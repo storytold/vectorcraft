@@ -1,4 +1,5 @@
-//! Windows metafiles: hand-written EMF and WMF writers and readers.
+//! Windows metafiles: hand-written EMF and WMF writers and readers, and a QuickDraw picture (PICT)
+//! writer and reader.
 //!
 //! [`export`] writes the visible art over one region of a document (an artboard) as a metafile,
 //! and [`export_regions`] one metafile per region:
@@ -13,6 +14,9 @@
 //!   placeable header that gives the size; WMF has no clipping paths, transparency, dashes on wide
 //!   lines or gradients, so clipped art is written whole, images over white, dashes as separate
 //!   lines and gradients and patterns as one colour (each loss comes back as a warning).
+//! - **PICT**: the art WMF gets, as a QuickDraw version 2 picture in device units of up to 16 to a
+//!   point: fills are polygons cut to the picture's frame, strokes their filled outlines, and images
+//!   24-bit pixel maps over white (see `pict`).
 //!
 //! [`import`] reads either format (an EMF with its EMF+ records too, through `craft_metafile`)
 //! into a document of one artboard (the picture's frame) and one layer: paths with fills and
@@ -20,38 +24,45 @@
 //! A picture cut short by a reader limit, images and pattern brushes that can't be read, clips
 //! that can't be applied and raster operations other than a plain copy each add a warning.
 //! [`import_pict`] reads QuickDraw pictures (PICT, versions 1 and 2) into the same kind of
-//! document.
+//! document, and [`import_cgm`] the first picture of a binary Computer Graphics Metafile (CGM).
 //!
 //! [`painted_layers`] gives the same walk's fills and strokes, layer by layer, to writers of other
 //! formats.
 //!
 //! The app walks its document and maps its drawing operations to the shared writers.
+#![doc(test(attr(deny(unsafe_code))))]
 
 #[cfg(test)]
 mod bytes;
 mod dib;
 mod encode;
 mod import;
+mod pict;
 mod scene;
 
+use craft_geom::Rect;
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
-/// A Windows metafile format.
+/// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
+/// [`is_pict`] and [`import_pict`] read ([`sniff`] and [`import`] read only the Windows formats).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Enhanced Metafile (32-bit coordinates, Bézier curves, paths and clipping).
     Emf,
     /// Windows Metafile with a placeable header (16-bit coordinates, polygons).
     Wmf,
+    /// QuickDraw picture, version 2, in a PICT file (16-bit coordinates, polygons).
+    Pict,
 }
 
 impl Kind {
-    /// The format id (`emf`, `wmf`).
+    /// The format id (`emf`, `wmf`, `pict`).
     pub fn id(self) -> &'static str {
         match self {
             Self::Emf => "emf",
             Self::Wmf => "wmf",
+            Self::Pict => "pict",
         }
     }
 }
@@ -92,40 +103,84 @@ pub fn check_regions(regions: &[Rect]) -> Result<(), String> {
     Ok(())
 }
 
+/// [`check_regions`] for `kind`: a PICT picture's frame is also at most 32,767 points on a side.
+pub fn check_regions_for(regions: &[Rect], kind: Kind) -> Result<(), String> {
+    check_regions(regions)?;
+    if kind == Kind::Pict {
+        regions.iter().try_for_each(|r| pict::check_region(r.abs()))?;
+    }
+    Ok(())
+}
+
 /// Write the visible art of `doc` over each of `regions` as `kind`, one metafile per region in the
 /// same order, each as [`export`] writes it over that region. The live effects are applied once
-/// for all of them. When any region is empty, nothing is written and the result is an error.
+/// for all of them. When any region is empty (or, for PICT, over 32,767 points on a side),
+/// nothing is written and the result is an error.
 pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Vec<Output>, String> {
-    check_regions(regions)?;
-    let regions: Vec<Rect> = regions.iter().map(|r| r.abs()).collect();
+    export_regions_with(
+        doc,
+        regions,
+        kind,
+        |doc| {
+            // The scene writes layers that do not print and leaves hidden layers and objects out.
+            let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+            vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers)
+        },
+        write_region,
+    )
+}
+
+/// Write the regions with the given shared baking and per-region writing steps.
+fn export_regions_with(
+    doc: &Document,
+    regions: &[Rect],
+    kind: Kind,
+    bake: impl FnOnce(&Document) -> Option<Document>,
+    write: impl Fn(&Document, Rect, Kind) -> Result<Output, String>,
+) -> Result<Vec<Output>, String> {
+    check_regions_for(regions, kind)?;
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    // The scene writes layers that do not print and leaves hidden layers and objects out.
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
+    let baked = with_baked_lobe_fallbacks(|| bake(doc));
     let doc = baked.as_ref().unwrap_or(doc);
     regions
-        .into_iter()
+        .iter()
         .map(|r| {
-            let (ops, mut warnings) = scene::Scene::new(doc, r, kind == Kind::Emf).run();
-            encode::write(ops, r, kind, doc.info_title(), &mut warnings).map(|bytes| Output { bytes, warnings })
+            let (out, fallback) = with_lobe_fallback(|| write(doc, r.abs(), kind));
+            let mut out = out?;
+            if fallback {
+                out.warnings.push(STROKE_OUTLINE_LOBES.into());
+            }
+            Ok(out)
         })
         .collect()
+}
+
+/// Write one region after baking.
+fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {
+    let (ops, mut warnings) = scene_for(doc, region, kind).run();
+    let bytes = encode::write(ops, region, kind, doc.info_title(), &mut warnings)?;
+    Ok(Output { bytes, warnings })
+}
+
+/// The scene of `doc` over `region` as the writer of `kind` takes it.
+fn scene_for(doc: &Document, region: Rect, kind: Kind) -> scene::Scene<'_> {
+    scene::Scene::new(doc, region, kind == Kind::Emf).with_outlined_pen(kind == Kind::Pict)
 }
 
 /// A fill or a stroke of the visible art, in document space ([`painted_layers`]).
 #[derive(Clone, Debug)]
 pub enum Painted {
     Fill {
-        path: vectorcraft_geom::BezPath,
-        rule: vectorcraft_geom::FillRule,
+        path: craft_geom::BezPath,
+        rule: craft_geom::FillRule,
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: the one colour of a gradient or pattern).
         paint: Option<vectorcraft_color::Paint>,
     },
     Stroke {
-        path: vectorcraft_geom::BezPath,
+        path: craft_geom::BezPath,
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: the one colour of a gradient or pattern).
         paint: Option<vectorcraft_color::Paint>,
@@ -158,9 +213,19 @@ pub struct PaintedLayers {
 /// The visible art of `doc` over `region` as fills and strokes, one list for each top-level
 /// layer, taken as the WMF writer takes it: live effects applied, type as glyph outlines,
 /// gradients and patterns as one colour, clipping masks not applied, and strokes a pen can't draw
-/// (aligned inside or outside, width profiles, arrowheads) as their filled outlines. Images are
-/// left out. An empty region is an error.
+/// (aligned inside or outside, width profiles, arrowheads, tight curves whose inner lobes are
+/// trimmed) as their filled outlines. Images are left out. An empty region is an error.
 pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
+    let (out, fallback) = with_lobe_fallback(|| painted_layers_inner(doc, region));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake the live effects and collect shapes by layer.
+fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, false, layers);
@@ -231,6 +296,19 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 /// whose one artboard is the picture's frame.
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_pict(bytes)?;
+    p.document.limit_depth_noting(&mut p.warnings);
+    Ok(p)
+}
+
+/// Do `bytes` start like a binary CGM: BEGIN METAFILE, then METAFILE VERSION?
+pub fn is_cgm(bytes: &[u8]) -> bool {
+    craft_metafile::is_cgm(bytes)
+}
+
+/// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
+/// document whose one artboard is the picture's VDC extent.
+pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
+    let mut p = import::import_cgm(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
     Ok(p)
 }

@@ -103,8 +103,9 @@ pub struct BlendSpec {
     /// evenly along the spine by arc length (Replace Spine).
     #[serde(default, rename = "keyAnchors", skip_serializing_if = "Vec::is_empty")]
     pub key_anchors: Vec<u32>,
-    /// Per key object, the anchor of its first subpath the blend starts from (Blend tool clicks
-    /// on anchor points); `None`: chosen so closed shapes don't twist.
+    /// Per key object, the anchor the blend starts from (Blend tool clicks on anchor points),
+    /// counted through the key's paths and their subpaths in order
+    /// ([`crate::blend::start_paths`]); `None`: chosen so closed shapes don't twist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starts: Vec<Option<u32>>,
     /// The blend was made without a spine (Create Spine › Never): it has no spine to show, edit,

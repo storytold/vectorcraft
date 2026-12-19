@@ -1,8 +1,8 @@
 //! Dialogs a tool click opens: shape sizes, transform values, graph size and data, flare options,
 //! artboard options and the gradient stop popover.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use super::shapes::Click;
 use super::{artboard_options, command, flare_options, gradient_stop, shapes, transform};
@@ -82,7 +82,7 @@ pub fn open_tool_dialog(app: &mut VectorcraftApp, kind: &str, p: Value) {
         }
         // Double-clicking a width point with the Width tool: Width Point Edit.
         super::width_point::KIND => {
-            let r = super::width_point::open(app, &p);
+            let r = super::width_point::open_from_tool(app, &p);
             reported(app, r);
         }
         // The Blend tool's double-click and Alt-click: Blend Options.

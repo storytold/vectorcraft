@@ -1,7 +1,7 @@
 //! A reflected object is still clicked by its fill, not only by its outline.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;

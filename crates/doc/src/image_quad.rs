@@ -13,8 +13,8 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::kurbo::BezPath;
-use vectorcraft_geom::{Affine, Homography, PathData, Point, Rect, SubPath};
+use craft_geom::kurbo::BezPath;
+use craft_geom::{Affine, Homography, PathData, Point, Rect, SubPath};
 
 use crate::{Appearance, ImageObject, Node, NodeKind};
 
@@ -326,10 +326,17 @@ pub fn distorted_art(n: &Node) -> Option<Node> {
 /// past its triangle. The art has `n`'s id but not its name and transparency (which the caller
 /// keeps on the object around the art). `None` when `n` is not a distorted image.
 pub fn distorted_art_at(n: &Node, density: Density) -> Option<Node> {
+    distorted_art_budgeted(n, density, None)
+}
+
+pub(crate) fn distorted_art_budgeted(n: &Node, density: Density, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
     let NodeKind::Image(im) = &n.kind else { return None };
     let q = n.image_quad()?;
     let map = pixel_map(im, &q);
     let k = cells(&map, im, density);
+    if reserve.is_some_and(|charge| !charge(3)) {
+        return None;
+    }
     let mut plain = n.clone();
     // Whether the image shows is the image's to decide: a hidden source image that a view draws
     // anyway (Image Trace's Source Image) draws its art.
@@ -345,7 +352,10 @@ pub fn distorted_art_at(n: &Node, density: Density) -> Option<Node> {
     if let Some(e) = plain.extras_if_any() {
         e.mask = None;
     }
-    let mut art = crate::live::mesh_warp_image_with(&plain, im, &|p| p, k, n.extras().pixelated, false, Some(density.overlap));
+    let mut art = crate::live::warp_image_pieces(&plain, im, &|p| p, k, (n.extras().pixelated, false), Some(density.overlap), reserve);
+    if reserve.is_some_and(|charge| !charge(0)) {
+        return None;
+    }
     // The pieces along the image's edges reach past its corners too: the corners clip them.
     let mut edge = Node::path(n.id, PathData::single(SubPath::polyline(&q, true)), Appearance::default());
     if let NodeKind::Path { clipping, .. } = &mut edge.kind {
@@ -457,7 +467,7 @@ mod tests {
         n.transform(Affine::scale_non_uniform(1.0, 0.25), false);
         assert!(n.extras().image_quad.is_none());
         let b = n.geometric_bounds().unwrap();
-        assert!(b.height() < 1e-6 && (b.width() - 150.0).abs() < 60.0, "{b:?}");
+        assert!(b.height() < 1e-6 && (b.x0 + 200.0 / 9.0).abs() < 1e-6 && (b.x1 - 1400.0 / 9.0).abs() < 1e-6, "{b:?}");
     }
 
     /// A file's corners that the image cannot take are dropped as it is read, so a later scale
@@ -620,6 +630,44 @@ mod tests {
         let stroke = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
         n.appearance = crate::Appearance::basic(vectorcraft_color::Paint::None, stroke, 1.0).into();
         assert!(distorted_art(&n).unwrap().appearance.items.is_empty());
+    }
+
+    #[test]
+    fn live_expansion_reserves_distorted_image_pieces_incrementally() {
+        let mut n = image(100, 100);
+        n.set_image_corners(pts([(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)])).unwrap();
+        let art = distorted_art(&n).unwrap();
+        let cost = art.count_with_masks();
+        assert!(cost > 6);
+        for budget in [cost, 6] {
+            let left = std::cell::Cell::new(budget);
+            let refused = std::cell::Cell::new(None);
+            let charge = |nodes| {
+                if refused.get().is_some() {
+                    return false;
+                }
+                left.get().checked_sub(nodes).map_or_else(
+                    || {
+                        refused.set(Some(nodes));
+                        false
+                    },
+                    |n| {
+                        left.set(n);
+                        true
+                    },
+                )
+            };
+            let hooks = crate::live::Hooks { reserve: Some(&charge), ..Default::default() };
+            let expanded = crate::live::expand_live_hooks(&n, hooks);
+            assert_eq!(left.get(), 0);
+            if budget == cost {
+                assert_eq!(expanded.as_slice(), std::slice::from_ref(&art));
+                assert_eq!(refused.get(), None);
+            } else {
+                assert!(expanded.is_empty());
+                assert_eq!(refused.get(), Some(3));
+            }
+        }
     }
 
     #[test]

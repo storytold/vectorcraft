@@ -44,6 +44,8 @@ impl VectorcraftApp {
         });
         self.finish_captures(finished);
         let settle = settle_ms(ctx.global_style().animation_time);
+        let mut handled = 0usize;
+        let mut waiting_for_first_draw = false;
         while let Some(req) = self.deferred_control.take().or_else(|| self.channel.as_mut().and_then(ControlChannel::next_request)) {
             // A request held past its deadline is answered as one still queued then.
             if req.deadline.is_some_and(|deadline| self.instant() >= deadline) {
@@ -66,11 +68,18 @@ impl VectorcraftApp {
                 self.deferred_control = Some(req);
                 break;
             }
-            let roots = self.automation_roots.clone();
-            self.ui.answering_control = true;
+            // Opening a window and capturing it may be queued together, before its first UI pass records
+            // its viewport. Keep queue order and let it draw; the deadline above still bounds the wait.
+            if req.method == "ui.screenshot" && matches!(self.with_control_origin(|app| control::screenshot_viewport(app, &req.params)), Ok(Ok(None)))
+            {
+                waiting_for_first_draw = true;
+                self.deferred_control = Some(req);
+                ctx.request_repaint();
+                break;
+            }
             // Guarded per request: a panic must not stop the requests behind it.
-            let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| control::handle(self, ctx, &req)));
-            self.ui.answering_control = false;
+            let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
+            handled += 1;
             let reply = match answer {
                 Ok(reply) => reply,
                 Err(msg) => {
@@ -80,17 +89,23 @@ impl VectorcraftApp {
             };
             let document = self.document_identity();
             let now = self.instant();
-            if let Some(channel) = self.channel.as_mut() {
-                channel.settle_at(req, reply, document, settle, now);
-            }
+            self.settle_control(req, reply, document, settle, now);
         }
+        // A request above may have closed a dialog whose held OK a confirm waits on.
+        self.poll_held();
         // A capture is issued only after passes settle it, and an idle window runs none; a hidden
-        // one runs only this logic unless asked to paint. Its readback finishes only in a later frame,
-        // so frames keep coming until it is answered, as production's did.
-        if self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending()) {
+        // one runs only this logic unless asked to paint. Newly opened targets also need a UI pass
+        // to record their viewport before admission. Its readback finishes only in a later frame,
+        // so frames keep coming until it is answered, as production's did. The app answers a held OK
+        // only in a pass that pumps the dialogs, so frames also keep coming while a confirm waits on one.
+        if waiting_for_first_draw || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending()) || !self.held_confirms.is_empty() {
             if self.viewport_hidden(ctx) {
                 host.paint_while_hidden();
             }
+            ctx.request_repaint();
+        } else if handled > 0 && self.session.script_running() {
+            // A request may have answered the dialog a run waits at, which the app idles for: the
+            // next frame takes the answer and the run's next slice.
             ctx.request_repaint();
         }
         self.answer_pointer_waits(ctx);
@@ -116,6 +131,57 @@ impl VectorcraftApp {
         if let Some(channel) = self.channel.as_mut() {
             channel.poll_input(&WindowHost::of(ctx));
         }
+    }
+
+    /// Runs a control request or its deferred action within the configured automation roots.
+    pub(crate) fn with_control_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        let roots = self.automation_roots.clone();
+        let answering_control = std::mem::replace(&mut self.ui.answering_control, true);
+        let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| run(self)));
+        self.ui.answering_control = answering_control;
+        answer
+    }
+
+    /// Hands the reply to `req` to the control channel ([`ControlChannel::settle_at`]). The app holds the reply of a
+    /// confirm that waits for its answer to a dialog's held OK ([`craft::automation::Reply::AfterHeldOk`],
+    /// [`control::HeldConfirm`]), and [`Self::poll_held`] sends it.
+    pub(crate) fn settle_control(
+        &mut self,
+        mut req: craft::automation::ControlRequest,
+        reply: craft::automation::Reply,
+        document: Option<DocumentId>,
+        settle: f64,
+        now: craft::ui::runtime::motion::Instant,
+    ) {
+        let held_set = self.held_set.take();
+        let before = std::mem::take(&mut self.held_before);
+        let Some(channel) = self.channel.as_mut() else { return };
+        if let craft::automation::Reply::AfterHeldOk { dialog, open, .. } = &reply {
+            self.held_confirms.push(control::HeldConfirm::hold(&mut req, (*dialog, *open), held_set, before));
+        }
+        channel.settle_at(req, reply, document, settle, now);
+    }
+
+    /// Answers the `ui.dialog.confirm` replies held on a dialog's OK ([`craft::automation::Reply::AfterHeldOk`]) once
+    /// the app accepted or refused it, or the dialog closed, each as its request's reply shows it
+    /// ([`control::HeldConfirm::forward`]). Called after the dialog pump of a pass, before the next pass's shell
+    /// closes a dialog the app accepted, and after the control requests.
+    pub(crate) fn poll_held(&mut self) {
+        if let Some(dialogs) = self.dialogs()
+            && let Some(channel) = self.channel.as_mut()
+        {
+            dialogs.with(|host| channel.poll_held(host));
+        }
+        if self.held_confirms.is_empty() {
+            return;
+        }
+        // What a reply hides is read once, and only when an answer has come under a read root.
+        let hiding = std::cell::OnceCell::new();
+        let roots = self.automation_roots.clone();
+        let mut held = std::mem::take(&mut self.held_confirms);
+        let app = &*self;
+        file_access::confine(roots.as_ref(), || held.retain(|confirm| confirm.forward(|| hiding.get_or_init(|| control::deferred_hiding(app)))));
+        self.held_confirms = held;
     }
 
     /// Answers the `ui.pointer` replies held on the tool's edit ([`control::PointerWait`]). The canvas

@@ -558,7 +558,7 @@ fn a_relinked_file_follows_the_placement_options() {
         (g.id, children[0].geometric_bounds().unwrap())
     };
     let (group, clip) = clip_group(&s);
-    assert_eq!(clip, vectorcraft_geom::Rect::new(-100.0, 0.0, 500.0, 300.0), "clipped to the old bounds");
+    assert_eq!(clip, craft_geom::Rect::new(-100.0, 0.0, 500.0, 300.0), "clipped to the old bounds");
     // Relinked again: the same clip group, its path following.
     run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("photo.png")}));
     assert_eq!(clip_group(&s).0, group);
@@ -578,7 +578,10 @@ fn placement_options_read_set_and_round_trip() {
     let mut s = session();
     let id = place(&mut s, &pic);
     run(&mut s, "select.set", json!({"ids": [id.0]}));
-    assert_eq!(run(&mut s, "links.placementOptions", json!({})), json!({"placement": {"preserve": "bounds", "align": "center", "clip": false}}));
+    assert_eq!(
+        run(&mut s, "links.placementOptions", json!({})),
+        json!({"ids": [id.0], "placement": {"preserve": "bounds", "align": "center", "clip": false}})
+    );
     let r = run(&mut s, "links.placementOptions", json!({"preserve": "fill", "align": "topRight", "clip": true}));
     assert_eq!(r, json!({"ids": [id.0], "placement": {"preserve": "fill", "align": "topRight", "clip": true}}));
     assert!(s.execute("links.placementOptions", &json!({"preserve": "stretch"})).is_err());

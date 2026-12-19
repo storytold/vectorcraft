@@ -676,9 +676,9 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_color::Color;
     use vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH;
-    use vectorcraft_geom::shapes;
 
     /// A graph's art: one series group (id 2) holding one mark painted `ap`, the group changed by
     /// `group`.

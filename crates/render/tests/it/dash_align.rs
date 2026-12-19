@@ -1,9 +1,9 @@
 //! Pixel tests for dashes fitted to corners and for width profiles with dashes and joins, drawn
 //! on the canvas from the shared stroke geometry (`vectorcraft_effects::stroke`).
 
+use craft_geom::{PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, LineJoin, StrokeLayer, WidthProfile};
-use vectorcraft_geom::{PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, render_region};
 

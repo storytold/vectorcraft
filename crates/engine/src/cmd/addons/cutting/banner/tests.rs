@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use super::{grommet_centers, hem_lines};
 use crate::*;

@@ -1,19 +1,50 @@
 use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
-    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty, lerp_color,
-    one,
+    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty,
+    lerp_color, one,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPoint {
     pub p: Point,
+    /// The colour shown: with a link, the swatch's colour at `tint`.
     pub color: Color,
     #[serde(default = "one")]
     pub opacity: f32,
     /// Tangent handles as offsets from `p` (see [`H_RIGHT`] …).
     #[serde(default)]
     pub handles: [Vec2; 4],
+    /// The global or spot swatch the colour is linked to (edits to the swatch recolour it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<String>,
+    /// Tint of the linked swatch (0..1; 1 without a link), as on a solid paint.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub tint: f32,
+}
+
+fn is_one(t: &f32) -> bool {
+    *t == 1.0
+}
+
+impl MeshPoint {
+    /// A point at `p` of `color`, not linked to a swatch.
+    pub fn new(p: Point, color: Color, opacity: f32, handles: [Vec2; 4]) -> Self {
+        Self { p, color, opacity, handles, swatch: None, tint: 1.0 }
+    }
+    /// The point's colour and swatch link as a solid paint.
+    pub fn paint(&self) -> Paint {
+        Paint::Solid { color: self.color, swatch: self.swatch.clone(), tint: self.tint }
+    }
+    /// Give the point the colour and swatch link of a solid `paint`; any other paint leaves it as
+    /// it is.
+    pub fn set_paint(&mut self, paint: &Paint) {
+        if let Paint::Solid { color, swatch, tint } = paint {
+            self.color = *color;
+            self.swatch = swatch.clone();
+            self.tint = if swatch.is_some() { *tint } else { 1.0 };
+        }
+    }
 }
 
 /// A gradient mesh: `(rows+1)×(cols+1)` points, row-major.
@@ -35,13 +66,28 @@ pub struct MeshQuad {
     pub corners: [(Color, f32); 4],
 }
 
-/// One flat-coloured piece of a mesh ([`GradientMesh::pieces`]): a closed outline through
-/// tessellation points, its colour and opacity.
+/// One flat-colored piece of a mesh ([`GradientMesh::pieces`]): a closed outline through
+/// tessellation points, its color (with the swatch and tint it is linked to, as a solid paint
+/// holds them) and opacity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshPiece {
+    /// Source patch (row, column), before tessellation or joining.
+    pub patch: (usize, usize),
     pub pts: Vec<Point>,
-    pub color: Color,
+    pub paint: Paint,
     pub opacity: f32,
+}
+
+/// Which way a quad turns, as twice its signed area.
+fn quad_turn(q: &MeshQuad) -> f64 {
+    let [a, b, c, d] = q.pts;
+    (b - a).cross(c - a) + (c - a).cross(d - a)
+}
+
+/// Does a quad turn the way of `turn`'s sign in both of its halves? One that crosses itself does not.
+fn quad_follows(q: &MeshQuad, turn: f64) -> bool {
+    let [a, b, c, d] = q.pts;
+    (b - a).cross(c - a) * turn > 0.0 && (c - a).cross(d - a) * turn > 0.0
 }
 
 /// Create Gradient Mesh → Appearance.
@@ -482,7 +528,7 @@ fn top_object_corner_anchor(h_in: Point, a: Point, h_out: Point) -> bool {
 /// either end. `order` gives where each segment's first anchor and the segment itself come in the
 /// outline as drawn, which may run the other way; on a tie the one met first there wins.
 fn top_object_corner(segs: &[(CubicBez, bool)], order: &[(usize, usize)], r: Rect, q: Point) -> f64 {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     let n = segs.len();
     if n == 0 {
         return 0.0;
@@ -838,7 +884,7 @@ impl Outline {
 
     /// The place on the outline nearest `q`.
     fn nearest(&self, q: Point) -> f64 {
-        use vectorcraft_geom::kurbo::ParamCurveNearest;
+        use craft_geom::kurbo::ParamCurveNearest;
         let mut best = (f64::INFINITY, 0.0);
         for (i, c) in self.segs.iter().enumerate() {
             let near = c.nearest(q, 1e-9);
@@ -878,7 +924,7 @@ impl Outline {
         // Both ways: the outline's points from the cubic, and the cubic's points from the outline.
         // The outline is checked at even steps and at every anchor inside, so a spike or a notch
         // narrower than a step is not missed.
-        use vectorcraft_geom::kurbo::ParamCurveNearest;
+        use craft_geom::kurbo::ParamCurveNearest;
         let mut at: Vec<f64> = (0..=CHECK_POINTS).map(|i| len * i as f64 / CHECK_POINTS as f64).chain(anchors.iter().map(|(o, _)| *o)).collect();
         at.sort_by(f64::total_cmp);
         let line: Vec<Point> = at.iter().map(|o| self.point(a + o)).collect();
@@ -1010,7 +1056,7 @@ impl GradientMesh {
     /// A 1×1 mesh from its four corners (bottom-left, top-left, top-right, bottom-right in u/v
     /// order: row 0 is v = 0, columns follow u), each with its handles ([`H_RIGHT`] …).
     fn patch(corners: [(Point, [Vec2; 4], Color); 4]) -> Self {
-        let point = |(p, handles, color): (Point, [Vec2; 4], Color)| MeshPoint { p, color, opacity: 1.0, handles };
+        let point = |(p, handles, color): (Point, [Vec2; 4], Color)| MeshPoint::new(p, color, 1.0, handles);
         let [a, b, c, d] = corners;
         Self { rows: 1, cols: 1, points: vec![point(a), point(d), point(b), point(c)] }
     }
@@ -1076,7 +1122,7 @@ impl GradientMesh {
                     h(d_v, v, r.checked_sub(1).map(|i| &vs[i])),
                 ];
                 let (color, opacity) = color(r, c, p);
-                points.push(MeshPoint { p, color, opacity, handles });
+                points.push(MeshPoint::new(p, color, opacity, handles));
             }
         }
         Self { rows: rows as u32, cols: cols as u32, points }
@@ -1084,7 +1130,17 @@ impl GradientMesh {
 
     /// Create Gradient Mesh for a path: the outline split at its corners, coloured per `appearance`.
     pub fn for_path(path: &PathData, rows: u32, cols: u32, base: Color, appearance: MeshAppearance, highlight: f64) -> Option<Self> {
-        Self::for_path_shaded(path, rows, cols, &|_| (base, 1.0), appearance, highlight)
+        Self::for_path_painted(path, rows, cols, &Paint::solid(base), appearance, highlight)
+    }
+
+    /// As [`Self::for_path`], each point taking the colour and swatch link of the solid paint
+    /// `base`, and white when it is any other paint. A point that `appearance` lightens takes a
+    /// lighter tint of the swatch.
+    pub fn for_path_painted(path: &PathData, rows: u32, cols: u32, base: &Paint, appearance: MeshAppearance, highlight: f64) -> Option<Self> {
+        let (mut m, us, vs) = Self::build_for_path(path, rows, cols, &|_| (Color::WHITE, 1.0))?;
+        m.points.iter_mut().for_each(|p| p.set_paint(base));
+        m.highlight_at(appearance, highlight, &us, &vs);
+        Some(m)
     }
 
     /// As [`Self::for_path_with`], then lightened per `appearance` ([`Self::highlight`]), measured
@@ -1252,6 +1308,9 @@ impl GradientMesh {
                     let i = self.idx(r, c);
                     let color = self.points[i].color;
                     self.points[i].color = lerp_color(&color, &Color::WHITE.in_model(color.model()), w);
+                    if self.points[i].swatch.is_some() {
+                        self.points[i].tint *= 1.0 - w;
+                    }
                 }
             }
         }
@@ -1281,14 +1340,36 @@ impl GradientMesh {
             .to_point()
     }
 
-    /// Bilinear colour and opacity of patch (r, c) at local (u, v). Corners all in CMYK (or all
-    /// grey) mix in that space, as a PDF shading mixes in its own colour space: the inks come out
-    /// exact, and a CMYK document separates no colour to draw them. Other corners mix in RGB.
+    /// Returns the bilinear color and opacity of patch (r, c) at local (u, v).
+    /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
+    /// contributing corner must either share that swatch and color model or be unlinked paper
+    /// white. Paper white counts as a 0% tint in the swatch's model. Without a swatch mix, all-CMYK
+    /// or all-gray corners mix in their own model, and the remaining cases mix in RGB.
     pub fn color_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Color, f32) {
+        let (color, opacity, _) = self.sample_at(r, c, u, v);
+        (color, opacity)
+    }
+
+    /// Returns a solid paint and the opacity for patch (r, c) at local (u, v).
+    /// The paint uses the color from [`Self::color_at`] and includes the swatch name and mixed tint
+    /// when the mix uses a shared swatch.
+    pub fn paint_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Paint, f32) {
+        let (color, opacity, link) = self.sample_at(r, c, u, v);
+        let paint = match link {
+            Some((name, tint)) => Paint::Solid { color, swatch: Some(name.into()), tint },
+            None => Paint::solid(color),
+        };
+        (paint, opacity)
+    }
+
+    fn sample_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Color, f32, Option<(&str, f32)>) {
         let q =
             [&self.points[self.idx(r, c)], &self.points[self.idx(r, c + 1)], &self.points[self.idx(r + 1, c)], &self.points[self.idx(r + 1, c + 1)]];
         let w = [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v];
         let op = q.iter().zip(w).map(|(p, w)| p.opacity * w as f32).sum();
+        if let Some((name, color, tint)) = Self::linked_mix(q, w) {
+            return (color, op, Some((name, tint)));
+        }
         let cmyk: Option<Vec<[f32; 4]>> =
             q.iter().map(|p| if let Color::Cmyk { c, m, y, k } = p.color { Some([c, m, y, k]) } else { None }).collect();
         if let Some(inks) = cmyk {
@@ -1299,11 +1380,11 @@ impl GradientMesh {
                 }
             }
             let [c, m, y, k] = mix;
-            return (Color::Cmyk { c, m, y, k }, op);
+            return (Color::Cmyk { c, m, y, k }, op, None);
         }
         let grey: Option<Vec<f32>> = q.iter().map(|p| if let Color::Gray { k } = p.color { Some(k) } else { None }).collect();
         if let Some(ks) = grey {
-            return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, op);
+            return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, op, None);
         }
         let mut rgb = [0.0f32; 3];
         for (p, w) in q.iter().zip(w) {
@@ -1311,7 +1392,44 @@ impl GradientMesh {
                 *ch += x * w as f32;
             }
         }
-        (Color::rgb(rgb[0], rgb[1], rgb[2]), op)
+        (Color::rgb(rgb[0], rgb[1], rgb[2]), op, None)
+    }
+
+    fn linked_mix(q: [&MeshPoint; 4], w: [f64; 4]) -> Option<(&str, Color, f32)> {
+        let (name, ink) = q.iter().copied().zip(w).find_map(|(p, w)| {
+            let name = p.swatch.as_deref()?;
+            (w > 0.0).then_some((name, p.color))
+        })?;
+        let corners = || q.iter().zip(w).filter(|(_, w)| *w > 0.0);
+        let mut tint = 0.0;
+        let mut mix = [0.0f32; 4];
+        for (p, w) in corners() {
+            let shown = match p.swatch.as_deref() {
+                Some(s) if s == name && p.color.model() == ink.model() => p.color,
+                None if crate::overprint::is_white(&Paint::solid(p.color)) => ink.tinted(0.0),
+                _ => return None,
+            };
+            if p.swatch.is_some() {
+                tint += p.tint * w as f32;
+            }
+            let channels = match shown {
+                Color::Cmyk { c, m, y, k } => [c, m, y, k],
+                Color::Rgb { r, g, b } => [r, g, b, 0.0],
+                Color::Gray { k } => [k, 0.0, 0.0, 0.0],
+                Color::Lab { l, a, b } => [l, a, b, 0.0],
+            };
+            for (m, x) in mix.iter_mut().zip(channels) {
+                *m += x * w as f32;
+            }
+        }
+        let [x, y, z, k] = mix;
+        let color = match ink {
+            Color::Cmyk { .. } => Color::Cmyk { c: x, m: y, y: z, k },
+            Color::Rgb { .. } => Color::Rgb { r: x, g: y, b: z },
+            Color::Gray { .. } => Color::Gray { k: x },
+            Color::Lab { .. } => Color::Lab { l: x, a: y, b: z },
+        };
+        Some((name, color, tint.clamp(0.0, 1.0)))
     }
 
     /// The quads per patch side [`Self::quads`] cuts at when `n` is asked: 1 to 64, and coarser
@@ -1329,89 +1447,152 @@ impl GradientMesh {
         let n = self.subdivision(n);
         let mut out = Vec::with_capacity(self.patches() * n * n);
         let mut grid = vec![Point::ZERO; (n + 1) * (n + 1)];
-        let mut colors = vec![(Color::default(), 0.0f32); (n + 1) * (n + 1)];
+        let mut colors = vec![(Color::default(), 0.0f32); grid.len()];
         for r in 0..self.rows as usize {
             for c in 0..self.cols as usize {
-                for j in 0..=n {
-                    for i in 0..=n {
-                        let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
-                        grid[j * (n + 1) + i] = self.eval(r, c, u, v);
-                        colors[j * (n + 1) + i] = self.color_at(r, c, u, v);
-                    }
-                }
-                for j in 0..n {
-                    for i in 0..n {
-                        let (color, opacity) = self.color_at(r, c, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
-                        let g = |a: usize, b: usize| grid[b * (n + 1) + a];
-                        let k = |a: usize, b: usize| colors[b * (n + 1) + a];
-                        out.push(MeshQuad {
-                            pts: [g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1)],
-                            color,
-                            opacity,
-                            corners: [k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)],
-                        });
-                    }
-                }
+                self.patch_quads((r, c), n, &mut grid, &mut colors, &mut out);
             }
         }
         out
     }
 
-    /// Flat-coloured pieces covering the mesh, for outputs that can't shade a mesh smoothly (SVG,
-    /// Expand): each patch cut into `n`×`n` quads as by [`Self::quads`], then neighbouring quads
-    /// joined into square blocks as large as keeps the colour across each block within about one
-    /// 8-bit step. A patch of one colour is one piece; a patch whose colour changes a lot keeps
-    /// all its quads. A piece's outline runs through its quads' outer corners, so it covers what
-    /// they covered, and it takes the colour at its centre.
+    fn patch_quads(&self, (r, c): (usize, usize), n: usize, grid: &mut [Point], colors: &mut [(Color, f32)], out: &mut Vec<MeshQuad>) {
+        for j in 0..=n {
+            for i in 0..=n {
+                let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                grid[j * (n + 1) + i] = self.eval(r, c, u, v);
+                colors[j * (n + 1) + i] = self.color_at(r, c, u, v);
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let (color, opacity) = self.color_at(r, c, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
+                let g = |a: usize, b: usize| grid[b * (n + 1) + a];
+                let k = |a: usize, b: usize| colors[b * (n + 1) + a];
+                out.push(MeshQuad {
+                    pts: [g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1)],
+                    color,
+                    opacity,
+                    corners: [k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)],
+                });
+            }
+        }
+    }
+
+    /// Flat-colored pieces covering the mesh, for outputs that can't shade a mesh smoothly (SVG):
+    /// each patch cut into `n`×`n` quads as by [`Self::quads`], then neighboring quads
+    /// joined into square blocks as large as keeps the color, opacity and linked tint across each
+    /// block within about one 8-bit step. A patch uniform in all three is one piece; a patch whose
+    /// color, opacity or tint changes a lot keeps all its quads. A piece's outline runs through its
+    /// quads' outer corners, so it covers what they covered, and it takes the color and swatch link
+    /// at its center ([`Self::paint_at`]).
     pub fn pieces(&self, n: usize) -> Vec<MeshPiece> {
+        self.cut_pieces(n, false)
+    }
+
+    /// [`Self::pieces`], each reaching one quad further right and down, under pieces that paint
+    /// after it, so an antialiased edge between two pieces shows the piece below and not the
+    /// background. A piece at the mesh's right or bottom edge stays within the mesh, and one that
+    /// would reach across a fold keeps its own outline. A mesh with a see-through point gives
+    /// plain [`Self::pieces`], as the overlap would show.
+    pub fn overlapping_pieces(&self, n: usize) -> Vec<MeshPiece> {
+        self.cut_pieces(n, self.points.iter().all(|p| p.opacity >= 1.0))
+    }
+
+    /// [`Self::pieces`], or with `overlap` each reaching one quad further right and down.
+    fn cut_pieces(&self, n: usize, overlap: bool) -> Vec<MeshPiece> {
         let n = self.subdivision(n);
         let quads = self.quads(n);
         let cols = (self.cols as usize).max(1);
         let mut out = Vec::with_capacity(quads.len());
         for (k, patch) in quads.chunks_exact(n * n).enumerate() {
             let (r, c) = (k / cols, k % cols);
-            let side = self.block_side(r, c, n, patch);
-            if side == 1 {
-                out.extend(patch.iter().map(|q| MeshPiece { pts: q.pts.to_vec(), color: q.color, opacity: q.opacity }));
-                continue;
-            }
-            // Tessellation point (i, j) of the patch (0..=n each), from a quad it is a corner of.
-            let at = |i: usize, j: usize| -> Option<Point> {
-                let (qi, qj) = (i.min(n - 1), j.min(n - 1));
-                let q = patch.get(qj * n + qi)?;
-                q.pts
-                    .get(match (i > qi, j > qj) {
-                        (false, false) => 0,
-                        (true, false) => 1,
-                        (true, true) => 2,
-                        (false, true) => 3,
-                    })
-                    .copied()
-            };
-            for j0 in (0..n).step_by(side) {
-                for i0 in (0..n).step_by(side) {
-                    let (i1, j1) = (i0 + side, j0 + side);
-                    // Around the block, in the quads' order: along its top, down its right side,
-                    // back along its bottom and up its left side.
-                    let ring = (i0..i1)
-                        .map(|i| (i, j0))
-                        .chain((j0..j1).map(|j| (i1, j)))
-                        .chain((i0 + 1..=i1).rev().map(|i| (i, j1)))
-                        .chain((j0 + 1..=j1).rev().map(|j| (i0, j)));
-                    let Some(pts) = ring.map(|(i, j)| at(i, j)).collect::<Option<Vec<Point>>>() else { continue };
-                    let half = side as f64 / 2.0;
-                    let (color, opacity) = self.color_at(r, c, (i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
-                    out.push(MeshPiece { pts, color, opacity });
-                }
-            }
+            // Quad coordinates are relative to this patch and can reach into its neighbors.
+            let quad = |i: usize, j: usize| &quads[(k + j / n * cols + i / n) * n * n + j % n * n + i % n];
+            self.cut_patch_pieces((r, c), n, patch, quad, overlap, &mut out);
         }
         out
     }
 
+    /// Stream nonoverlapping pieces a patch at a time. Stop before tessellating the next patch
+    /// if the caller cancels or cannot retain the current output.
+    pub(super) fn try_piece_patches(&self, n: usize, reserve: &dyn Fn(usize) -> bool, mut emit: impl FnMut(Vec<MeshPiece>)) -> bool {
+        if !self.is_valid() {
+            return true;
+        }
+        let n = self.subdivision(n);
+        let mut grid = vec![Point::ZERO; (n + 1) * (n + 1)];
+        let mut colors = vec![(Color::default(), 0.0f32); grid.len()];
+        let mut quads = Vec::with_capacity(n * n);
+        for r in 0..self.rows as usize {
+            for c in 0..self.cols as usize {
+                if !reserve(0) {
+                    return false;
+                }
+                quads.clear();
+                self.patch_quads((r, c), n, &mut grid, &mut colors, &mut quads);
+                let mut pieces = Vec::new();
+                self.cut_patch_pieces((r, c), n, &quads, |i, j| &quads[j * n + i], false, &mut pieces);
+                if !reserve(pieces.len()) {
+                    return false;
+                }
+                emit(pieces);
+            }
+        }
+        true
+    }
+
+    fn cut_patch_pieces<'a>(
+        &self,
+        (r, c): (usize, usize),
+        n: usize,
+        patch: &[MeshQuad],
+        quad: impl Fn(usize, usize) -> &'a MeshQuad,
+        overlap: bool,
+        out: &mut Vec<MeshPiece>,
+    ) {
+        let side = self.block_side(r, c, n, patch);
+        let corner_quad = |i: usize| if i <= n { i.min(n - 1) } else { i - 1 };
+        let at = |i: usize, j: usize| {
+            // At a patch border either patch supplies the same point. Use the current
+            // patch's corner where possible and cross only when the outline goes beyond it.
+            let (qi, qj) = (corner_quad(i), corner_quad(j));
+            quad(qi, qj).pts[match (i > qi, j > qj) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            }]
+        };
+        for j0 in (0..n).step_by(side) {
+            for i0 in (0..n).step_by(side) {
+                let (i1, j1) = (i0 + side, j0 + side);
+                let right = i1 + usize::from(overlap && (i1 < n || c + 1 < self.cols as usize));
+                let bottom = j1 + usize::from(overlap && (j1 < n || r + 1 < self.rows as usize));
+                // Across a fold the longer outline would not enclose the block and the quads
+                // it reaches over, so the block keeps its own.
+                let turn = quad_turn(quad(i0, j0));
+                let mut all = (i0..right).flat_map(|i| (j0..bottom).map(move |j| (i, j)));
+                let (right, bottom) = if all.all(|(i, j)| quad_follows(quad(i, j), turn)) { (right, bottom) } else { (i1, j1) };
+                // Around the block, in the quads' order: along its top, down its right side,
+                // back along its bottom and up its left side.
+                let pts = (i0..right)
+                    .map(|i| at(i, j0))
+                    .chain((j0..bottom).map(|j| at(right, j)))
+                    .chain((i0 + 1..=right).rev().map(|i| at(i, bottom)))
+                    .chain((j0 + 1..=bottom).rev().map(|j| at(i0, j)))
+                    .collect();
+                let half = side as f64 / 2.0;
+                let (paint, opacity) = self.paint_at(r, c, (i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
+                out.push(MeshPiece { patch: (r, c), pts, paint, opacity });
+            }
+        }
+    }
+
     /// The side, in quads, of the blocks [`Self::pieces`] joins patch (r, c) into, cut into
-    /// `n`×`n` `quads`: the largest divisor of `n` that keeps the colour changing by at most one
-    /// 8-bit step across a block. 1 (no joining) where the patch folds over itself, as the outline
-    /// of a block across the fold wouldn't fill it as its quads do.
+    /// `n`×`n` `quads`: the largest divisor of `n` that keeps the color, opacity and linked tint
+    /// changing by at most one 8-bit step across a block. 1 (no joining) where the patch folds over
+    /// itself, as the outline of a block across the fold wouldn't fill it as its quads do.
     fn block_side(&self, r: usize, c: usize, n: usize, quads: &[MeshQuad]) -> usize {
         let corner = |dr: usize, dc: usize| self.points.get(self.idx(r + dr, c + dc));
         let (Some(p00), Some(p01), Some(p10), Some(p11)) = (corner(0, 0), corner(0, 1), corner(1, 0), corner(1, 1)) else {
@@ -1425,6 +1606,8 @@ impl GradientMesh {
                 v.extend([c, m, y, k]);
             }
             v.push(p.opacity);
+            // Linked tints can vary even when the displayed color is paper white.
+            v.push(if p.swatch.is_some() { p.tint } else { 0.0 });
             v
         };
         let [a, b, cc, d] = [p00, p01, p10, p11].map(channels);
@@ -1444,12 +1627,8 @@ impl GradientMesh {
         if side > 1 {
             // Every quad turning the same way: the patch doesn't fold, so a block's outline
             // encloses just what its quads cover.
-            let turn = |q: &MeshQuad| {
-                let [a, b, c, d] = q.pts;
-                (b - a).cross(c - a) + (c - a).cross(d - a)
-            };
-            let first = quads.first().map(turn).unwrap_or_default();
-            if !quads.iter().all(|q| turn(q) * first > 0.0) {
+            let first = quads.first().map(quad_turn).unwrap_or_default();
+            if !quads.iter().all(|q| quad_turn(q) * first > 0.0) {
                 return 1;
             }
         }
@@ -1600,7 +1779,7 @@ impl GradientMesh {
     /// boundary patch and local (u, v). Edges whose control points all lie farther than `within`
     /// from `p` are skipped, so `None` means no edge is within `within`.
     fn nearest_edge(&self, p: Point, within: f64) -> Option<(f64, usize, usize, f64, f64)> {
-        use vectorcraft_geom::kurbo::ParamCurveNearest;
+        use craft_geom::kurbo::ParamCurveNearest;
         let (rows, cols) = (self.rows as usize, self.cols as usize);
         let mut best: Option<(f64, usize, usize, f64, f64)> = None;
         let mut take = |e: CubicBez, at: (usize, usize, Option<f64>, Option<f64>)| {
@@ -1662,11 +1841,13 @@ impl GradientMesh {
             ups.push((l.p1 - l.p0, rr.p2 - rr.p3));
             let pc = c.min(cols - 1);
             let u = if c == cols { 1.0 } else { 0.0 };
-            let (color, opacity) = self.color_at(r, pc, u, v);
+            let (paint, opacity) = self.paint_at(r, pc, u, v);
             // Horizontal handles: isocurve derivatives on either side.
             let right = if c < cols { self.surface_du(r, c, 0.0, v) / (3.0) } else { Vec2::ZERO };
             let left = if c > 0 { -self.surface_du(r, c - 1, 1.0, v) / 3.0 } else { Vec2::ZERO };
-            row.push(MeshPoint { p: l.p3, color, opacity, handles: [right, left, rr.p1 - rr.p0, l.p2 - l.p3] });
+            let mut q = MeshPoint::new(l.p3, Color::WHITE, opacity, [right, left, rr.p1 - rr.p0, l.p2 - l.p3]);
+            q.set_paint(&paint);
+            row.push(q);
         }
         for (c, (down, up)) in ups.into_iter().enumerate() {
             let i0 = self.idx(r, c);
@@ -1689,10 +1870,12 @@ impl GradientMesh {
             let (l, rr) = (e.subsegment(0.0..u), e.subsegment(u..1.0));
             let pr = r.min(rows - 1);
             let v = if r == rows { 1.0 } else { 0.0 };
-            let (color, opacity) = self.color_at(pr, c, u, v);
+            let (paint, opacity) = self.paint_at(pr, c, u, v);
             let down = if r < rows { self.surface_dv(r, c, u, 0.0) / 3.0 } else { Vec2::ZERO };
             let up = if r > 0 { -self.surface_dv(r - 1, c, u, 1.0) / 3.0 } else { Vec2::ZERO };
-            col.push((MeshPoint { p: l.p3, color, opacity, handles: [rr.p1 - rr.p0, l.p2 - l.p3, down, up] }, l.p1 - l.p0, rr.p2 - rr.p3));
+            let mut q = MeshPoint::new(l.p3, Color::WHITE, opacity, [rr.p1 - rr.p0, l.p2 - l.p3, down, up]);
+            q.set_paint(&paint);
+            col.push((q, l.p1 - l.p0, rr.p2 - rr.p3));
         }
         let cols = self.cols as usize;
         let mut pts = Vec::with_capacity((rows + 1) * (cols + 2));
@@ -1793,7 +1976,7 @@ impl GradientMesh {
 
 /// Union of the geometric bounds of `nodes`.
 pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.geometric_bounds()))
+    nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds()))
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).

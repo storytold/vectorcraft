@@ -1,4 +1,6 @@
-use super::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_locked};
+use super::quantize::{
+    Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_locked, quantize_locked_holding, quantize_to, quantize_to_holding,
+};
 use super::web::{ColorSort, gif_comment, jpeg_comment, lossy, snap, sort, to_transparent};
 use super::*;
 
@@ -31,6 +33,30 @@ fn locked_colours_survive_a_reduction() {
     let px = image(10, 1, |x, _| if x < 4 { [0; 3] } else { [255; 3] });
     let ix = quantize_locked(&px, 10, 1, &o, &[[200; 3]]);
     assert_eq!(ix.palette, [[200; 3], [0; 3]]);
+}
+
+/// A pixel nearest a held color (one Map to Transparent clears afterwards) passes no diffused error
+/// on, so the opaque pixel beside it keeps its nearest entry.
+#[test]
+fn held_colors_pass_no_diffused_error_on() {
+    // A fixed palette without the held color: the gray takes white and its error turns the dark
+    // red beside it black, unless the gray is held.
+    let px = image(2, 1, |x, _| if x == 0 { [200; 3] } else { [10, 0, 0] });
+    let o = PaletteOptions { reduction: Reduction::Adaptive, ..Default::default() };
+    let fixed = [[0; 3], [10, 0, 0], [255; 3]];
+    assert_eq!(colours(&quantize_to(&px, 2, 1, &o, &fixed)), [[255; 3], [0; 3]]);
+    assert_eq!(colours(&quantize_to_holding(&px, 2, 1, &o, &fixed, &[[200; 3]])), [[255; 3], [10, 0, 0]]);
+    // A reduced palette (grays 0, 85, 170 and 255): 200 takes 170 and its error moves the 120
+    // beside it from 85 to 170, unless 170 is held.
+    let px = image(2, 1, |x, _| if x == 0 { [200; 3] } else { [120; 3] });
+    let o = PaletteOptions { colors: 4, reduction: Reduction::Gray, ..Default::default() };
+    assert_eq!(colours(&quantize_locked(&px, 2, 1, &o, &[])), [[170; 3], [170; 3]]);
+    assert_eq!(colours(&quantize_locked_holding(&px, 2, 1, &o, &[], &[[170; 3]])), [[170; 3], [85; 3]]);
+    // A held color the reduction does not keep changes nothing.
+    assert_eq!(colours(&quantize_locked_holding(&px, 2, 1, &o, &[], &[[200; 3]])), [[170; 3], [170; 3]]);
+    // Without dither nothing is held, and the pixels take their nearest entries as before.
+    let o = PaletteOptions { dither: Dither::None, ..o };
+    assert_eq!(colours(&quantize_locked_holding(&px, 2, 1, &o, &[], &[[170; 3]])), [[170; 3], [85; 3]]);
 }
 
 #[test]

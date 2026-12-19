@@ -15,7 +15,8 @@
 //! Angle, Roundness and Size each have a menu (`angleMode`, `roundnessMode`, `sizeMode`: `fixed`,
 //! `random`, `pressure`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
 //! under it (`angleVariation` in degrees, `roundnessVariation` in percent, `sizeVariation`),
-//! greyed while the menu is Fixed.
+//! greyed while the menu is Fixed. With another mode and a Variation of 0, a line under the Variation field says the
+//! value does not change.
 
 // PLAN: the imports below assume `craft_ui` paths as the framework's own code uses them; `ui::brush_settings`
 // of the draw crate is where `TipEllipse` and `TipAngle` live.
@@ -134,7 +135,8 @@ pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> EditE
 }
 
 /// The Fidelity row: a logarithmic slider from the tool's lowest Fidelity to [`FIDELITY_MAX`] with the field at its
-/// end, and Accurate and Smooth under the slider's ends.
+/// end, and Accurate and Smooth under the slider's ends. The slider's keys and wheel step by [`fidelity_step`], as the
+/// field's do.
 fn fidelity_row(ui: &mut Ui, fields: &mut DialogFields, tool: &str) -> Response {
     let min = vectorcraft_tools::draw2::min_fidelity(tool);
     let v = fields.number("fidelity").unwrap_or(1.5);
@@ -142,6 +144,7 @@ fn fidelity_row(ui: &mut Ui, fields: &mut DialogFields, tool: &str) -> Response 
     let shown = Row::new().show(ui, |ui, _| {
         let slid = Slider::new(Bind::given(v), min..=FIDELITY_MAX)
             .scale(SliderScale::Log)
+            .stepper(|v, dir, steps| fidelity_step(v, f64::from(dir) * steps))
             .marks_labelled([(min, tl!("Accurate")), (FIDELITY_MAX, tl!("Smooth"))])
             .label(tl!("Fidelity"))
             .id_salt("fidelity-slider")

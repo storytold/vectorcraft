@@ -5,11 +5,11 @@
 use craft_svg::tree::draw::resvg;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind};
 use vectorcraft_effects::RasterFx;
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
@@ -925,12 +925,8 @@ fn symbols_and_effects_export_import_export_is_stable() {
     let l = d.layers[0].id;
     for x in [10.0, 60.0] {
         let id = d.alloc_id();
-        d.insert(
-            Some(l),
-            usize::MAX,
-            Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: vectorcraft_geom::Affine::translate((x, 40.0)) }),
-        )
-        .unwrap();
+        d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::translate((x, 40.0)) }))
+            .unwrap();
     }
     let mut blurred = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(120.0, 30.0, 180.0, 90.0)), Appearance::default_art());
     blurred.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 3.0, "y": 3.0, "blur": 2.0}), visible: true });

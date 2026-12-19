@@ -95,13 +95,13 @@ fn webp_is_lossless_by_default_and_lossy_when_asked() {
         (b64(&r), r["warnings"].clone())
     };
     let (lossless, warnings) = export(&mut s, json!({}));
-    assert_eq!(webp_chunks(&lossless), [*b"VP8L"], "lossless by default");
+    assert_eq!(webp_chunks(&lossless), [*b"VP8X", *b"ICCP", *b"VP8L"], "lossless with the profile by default");
     assert_eq!(warnings, json!([]));
     // Quality doesn't change a lossless file.
     assert_eq!(export(&mut s, json!({"lossless": true, "quality": 10})).0, lossless);
 
     let (lossy, warnings) = export(&mut s, json!({"lossless": false}));
-    assert_eq!(webp_chunks(&lossy), [*b"VP8 "], "opaque art is a plain lossy file");
+    assert_eq!(webp_chunks(&lossy), [*b"VP8X", *b"ICCP", *b"VP8 "], "opaque art has no alpha chunk");
     assert_eq!(warnings, json!([]), "no note: the file is lossy");
     assert_eq!(export(&mut s, json!({"lossless": false, "quality": 90})).0, lossy, "quality 90 by default");
     // At quality 90 each channel stays within 4 levels of the exact pixels on average.
@@ -114,10 +114,11 @@ fn webp_is_lossless_by_default_and_lossy_when_asked() {
     // Lower quality, smaller file.
     let low = export(&mut s, json!({"lossless": false, "quality": 10})).0;
     let high = export(&mut s, json!({"lossless": false, "quality": 95})).0;
-    assert_eq!(webp_chunks(&low), [*b"VP8 "]);
+    assert_eq!(webp_chunks(&low), [*b"VP8X", *b"ICCP", *b"VP8 "]);
     assert!(low.len() < high.len(), "{} vs {} bytes", low.len(), high.len());
     for q in [0, 100] {
-        assert_eq!(webp_chunks(&export(&mut s, json!({"lossless": false, "quality": q})).0), [*b"VP8 "], "quality {q}");
+        let file = export(&mut s, json!({"lossless": false, "quality": q, "embedIcc": false})).0;
+        assert_eq!(webp_chunks(&file), [*b"VP8 "], "quality {q}: a plain lossy file without the profile");
     }
 }
 
@@ -130,7 +131,7 @@ fn lossy_webp_keeps_translucent_pixels() {
     s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
     let file = |s: &mut Session, lossless: bool| b64(&s.execute("document.export", &json!({"format": "webp", "lossless": lossless})).unwrap());
     let (lossless, lossy) = (file(&mut s, true), file(&mut s, false));
-    assert_eq!(webp_chunks(&lossy), [*b"VP8X", *b"ALPH", *b"VP8 "]);
+    assert_eq!(webp_chunks(&lossy), [*b"VP8X", *b"ICCP", *b"ALPH", *b"VP8 "]);
     let ((w, h, exact), (lw, lh, near)) = (rgba(&lossless), rgba(&lossy));
     assert_eq!((lw, lh), (w, h));
     let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
@@ -161,7 +162,7 @@ fn webp_quality_out_of_its_range_is_refused() {
     assert!(s.execute("document.export", &json!({"format": "webp", "quality": 101})).is_err());
     let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "webp", "lossless": false, "quality": 100}]})).unwrap();
     let file = b64(&r["files"][0]);
-    assert_eq!(webp_chunks(&file), [*b"VP8 "]);
+    assert_eq!(webp_chunks(&file), [*b"VP8X", *b"ICCP", *b"VP8 "]);
 }
 
 #[test]

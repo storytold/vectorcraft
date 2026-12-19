@@ -204,7 +204,15 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let bytes = read_past_cap(path, max).map_err(|e| e.to_string())?;
+    read_capped_checked(path, max, |_| Ok(()))
+}
+
+/// [`read_capped`], reading the file only when `opened` accepts it once it is open.
+pub(crate) fn read_capped_checked(path: &Path, max: u64, opened: impl FnOnce(&std::fs::File) -> Result<(), String>) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    opened(&file)?;
+    let mut bytes = vec![];
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > max {
         return Err(too_large(max));
     }
@@ -221,6 +229,18 @@ fn read_past_cap(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 
 /// What [`read_capped_plain`] tells a path that is not a plain file.
 pub(crate) const NOT_PLAIN: &str = "not a plain file";
+
+/// Whether `m`, read without following a link, is a plain file: not a link, a folder or (on Windows)
+/// a junction or other reparse point.
+pub(crate) fn is_plain(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_file() && !reparse_point(m)
+}
+
+/// Whether `m`, read without following a link, is a link (on Windows also a junction or other
+/// reparse point).
+pub(crate) fn is_link_entry(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_symlink() || reparse_point(m)
+}
 
 /// The content of `path` when it is a plain file of at most `max` bytes. The file is opened without
 /// following a link at `path` (on Windows a junction or other reparse point is opened itself), and
@@ -742,7 +762,11 @@ impl Session {
     /// saved presets (see the module docs). Call it once, after the preferences were restored.
     pub fn attach_pdf_preset_store(&mut self, dir: PathBuf) {
         if dir.is_dir() {
-            self.prefs.pdf_presets = load_presets(&dir);
+            let loaded = load_presets(&dir);
+            if loaded != self.prefs.pdf_presets {
+                self.export_presets_changed();
+            }
+            self.prefs.pdf_presets = loaded;
             self.pdf_preset_dir = Some(dir);
         } else {
             self.pdf_preset_dir = Some(dir);
@@ -1307,11 +1331,13 @@ impl Session {
     }
 
     /// Installs what `load` has loaded so far, without waiting, in `turn`.
+    /// Records the installed plug-ins' event baseline now, or after an open interaction ends.
     fn install_plugin_load(&mut self, load: &mut PluginLoad, turn: &StoreTurn) {
         match load {
             PluginLoad::Stored(load) => self.install_stored_plugins(load, turn),
             PluginLoad::Folder(load) => crate::cmd::plugin::install_folder(self, load, turn),
         }
+        self.plugins_changed_for_events();
     }
 
     /// Ends `load` once [`PluginLoad::done`], in `turn` → its report.

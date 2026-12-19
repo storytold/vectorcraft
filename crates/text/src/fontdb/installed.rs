@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
 #[cfg(not(target_arch = "wasm32"))]
-use super::face::FontBytes;
+use super::face::{FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::enumerate_faces;
 use super::{Arc, FontDb, FontFace, Path, PathBuf};
@@ -30,13 +30,12 @@ impl FontDb {
             // The catalog first: the first scan takes the faces' lock, which a guard held here would block.
             // The bundled faces have no file to read. The catalog lists a bundled face ahead of an
             // installed file of the same face, so each face's file is its first installed version.
-            let cataloged: Vec<(String, String, PathBuf)> = self
-                .catalog
+            let catalog = self.catalog();
+            let cataloged: Vec<(String, String, PathBuf)> = catalog
                 .faces()
                 .iter()
                 .filter_map(|f| {
-                    let path =
-                        self.catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
+                    let path = catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
                     Some((f.family.clone(), f.style.clone(), path))
                 })
                 .collect();
@@ -70,6 +69,9 @@ impl FontDb {
     pub fn read_unloaded_file(&self, path: &Path, max_len: u64) -> UnloadedFile {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Read before the bytes, so a face loaded from them ([`Self::load_read_face`]) leaves at
+            // the next rescan once the file is written again ([`FontDb::load_system_fonts`]).
+            let stamp = file_stamp(path);
             let (files, bytes) = if crate::suitcase::is_suitcase(path) {
                 match crate::suitcase::read_fonts_within(path, max_len) {
                     (_, n, true) => return UnloadedFile { bytes: n, too_long: true, ..Default::default() },
@@ -86,7 +88,8 @@ impl FontDb {
             for data in files {
                 let data = Arc::new(data);
                 for (i, spec) in enumerate_faces(&data) {
-                    if let Some(f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                    if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                        f.file_stamp = stamp;
                         faces.push(Arc::new(f));
                     }
                 }
@@ -116,19 +119,77 @@ pub struct UnloadedFile {
 impl FontDb {
     /// Load `face`, a face [`Self::read_unloaded_file`] read, without reading its file again or
     /// the family's other files: it joins the loaded faces, unless a face of its family, style and
-    /// version is loaded already, which is returned instead.
-    pub fn load_read_face(&self, face: Arc<FontFace>) -> Arc<FontFace> {
-        let same =
-            |f: &FontFace| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version;
-        let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(f) = faces.iter().find(|f| same(f)) {
-            return f.clone();
+    /// version is loaded already, which is returned instead, or `None` when that face's file has
+    /// changed since it was loaded. `None`, with nothing loaded or returned, when the file `face`
+    /// was read from now has another size or modification time than then, or its metadata can no
+    /// longer be read: the next read of the file reads it as it is now. A face read without a
+    /// stamp joins, and the next rescan checks it ([`FontDb::load_system_fonts`]).
+    pub fn load_read_face(&self, face: Arc<FontFace>) -> Option<Arc<FontFace>> {
+        let mut faces = self.write_faces();
+        if !face.file_unchanged() {
+            return None;
+        }
+        if let Some(f) = faces.iter().find(|f| same_names(f, &face)) {
+            return f.file_unchanged().then(|| f.clone());
         }
         faces.push(face.clone());
         drop(faces);
         self.changed();
-        face
+        Some(face)
     }
+
+    /// Load `faces` together under one write lock. Each face comes from [`Self::read_unloaded_file`]
+    /// or [`Self::read_face_as_loaded`]. Each entry in `read` is the original installed face for the
+    /// corresponding entry in `faces`. If an entry in `read` is missing, use the face from `faces`.
+    /// Under the same lock, check both files for changes in size or modification time and for
+    /// unreadable metadata. Also check for a different face of the same family, style and version
+    /// already loaded or earlier in `faces`. If any check fails, return the affected indices in
+    /// `faces` without loading any faces. Faces that are already loaded stay loaded.
+    pub fn load_faces_as_read(&self, faces: &[Arc<FontFace>], read: &[Arc<FontFace>]) -> Result<(), Vec<usize>> {
+        let mut loaded = self.write_faces();
+        let mut stale = vec![];
+        for (at, face) in faces.iter().enumerate() {
+            let read = read.get(at).unwrap_or(face);
+            let read_changed = !Arc::ptr_eq(read, face) && !read.file_unchanged();
+            let other = |f: &&Arc<FontFace>| !Arc::ptr_eq(f, face) && same_names(f, face);
+            if read_changed || !face.file_unchanged() || loaded.iter().chain(&faces[..at]).any(|f| other(&f)) {
+                stale.push(at);
+            }
+        }
+        if !stale.is_empty() {
+            return Err(stale);
+        }
+        let before = loaded.len();
+        for face in faces {
+            if !loaded.iter().any(|f| Arc::ptr_eq(f, face)) {
+                loaded.push(face.clone());
+            }
+        }
+        let added = loaded.len() > before;
+        drop(loaded);
+        if added {
+            self.changed();
+        }
+        Ok(())
+    }
+
+    /// The face [`Self::load_read_face`] would give for `face` now, without loading it: `None`
+    /// when it would give none.
+    pub fn read_face_as_loaded(&self, face: &Arc<FontFace>) -> Option<Arc<FontFace>> {
+        let loaded = self.read_faces();
+        if !face.file_unchanged() {
+            return None;
+        }
+        match loaded.iter().find(|f| same_names(f, face)) {
+            Some(f) => f.file_unchanged().then(|| f.clone()),
+            None => Some(face.clone()),
+        }
+    }
+}
+
+/// Whether `f` and `g` have the same family, style and version.
+fn same_names(f: &FontFace, g: &FontFace) -> bool {
+    f.family.eq_ignore_ascii_case(&g.family) && f.style.eq_ignore_ascii_case(&g.style) && f.version == g.version
 }
 
 /// The length of the font file at `path`, or of its resource fork for a suitcase font; 0 when it
@@ -163,7 +224,7 @@ mod tests {
     fn inter_unloaded() -> FontDb {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let db = FontDb::with_font_dirs(vec![dir]);
-        db.faces.write().unwrap().retain(|f| f.family != "Inter");
+        db.write_faces().retain(|f| f.family != "Inter");
         db
     }
 
@@ -197,5 +258,210 @@ mod tests {
         // Once loaded, the family is no longer listed.
         assert!(db.face("Inter", "Regular").is_some_and(|f| f.family == "Inter"));
         assert!(!db.unloaded_installed_faces().iter().any(|f| f.family == "Inter" && f.style == "Regular"));
+    }
+
+    /// A face read from a file whose size and modification time could not be read then is loaded
+    /// again at the next rescan that can read them, this time with the file's stamp, so a later
+    /// rewrite of the file is seen. A face loaded with the stamp stays while the file is unchanged.
+    #[test]
+    fn a_face_loaded_without_a_file_stamp_is_loaded_again_with_one() {
+        let db = inter_unloaded();
+        let path = db.face("Inter", "Regular").and_then(|f| f.path.clone()).expect("Inter Regular loads from its file");
+        // Loaded again from the same file as if its metadata could not be read before the read.
+        db.write_faces().retain(|f| f.path.as_ref() != Some(&path));
+        assert!(db.add_font_from(std::fs::read(&path).unwrap(), Some(&path), None) > 0);
+        let unstamped = db.face("Inter", "Regular").unwrap();
+        assert_eq!((unstamped.path.as_ref(), unstamped.file_stamp), (Some(&path), None));
+
+        db.load_system_fonts();
+        assert!(db.face_by_id(unstamped.id()).is_none(), "the face without a stamp is dropped");
+        let stamped = db.face("Inter", "Regular").unwrap();
+        assert_ne!(stamped.id(), unstamped.id());
+        assert!(stamped.file_stamp.is_some(), "loaded again with the file's stamp");
+
+        db.load_system_fonts();
+        assert_eq!(db.face("Inter", "Regular").map(|f| f.id()), Some(stamped.id()), "an unchanged file keeps its face");
+    }
+
+    const STAMP_COPY: crate::test_fonts::CopyNames<'static> = ("Stamp Copy", "Regular", "Version 1.000", "StampCopy-Regular");
+
+    /// A folder of its own holding one font file, Stamp Copy Regular with Source Sans 3's glyphs,
+    /// and a database whose scan reads that folder and has cataloged it.
+    fn stamp_copy(tag: &str) -> (FontDb, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vc-installed-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("StampCopy-Regular.ttf");
+        std::fs::write(&file, crate::test_fonts::named_copy(false, STAMP_COPY).unwrap()).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir]);
+        assert_eq!(db.load_system_fonts(), 1);
+        (db, file)
+    }
+
+    /// Writes Inter's glyphs under the same names over `file` and moves its modification time on
+    /// by two seconds (a font exported again under the same name), asserting that its stamp changed.
+    fn write_inter_over(file: &Path) {
+        let before = file_stamp(file).unwrap();
+        let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+        std::fs::write(file, crate::test_fonts::named_copy(true, STAMP_COPY).unwrap()).unwrap();
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+        assert_ne!(file_stamp(file).unwrap(), before);
+    }
+
+    /// The advance of R in `face`: Source Sans 3's and Inter's differ.
+    fn r_advance(face: &FontFace) -> f64 {
+        face.advance(face.glyph_for('R'))
+    }
+
+    /// A face read for a search whose file is written again, and the folders scanned again, before
+    /// the face is loaded is not loaded: the rescan compared the file's stamp before the face
+    /// joined, and no later rescan sees the change. The family then loads the file as it is now.
+    #[test]
+    fn a_read_face_whose_file_was_written_again_before_it_loads_is_not_loaded() {
+        let inter = {
+            let db = FontDb::with_font_dirs(vec![]);
+            r_advance(&db.face("Inter", "Regular").unwrap())
+        };
+        let (db, file) = stamp_copy("read-stale");
+        let read = db.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+        assert_ne!(r_advance(&read), inter, "read with Source Sans 3's glyphs");
+        write_inter_over(&file);
+        db.load_system_fonts();
+        assert!(db.load_read_face(read.clone()).is_none(), "the old bytes are not loaded");
+        assert!(db.face_by_id(read.id()).is_none());
+        let now = db.face("Stamp Copy", "Regular").unwrap();
+        assert_ne!(now.id(), read.id());
+        assert_eq!(r_advance(&now), inter, "the family loads the file as it is now");
+        assert_eq!(now.file_stamp, file_stamp(&file));
+    }
+
+    /// A face read twice and loaded once is not given to the second load once its file has been
+    /// written again: the loaded face holds the old bytes.
+    #[test]
+    fn a_loaded_face_whose_file_was_written_again_is_not_given_for_another_read() {
+        let (db, file) = stamp_copy("read-twice");
+        let first = db.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+        let second = db.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+        assert_eq!(db.load_read_face(first.clone()).map(|f| f.id()), Some(first.id()));
+        write_inter_over(&file);
+        assert!(db.load_read_face(second.clone()).is_none(), "the face loaded from the old bytes is not given");
+        assert!(db.face_by_id(second.id()).is_none());
+
+        // A face of the same names loaded from bytes is not given for a read whose file changed.
+        let (db, file) = stamp_copy("read-changed-duplicate");
+        let read = db.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+        assert_eq!(db.add_font(std::fs::read(&file).unwrap()), 1);
+        write_inter_over(&file);
+        assert!(db.load_read_face(read.clone()).is_none(), "the read face's file changed");
+        assert!(db.face_by_id(read.id()).is_none());
+    }
+
+    /// A face read from a file that is unchanged when it loads joins the loaded faces as it was
+    /// read, and keeps its id across a rescan. A face read without a stamp joins too.
+    #[test]
+    fn a_read_face_whose_file_is_unchanged_loads_and_stays() {
+        let (db, file) = stamp_copy("read-current");
+        let read = db.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+        assert!(read.file_stamp.is_some());
+        assert_eq!(db.load_read_face(read.clone()).map(|f| f.id()), Some(read.id()));
+        db.load_system_fonts();
+        assert_eq!(db.face("Stamp Copy", "Regular").map(|f| f.id()), Some(read.id()), "an unchanged file keeps its face");
+
+        let (db, file) = stamp_copy("read-unstamped");
+        let mut unstamped = db.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+        Arc::get_mut(&mut unstamped).unwrap().file_stamp = None;
+        let id = unstamped.id();
+        assert_eq!(db.load_read_face(unstamped).map(|f| f.id()), Some(id));
+        assert_eq!(db.face_by_id(id).map(|f| f.id()), Some(id));
+    }
+
+    /// Faces added from a file's bytes with the stamp it had before they were read are not added
+    /// once the file has been written again: a rescan that ran in between compared the file's
+    /// stamp before they joined. With the stamp the file has now they are.
+    #[test]
+    fn faces_added_with_a_stamp_from_before_the_file_was_written_again_are_not_added() {
+        let (db, file) = stamp_copy("add-stale");
+        let stamp = file_stamp(&file);
+        let bytes = std::fs::read(&file).unwrap();
+        write_inter_over(&file);
+        db.load_system_fonts();
+        // What lookups made since the rescan noted: a family whose versions were looked for, and a
+        // character no font covered.
+        db.version_scanned.write().unwrap().insert("stamp copy".to_string());
+        let scans = {
+            let mut sys = db.sys.lock().unwrap();
+            sys.misses.insert('\u{F0002}');
+            sys.scans
+        };
+        let generation = db.generation();
+        assert_eq!(db.add_font_from(bytes.clone(), Some(&file), stamp), 0, "the old bytes are not added");
+        assert!(!db.loaded_faces().iter().any(|f| f.family == "Stamp Copy"));
+        assert_ne!(db.generation(), generation);
+        // Looked for again, and a miss found from the old bytes is not kept.
+        assert_eq!(db.version_scanned.read().unwrap().len(), 0);
+        let sys = db.sys.lock().unwrap();
+        assert_eq!((sys.scans, sys.misses.len()), (scans.wrapping_add(1), 0));
+        drop(sys);
+        // The bytes read now, with the stamp from just before.
+        let now = file_stamp(&file);
+        assert_eq!(db.add_font_from(std::fs::read(&file).unwrap(), Some(&file), now), 1);
+        let face = db.loaded_faces().into_iter().find(|f| f.family == "Stamp Copy").unwrap();
+        assert_eq!(face.file_stamp, now);
+        db.load_system_fonts();
+        assert_eq!(db.face_by_id(face.id()).map(|f| f.id()), Some(face.id()), "an unchanged file keeps its face");
+    }
+
+    /// A file written again since its stamp was taken stops every face of the batch from joining,
+    /// also when its own faces are loaded already, and the lookups made since are made again.
+    #[test]
+    fn a_stale_file_with_a_face_already_loaded_rejects_all_files() {
+        let (db, file) = stamp_copy("add-stale-duplicate");
+        let stamp = file_stamp(&file);
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(db.add_font(bytes.clone()), 1);
+        let original = db.face("Stamp Copy", "Regular").unwrap();
+        write_inter_over(&file);
+        let new = crate::test_fonts::named_copy(false, ("Other Stamp Copy", "Regular", "Version 1.000", "OtherStampCopy-Regular")).unwrap();
+        db.version_scanned.write().unwrap().insert("stamp copy".to_string());
+        db.sys.lock().unwrap().misses.insert('\u{F0002}');
+
+        assert_eq!(db.add_fonts([(bytes, Some(file), stamp), (new, None, None)]), 0);
+        assert_eq!(db.face_by_id(original.id()).map(|f| f.id()), Some(original.id()));
+        assert!(!db.loaded_faces().iter().any(|f| f.family == "Other Stamp Copy"));
+        assert!(db.version_scanned.read().unwrap().is_empty());
+        assert!(db.sys.lock().unwrap().misses.is_empty());
+    }
+
+    /// A family file removed after a lookup of the family's versions took its stamp, and before it
+    /// read it, stops the family's other files from joining, and the versions are looked for again:
+    /// once the file is back, the next lookup loads every style.
+    #[test]
+    fn a_family_file_removed_before_it_is_read_is_looked_for_again() {
+        let (db, regular) = stamp_copy("family-removed");
+        let bold = regular.with_file_name("StampCopy-Bold.ttf");
+        let bold_bytes = crate::test_fonts::named_copy(false, ("Stamp Copy", "Bold", "Version 1.000", "StampCopy-Bold")).unwrap();
+        std::fs::write(&bold, &bold_bytes).unwrap();
+        assert_eq!(db.load_system_fonts(), 2);
+        let read = db.read_unloaded_file(&regular, u64::MAX).faces.into_iter().next().unwrap();
+        let removed = bold.clone();
+        super::super::traits::on_file_stamped(Some(Box::new(move |p: &Path| {
+            if p == removed.as_path() {
+                std::fs::remove_file(p).unwrap();
+            }
+        })));
+        db.versions(&read);
+        super::super::traits::on_file_stamped(None);
+        let styles = |db: &FontDb| {
+            let mut v: Vec<String> = db.loaded_faces().iter().filter(|f| f.family == "Stamp Copy").map(|f| f.style.clone()).collect();
+            v.sort();
+            v
+        };
+        assert!(!bold.exists());
+        assert_eq!(styles(&db), Vec::<String>::new(), "no face of the family joins");
+        assert!(db.version_scanned.read().unwrap().is_empty(), "the family's versions are looked for again");
+
+        std::fs::write(&bold, &bold_bytes).unwrap();
+        db.versions(&read);
+        assert_eq!(styles(&db), ["Bold", "Regular"]);
     }
 }

@@ -2,10 +2,10 @@
 //! the art below the group unless Isolate Blending is on (checked against the reference formulas).
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
 use vectorcraft_doc::{Appearance, Knockout, Node};
-use vectorcraft_geom::shapes;
 
 /// The backdrop colour (a full-page rectangle) and the blended child's colour.
 const B: [f32; 3] = [0.8, 0.6, 0.2];
@@ -326,7 +326,7 @@ fn objects_that_copy_their_backdrop_draw_as_they_do_alone() {
     let (all, none) = (objects_apart(|_| true), objects_apart(|_| false));
     let alone: Vec<Document> = (0..9).map(|i| objects_apart(|j| j == i)).collect();
     let (plain, precise) = (RenderOptions::default(), RenderOptions { precise: true, ..Default::default() });
-    let turned = Affine::rotate_about(0.35, vectorcraft_geom::Point::new(150.0, 150.0));
+    let turned = Affine::rotate_about(0.35, craft_geom::Point::new(150.0, 150.0));
     let zoomed = Affine::translate((150.0, 150.0)) * Affine::scale(6.0) * Affine::translate((-35.0, -35.0));
     for (what, threads, view, opts, isolate) in [
         ("one thread", 0, Affine::IDENTITY, &plain, false),
@@ -507,4 +507,24 @@ fn nested_isolated_blending_groups_stay_within_the_offscreen_budget() {
     });
     render_with(&mut r, &within, &RenderOptions::default());
     assert_eq!(r.stats.view_sized, 0, "a group within the budget");
+}
+
+/// An isolated type frame composites its stroke blend within the text object before the backdrop.
+#[test]
+fn isolated_type_frame_strokes_keep_their_own_backdrop() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    let mut d = doc(|d| {
+        let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+        let mut paint = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 16.0);
+        paint.stroke_mut().unwrap().blend = Blend::Screen;
+        text.type_path_paint = Some(Box::new(paint));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+    });
+    let id = d.layers[0].children().unwrap()[1].id;
+    let ordinary = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 50);
+    d.node_mut(id).unwrap().isolate = true;
+    let isolated = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 50);
+    assert_ne!(ordinary, isolated, "the frame stroke must not screen against the page when isolated");
+    assert_eq!(&isolated[..3], &[255, 0, 0]);
 }

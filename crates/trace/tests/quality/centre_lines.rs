@@ -491,7 +491,7 @@ pub fn report() -> String {
 
 #[test]
 fn known_geometry_measures_junctions_ends_missing_ink_and_caps() {
-    use vectorcraft_geom::PathData;
+    use craft_geom::PathData;
     use vectorcraft_trace::TracedPath;
     let make = |points: &[(f64, f64)], square_caps: bool| {
         let mut path = BezPath::new();

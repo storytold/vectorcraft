@@ -1,10 +1,10 @@
 //! Gradients within, along or across a stroke: `paint.editGradient {strokeMode}`, the saved mode,
 //! and the same picture on the canvas, after Outline Stroke and Expand, and in SVG and PDF.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeKind, StrokeGradientMode};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::*;

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use vectorcraft_geom::{PathData, Point, Rect, SubPath};
+use craft_geom::{PathData, Point, Rect, SubPath};
 
 use super::super::{Blank, Folded, FoldedPanel, Panel, Pose, Stack};
 use super::*;

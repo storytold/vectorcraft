@@ -4,10 +4,10 @@
 //! page describes. Drawing and hit testing share the document-space geometry of
 //! [`GridHandles::of`]; a drag previews the existing Repeat Options command and commits as one undo
 //! step.
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::pattern::tile_offset;
 use vectorcraft_doc::{Document, NodeId, NodeKind, OrientedBox, RepeatKind, Selection};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use crate::bbox::Handle;
 use crate::{Action, Cursor, Mods, ToolContext};

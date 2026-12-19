@@ -4,7 +4,8 @@ name: Cache prune
 # budget, where GitHub evicts entries a run still needs. Each main CI attempt's `cache warm` leg
 # saves a new rolling entry; this deletes the entry it replaced once the attempt ends. It runs once
 # after every attempt, re-runs of failed jobs and canceled runs included (craft-common-actions
-# actions/cache-prune).
+# actions/cache-prune). It also starts print.yml on main when main has no Desktop printing cache
+# entry for pull requests to restore.
 on:
   workflow_run:
     workflows: [CI]
@@ -17,18 +18,49 @@ permissions:
 jobs:
   cache-prune:
     name: cache prune
+    concurrency:
+      group: cache-prune-print-refill
+      cancel-in-progress: false
     # A fork's pull request from a branch named main also matches `branches`.
     if: github.event.workflow_run.event != 'pull_request'
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     permissions:
       actions: write
+      # The refill step reads main's head commit.
+      contents: read
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
-      # A failed pass warns; the next run's prune deletes what it missed.
+      # The gate's `cache replace` job (ci.yml's `cache-replace`) deletes the replaced rolling entry
+      # as soon as the new one is saved; this pass deletes the other replaced entries and any rolling
+      # entry that job missed, and skips an entry that is already gone. A failed pass warns; the next
+      # run's prune deletes what it missed.
       - name: Prune replaced cache entries
         uses: storytold/craft-common-actions/actions/cache-prune@main
         continue-on-error: true
+      # Pull requests' Desktop printing runs restore main's Windows gate entry, and only a run of
+      # print.yml on main saves one. When GitHub has evicted that entry, this starts print.yml on
+      # main, unless a run of it is queued or in progress or one already ran on main's head commit.
+      - name: Refill the Desktop printing cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          keys=$(gh api --paginate "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" --jq '.actions_caches[].key')
+          if grep -Eq -- '-rust-[0-9a-f]+-gate-Windows_NT-x64-' <<<"$keys"; then
+            echo "main holds a Desktop printing cache entry."
+            exit 0
+          fi
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          runs=$(gh run list --repo "$REPO" --workflow print.yml --branch main --limit 50 --json status,headSha)
+          if jq -e --arg head "$head" 'any(.[]; .status != "completed" or .headSha == $head)' <<<"$runs" >/dev/null; then
+            echo "main has no Desktop printing cache entry; a print.yml run on main is queued, in progress or already ran on $head."
+            exit 0
+          fi
+          gh workflow run print.yml --repo "$REPO" --ref main
+          echo "::notice::main had no Desktop printing cache entry; started print.yml on main at $head."

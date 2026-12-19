@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -764,6 +764,39 @@ fn bounding_box_placement_measures_only_the_art_that_shows() {
     }
 }
 
+/// A clip frame around hidden SVG artwork adds no size. An explicit viewBox crop still defines the
+/// frame of the placed art.
+#[test]
+fn svg_placement_ignores_a_clip_around_hidden_art() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+        <defs>
+            <clipPath id="window"><rect x="225" y="155" width="100" height="80"/></clipPath>
+            <clipPath id="inner"><rect x="230" y="160" width="60" height="50"/></clipPath>
+        </defs>
+        <rect x="10" y="10" width="10" height="20"/>
+        <g clip-path="url(#window)">
+            <g clip-path="url(#inner)"><rect x="240" y="170" width="30" height="40" style="display:none"/></g>
+        </g>
+    </svg>"#;
+    let mut zipped = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    std::io::Write::write_all(&mut zipped, svg).unwrap();
+    let zipped = zipped.finish().unwrap();
+    for (name, bytes) in [("empty-clip.svg", svg.as_slice()), ("empty-clip.svgz", zipped.as_slice())] {
+        let mut s = session();
+        let natural = place(&mut s, name, bytes, json!({}));
+        assert_eq!((natural["width"].as_f64(), natural["height"].as_f64()), (Some(10.0), Some(20.0)), "{name}: {natural}");
+        assert_eq!(info_size(&mut s, name, bytes, json!({})), (10.0, 20.0));
+        assert_eq!(hidden_in(&node(&s, &natural["ids"][0])), 1, "{name}: editing can still reach the hidden rectangle");
+        let fitted = place(&mut s, name, bytes, json!({"crop": "bounding", "rect": [100, 100, 80, 80]}));
+        assert_eq!((fitted["width"].as_f64(), fitted["height"].as_f64()), (Some(40.0), Some(80.0)), "{name}: {fitted}");
+        let cropped = place(&mut s, name, bytes, json!({"crop": "crop"}));
+        assert_eq!((cropped["width"].as_f64(), cropped["height"].as_f64()), (Some(400.0), Some(300.0)), "{name}: {cropped}");
+    }
+    let shown = std::str::from_utf8(svg).unwrap().replace("display:none", "display:inline");
+    let live_clip = place(&mut session(), "visible-clip.svg", shown.as_bytes(), json!({}));
+    assert_eq!((live_clip["width"].as_f64(), live_clip["height"].as_f64()), (Some(315.0), Some(225.0)), "{live_clip}");
+}
+
 /// With crop "bounding", an effect's reach counts in the art's box, as in an export of the art.
 #[test]
 fn bounding_box_placement_counts_a_drop_shadow() {
@@ -1230,6 +1263,132 @@ fn a_queue_of_3_with_click_drag_and_esc_places_2() {
     assert_eq!(s.doc().unwrap().history.undo.len(), 2, "one undo step per placement");
 }
 
+/// HP-GL cursor clicks keep native path sizes and canvas limits; drags fit every page.
+#[test]
+fn hpgl_cursor_click_keeps_native_size_and_drag_keeps_every_page() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let entry = file("pages.plt", pages.as_bytes());
+    let mut direct = session();
+    let r = direct.execute("file.place", &entry).unwrap();
+    let group = node(&direct, &r["ids"][0]);
+    let native_width = group.children().unwrap()[0].visual_bounds().unwrap().width();
+    assert!((native_width - 708_661.0).abs() < 2.0);
+
+    for drag in [false, true] {
+        let mut s = session();
+        let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+        assert_eq!(queued["count"], 1);
+        let view = ViewInfo::default();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+        let x = if drag { 1010.0 } else { 10.0 };
+        if drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, 10.0), view).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, 10.0), view).unwrap();
+        let st = s.doc().unwrap();
+        let group = st.doc.node(st.selection.objects[0]).unwrap();
+        let children = group.children().unwrap();
+        assert_eq!(children.len(), if drag { 27 } else { 25 });
+        for child in children {
+            assert!(matches!(child.kind, NodeKind::Path { .. }));
+            let b = child.visual_bounds().unwrap();
+            assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD));
+            if drag {
+                assert!(b.width() < native_width);
+            } else {
+                assert!(close(b.width(), native_width), "{b:?}");
+            }
+        }
+        if drag {
+            let b = group.visual_bounds().unwrap();
+            let height = 1000.0 * queued["files"][0]["height"].as_f64().unwrap() / queued["files"][0]["width"].as_f64().unwrap();
+            assert!(close(b.x0, 10.0) && close(b.y0, 10.0) && close(b.width(), 1000.0) && close(b.height(), height), "{b:?}");
+        }
+    }
+}
+
+/// A headless click of the place cursor shows the notes of the HP-GL plot it places, as the
+/// `warnings` that `file.place` returns for the pages it leaves out at the canvas edge.
+#[test]
+fn hpgl_cursor_click_reports_canvas_edge_warning() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let mut entry = file("pages.plt", pages.as_bytes());
+    let mut s = session();
+    let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+    let w = queued["files"][0]["width"].as_f64().unwrap();
+    let h = queued["files"][0]["height"].as_f64().unwrap();
+
+    entry["at"] = json!([10.0 + w / 2.0, 10.0 + h / 2.0]);
+    let result = session().execute("file.place", &entry).unwrap();
+    let warnings = result["warnings"].as_array().unwrap();
+    assert!(!warnings.is_empty(), "{result}");
+    let expected = warnings.iter().map(|warning| warning.as_str().unwrap()).collect::<Vec<_>>().join("; ");
+
+    let view = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
+    assert!(requests.contains(&UiRequest::Status(expected)), "{requests:?}");
+}
+
+/// A plot detected by content keeps native path sizes when clicked without a file extension.
+#[test]
+fn extensionless_hpgl_cursor_click_keeps_native_size() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let entry = file("pages", pages.as_bytes());
+    let mut direct = session();
+    let r = direct.execute("file.place", &entry).unwrap();
+    let native_width = node(&direct, &r["ids"][0]).children().unwrap()[0].visual_bounds().unwrap().width();
+
+    let mut s = session();
+    let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+    assert_eq!(queued["count"], 1);
+    assert_eq!(queued["files"][0]["format"], "hpgl");
+    let view = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
+    let st = s.doc().unwrap();
+    let group = st.doc.node(st.selection.objects[0]).unwrap();
+    let children = group.children().unwrap();
+    assert_eq!(children.len(), 25);
+    for child in children {
+        assert!(matches!(child.kind, NodeKind::Path { .. }));
+        assert!(close(child.visual_bounds().unwrap().width(), native_width));
+    }
+}
+
+/// Only HP-GL clicks replace their rectangle with its center and preserve other parameters.
+#[test]
+fn hpgl_cursor_click_params_use_at_only_for_plot_clicks() {
+    for key in ["path", "name"] {
+        for (name, format, hpgl) in [
+            ("pages.plt", None, true),
+            ("pages.HPGL", None, true),
+            ("pages.hgl", None, true),
+            ("pages.hpg", None, true),
+            ("pages.png", None, false),
+            ("pages", Some("hpgl"), true),
+            ("pages.plt", Some("png"), false),
+        ] {
+            for clicked in [false, true] {
+                let mut p = json!({"rect": [10, 20, 30, 40], "link": false, "at": [1, 2]});
+                p[key] = json!(name);
+                p[vectorcraft_tools::place::CLICK] = json!(clicked);
+                p[vectorcraft_tools::place::SOURCE_INDEX] = json!(3);
+                if let Some(format) = format {
+                    p[vectorcraft_tools::place::FORMAT] = json!(format);
+                }
+                let mut expected = p.clone();
+                if clicked && hpgl {
+                    expected.as_object_mut().unwrap().remove("rect");
+                    expected["at"] = json!([25.0, 40.0]);
+                }
+                cmd::place::hpgl_cursor_click_at_full_size(&mut p);
+                assert_eq!(p, expected, "{name}, format: {format:?}, clicked: {clicked}");
+            }
+        }
+    }
+}
+
 /// A place cursor loaded within automation roots places its files within them, even on a later
 /// click outside any roots (the person at the keyboard's): a queued file outside the roots, or
 /// one it links to, is not read then. One loaded outside any roots places as before.
@@ -1286,7 +1445,7 @@ fn a_click_of_the_place_cursor_asks_the_frontend_to_place_the_file_when_asked_to
     assert_eq!(s.tool_options()["names"], json!(["b.png"]), "the cursor goes on to the next file");
     // The frontend consumes the private source identity before placing the file.
     let mut p = p.clone();
-    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
         p.as_object_mut().unwrap().remove(key);
     }
     s.execute("file.place", &p).unwrap();
@@ -1347,6 +1506,38 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     let read = c.prepare_place_queue(&none).unwrap().read().unwrap();
     assert!(c.place_queue_read(read).unwrap_err().to_string().contains("not a format"));
     assert_eq!(c.tool_id(), "selection");
+}
+
+#[test]
+fn canceling_the_place_queue_keeps_the_existing_cursor() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut s = session();
+    let png = png(40, 20, [9, 9, 9, 255], None);
+    let previous = json!({"files": [file("previous.png", &png)]});
+    s.execute("file.place.queue", &previous).unwrap();
+    let previous_options = s.tool_options();
+
+    let pdf = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f")], None);
+    let params = json!({"files": [file("photo.png", &png), file("page.pdf", &pdf), file("notes.xyz", b"hello")]});
+    let token = CancelToken::new();
+    token.cancel();
+
+    let result = cancel::scope(&token, None, || s.execute("file.place.queue", &params));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let job = s.prepare_place_queue(&params).unwrap();
+    assert!(matches!(cancel::scope(&token, None, || job.read()), Err(EngineError::Cancelled)));
+    let read = s.prepare_place_queue(&params).unwrap().read().unwrap();
+    let result = cancel::scope(&token, None, || s.place_queue_read(read));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let result = s.execute("file.place.queue", &params).unwrap();
+    assert_eq!(s.tool_options()["names"], json!(["photo.png", "page.pdf"]));
+    assert_eq!(result["skipped"][0]["name"], "notes.xyz");
 }
 
 /// A file whose pixels `file.place` can't read (a PNG cut short) is skipped by the place cursor's
@@ -1465,7 +1656,7 @@ fn bad_place_params_are_errors() {
 }
 
 #[test]
-fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn place_params_of_the_wrong_type_are_refused_and_one_left_out_keeps_the_default() {
     let mut s = session();
     let ok = png(2, 2, [0; 4], None);
     let with = |extra: Value| {
@@ -1500,12 +1691,16 @@ fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         assert_eq!(s.tool_id(), "selection", "{cmd}: the tool stays");
         assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
     }
-    let placed = s.execute("file.place", &with(json!({"link": null, "replace": null, "template": null}))).unwrap();
+    for (cmd, p) in [("file.place", with(json!({"replace": null}))), ("file.place.info", with(json!({"thumbnail": null})))] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd}: a null is refused");
+        assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
+    }
+    let placed = s.execute("file.place", &with(json!({}))).unwrap();
     assert_eq!(placed["ids"].as_array().unwrap().len(), 1);
     assert_eq!(top_children(&s).len(), 1, "placed on the current layer, not a template layer");
-    let info = s.execute("file.place.info", &with(json!({"link": null, "thumbnail": null}))).unwrap();
+    let info = s.execute("file.place.info", &with(json!({}))).unwrap();
     assert!(info.get("thumbnailBase64").is_none(), "{info}");
-    let r = s.execute("file.place.queue", &queue(json!({"link": null, "template": null, "thumbnail": null}))).unwrap();
+    let r = s.execute("file.place.queue", &queue(json!({}))).unwrap();
     assert_eq!(r["count"], 1, "{r}");
 }
 
