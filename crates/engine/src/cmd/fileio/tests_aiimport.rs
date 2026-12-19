@@ -2693,3 +2693,86 @@ fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
     let private = vectorcraft_pdf::illustrator_data(&bytes, None).unwrap();
     assert_eq!(versions(&vectorcraft_eps::ai_alone(&private).unwrap().0), ["1.1"]);
 }
+
+#[test]
+fn text_commands_store_canonical_font_names_for_ai_editing_data() {
+    const FAMILY: &str = "Commandaliastest Sans";
+    const ALIAS: &str = "Commandaliastest-Sans";
+    const LOWERCASE: &str = "commandaliastest sans";
+    const W3: &str = "CommandAliasProbe-W3";
+    const W6: &str = "CommandAliasProbe-W6";
+    const UNKNOWN: &str = "Unknown Command Font 11953";
+
+    let db = vectorcraft_text::FontDb::global();
+    for (style, name) in [("W3", W3), ("W6", W6)] {
+        let bytes = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, style, "1.0", name)).unwrap();
+        assert_eq!(db.add_font(bytes), 1);
+    }
+    let opened = || {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        session
+    };
+    let fonts = |session: &Session, id: &Value| {
+        let node = session.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+        text.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())).collect::<Vec<_>>()
+    };
+    for (font, family, style) in [(ALIAS, FAMILY, "W6"), (LOWERCASE, FAMILY, "W6"), (W3, FAMILY, "W3"), (UNKNOWN, UNKNOWN, "W6")] {
+        let mut session = opened();
+        session.prefs.missing_glyph_protection = false;
+        let expected = (family.to_string(), style.to_string());
+        let point = session.execute("text.create", &json!({"x": 30, "y": 40, "text": "AB", "font": font, "style": "W6"})).unwrap();
+        assert_eq!(fonts(&session, &point["id"]).as_slice(), std::slice::from_ref(&expected), "text.create: {font}");
+
+        let path = session.execute("shape.rectangle", &json!({"x": 20, "y": 50, "width": 110, "height": 60})).unwrap();
+        let area =
+            session.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": "Box", "font": font, "style": "W6"})).unwrap();
+        assert_eq!(fonts(&session, &area["id"]).as_slice(), std::slice::from_ref(&expected), "text.createInPath: {font}");
+
+        let whole = session.execute("text.create", &json!({"x": 30, "y": 40, "text": "AB"})).unwrap();
+        session.execute("text.setStyle", &json!({"ids": [whole["id"]], "font": font, "style": "W6"})).unwrap();
+        assert_eq!(fonts(&session, &whole["id"]).as_slice(), std::slice::from_ref(&expected), "text.setStyle: {font}");
+
+        let range = session.execute("text.create", &json!({"x": 30, "y": 40, "text": "AB"})).unwrap();
+        let original = fonts(&session, &range["id"]).pop().unwrap();
+        session.execute("text.setRangeStyle", &json!({"id": range["id"], "start": 0, "end": 1, "font": font, "style": "W6"})).unwrap();
+        assert_eq!(fonts(&session, &range["id"]), [expected, original], "only the requested range changes: {font}");
+    }
+
+    let editing_data = |font| {
+        let mut session = opened();
+        session.execute("text.create", &json!({"x": 30, "y": 40, "text": "ABC", "font": font, "style": "W6"})).unwrap();
+        vectorcraft_eps::export_ai_editing(&session.doc().unwrap().doc, &vectorcraft_eps::AiEditingOptions::default()).unwrap()
+    };
+    let canonical = editing_data(FAMILY);
+    let alias = editing_data(ALIAS);
+    let lowercase = editing_data(LOWERCASE);
+    let face = editing_data(W6);
+    let font_record_prefix = |name: &str| {
+        let mut prefix = b"/99 /CoolTypeFont /0 << /0 (\xfe\xff".to_vec();
+        prefix.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        prefix.extend_from_slice(b") /2 ");
+        prefix
+    };
+    let mut expected_record = font_record_prefix(W6);
+    expected_record.extend_from_slice(b"1 ");
+    let fallback_record = font_record_prefix(&format!("{LOWERCASE}-W6"));
+    for (input, output) in [(FAMILY, &canonical), (ALIAS, &alias), (LOWERCASE, &lowercase), (W6, &face)] {
+        let program = String::from_utf8_lossy(&output.program);
+        let (_, section) = program.split_once("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n").unwrap();
+        let (packed, _) = section.split_once("\n;\n%AI11_EndTextDocument\n").unwrap();
+        let packed: String = packed.lines().map(|line| line.strip_prefix('%').unwrap()).collect();
+        let limit = packed.len().saturating_mul(4); // An ASCII85 `z` expands to four zero bytes.
+        let decoded = craft_stream_codecs::ascii85::decode(packed.as_bytes(), limit).map_err(|failure| failure.error).unwrap();
+        assert!(decoded.windows(expected_record.len()).any(|record| record == expected_record.as_slice()), "{input}: expected {W6}");
+        assert!(
+            !decoded.windows(fallback_record.len()).any(|record| record == fallback_record.as_slice()),
+            "{input}: exported the lowercase fallback"
+        );
+        assert!(!output.warnings.iter().any(|w| w.starts_with("attributes of type other than its font")), "{:?}", output.warnings);
+    }
+    assert_eq!(alias.warnings, canonical.warnings);
+    assert_eq!(lowercase.warnings, canonical.warnings);
+    assert_eq!(face.warnings, canonical.warnings);
+}
