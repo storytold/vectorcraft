@@ -152,20 +152,22 @@ fn check_data_for(p: &Value, mode: Mode, cmd: &str) -> Result<()> {
     };
     let name = str_param(p, "name").unwrap_or("Untitled");
     let explicit = named(p, cmd)?.is_some();
+    // Check the importer ceiling before the larger FreeHand probe decodes any
+    // data. Only a built-in signature can override an automatic importer's limit.
+    if (explicit || importer_reads(&extension(name), mode)) && vectorcraft_format::base64_decoded_len(b64) > import::MAX_INPUT_BYTES as u64 {
+        if explicit {
+            return Err(too_large(name, mode));
+        }
+        let start: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).take(SNIFF_BYTES / 3 * 4).collect();
+        let head = std::str::from_utf8(&start).ok().and_then(vectorcraft_format::base64_decode);
+        if !head.is_some_and(|head| detect(name, &head).is_some_and(super::formats::reads)) {
+            return Err(too_large(name, mode));
+        }
+    }
     if !explicit {
         super::access::check_document_data_for(name, b64, super::freehand_input_limit(), Some(mode))?;
     }
-    if (!explicit && !importer_reads(&extension(name), mode)) || vectorcraft_format::base64_decoded_len(b64) <= import::MAX_INPUT_BYTES as u64 {
-        return Ok(());
-    }
-    if !explicit {
-        let start: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).take(SNIFF_BYTES / 3 * 4).collect();
-        let head = std::str::from_utf8(&start).ok().and_then(vectorcraft_format::base64_decode);
-        if head.is_some_and(|head| detect(name, &head).is_some_and(super::formats::reads)) {
-            return Ok(());
-        }
-    }
-    Err(too_large(name, mode))
+    Ok(())
 }
 
 /// The file at `path` for `document.open`'s params `p`. A file that only an importer reads (one
