@@ -57,6 +57,18 @@ pub struct FileFontInfo {
 /// named and set as `info` says. A glyph whose outline can't be written is left out: its character
 /// takes the substitute. `None` when no glyph can be written.
 pub fn build_file_font(info: &FileFontInfo, glyphs: &[FileGlyph]) -> Option<Vec<u8>> {
+    build_merged_file_font(info, &[], glyphs)
+}
+
+/// The `name` table's first font-specific name id: each other PostScript name of a font built from
+/// several of a file's fonts is stored from it on ([`crate::FontFace::merged_postscript_names`]).
+pub(crate) const MERGED_NAME_ID: u16 = 256;
+/// The most other PostScript names stored with a font built from several of a file's fonts.
+pub const MAX_MERGED_NAMES: usize = 16;
+
+/// [`build_file_font`] of `glyphs` from several of a file's fonts: the one `info` names and those of
+/// PostScript names `others` (at most [`MAX_MERGED_NAMES`] are stored).
+pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[FileGlyph]) -> Option<Vec<u8>> {
     let mut seen = std::collections::HashSet::new();
     let mut made: Vec<(char, Glyph, u16)> = vec![];
     for g in glyphs {
@@ -201,7 +213,11 @@ pub fn build_file_font(info: &FileFontInfo, glyphs: &[FileGlyph]) -> Option<Vec<
     let cmap = Cmap::from_mappings(made.iter().enumerate().map(|(i, (c, ..))| (*c, GlyphId::new(i as u32 + 1)))).ok()?;
     let hmtx = Hmtx::new(metrics, vec![]);
     let full = if info.style.is_empty() { info.family.clone() } else { format!("{} {}", info.family, info.style) };
-    let name = name_table(&[(1, &info.family), (2, &info.style), (4, &full), (5, "Version 1.0"), (6, &postscript_name(&info.postscript))])?;
+    let postscript = postscript_name(&info.postscript);
+    let others: Vec<String> = others.iter().take(MAX_MERGED_NAMES).map(|n| postscript_name(n)).collect();
+    let mut records = vec![(1, info.family.as_str()), (2, &info.style), (4, &full), (5, "Version 1.0"), (6, &postscript)];
+    records.extend((MERGED_NAME_ID..).zip(others.iter().map(String::as_str)));
+    let name = name_table(&records)?;
     let mut b = FontBuilder::new();
     b.add_table(&head).ok()?;
     b.add_table(&hhea).ok()?;
