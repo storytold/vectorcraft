@@ -744,9 +744,9 @@ fn compare_page_type_measured(
         Some(infos) => threaded_shares(infos, content, &mut budget, true),
         None => Default::default(),
     };
-    measured.extend(shares.glyph_boxes.iter().filter_map(|(&slot, &glyphs)| {
-        Some((slot, FlowedRegion { text: shares.known.get(&slot)?.clone(), glyphs }))
-    }));
+    measured.extend(
+        shares.glyph_boxes.iter().filter_map(|(&slot, &glyphs)| Some((slot, FlowedRegion { text: shares.known.get(&slot)?.clone(), glyphs }))),
+    );
     // Preserve original path/region geometry. Extend only the glyph box measured on the flowed
     // frame, so the geometry-only retry observes the same boxes without flowing a second time.
     for (&slot, &glyphs) in &shares.glyph_boxes {
@@ -1596,15 +1596,21 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize, 
             })
             .collect();
         let Some(texts) = texts else { continue };
-        let paths: Vec<_> = frames.iter().zip(&texts).map(|(&(_, slot), frame)| {
-            if measure_paths && infos[slot].shown && matches!(frame.kind, TextKind::OnPath { .. })
-                && let Content::Made(node, ..) = &content[slot]
-            {
-                Some(node.as_ref())
-            } else {
-                None
-            }
-        }).collect();
+        let paths: Vec<_> = frames
+            .iter()
+            .zip(&texts)
+            .map(|(&(_, slot), frame)| {
+                if measure_paths
+                    && infos[slot].shown
+                    && matches!(frame.kind, TextKind::OnPath { .. })
+                    && let Content::Made(node, ..) = &content[slot]
+                {
+                    Some(node.as_ref())
+                } else {
+                    None
+                }
+            })
+            .collect();
         let Some(flowed) = measure_thread(&texts, &paths, budget) else {
             shares.unknown.extend(frames.iter().map(|&(_, slot)| slot));
             continue;
@@ -3050,7 +3056,11 @@ mod tests {
         let retried = see_page_type(&mut measured, &boxes, &[page], Some(&infos));
         assert!(retried.unchecked, "the long unrelated word exhausts the comparison budget");
         assert_eq!(retried.left_out, 0);
-        assert_eq!(retried.flowed_paths, [(1, FlowedRegion { text: "TOP".into(), glyphs: glyph_box })], "the geometry retry returns the flowed region it used");
+        assert_eq!(
+            retried.flowed_paths,
+            [(1, FlowedRegion { text: "TOP".into(), glyphs: glyph_box })],
+            "the geometry retry returns the flowed region it used"
+        );
     }
 
     #[test]
@@ -3067,7 +3077,8 @@ mod tests {
     #[test]
     fn no_page_text_needs_no_thread_measurement() {
         let region = Rect::new(0.0, 0.0, 200.0, 100.0);
-        let mut content = vec![Content::Made(Box::new(text(1, "ONE TOP")), Some(region), false), Content::Made(Box::new(text(2, "")), Some(region), false)];
+        let mut content =
+            vec![Content::Made(Box::new(text(1, "ONE TOP")), Some(region), false), Content::Made(Box::new(text(2, "")), Some(region), false)];
         let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         FLOWS.with(|n| n.set(0));
         let compared = see_page_type(&mut content, &[], &[], Some(&infos));

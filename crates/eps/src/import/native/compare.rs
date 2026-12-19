@@ -410,29 +410,40 @@ impl FlowedPaths {
 impl FlowedThread {
     fn matches(&self, doc: &Document, thread: &[NodeId]) -> bool {
         thread.len() == self.frames.len()
-            && thread
-                .iter()
-                .zip(&self.frames)
-                .all(|(&id, old)| id == old.id && doc.node_arc(id).is_some_and(|node| same_thread_frame(node, old)))
+            && thread.iter().zip(&self.frames).all(|(&id, old)| id == old.id && doc.node_arc(id).is_some_and(|node| same_thread_frame(node, old)))
     }
 
     fn refresh(&mut self, doc: &Document, ids: &[NodeId], budget: &mut usize) {
         let old: std::collections::HashMap<_, _> = std::mem::take(&mut self.regions).into_iter().collect();
         let Some(frames) = ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<Vec<_>>>() else { return };
-        let Some(texts) = frames.iter().map(|node| match &node.kind {
-            NodeKind::Text(text) => Some(text.as_ref()),
-            _ => None,
-        }).collect::<Option<Vec<_>>>() else { return };
+        let Some(texts) = frames
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::Text(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
         if frames.len() != self.frames.len() || frames.iter().zip(&self.frames).any(|(a, b)| a.id != b.id) {
             return;
         }
-        let paths: Vec<_> = frames.iter().zip(&texts).map(|(node, text)| {
-            (old.contains_key(&node.id) && matches!(text.kind, vectorcraft_doc::TextKind::OnPath { .. })).then_some(node.as_ref())
-        }).collect();
+        let paths: Vec<_> = frames
+            .iter()
+            .zip(&texts)
+            .map(|(node, text)| {
+                (old.contains_key(&node.id) && matches!(text.kind, vectorcraft_doc::TextKind::OnPath { .. })).then_some(node.as_ref())
+            })
+            .collect();
         let Some(measured) = measure_thread(&texts, &paths, budget) else { return };
-        self.regions = ids.iter().zip(measured).filter_map(|(&id, (text, glyphs))| {
-            old.get(&id)?.text.split_whitespace().eq(text.split_whitespace()).then_some((id, FlowedRegion { text, glyphs: glyphs? }))
-        }).collect();
+        self.regions = ids
+            .iter()
+            .zip(measured)
+            .filter_map(|(&id, (text, glyphs))| {
+                old.get(&id)?.text.split_whitespace().eq(text.split_whitespace()).then_some((id, FlowedRegion { text, glyphs: glyphs? }))
+            })
+            .collect();
         self.frames = frames;
     }
 }
