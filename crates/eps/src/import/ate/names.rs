@@ -99,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 23] = [
+const CHAR_FEATURES: [Key; 24] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -118,6 +118,7 @@ const CHAR_FEATURES: [Key; 23] = [
     ("StrokeColor", "54", Kind::Paint),
     ("FillFlag", "56", Kind::Other),
     ("StrokeFlag", "57", Kind::Other),
+    ("FillOverPrint", "59", Kind::Other),
     ("StrokeOverPrint", "60", Kind::Other),
     ("LineCap", "61", Kind::Other),
     ("LineJoin", "62", Kind::Other),
