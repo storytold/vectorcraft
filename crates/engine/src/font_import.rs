@@ -17,8 +17,11 @@ use skrifa::{
 use std::collections::BTreeMap;
 use vectorcraft_doc::{Appearance, Document, Node};
 
+mod woff2;
+
 pub const MAX_FONT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const CMD: &str = "document.importFontOutlines";
+const STANDALONE: &str = "Choose a standalone TTF, OTF, WOFF, or WOFF2 font.";
 
 #[derive(Default)]
 struct Outline {
@@ -73,9 +76,13 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
             error.to_string()
         }
     })?;
+    let decoded = match decoded {
+        None if bytes.starts_with(b"wOF2") => Some(woff2::decode(bytes, MAX_FONT_IMPORT_BYTES)?),
+        decoded => decoded,
+    };
     let bytes = decoded.as_deref().unwrap_or(bytes);
     if !matches!(bytes.get(..4), Some(b"OTTO" | b"\0\x01\0\0" | b"true")) {
-        return Err("Choose a standalone TTF, OTF, or WOFF font.".into());
+        return Err(STANDALONE.into());
     }
     let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
     let font = FontRef::new(bytes).map_err(|_| "Choose a readable TTF or OTF file.")?;
@@ -269,6 +276,27 @@ mod tests {
         assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["advance"], 530);
         assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["leftBearing"], 30);
         assert!(import(&bytes[..32], "A").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn woff2_outlines_and_metrics_match_the_source_font() -> Result<(), String> {
+        let mut glyph = Rect::new(30., -100., 320., 600.).to_path(0.1);
+        glyph.extend(Rect::new(90., 0., 260., 500.).to_path(0.1).reverse_subpaths());
+        let letters = Letters::from([('A', (glyph, 530))]);
+        for format in ["ttf", "otf"] {
+            let source = export(&letters, "Web Font", "", format)?;
+            let web = woff2::write::woff2(&source)?;
+            assert_eq!(woff2::write::transforms(&web, b"glyf"), format == "ttf");
+            let expected = import(&source, "A")?;
+            let doc = import(&web, "A")?;
+            assert_eq!(doc.unknown[KEY], expected.unknown[KEY], "{format}");
+            assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["advance"], 530, "{format}");
+            assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["leftBearing"], 30, "{format}");
+            let path = |doc: &Document| collect(doc, "", 800).map(|letters| letters[&'A'].0.to_svg());
+            assert_eq!(path(&doc)?, path(&expected)?, "{format}");
+            assert_eq!(import(&web[..40], "A").err().as_deref(), Some("The WOFF2 file could not be decoded."), "{format}");
+        }
         Ok(())
     }
 

@@ -281,6 +281,55 @@ fn type_in_perspective_in_a_group_with_a_geometry_effect_exports_projected() {
     assert!((bb.x0 - b.x0).abs() < 1e-6 && (bb.y1 - b.y1).abs() < 1e-6, "{bb:?} {b:?}");
 }
 
+/// Convert All Text to Outlines outlines type on a perspective plane as it is drawn there, not flat.
+#[test]
+fn flattening_type_in_perspective_to_outlines_keeps_it_on_its_plane() {
+    let (mut s, rect) = persp_session();
+    s.execute("edit.clear", &json!({"ids": [rect.0]})).unwrap();
+    let id = persp_text(&mut s);
+    let baked = vectorcraft_render::effects::bake_document(&s.doc().unwrap().doc).unwrap();
+    let drawn = baked.node(id).unwrap().geometric_bounds().unwrap();
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{r}");
+    let out = node(&s, NodeId(ids[0].as_u64().unwrap()));
+    let mut text = false;
+    out.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    assert!(!text, "outlined");
+    let got = out.geometric_bounds().unwrap();
+    let near =
+        (got.x0 - drawn.x0).abs() < 1e-6 && (got.y0 - drawn.y0).abs() < 1e-6 && (got.x1 - drawn.x1).abs() < 1e-6 && (got.y1 - drawn.y1).abs() < 1e-6;
+    assert!(near, "{got:?} drawn {drawn:?}");
+}
+
+/// Type on a perspective plane that clips keeps clipping by the region the canvas clips by once its
+/// outlines replace it; in a group that clips, too, where the art is opaque and stays objects.
+#[test]
+fn flattening_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
+    use vectorcraft_render::effects::clip_outline;
+
+    for (nested, opacity) in [(false, 100), (true, 100), (false, 50)] {
+        let (mut s, rect) = persp_session();
+        s.execute("edit.clear", &json!({"ids": [rect.0]})).unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 400, "y": 250, "width": 300, "height": 250})).unwrap()["id"].as_u64().unwrap();
+        let mut clip = persp_text(&mut s).0;
+        if nested {
+            s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+            clip = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        let mask = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [art], "opacity": opacity})).unwrap();
+        let want = clip_outline(&node(&s, NodeId(clip))).unwrap().0.bounding_box();
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [mask], "textToOutlines": true})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        out.walk(&mut |c| assert!(!matches!(c.kind, NodeKind::Text(_)), "outlined"));
+        // Opaque art keeps its clip group; transparent art becomes the regions inside the clip.
+        let got = if opacity == 100 { clip_outline(&out).unwrap().0.bounding_box() } else { out.geometric_bounds().unwrap() };
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 0.01), "nested {nested}, opacity {opacity}: {got:?}, clipped to {want:?}");
+    }
+}
+
 #[test]
 fn moving_type_in_perspective_moves_its_projection() {
     let (mut s, rect) = persp_session();
