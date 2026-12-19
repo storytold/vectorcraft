@@ -306,7 +306,7 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         let c = [fields.number("centerX").unwrap_or(0.5).clamp(0.0, 1.0), fields.number("centerY").unwrap_or(0.5).clamp(0.0, 1.0)];
         let zoom = fields.text("method").is_some_and(|m| m.eq_ignore_ascii_case("zoom"));
         let mut next = c;
-        let (mut running, mut committed) = (false, false);
+        let (mut running, mut committed) = ([false; 2], [false; 2]);
         let unit: RangeInclusive<f64> = 0.0..=1.0;
         let row = Row::new().show(ui, |ui, _| {
             let picker = PointPicker::new(Bind::given([Mixed::Same(c[0]), Mixed::Same(c[1])]), unit.clone(), unit.clone())
@@ -314,8 +314,8 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                 .id_salt("point")
                 .backdrop(move |cx: &ContentPainterCx, rect: Rect| blur_pattern(cx, rect, c, zoom))
                 .show(ui);
-            running |= runs(picker.events.last());
-            committed |= picker.events.committed().is_some();
+            running.fill(runs(picker.events.last()));
+            committed.fill(picker.events.committed().is_some());
             if let Some([Mixed::Same(x), Mixed::Same(y)]) = picker.events.landed().cloned() {
                 next = [x, y];
             }
@@ -327,8 +327,8 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                         .commit_decimals(1)
                         .id_salt(axis)
                         .show(ui);
-                    running |= runs(shown.edit.events.last());
-                    committed |= shown.edit.events.committed().is_some();
+                    running[axis] |= runs(shown.edit.events.last());
+                    committed[axis] |= shown.edit.events.committed().is_some();
                     if let Some(v) = shown.edit.events.landed().cloned().flatten() {
                         next[axis] = v / 100.0;
                     }
@@ -337,11 +337,12 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         });
         // Only a committed value is rounded. While a drag or typing runs, the rows hold the exact value it proposes (the
         // control takes a rounded value for a change made outside it and ends the gesture), and a cancel puts back the
-        // exact value from before.
-        let settle = |v: f64| if committed && !running { center_round(v.clamp(0.0, 1.0)) } else { v.clamp(0.0, 1.0) };
-        if next != c || committed {
-            fields.set("centerX", settle(next[0]));
-            fields.set("centerY", settle(next[1]));
+        // exact value from before. A number field commits only its own coordinate; the point picker commits both.
+        for (axis, key) in ["centerX", "centerY"].into_iter().enumerate() {
+            if next[axis] != c[axis] || committed[axis] {
+                let v = next[axis].clamp(0.0, 1.0);
+                fields.set(key, if committed[axis] && !running[axis] { center_round(v) } else { v });
+            }
         }
         row.output
     })
