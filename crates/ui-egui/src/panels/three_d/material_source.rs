@@ -234,7 +234,7 @@ fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
     {
         let source =
             keyed(&model.materials[..], |material: &Material| material.id().to_owned()).with_text(|material| Cow::Borrowed(material.title()));
-        TileGrid::new(tl!("AmbientCG results"))
+        let _ = TileGrid::new(tl!("AmbientCG results"))
             .select(SelectMode::Single)
             .activate(ActivateOn::Click)
             .selection(Bind::bound(&mut selection))
