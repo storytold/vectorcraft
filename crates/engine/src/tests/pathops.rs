@@ -1870,9 +1870,9 @@ fn split_into_grid_refuses_cells_lost_to_rounding() {
         (4.1, 2, 12.0, "size", 1e-15),
         // The first cell has a size at 0, and the last has none at 588.
         (0.0, 50, 12.0, "total", 588.0000000000012),
-        // Coordinates near 1e16 are 2 pt apart.
-        (1e16, 2, 12.0, "size", 0.9),
-        (-1e16, 2, 12.0, "size", 0.9),
+        // Coordinates near 3e6, which the canvas holds, are about 4.7e-10 pt apart.
+        (3e6, 4, 12.0, "size", 1.5e-10),
+        (-3e6, 4, 12.0, "size", 1.5e-10),
     ] {
         for (s, original, params, result) in grid_each_way(origin, n, gutter, key, value) {
             assert!(result.is_err(), "cells with no size at {origin}: {params}: {result:?}");
@@ -1891,9 +1891,10 @@ fn split_into_grid_keeps_small_cells() {
         (0.0, 4, 0.3, "total", 0.900000001),
         (4.1, 4, 0.3, "total", 0.900000001),
         (-0.45, 500, 0.0, "total", 1e-9),
-        (1e16, 2, 12.0, "size", 4.0),
-        (-1e16, 2, 12.0, "size", 4.0),
-        (-5e15, 2, 1e16, "size", 4.0),
+        (3e6, 2, 12.0, "size", 1e-6),
+        (-3e6, 2, 12.0, "size", 1e-6),
+        // A size given for each cell is kept however small it is beside the gutters.
+        (-2e6, 2, 4e6, "size", 1e-9),
     ] {
         for (s, _, params, result) in grid_each_way(origin, n, gutter, key, value) {
             let cells = ids(&result.unwrap_or_else(|e| panic!("{origin}: {params}: {e}")));
