@@ -394,14 +394,16 @@ fn fitted_size(
     // With Use Preview Bounds the values measure the visual box as drawn, whose margins around the
     // geometric box (left, top, right, bottom) scale with the strokes or stay. The margins of
     // `vs`, the visual box without the strokes in symbols' art, scale; those strokes keep their
-    // weight when an instance scales, so the rest of the margins stay. Type measured by its glyphs
-    // is measured as drawn after each scale tried instead (below).
+    // weight when an instance scales, so the rest of the margins stay, unless the scale scales the
+    // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
+    // each scale tried instead (below).
+    let options = scaling_options(s, p);
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
         v
     } else {
-        with_anchors(scaling_box(d, ids, &frame)?).unwrap_or(g)
+        with_anchors(scaling_box(d, ids, &frame, options.symbol_art_strokes)?).unwrap_or(g)
     };
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
@@ -409,7 +411,6 @@ fn fitted_size(
     let fixed_margins = [all[0] - m[0] + (all[2] - m[2]), all[1] - m[1] + (all[3] - m[3])];
     let to = frame.to_local(target);
     let to_local = frame.to_doc().inverse();
-    let options = scaling_options(s, p);
     // Only directly transformed area type outside perspective can reflow in apply_transform.
     // A normal transform models every other root, including groups containing area type.
     let resize_areas = anchors.is_none() && transforms_objects(p) && bool_or(p, "typeAreas", false);
@@ -532,7 +533,7 @@ fn fitted_size(
     let fit_axis = linked_axis.or(auto_height_axis);
     let gp = craft_geom::reference_point(g, refi);
     let sp = craft_geom::reference_point(vs, refi);
-    let spans = || Spans::measure(d, ids, &frame, strokes).map_err(|_| symbol_geometry_limit());
+    let spans = || Spans::measure(d, ids, &frame, strokes, options.symbol_art_strokes).map_err(|_| symbol_geometry_limit());
     let closed_fit = |sx, sy| {
         let scale = about(rp, Affine::scale_non_uniform(sx, sy));
         // The geometric reference moves with the art. The scaling margins grow by the strokes'
@@ -1024,11 +1025,13 @@ fn reference_index(p: &Value) -> Result<usize> {
     Ok(reference.min(8.0) as usize)
 }
 
-/// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it, with
-/// symbol instances measured without the strokes in their art
-/// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
-fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Option<Rect>> {
-    let symbols = d.symbol_boxes().with_exact_geometry().without_art_strokes();
+/// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the
+/// part of it that scales with the strokes. Symbol instances are measured without the strokes in
+/// their art ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]) unless `art_strokes`, when
+/// the scale scales those strokes too.
+fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, art_strokes: bool) -> Result<Option<Rect>> {
+    let symbols = d.symbol_boxes().with_exact_geometry();
+    let symbols = if art_strokes { symbols } else { symbols.without_art_strokes() };
     let to_local = frame.to_doc().inverse();
     ids.iter().filter_map(|id| d.node(*id)).try_fold(None, |acc, n| {
         let b = n.transform_bounds_in(&symbols, to_local, true);

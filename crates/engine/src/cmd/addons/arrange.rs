@@ -219,6 +219,16 @@ fn scaling_params(p: &Value, strokes: bool, corners: bool) -> Value {
     if let Some(v) = p.get("patterns").filter(|v| v.is_boolean()) {
         q["patterns"] = v.clone();
     }
+    with_art_strokes(p, q)
+}
+
+/// `q` with the `symbolArtStrokes` value of the command's params `p`. That one is absent on a first
+/// run, which takes General › Scale Strokes in Symbol Instances, and present when its journal entry
+/// is replayed ([`scaling`] notes it).
+fn with_art_strokes(p: &Value, mut q: Value) -> Value {
+    if let Some(v) = p.get("symbolArtStrokes").filter(|v| v.is_boolean()) {
+        q["symbolArtStrokes"] = v.clone();
+    }
     q
 }
 
@@ -403,7 +413,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let &[a, b] = roots.as_slice() else { return Err(bad(C, "select exactly two objects")) };
     let (ba, bb) = (box_of(s, a)?, box_of(s, b)?);
-    let to = |o: &OrientedBox| place(o.center(), size.then(|| (o.rect.width(), o.rect.height())), strokes, corners);
+    let to = |o: &OrientedBox| with_art_strokes(p, place(o.center(), size.then(|| (o.rect.width(), o.rect.height())), strokes, corners));
     let xfs = [(a, object_bounds_transform(s, &to(&bb), a)?), (b, object_bounds_transform(s, &to(&ba), b)?)];
     transform_each(s, "Swap Objects", p, strokes, corners, &xfs)?;
     Ok(json!({}))
@@ -433,7 +443,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => None,
         };
-        xfs.push((id, object_bounds_transform(s, &place(b.center(), size, strokes, corners), top)?));
+        xfs.push((id, object_bounds_transform(s, &with_art_strokes(p, place(b.center(), size, strokes, corners)), top)?));
     }
     let p = scaling_params(p, strokes, corners);
     let mut sc = scaling(s, &p);
@@ -466,7 +476,8 @@ fn size(s: &mut Session, p: &Value) -> Result<Value> {
     let reference = whole_in(p, "reference", (0, 8), C)?.unwrap_or(4);
     let strokes = scale_strokes(s, p, C)?;
     let corners = scale_corners(s, p, C)?;
-    let mut q = json!({ "reference": reference, "strokes": strokes, "corners": corners, "proportional": proportional && (width.is_none() || height.is_none()) });
+    let q = json!({ "reference": reference, "strokes": strokes, "corners": corners, "proportional": proportional && (width.is_none() || height.is_none()) });
+    let mut q = with_art_strokes(p, q);
     if let Some(w) = width {
         q["width"] = json!(w);
     }
@@ -564,7 +575,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut xf = Affine::IDENTITY;
         if let Some(q) = &wanted {
-            let mut q = q.clone();
+            let mut q = with_art_strokes(p, q.clone());
             q["reference"] = json!(reference);
             q["strokes"] = json!(strokes);
             q["corners"] = json!(corners);
@@ -588,7 +599,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if wanted.is_some() {
-            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners };
+            let art_strokes = p.get("symbolArtStrokes").and_then(Value::as_bool);
+            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners, art_strokes };
             xf = fit_turned(s, id, (xf, turned), fit).ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
         }
         if still(&xf) {
@@ -644,7 +656,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     if xfs.is_empty() && !restack {
         return Ok(count);
     }
-    let q = json!({ "strokes": strokes, "corners": corners, "patterns": patterns });
+    let q = with_art_strokes(p, json!({ "strokes": strokes, "corners": corners, "patterns": patterns }));
     let ids: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
     let mut sc = scaling(s, &q);
     sc.patterns = transform_patterns(s, &q, &ids)?;
@@ -731,6 +743,8 @@ struct Fit {
     strokes: bool,
     /// Scale Corners.
     corners: bool,
+    /// The `symbolArtStrokes` value of the command's params, else the preference.
+    art_strokes: Option<bool>,
 }
 
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
@@ -740,8 +754,12 @@ struct Fit {
 /// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
 /// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size.
 fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit) -> Option<Affine> {
-    let Fit { at, refi, goal, strokes, corners } = fit;
-    let sc = scaling(s, &json!({ "strokes": strokes, "corners": corners }));
+    let Fit { at, refi, goal, strokes, corners, art_strokes } = fit;
+    let mut q = json!({ "strokes": strokes, "corners": corners });
+    if let Some(on) = art_strokes {
+        q["symbolArtStrokes"] = json!(on);
+    }
+    let sc = scaling(s, &q);
     let how = s.bounds_measure();
     let d = &s.doc().ok()?.doc;
     let symbols = d.symbol_boxes();
@@ -1127,7 +1145,7 @@ fn sort(s: &mut Session, p: &Value) -> Result<Value> {
                 json!({ "width": w * k, "height": h * k, "strokes": strokes, "corners": corners })
             }
         };
-        xfs.push((o.id, object_bounds_transform(s, &q, o.id)?));
+        xfs.push((o.id, object_bounds_transform(s, &with_art_strokes(p, q), o.id)?));
     }
     transform_each(s, "Sort Objects", p, strokes, corners, &xfs)?;
     Ok(count)

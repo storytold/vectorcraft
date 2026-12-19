@@ -81,12 +81,17 @@ fn editable_guides(s: &Session) -> Result<Vec<vectorcraft_doc::Guide>> {
 }
 
 /// What a transform command scales besides geometry: Scale Strokes & Effects and Scale Corners from
-/// its `strokes` and `corners` params, else the preferences. The values join the command's journal
-/// entry, so replaying it scales the same way whatever the preferences are then.
+/// its `strokes` and `corners` params, else the preferences, and with strokes scaling, the strokes
+/// in symbol instances' art from its `symbolArtStrokes` param, else General › Scale Strokes in
+/// Symbol Instances. The values join the command's journal entry, so replaying it scales the same
+/// way whatever the preferences are then.
 pub(crate) fn scaling(s: &mut Session, p: &Value) -> Scaling {
     let sc = scaling_options(s, p);
     s.note_journal("strokes", json!(sc.strokes));
     s.note_journal("corners", json!(!sc.keep_corners));
+    if sc.strokes {
+        s.note_journal("symbolArtStrokes", json!(sc.symbol_art_strokes));
+    }
     sc
 }
 
@@ -98,6 +103,7 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
         strokes,
         effects: strokes.then_some(vectorcraft_render::effects::scale_effect),
         keep_type_strokes: !strokes,
+        symbol_art_strokes: strokes && bool_or(p, "symbolArtStrokes", s.prefs.scale_symbol_art_strokes),
         keep_corners: !corners,
         ..Scaling::default()
     }
@@ -145,7 +151,8 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 8] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 9] =
+    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -359,6 +366,9 @@ fn apply_transform_moving_guides(
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
             options["corners"] = json!(!sc.keep_corners);
+            if sc.strokes {
+                options["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+            }
         }
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);

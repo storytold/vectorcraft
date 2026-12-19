@@ -189,6 +189,7 @@ mod repeat_edit;
 mod repeater;
 mod save;
 mod saveoptions;
+mod scale_symbol_art_strokes;
 mod scalestrokes;
 mod script_actions;
 mod script_console;

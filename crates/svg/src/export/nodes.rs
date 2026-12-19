@@ -965,7 +965,9 @@ impl Writer<'_> {
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                 let extras = n.extras();
-                let overridden = !extras.symbol_overrides.is_empty() || vectorcraft_brush::stain(n).is_some();
+                let overridden = !extras.symbol_overrides.is_empty()
+                    || vectorcraft_brush::stain(n).is_some()
+                    || vectorcraft_doc::symbol_overrides::scales_art_strokes(n);
                 let custom = overridden || extras.repeater_color.is_some();
                 if nesting <= MAX_SYMBOL_NEST
                     && let Some(s) = self.symbol_lookup.symbol(symbol)
@@ -1687,13 +1689,17 @@ impl Writer<'_> {
 
     /// The reusable SVG definition for this symbol's base art or sampled Lab appearance, which
     /// instance `inst` can `<use>` with transform `xf` (the `<use>`'s own: the instance's
-    /// transform after those of the instances it sits in), written on first use. Stains and
-    /// overrides still use the per-instance path, as do transforms that cannot reproduce the same
+    /// transform after those of the instances it sits in), written on first use. Stains,
+    /// overrides and scaled art strokes still use the per-instance path, as do transforms that cannot reproduce the same
     /// appearance with a reference ([`Reuse`]). When trimming, check stroke placement even when
     /// writing into a transformed definition.
     fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
-        if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
+        if self.tiny()
+            || vectorcraft_brush::stain(inst).is_some()
+            || !inst.extras().symbol_overrides.is_empty()
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst)
+        {
             return None;
         }
         let ink = if inst.extras().repeater_color.is_some() { Some(sampled_symbol_ink(inst)?) } else { None };

@@ -126,6 +126,10 @@ pub struct Prefs {
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Scale Strokes in Symbol Instances (off by default): with Scale Strokes & Effects
+    /// on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance
+    /// only ([`vectorcraft_doc::Node::art_stroke_scale`]). Off, they keep their weight.
+    pub scale_symbol_art_strokes: bool,
     /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
     /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
     /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
@@ -743,6 +747,7 @@ impl Default for Prefs {
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,

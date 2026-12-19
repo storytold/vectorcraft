@@ -303,7 +303,7 @@ pub(crate) fn painted_brush_width(symbols: &SymbolBoxes, symbol: &str) -> Option
         symbols.measure_art(symbol, |art| {
             art.walk(&mut |n| {
                 let nested = match &n.kind {
-                    NodeKind::SymbolInstance { symbol, .. } => painted_brush_width(symbols, symbol),
+                    NodeKind::SymbolInstance { symbol, .. } => painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale()),
                     _ => None,
                 };
                 width = width.into_iter().chain(nested).reduce(f64::max);
@@ -1057,7 +1057,7 @@ fn placed_fallback_bounds(
 }
 
 /// Symbol fallback keeps loaded placements in its art too. Unmodified instances share native
-/// source bounds; overrides keep separate measurements. Each placement maps those bounds afresh.
+/// source bounds; overrides and scaled art strokes keep separate measurements. Each placement maps those bounds afresh.
 fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, work: &OutputWork) -> Option<Rect> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
     let reach = art_effects_reach(symbols, n);
@@ -1072,7 +1072,7 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
             let key = SymbolExtentKey {
                 document: std::ptr::from_ref(symbols.document()),
                 source: Arc::as_ptr(source),
-                instance: (!n.extras().symbol_overrides.is_empty()).then_some(n.id),
+                instance: (!n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)).then_some(n.id),
                 placed_depth: work.depth.get(),
                 placed_prefix: work.placed_prefix.borrow().clone(),
                 after_reshape,
@@ -1317,6 +1317,7 @@ fn art_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 
 /// [`art_effects_reach`], measured as Preview draws the art when `baked` is true: in an envelope
 /// with Distort Appearance, which bakes the art's effects into its paths in Outline view too.
+/// The returned reach grows in proportion to any increase in the instance's art stroke scale above 1.
 fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
     let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
@@ -1335,7 +1336,7 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
             return 0.0;
         }
         let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear)).unwrap_or(0.0);
-        return symbols.outline_reach(symbol, [m0, m1, m2, m3], &measure);
+        return symbols.outline_reach(symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0);
     }
     if !symbols.has_effects(symbol) {
         return 0.0;
@@ -1345,7 +1346,7 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
             crate::placed_document::LayerMode::now().filter(|m| m.outline).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
         symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear)).unwrap_or(0.0)
     };
-    symbols.effects_reach(symbol, [m0, m1, m2, m3], &measure)
+    symbols.effects_reach(symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
 }
 
 /// How far the effects in symbol art `art`, placed by the linear part `[m0, m1, m2, m3]`, paint past

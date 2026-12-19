@@ -997,7 +997,7 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
 /// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
-/// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
+/// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
@@ -1014,8 +1014,9 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
             if let (Some(s), NodeKind::SymbolInstance { symbol, .. }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
             {
-                let reach = if s.art_strokes() { art.reach } else { 0.0 };
-                o = o.max(reach + s.brush_pad(symbol));
+                let k = c.art_stroke_scale();
+                let reach = if s.art_strokes() { art.reach * k.max(1.0) } else { 0.0 };
+                o = o.max(reach + s.scaled_brush_pad(symbol, k));
             }
         });
     }
