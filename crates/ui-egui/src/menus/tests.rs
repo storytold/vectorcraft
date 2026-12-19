@@ -1860,6 +1860,104 @@ fn change_case_from_the_menu_keeps_the_selection_while_threaded_text_flows() {
     assert_eq!(plain(&app, a) + &plain(&app, b), story, "only the selected characters changed");
 }
 
+/// Two threaded frames of `lead BBBBBBBBBBBBBBBB tail tail tail` (with the long word in small
+/// letters when not `capitals`), at 12 pt: the first is one line deep and as wide as halfway between
+/// its line with the long word in small letters and with it in capitals, as point type sets them, so
+/// the word in capitals starts the second frame and in small letters fits the first. → (the app, the
+/// first frame, the second, the word in small letters and in capitals, the story)
+fn frames_a_case_change_flows(capitals: bool) -> (VectorcraftApp, u64, u64, &'static str, &'static str, String) {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let (lower, upper) = ("bbbbbbbbbbbbbbbb", "BBBBBBBBBBBBBBBB");
+    let mut width = |words: String| {
+        let id = app.run("text.create", json!({"x": 10, "y": 250, "text": words, "size": 12})).unwrap()["id"].as_u64().unwrap();
+        let w = case_text(&app, id).cached_bounds.unwrap().width();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("edit.clear", json!({})).unwrap();
+        w
+    };
+    let (narrow, wide) = (width(format!("lead {lower}")), width(format!("lead {upper}")));
+    assert!(wide > narrow + 4.0, "the capitals are wider: {narrow} and {wide}");
+    let story = format!("lead {} tail tail tail", if capitals { upper } else { lower });
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": (narrow + wide) / 2.0, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 300, "y": 10, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("text.thread.create", json!({})).unwrap();
+    if capitals {
+        assert!(case_text(&app, b).plain_text().starts_with(upper), "the word in capitals starts the second frame");
+    } else {
+        assert!(case_text(&app, a).plain_text().starts_with(&format!("lead {lower}")), "the word in small letters fits the first frame");
+    }
+    (app, a, b, lower, upper, story)
+}
+
+/// The type object `id` of the active document.
+fn case_text(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("not type"),
+    }
+}
+
+/// #8521: when Type > Change Case makes the characters selected at the start of the second frame
+/// of a threaded story narrow enough to fit the first frame's last line, they flow back into the
+/// first frame, and the Type tool selects them there, not the characters that now start the second
+/// frame. Undo puts them back, with the second frame selected as before.
+#[test]
+fn change_case_from_the_menu_follows_the_changed_characters_into_the_frame_before() {
+    let (mut app, a, b, lower, upper, story) = frames_a_case_change_flows(true);
+    let plain = |app: &VectorcraftApp, id: u64| case_text(app, id).plain_text();
+    let at = plain(&app, a).len();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": upper.len()}));
+    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
+    assert_eq!(plain(&app, a)[at..at + lower.len()], *lower, "the small letters fit the first frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), at, at + lower.len())));
+    assert!(app.session.active().unwrap().selection.contains(vectorcraft_doc::NodeId(a)));
+    assert_eq!(plain(&app, a) + &plain(&app, b), story.replace(upper, lower), "only the selected characters changed");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain(&app, a) + &plain(&app, b), story);
+    assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(b)]);
+}
+
+/// #8521: with both frames of the story selected, the changed characters that the capitals push
+/// into the second frame are selected there, both frames stay selected, and Undo leaves a caret in
+/// the second frame, not a selection over the characters now at those offsets.
+#[test]
+fn change_case_from_the_menu_with_both_frames_selected_leaves_a_caret_after_undo() {
+    let (mut app, a, b, lower, upper, story) = frames_a_case_change_flows(false);
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 5, "caret": 5 + lower.len()}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert!(case_text(&app, b).plain_text().starts_with(upper), "the capitals flowed into the second frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(b), 0, upper.len())));
+    let both = vec![vectorcraft_doc::NodeId(a), vectorcraft_doc::NodeId(b)];
+    assert_eq!(app.session.active().unwrap().selection.objects, both);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(case_text(&app, a).plain_text() + &case_text(&app, b).plain_text(), story);
+    let after = crate::panels::character::text_editing(&app);
+    assert!(after.is_some_and(|(id, s, e)| id == vectorcraft_doc::NodeId(b) && s == e), "a caret in the second frame: {after:?}");
+}
+
+/// #8521: when the characters Change Case selects flow into a frame that cannot be selected (here
+/// a locked one), the Type tool keeps editing its frame, with a caret where they were.
+#[test]
+fn change_case_from_the_menu_leaves_a_caret_when_the_characters_flow_into_a_locked_frame() {
+    let (mut app, a, b, lower, upper, story) = frames_a_case_change_flows(true);
+    app.run("object.lock", json!({"ids": [a]})).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": upper.len()}));
+    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
+    assert_eq!(case_text(&app, a).plain_text() + &case_text(&app, b).plain_text(), story.replace(upper, lower));
+    assert!(case_text(&app, a).plain_text().contains(lower), "the small letters flowed into the locked frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(b), 0, 0)));
+    assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(b)]);
+}
+
 /// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
 /// the story, not only the frame the Type tool edits.
 #[test]
