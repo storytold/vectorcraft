@@ -95,6 +95,8 @@ pub struct HitOptions {
     /// [`Self::path_only`] and in outline. Clipping paths and guides are still hit on their
     /// outline only. [`hit_test`] and [`objects_at`] try every other object first.
     pub unfilled_interiors: bool,
+    /// Pass over locked layers and their contents when sampling visible art.
+    pub skip_locked_layers: bool,
 }
 
 impl Default for HitOptions {
@@ -112,6 +114,7 @@ impl Default for HitOptions {
             area_type_interior: false,
             ignore_layer_preview: false,
             unfilled_interiors: false,
+            skip_locked_layers: false,
             scope: None,
         }
     }
@@ -127,6 +130,12 @@ impl HitOptions {
 
     fn hits_fill(self, appearance: &crate::Appearance) -> bool {
         if self.painted_coverage { appearance.has_drawn_fill() } else { appearance.has_visible_fill() }
+    }
+}
+
+impl HitOptions {
+    fn skips_locked_layer(self, node: &Node) -> bool {
+        self.skip_locked_layers && node.locked && node.is_layer()
     }
 }
 
@@ -940,6 +949,10 @@ pub fn hit_test_fill(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
 
 /// Topmost visible art for read-only sampling, including locked objects and art outside the
 /// editing scope. Template layers participate unless [`HitOptions::hide_templates`] is set.
+/// Topmost visible art for read-only sampling: locked objects and template layers participate,
+/// including art outside the editing scope, except that with `HitOptions::skip_locked_layers` set a
+/// locked layer (a template layer too) and its contents are passed over. This never changes their
+/// editability.
 pub fn hit_test_visible(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, false)
 }
@@ -1683,7 +1696,7 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
     }
     let mut chain = Vec::new();
     for layer in doc.layers.iter().rev() {
-        if !opt.reaches_visible(layer, editable_only) {
+        if opt.skips_locked_layer(layer) || !opt.reaches_visible(layer, editable_only) {
             continue;
         }
         // Pattern editing mode: only the tile art is editable.
@@ -2226,13 +2239,13 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
 
 /// Can a click hit `c`, the child `i` of `parent`, or something inside it, wherever it is? Not
 /// when it is hidden, when it can't be edited (`editable_only`), when it is a ruler guide or a
-/// guide while guides are locked or hidden, or when it is the part of a Shaper group that isn't
-/// shown.
+/// guide while guides are locked or hidden, when it is a locked layer and `skip_locked_layers` is
+/// set, or when it is the part of a Shaper group that isn't shown.
 fn may_reach(parent: &Node, i: usize, c: &Node, opt: HitOptions, editable_only: bool) -> bool {
     if shaper_hides(parent, i, opt.scope) {
         return false;
     }
-    if !opt.reaches_visible(c, editable_only) {
+    if opt.skips_locked_layer(c) || !opt.reaches_visible(c, editable_only) {
         return false;
     }
     // A ruler guide is picked by the guide commands, never by an object hit test.

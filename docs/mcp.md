@@ -10761,8 +10761,9 @@ effect geometry. Linked files are read on a click, within the caller's read root
 Nested linked files use cached art when their full bytes are stored in the document or available from a cached source
 the caller may read. With the Live Paint Bucket, Alt+Shift-click samples only the color at the pointer into the active paint default through
 `paint.sampleColor {color, ids: []}`. The options live in the preferences:
-`eyedropper.setOptions {sampleSize?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key `eyedropper`) reads and
-sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
+`eyedropper.setOptions {sampleSize?, ignoreLockedLayers?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key
+`eyedropper`) reads and sets them; `ignoreLockedLayers` is a bool, default false, that skips locked layers and their
+contents when picking a source; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
 `{color, transparency, overprint, weight, cap, join, miter, dash}`), `character` and `paragraph`, and a bool for a
 branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
 the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
