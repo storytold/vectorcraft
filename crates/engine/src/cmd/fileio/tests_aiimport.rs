@@ -3390,6 +3390,103 @@ fn a_thread_measures_and_draws_in_the_subset_covering_the_story() {
     assert_eq!(first.file_fonts_in_use(), [second], "the first frame draws in the same subset used to measure it");
 }
 
+/// Two threaded frames: the first sets a narrow letter in each of `families` fonts the file carries
+/// for it, the second a story in one more, which flows back into the first. Returns the frames and
+/// the second frame's font.
+fn thread_in_many_fonts(families: usize) -> (Document, NodeId, NodeId, vectorcraft_doc::FileFont) {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let last = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let style = imported_frame(&doc, a).runs[0].style.clone();
+    let mut fonts = vec![];
+    let mut runs = vec![];
+    for i in 0..families {
+        let family = format!("Zyxwvu Narrow {i}");
+        let info = vectorcraft_text::FileFontInfo {
+            family: family.clone(),
+            style: last.style.clone(),
+            postscript: format!("ZyxwvuNarrow{i}-Regular"),
+            ascent: 800.0,
+            descent: -200.0,
+            fs_type: None,
+        };
+        let outline = kurbo::Shape::to_path(&kurbo::Rect::new(5.0, 0.0, 45.0, 700.0), 0.1);
+        let bytes = vectorcraft_text::build_file_font(&info, &[vectorcraft_text::FileGlyph { ch: 'n', outline, advance: 50.0 }]).unwrap();
+        let key = format!("narrow-{i}");
+        doc.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+        fonts.push(vectorcraft_doc::FileFont { family: family.clone(), style: last.style.clone(), key });
+        runs.push(vectorcraft_doc::TextRun::new("n", vectorcraft_doc::CharStyle { font_family: family, ..style.clone() }));
+    }
+    let images = doc.images.clone();
+    for (id, runs, fonts) in [(a, runs, fonts), (b, vec![vectorcraft_doc::TextRun::new(format!(" {story}"), style)], vec![last.clone()])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = runs;
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+        assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    }
+    (doc, a, b, last)
+}
+
+/// A frame draws in at most [`vectorcraft_doc::text::MAX_FILE_FONTS`] carried fonts, so a story that
+/// puts type in one more there is fitted with that type in the substitute it is drawn in.
+#[test]
+fn a_frame_with_more_fonts_than_it_draws_in_is_fitted_as_it_is_drawn() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    let mut without_last = doc.clone();
+    let NodeKind::Text(t) = &mut without_last.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.file_fonts = None;
+    load::initialize_file_threads(&mut without_last, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let first = imported_frame(&doc, a);
+    assert!(first.plain_text().len() > most + 1, "the story flows into the first frame: {:?}", first.plain_text());
+    assert_eq!(first.plain_text(), imported_frame(&without_last, a).plain_text(), "the last font's type is fitted in the substitute");
+    assert_eq!(first.file_fonts_in_use().len(), most);
+    assert!(!imported_frame(&doc, b).file_fonts_in_use().contains(&last));
+
+    // With one font fewer the first frame draws in all it needs, the wide one included.
+    let (mut doc, a, b, last) = thread_in_many_fonts(most - 1);
+    load::initialize_file_threads(&mut doc, false, true);
+    assert!(imported_frame(&doc, a).plain_text().len() < first_len(&without_last, a), "the wide font fits less text");
+    assert!([a, b].iter().all(|id| imported_frame(&doc, *id).file_fonts_in_use().contains(&last)));
+}
+
+fn first_len(doc: &Document, id: NodeId) -> usize {
+    imported_frame(doc, id).plain_text().len()
+}
+
+/// A story in more carried fonts than one frame draws in keeps them all while no frame needs more.
+#[test]
+fn a_story_in_many_fonts_keeps_them_when_each_frame_draws_in_few() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    // Line breaks in the first frame's last font fill it, so the second frame's story stays there.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs.last_mut().unwrap().text.push_str(&"\n".repeat(12));
+    let fonts = t.file_fonts.take().unwrap().fonts;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    // The same fonts in another thread, whose first frame needs one more than it draws in.
+    let (other, c, d, _) = thread_in_many_fonts(most);
+    let full = [c, d].map(|id| {
+        let text = NodeKind::Text(Box::new(imported_frame(&other, id).clone()));
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, text)).unwrap();
+        id
+    });
+    doc.text_threads.push(full.to_vec());
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(imported_frame(&doc, a).file_fonts_in_use().len(), most);
+    let second = imported_frame(&doc, b);
+    assert!(second.plain_text().contains("wide letters"));
+    assert!(second.file_fonts_in_use().contains(&last), "{:?}", second.file_fonts_in_use());
+    assert!(full.iter().all(|id| !imported_frame(&doc, *id).file_fonts_in_use().contains(&last)), "the other thread has no room for it");
+}
+
 #[test]
 fn point_type_listed_in_a_thread_keeps_its_own_font_and_stays_out_of_the_story() {
     let (mut doc, a, b) = thread_with_two_subsets("H\n", "HH", 400.0);

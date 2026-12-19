@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
+use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, drawn_chars};
+use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -467,9 +468,7 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
-        let carried = carry_file_fonts_through_threads(doc, imported, |_, _, _| true);
-        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), doc);
-        rebind_threaded_file_fonts(doc, carried);
+        reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, imported, |_, _, _| true);
     }
 }
 
@@ -479,9 +478,39 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
 /// its active bindings, including partial subsets. Unchanged threads keep their frames.
 pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Document) {
     // Reflow's rule for a changed thread, read before any frame is prepared.
-    let carried = carry_file_fonts_through_threads(doc, false, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
+    reflow_in_file_fonts(before, doc, false, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
+}
+
+/// Reflow the threads of `doc` that `flows` picks ([`carry_file_fonts_through_threads`]), each story
+/// measured in the subsets chosen for it, and bind those to the frames they set type in. A frame
+/// draws in at most [`MAX_FILE_FONTS`] of them: when one needs more, the threads flow again with at
+/// most that many chosen for its thread, whose type in the rest is measured and drawn in the
+/// substitute.
+fn reflow_in_file_fonts(before: &Document, doc: &mut Document, imported: bool, flows: impl Fn(&Document, &[NodeId], bool) -> bool) {
+    let many = doc.text_threads.iter().any(|thread| {
+        let texts = thread.iter().filter_map(|id| crate::cmd::threads::text_of(doc, *id));
+        texts.flat_map(TextObject::file_fonts_in_use).map(|f| (&f.family, &f.style)).collect::<HashSet<_>>().len() > MAX_FILE_FONTS
+    });
+    let original = many.then(|| doc.clone());
+    let mut carried = carry_file_fonts_through_threads(doc, imported, &HashSet::new(), &flows);
     crate::cmd::threads::reflow(before, doc);
+    if let Some(original) = original {
+        let full: HashSet<_> =
+            carried.iter().flat_map(|(frames, _)| frames).map(|f| f.id).filter(|id| measuring_fonts(doc, *id) > MAX_FILE_FONTS).collect();
+        if !full.is_empty() {
+            *doc = original;
+            carried = carry_file_fonts_through_threads(doc, imported, &full, &flows);
+            crate::cmd::threads::reflow(before, doc);
+        }
+    }
     rebind_threaded_file_fonts(doc, carried);
+}
+
+/// How many families and styles frame `id` sets type of in a measuring subset.
+fn measuring_fonts(doc: &Document, id: NodeId) -> usize {
+    let Some(t) = crate::cmd::threads::text_of(doc, id) else { return 0 };
+    let measured = t.runs.iter().filter(|r| !r.text.is_empty() && r.style.file_font_id.is_some());
+    measured.map(|r| (&r.style.font_family, &r.style.font_style)).collect::<HashSet<_>>().len()
 }
 
 /// A font a file carries for type of a thread: the frames' reference to it, its face, whether the
@@ -505,11 +534,12 @@ impl ThreadFont {
     }
 }
 
-/// The characters a subset needs to cover. Layout can take missing whitespace from a fallback
-/// face, and an inline graphic is drawn without a glyph.
+/// The characters a subset needs to cover, the capitals of All Caps and Small Caps type among them.
+/// Layout can take missing whitespace from a fallback face, and an inline graphic is drawn without a
+/// glyph.
 fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
     let text = if run.inline.is_some() { "" } else { run.text.as_str() };
-    drawn_chars(text, run.style.digits).filter(|ch| !ch.is_whitespace())
+    cased_chars(text, &run.style).filter(|ch| !ch.is_whitespace())
 }
 
 /// Does `t` set type in `font`'s family and style, and does `face` cover the glyphs it needs?
@@ -549,7 +579,8 @@ fn thread_file_fonts(doc: &Document, thread: &[NodeId]) -> Vec<ThreadFont> {
 
 /// Choose the first subset in frame order that covers all the thread's characters in each missing
 /// family and style. On native reopen all active saved bindings for that family and style must agree.
-fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut [ThreadFont], imported: bool) {
+/// At most `most` are chosen.
+fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut [ThreadFont], imported: bool, most: usize) {
     let mut chars = HashMap::<_, HashSet<_>>::new();
     // A stored None means frames named different keys for this family and style.
     let mut saved_keys = HashMap::new();
@@ -571,6 +602,9 @@ fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut 
     }
     let mut chosen = HashSet::new();
     for f in fonts.iter_mut().filter(|f| !f.available) {
+        if chosen.len() >= most {
+            break;
+        }
         let name = (f.reference.family.as_str(), f.reference.style.as_str());
         if !chosen.contains(&name)
             && (imported || saved_keys.get(&name).copied().flatten() == Some(f.reference.key.as_str()))
@@ -586,8 +620,14 @@ fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut 
 /// bindings on import, and only the bindings for chosen families and styles on native reopen.
 /// Record the native frames' text and active font keys so reflow can preserve active bindings.
 /// Only threads for which `flows` returns `true` are prepared; it gets the thread's frames
-/// listed there first and whether reflow drops a frame listed again.
-fn carry_file_fonts_through_threads(doc: &mut Document, imported: bool, flows: impl Fn(&Document, &[NodeId], bool) -> bool) -> Vec<ThreadFonts> {
+/// listed there first and whether reflow drops a frame listed again. At most
+/// [`MAX_FILE_FONTS`] subsets are chosen for a thread with a frame in `full`.
+fn carry_file_fonts_through_threads(
+    doc: &mut Document,
+    imported: bool,
+    full: &HashSet<NodeId>,
+    flows: impl Fn(&Document, &[NodeId], bool) -> bool,
+) -> Vec<ThreadFonts> {
     let mut out = vec![];
     // Use reflow's first occurrence rule and frame filter for both measurement and rebinding.
     let mut seen = HashSet::new();
@@ -602,7 +642,8 @@ fn carry_file_fonts_through_threads(doc: &mut Document, imported: bool, flows: i
         if fonts.is_empty() {
             continue;
         }
-        choose_thread_measuring_fonts(doc, &thread, &mut fonts, imported);
+        let most = if thread.iter().any(|id| full.contains(id)) { MAX_FILE_FONTS } else { usize::MAX };
+        choose_thread_measuring_fonts(doc, &thread, &mut fonts, imported, most);
         if !imported {
             fonts.retain(|f| f.measure.is_some());
             if fonts.is_empty() {

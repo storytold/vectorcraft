@@ -13,13 +13,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject, TextRun};
-use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, FontMatch, MAX_FILE_GLYPHS, build_file_font, drawn_chars};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, FontMatch, MAX_FILE_GLYPHS, build_file_font, cased_chars};
 
-/// The characters a subset needs to cover. Layout can take missing whitespace from a fallback
-/// face, and an inline graphic is drawn without a glyph.
+/// The characters a subset needs to cover, the capitals of All Caps and Small Caps type among them.
+/// Layout can take missing whitespace from a fallback face, and an inline graphic is drawn without a
+/// glyph.
 fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
     let text = if run.inline.is_some() { "" } else { run.text.as_str() };
-    drawn_chars(text, run.style.digits).filter(|ch| !ch.is_whitespace())
+    cased_chars(text, &run.style).filter(|ch| !ch.is_whitespace())
 }
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes).
@@ -186,11 +187,23 @@ fn unavailable_font_style(db: &FontDb, name: &str) -> Option<FontStyle> {
 }
 
 /// Fonts that aren't available, grouped by family and style when only one PostScript name maps there.
-fn unambiguous_fonts<N: AsRef<str>, T>(fonts: impl IntoIterator<Item = (N, T)>) -> HashMap<FontStyle, Vec<T>> {
+/// No family and style named by a font built from several of the file's fonts
+/// ([`FontFace::merged_postscript_names`]) has a group: its glyphs are not all of one font.
+fn unambiguous_fonts(fonts: impl IntoIterator<Item = PageFont>) -> HashMap<FontStyle, Vec<PageFont>> {
     let db = FontDb::global();
-    let mut grouped = HashMap::new();
-    for (name, font) in fonts {
-        let name = super::text::without_subset_tag(name.as_ref());
+    let mut grouped: HashMap<FontStyle, Option<(String, Vec<PageFont>)>> = HashMap::new();
+    for font in fonts {
+        let name = font.1.postscript_name();
+        let others = font.1.merged_postscript_names();
+        if !others.is_empty() {
+            for name in others.iter().chain([&name]) {
+                if let Some(style) = unavailable_font_style(db, super::text::without_subset_tag(name)) {
+                    grouped.insert(style, None);
+                }
+            }
+            continue;
+        }
+        let name = super::text::without_subset_tag(&name);
         let Some(style) = unavailable_font_style(db, name) else { continue };
         let group = grouped.entry(style).or_insert_with(|| Some((name.to_owned(), vec![])));
         if let Some((first_name, subsets)) = group {
@@ -256,7 +269,7 @@ impl PageFonts {
                     if !seen_faces.insert(face.id()) {
                         continue;
                     }
-                    faces.push((face.postscript_name(), (blob.clone(), face)));
+                    faces.push((blob.clone(), face));
                 }
             }
         };

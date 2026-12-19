@@ -4,7 +4,7 @@
 
 use kurbo::{Point, Rect, Shape};
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, InlineArt, Node, NodeKind, TextObject, TextRun};
-use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font, build_merged_file_font};
 
 use super::file_fonts::keep_copied_page_fonts;
 use super::tests_native::{ascii85, layer, native_with_text, private, text_document, text_object, unsplit_text_document, utf16};
@@ -319,6 +319,60 @@ fn type_from_the_editing_data_keeps_the_fallback_when_page_font_names_collide() 
     assert!(doc.images.values().all(|b| b.mime != FILE_FONT_MIME));
     assert!(PageFonts::wanted_by(&doc, ["ABCDEF+PageOnlySans-Bold", "GHIJKL+PageOnlySans-Bold"]));
     assert!(PageFonts::wanted_by(&doc, [postscript, other]));
+}
+
+/// A font the PDF import built from the glyphs of two names that map to one family and style is not
+/// taken, though it covers the text and neither name's glyphs conflict.
+#[test]
+fn type_from_the_editing_data_keeps_the_fallback_when_the_page_font_merges_two_names() {
+    let (postscript, other) = ("PageOnlySans-Bold", "PageOnlySans-Bd");
+    for (others, taken) in [(vec![other.to_string()], false), (vec![], true)] {
+        let mut page = page(postscript, "Hi");
+        let info = FileFontInfo { postscript: postscript.into(), family: "Page Family".into(), style: "Page Style".into(), ..Default::default() };
+        let glyphs = ['H', 'i'].map(|ch| FileGlyph { ch, outline: Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1), advance: 500.0 });
+        let blob = ImageBlob::new(FILE_FONT_MIME, build_merged_file_font(&info, &others, &glyphs).unwrap());
+        *page.images.values_mut().next().unwrap() = blob;
+        let (mut doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
+
+        let fonts = PageFonts::of(&page);
+        assert_eq!(fonts.can_bind_to(&doc), taken, "{others:?}");
+        fonts.keep_in(&mut doc);
+
+        let [t] = texts(&doc)[..] else { panic!("one text object: {:?}", texts(&doc)) };
+        assert_eq!(t.file_fonts.is_some(), taken, "{others:?}");
+    }
+}
+
+/// All Caps and Small Caps type takes a subset only when it has the capitals the type is drawn in
+/// as well as the letters as typed, which the layout picks the face by.
+#[test]
+fn cased_type_takes_a_subset_with_its_letters_and_their_capitals() {
+    let postscript = "PageOnlySans-Bold";
+    let (doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
+    let plain = texts(&doc)[0].runs[0].style.clone();
+    let all_caps = CharStyle { all_caps: true, ..plain.clone() };
+    let small_caps = CharStyle { small_caps: Some(70.0), ..plain.clone() };
+    for (style, subset, taken) in [
+        (&plain, "Hi", true),
+        (&all_caps, "Hi", false),
+        (&all_caps, "HI", false),
+        (&all_caps, "HIi", true),
+        (&small_caps, "Hi", false),
+        (&small_caps, "HIi", true),
+    ] {
+        let mut doc = doc.clone();
+        let cased = type_node(&mut doc, Point::new(58.5, 58.5), "Hi", style.clone(), None);
+        let id = cased.id;
+        doc.insert(Some(doc.layers[0].id), usize::MAX, cased).unwrap();
+        PageFonts::of(&page(postscript, subset)).keep_in(&mut doc);
+        let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("not text") };
+        let case = (style.all_caps, style.small_caps, subset);
+        assert_eq!(t.file_fonts.is_some(), taken, "{case:?}");
+        if taken {
+            assert_eq!(file_glyphs(t), (2, 2), "{case:?}");
+            assert!(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().all(|g| g.gid != 0), "{case:?}");
+        }
+    }
 }
 
 /// The layers match the page's type when the comparison measures both in the font the file carries.

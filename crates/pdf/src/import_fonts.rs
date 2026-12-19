@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use kurbo::BezPath;
 use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
-use vectorcraft_text::{FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, build_file_font};
+use vectorcraft_text::{FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, MAX_MERGED_NAMES, build_merged_file_font};
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes;
 /// a CJK document uses a few thousand characters).
@@ -48,6 +48,9 @@ struct Gathered {
     family: String,
     style: String,
     info: FileFontInfo,
+    /// The other PostScript names of the file's fonts of this family and style, each once (at most
+    /// [`MAX_MERGED_NAMES`]).
+    others: Vec<String>,
     glyphs: Vec<FileGlyph>,
     /// Each character's glyph, by its index in `glyphs`.
     chars: HashMap<char, usize>,
@@ -58,14 +61,26 @@ impl FileFontGlyphs {
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
         if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
             // Two programs of one family and style share one font here: it takes the stricter
-            // of their licence flags, so a restricted one's glyphs never read as permitted.
+            // of their licence flags, so a restricted one's glyphs never read as permitted, and
+            // keeps the name of each.
             if let Some(g) = self.fonts.get_mut(i) {
-                g.info.fs_type = stricter(g.info.fs_type, info().fs_type);
+                let FileFontInfo { fs_type, postscript, .. } = info();
+                g.info.fs_type = stricter(g.info.fs_type, fs_type);
+                if !postscript.is_empty() && postscript != g.info.postscript && g.others.len() < MAX_MERGED_NAMES && !g.others.contains(&postscript) {
+                    g.others.push(postscript);
+                }
             }
             return i;
         }
         let i = self.fonts.len();
-        self.fonts.push(Gathered { family: family.to_string(), style: style.to_string(), info: info(), glyphs: vec![], chars: HashMap::new() });
+        self.fonts.push(Gathered {
+            family: family.to_string(),
+            style: style.to_string(),
+            info: info(),
+            others: vec![],
+            glyphs: vec![],
+            chars: HashMap::new(),
+        });
         self.index.insert((family.to_string(), style.to_string()), i);
         i
     }
@@ -102,7 +117,7 @@ impl FileFontGlyphs {
     pub fn keep(self, images: &mut HashMap<String, ImageBlob>) -> HashMap<(String, String), String> {
         let mut kept = HashMap::new();
         for f in self.fonts {
-            let Some(bytes) = build_file_font(&f.info, &f.glyphs) else { continue };
+            let Some(bytes) = build_merged_file_font(&f.info, &f.others, &f.glyphs) else { continue };
             let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
             let base = blob.content_key();
             let mut key = base.clone();
@@ -157,6 +172,32 @@ mod tests {
             let b = g.font("F", "R", info(second));
             assert_eq!(a, b);
             assert_eq!(g.fonts[a].info.fs_type, want, "{first:?} then {second:?}");
+        }
+    }
+
+    /// A font built from the glyphs of two fonts of one family and style keeps both PostScript
+    /// names; one built from two subsets of one font keeps its one name.
+    #[test]
+    fn a_font_merged_from_two_names_keeps_both() {
+        use kurbo::Shape;
+        for (second, want) in [("F-Book", vec!["F-Book"]), ("F-Regular", vec![])] {
+            let mut g = FileFontGlyphs::default();
+            for (postscript, ch) in [("F-Regular", 'a'), (second, 'b'), (second, 'c')] {
+                let font = g.font("F", "Regular", || FileFontInfo {
+                    family: "F".into(),
+                    style: "Regular".into(),
+                    postscript: postscript.into(),
+                    ..Default::default()
+                });
+                g.add(font, FileGlyph { ch, outline: kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1), advance: 500.0 });
+            }
+            let mut images = HashMap::new();
+            let kept = g.keep(&mut images);
+            let [key] = kept.values().collect::<Vec<_>>()[..] else { panic!("one font: {kept:?}") };
+            let face = vectorcraft_text::FontDb::global().keep_file_font(&images[key]).unwrap();
+            assert_eq!(face.postscript_name(), "F-Regular");
+            assert_eq!(face.merged_postscript_names(), want);
+            assert_eq!("abc".chars().filter(|c| face.covers(*c)).collect::<String>(), "abc");
         }
     }
 }
