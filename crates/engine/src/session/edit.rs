@@ -1532,7 +1532,7 @@ impl Session {
             let start = self.journal.len();
             self.journal_rebased_preview(&mut journaled, Some(start), context, false);
         }
-        self.cancel_interaction()
+        self.cancel_interaction_with(false)
     }
 
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
@@ -1678,6 +1678,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
@@ -2077,6 +2078,35 @@ impl Session {
         }
     }
 
+    /// Journal the commands run directly in the active document's preview that a cancel or the next
+    /// preview drops, after the preview they ran on, as one `command.batch` with `discard: true`: a
+    /// replay runs them on that preview and cancels them, so it keeps what they changed outside the
+    /// document (the clipboard), as the live session does. File output that a save journaled before
+    /// itself ([`Session::journal_preview_output_before_save`]) is left out, so a replay does not write
+    /// it over the saved file. Only a top-level cancel or preview journals.
+    pub(crate) fn journal_dropped_preview_commands(&mut self) {
+        if self.depth != 0 {
+            return;
+        }
+        let Some(it) = self.active().and_then(|st| st.interaction.as_ref()) else { return };
+        let unrecorded = it.preview_commands.iter().filter(|(_, params)| params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true);
+        let commands: Vec<_> = unrecorded.map(|(command, params)| serde_json::json!({ "command": command, "params": params })).collect();
+        if commands.is_empty() {
+            return;
+        }
+        let mut entry = serde_json::json!({ "label": it.label, "discard": true, "commands": commands });
+        if let Some((command, params)) = it.preview.as_ref().filter(|_| !it.preview_queued) {
+            entry["preview"] = serde_json::json!({ "command": command, "params": params });
+        }
+        let (from, uid) = (self.journal.len(), self.active().map(|st| st.uid));
+        self.journal.push(("command.batch".into(), entry));
+        // An open undo group of the document takes the entry as it takes a command run on its own,
+        // so canceling a group with an edit drops it, as it drops a Copy run in the group. The entry
+        // edits no document, so the groups of other documents do not take it.
+        let grouped = self.undo_group_docs();
+        self.journal_in_undo_groups(uid, &grouped, from);
+    }
+
     /// Cancel a dialog's live preview on a press or before a tool begins an edit, even if the preview failed.
     /// Keep the shown selection restricted to the confirmed document ([`shown_base_selection`]).
     /// Return whether a preview was canceled so the dialog can wait for the gesture and edit to end.
@@ -2124,8 +2154,18 @@ impl Session {
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        self.cancel_interaction_with(true)
+    }
+
+    /// Cancel the interaction in progress. With `journal_dropped`, the commands run inside its preview
+    /// are journaled first ([`Session::journal_dropped_preview_commands`]); without it, the caller has
+    /// journaled them.
+    fn cancel_interaction_with(&mut self, journal_dropped: bool) -> Result<()> {
         let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
+        if journal_dropped {
+            self.journal_dropped_preview_commands();
+        }
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
@@ -2231,9 +2271,10 @@ fn saves_document(id: &str) -> bool {
 }
 
 /// Whether a journal entry belongs to the tentative preview. A save of a dialog's baseline
-/// is recorded on its own so it survives preview replacement and cancellation.
+/// is recorded on its own so it survives preview replacement and cancellation. An undo group begins
+/// or ends as its command runs, so its entry keeps its place in the journal.
 pub(super) fn journals_in_preview(it: &Interaction, id: &str, typing: bool) -> bool {
-    id != "text.rescanFonts" && !typing && !(it.dialog_preview && saves_document(id))
+    id != "text.rescanFonts" && !id.starts_with("edit.undoGroup.") && !typing && !(it.dialog_preview && saves_document(id))
 }
 
 /// Direct file output still to record. For screen exports, use the buffered write outcome.

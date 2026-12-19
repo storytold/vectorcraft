@@ -465,8 +465,9 @@ pub(crate) struct Target {
     symbol_part: Option<(NodeId, Vec<u32>)>,
     /// Whether the Live Paint Bucket's stroke is edited.
     bucket: bool,
-    /// The type object and characters the Type tool has selected.
-    characters: Option<(NodeId, usize, usize)>,
+    /// The type object the Type tool edits and the characters it has selected. `None` characters is a caret, where an
+    /// edit changes the whole object's text wherever the caret is.
+    characters: Option<(NodeId, Option<(usize, usize)>)>,
     /// The frame ids in thread order when the Type tool has selected the whole story.
     story: Option<Vec<NodeId>>,
     /// The members and placement transforms used to propagate Global Edit changes.
@@ -496,7 +497,7 @@ pub(crate) fn edit_target(app: &VectorcraftApp, _ctx: &egui::Context) -> EditTar
         row: app.session.appearance_item(),
         symbol_part: st.selection.symbol_part.as_ref().map(|part| (part.instance, part.path.clone())),
         bucket: app.session.tool_paints(true),
-        characters: character::text_editing(app),
+        characters: character::text_editing(app).map(|(id, start, end)| (id, (start != end).then_some((start, end)))),
         story: character::text_story(app),
         global_edit: st.global_edit.as_ref().map(|ge| ge.members.iter().map(|(id, xf)| (*id, xf.as_coeffs().map(f64::to_bits))).collect()),
         gesture: 0,
@@ -1114,6 +1115,22 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     let v = app.session.brushed_strokes_profiled();
     app.ui.stroke_panel.brushed = Some((key, v));
     v
+}
+
+/// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
+/// shown stroke, the listed profiles, the brush state and the commands that are on.
+pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+    let shown = current_stroke(app);
+    let brushed = brush_keeps_size(app, shown.as_ref());
+    let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
+    (
+        shown,
+        brushed,
+        crate::dock::inputs::stroke_profiles(app),
+        crate::menus::control_enabled(app, "stroke.set"),
+        enabled.map(|id| crate::menus::enabled(app, id)),
+        (app.ui.stroke_panel.profile_orphaned, app.ui.stroke_panel.profile_generation),
+    )
 }
 
 /// The Profile select (Stroke panel, Properties panel, Control bar): each row shows its silhouette, the stroke's own

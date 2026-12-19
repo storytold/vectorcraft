@@ -36,8 +36,31 @@ struct WrittenSymbol {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct SymbolKey {
     name: String,
-    ink: Option<[u32; 3]>,
+    appearance: SymbolAppearance,
     nesting: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SymbolAppearance {
+    Base,
+    Sampled([u32; 3]),
+    Scaled(u64),
+}
+
+impl SymbolAppearance {
+    /// The instance art that can be shared, independent of placement.
+    fn of(inst: &Node) -> Option<Self> {
+        if !inst.extras().symbol_overrides.is_empty() || vectorcraft_brush::stain(inst).is_some() {
+            return None;
+        }
+        let scale = inst.art_stroke_scale();
+        match (scale != 1.0, inst.extras().repeater_color.is_some()) {
+            (false, false) => Some(Self::Base),
+            (false, true) => sampled_symbol_ink(inst).map(Self::Sampled),
+            (true, false) => Some(Self::Scaled(scale.to_bits())),
+            (true, true) => None,
+        }
+    }
 }
 
 /// The exact Lab components used by a generated Repeater color. Other stored paints
@@ -147,20 +170,16 @@ struct NestedStrokes {
 
 /// Find the symbol's own strokes and the nested strokes that can depend on placement. Visit each
 /// symbol once per placement mode and stretch state.
-fn nested_strokes<'d>(
-    doc: &Document,
-    find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
-    symbol: &'d vectorcraft_doc::Symbol,
-) -> NestedStrokes {
+fn nested_strokes<'d>(doc: &Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &Node) -> NestedStrokes {
     let mut found = NestedStrokes::default();
-    let mut visited = HashSet::from([(symbol.name.as_str(), None, false)]);
-    let mut pending = VecDeque::from([(&*symbol.art, None, false, 0)]);
+    let mut visited = HashSet::new();
+    let mut pending = VecDeque::from([(art, None, false, 0)]);
     while let Some((art, is_inline, stretched, depth)) = pending.pop_front() {
         let mut enqueue = |name: &str, is_inline: bool, xf: Affine| {
             let stretched = stretched || !is_similarity(xf) || (is_inline && !is_similarity(doc.symbol_natural_xf(name)));
             if depth < MAX_SYMBOL_NEST
                 && let Some(s) = find(name)
-                && visited.insert((s.name.as_str(), Some(is_inline), stretched))
+                && visited.insert((s.name.as_str(), is_inline, stretched))
             {
                 pending.push_back((&*s.art, Some(is_inline), stretched, depth + 1));
             }
@@ -933,13 +952,8 @@ impl Writer<'_> {
     /// are fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width).
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
-    /// unmodified or identically sampled symbol's art at its shallowest visited depth.
+    /// shared symbol appearance at its shallowest visited depth.
     fn holds_raster(&self, n: &Node) -> bool {
-        #[derive(PartialEq, Eq, Hash)]
-        enum AppearanceKey {
-            Shared,
-            Sampled([u32; 3]),
-        }
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         let paints = |i: &AppearanceItem| match i {
@@ -963,33 +977,27 @@ impl Writer<'_> {
                     return false;
                 }
             }
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                let extras = n.extras();
-                let overridden = !extras.symbol_overrides.is_empty() || vectorcraft_brush::stain(n).is_some();
-                let custom = overridden || extras.repeater_color.is_some();
-                if nesting <= MAX_SYMBOL_NEST
-                    && let Some(s) = self.symbol_lookup.symbol(symbol)
-                {
-                    let key = if !custom {
-                        Some(AppearanceKey::Shared)
-                    } else if !overridden {
-                        sampled_symbol_ink(n).map(AppearanceKey::Sampled)
-                    } else {
-                        None
-                    };
-                    // Resolved copies of a nested definition can retain its authored IDs even
-                    // when they paint differently. Only share visits with the same effective art.
-                    if key.is_none_or(|key| {
-                        let shallowest = symbols.entry((symbol.clone(), key)).or_insert(u32::MAX);
-                        if nesting >= *shallowest {
-                            return false;
-                        }
-                        *shallowest = nesting;
-                        true
-                    }) {
-                        let art = if custom { std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n)) } else { s.art.clone() };
-                        stack.push((art, nesting + 1));
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && nesting <= MAX_SYMBOL_NEST
+                && let Some(s) = self.symbol_lookup.symbol(symbol)
+            {
+                let appearance = SymbolAppearance::of(n);
+                // Resolved copies of a nested definition can retain its authored IDs even
+                // when they paint differently. Only share visits with the same effective art.
+                if appearance.is_none_or(|key| {
+                    let shallowest = symbols.entry((symbol.clone(), key)).or_insert(u32::MAX);
+                    if nesting >= *shallowest {
+                        return false;
                     }
+                    *shallowest = nesting;
+                    true
+                }) {
+                    let art = if appearance == Some(SymbolAppearance::Base) {
+                        s.art.clone()
+                    } else {
+                        std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n))
+                    };
+                    stack.push((art, nesting + 1));
                 }
             }
             stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
@@ -1085,7 +1093,8 @@ impl Writer<'_> {
     /// how far brush art can paint past its brushed strokes (`16 × w + 8` for the widest brushed
     /// stroke `w`, as the canvas allows for it), and the most that one of its members or its
     /// symbol's art reaches past its own box, spread by its own effects. `art_reach` keeps each
-    /// symbol's art reach by name once measured, so art used many times is measured once. A live
+    /// symbol's art reach by name once measured, so art used many times is measured once. An
+    /// instance that enlarges its art strokes grows that reach by its stroke scale. A live
     /// object is measured as the art it is written as: expanded on its own, as [`Self::node`]
     /// expands it, so with the same limits. `None` when `n`, its members or its symbol's art hold
     /// type, or nest deeper than [`MAX_REACH_DEPTH`].
@@ -1156,6 +1165,7 @@ impl Writer<'_> {
                     r
                 }
             };
+            let art = if vectorcraft_doc::symbol_overrides::scales_art_strokes(n) { art * n.art_stroke_scale().max(1.0) } else { art };
             // The art's reach, measured in symbol space, as far as the instance can stretch it.
             let [xx, xy, yx, yy, _, _] = xf.as_coeffs();
             inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
@@ -1685,29 +1695,31 @@ impl Writer<'_> {
         }
     }
 
-    /// The reusable SVG definition for this symbol's base art or sampled Lab appearance, which
+    /// The reusable SVG definition for this symbol's base, sampled Lab or stroke-scaled art, which
     /// instance `inst` can `<use>` with transform `xf` (the `<use>`'s own: the instance's
-    /// transform after those of the instances it sits in), written on first use. Stains and
-    /// overrides still use the per-instance path, as do transforms that cannot reproduce the same
-    /// appearance with a reference ([`Reuse`]). When trimming, check stroke placement even when
-    /// writing into a transformed definition.
+    /// transform after those of the instances it sits in), written on first use. Instances whose
+    /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
+    /// art. When trimming, check stroke placement even when writing into a transformed definition.
     fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
-        if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
+        if self.tiny() {
             return None;
         }
-        let ink = if inst.extras().repeater_color.is_some() { Some(sampled_symbol_ink(inst)?) } else { None };
-        let nesting = (ink.is_some() && *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art)))
-            .then_some(self.symbol_nest);
-        let key = SymbolKey { name: sym.name.clone(), ink, nesting };
+        let appearance = SymbolAppearance::of(inst)?;
+        let modified_art = || (appearance != SymbolAppearance::Base).then(|| vectorcraft_brush::instance_art(&sym.art, inst));
+        let nesting = (appearance != SymbolAppearance::Base
+            && *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art)))
+        .then_some(self.symbol_nest);
+        let key = SymbolKey { name: sym.name.clone(), appearance, nesting };
         let trim = stroke::trims_inner_lobes();
         let mut painted = None;
         if !self.symbols.contains_key(&key) {
-            painted = ink.map(|_| vectorcraft_brush::instance_art(&sym.art, inst));
+            painted = modified_art();
             let lookup = &self.symbol_lookup;
             let find = |name: &str| lookup.symbol(name);
-            let reuse = Reuse::of(self.doc, &find, painted.as_ref().unwrap_or(&sym.art));
-            let nested_strokes = if trim { nested_strokes(self.doc, &find, sym) } else { NestedStrokes::default() };
+            let art = painted.as_ref().unwrap_or(&sym.art);
+            let reuse = Reuse::of(self.doc, &find, art);
+            let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
             self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
         }
         let def = self.symbols.get(&key)?;
@@ -1744,8 +1756,10 @@ impl Writer<'_> {
         // The art in symbol space, as its own picture: no knockout around it, and no object ids
         // (every instance shows it).
         let mut suggested_id = sanitize_id(&sym.name);
-        if ink.is_some() {
-            suggested_id.push_str("-repeater");
+        match appearance {
+            SymbolAppearance::Base => {}
+            SymbolAppearance::Sampled(_) => suggested_id.push_str("-repeater"),
+            SymbolAppearance::Scaled(bits) => suggested_id.push_str(&format!("-stroke-{bits:x}")),
         }
         let id = self.unique_id(&suggested_id);
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
@@ -1754,7 +1768,7 @@ impl Writer<'_> {
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
-        let painted = painted.or_else(|| ink.map(|_| vectorcraft_brush::instance_art(&sym.art, inst)));
+        let painted = painted.or_else(modified_art);
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&sym.art)));
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
@@ -1767,8 +1781,8 @@ impl Writer<'_> {
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
-        // The symbol's name, when the id had to differ from it, comes back on import.
-        let name = if ink.is_some() || id == sym.name {
+        // Restore the base symbol's name on import. Modified art has its own name.
+        let name = if appearance != SymbolAppearance::Base || id == sym.name {
             String::new()
         } else if valid_xml_value(&sym.name) {
             format!(" data-name=\"{}\"", xml_attr_escape(&sym.name))
@@ -2093,7 +2107,7 @@ mod stroke_placement_tests {
         let find = |name: &str| symbols.iter().find(|s| s.name == name);
         stroke::with_trim_inner_lobes(true, || {
             NESTED_STROKE_VISITS.set(0);
-            let nested = nested_strokes(&Document::new(100.0, 100.0), &find, &symbols[0]);
+            let nested = nested_strokes(&Document::new(100.0, 100.0), &find, &symbols[0].art);
             assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });

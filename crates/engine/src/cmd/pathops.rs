@@ -1931,9 +1931,11 @@ pub(crate) fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, ble
 /// The error reported when a stroke's outline cannot be completed.
 pub(crate) const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
 
-/// Is `e` the error for a stroke too complex to outline ([`OUTLINE_TOO_COMPLEX`])?
-pub(super) fn is_outline_too_complex(e: &EngineError) -> bool {
-    matches!(e, EngineError::Other(message) if message == OUTLINE_TOO_COMPLEX)
+const NO_STROKED_PATHS: &str = "Outline Stroke: no stroked paths selected";
+
+/// Expand can have no remaining strokes after its earlier stages. Other outline errors must propagate.
+pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
+    matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS)
 }
 
 /// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
@@ -2035,9 +2037,9 @@ fn is_live_outline(e: &Effect) -> bool {
 /// its outline (or brush art), grouped when there are several.
 /// As on the canvas, the path's geometry effects ([`reshaped`]) shape the path first, and each
 /// stroke's own geometry effects then shape the path that stroke outlines; [`outlined_stroke`]
-/// gets the stroke without them. A fill with a random Transform effect paints the outline its
-/// geometry effects make of the path, on a copy of its own. A path whose Transform effect copies
-/// it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
+/// gets the stroke without them. A fill with a random Transform or live Outline Stroke effect
+/// paints the outline its geometry effects make of the path, on a copy of its own. A path whose
+/// Transform effect copies it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
 /// canvas draws for it, each copy with its own gradient, stroke width and pattern, and its strokes
 /// outlined before the art gets new ids. Random in a Transform effect takes its seed
 /// from the object's id, so these effects give the outline the values the canvas drew. When the
@@ -2070,9 +2072,15 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
     for item in &l.appearance.items {
         match item {
             AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => {
-                let shaped = f.effects.iter().any(seeded).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
+                // Outline Stroke on a fill reads the object's stroke settings. Evaluate it before
+                // moving the fill to a copy without those strokes, together with its other geometry effects.
+                let live_outline = f.effects.iter().any(is_live_outline);
+                let shaped =
+                    (live_outline || f.effects.iter().any(seeded)).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
                 let Some((shape, _, _, moved)) = shaped else {
-                    fills.push(item.clone());
+                    if !live_outline {
+                        fills.push(item.clone());
+                    }
                     continue;
                 };
                 if !fills.is_empty() {
@@ -2239,7 +2247,7 @@ fn outline_selection(s: &mut Session) -> Result<Value> {
         // A dimension whose source was outlined stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);
         if changed == 0 || (kept && d.layers == before.layers) {
-            return Err(EngineError::Other("Outline Stroke: no stroked paths selected".into()));
+            return Err(EngineError::Other(NO_STROKED_PATHS.into()));
         }
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());

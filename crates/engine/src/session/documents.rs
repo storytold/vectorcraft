@@ -65,6 +65,7 @@ impl Session {
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
+            repeater_geometry_clipboard: None,
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,

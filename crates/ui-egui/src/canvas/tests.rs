@@ -10238,6 +10238,56 @@ fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_p
     assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
 }
 
+/// With the Selection tool, Object Highlighting, the tool's hover and its cursor hit-test the document once for each
+/// point the pointer moves to, and once after an edit under a resting pointer, whether or not an object is selected.
+#[test]
+fn a_hover_hit_tests_the_document_once_for_each_point() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let mut counts = Vec::new();
+    for selected in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let shape = |app: &mut VectorcraftApp, x: i32| {
+            let id = app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"ids": [id], "color": "#ff0000"})).unwrap();
+            id
+        };
+        let under = shape(&mut app, 50);
+        let other = shape(&mut app, 280);
+        app.run("select.set", json!({"ids": if selected { vec![other] } else { vec![] }})).unwrap();
+        app.ui.task_bar = false;
+        app.select_tool("selection");
+        let ctx = crate::testing::ui_context();
+        for _ in 0..3 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let canvas = app.canvas_view().unwrap();
+        let at = |i: i32| egui::Event::PointerMoved(canvas.to_screen(Point::new(70.0 + f64::from(i), 130.0)));
+        // Empty frames advance the clock past HOVER_STILL_SECS, so the view is still.
+        app_step(&mut app, &ctx, vec![at(0)]);
+        for _ in 0..20 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let tested = |app: &mut VectorcraftApp, events: &dyn Fn(i32) -> Vec<egui::Event>| {
+            let before = app.session.selection_hit_tests();
+            for i in 1..=10 {
+                app_step(app, &ctx, events(i));
+            }
+            app.session.selection_hit_tests() - before
+        };
+        let mut blue = 0xa0;
+        let (moving, still) = crate::testing::without_placed_reads(|| {
+            let moving = tested(&mut app, &|i| vec![at(i)]);
+            // Another color in each run, so that every run edits the document.
+            blue += 1;
+            app.run("paint.setFill", json!({"ids": [under], "color": format!("#0000{blue:02x}")})).unwrap();
+            (moving, tested(&mut app, &|_| vec![]))
+        });
+        counts.push((selected, moving, still));
+    }
+    assert_eq!(counts, [(false, 10, 1), (true, 10, 1)], "(an object is selected, tests over ten moves, tests over ten still passes after an edit)");
+}
+
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
 /// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
 /// still for `HOVER_STILL_SECS`, the tool is asked again.
