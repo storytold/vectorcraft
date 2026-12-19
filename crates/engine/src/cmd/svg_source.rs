@@ -160,12 +160,29 @@ struct RecordedPeers<'a> {
 }
 
 fn check_recorded_paths(doc: &Document, patches: &[SourcePatch], peer_paths: &PeerPaths) -> Result<()> {
-    if patches.iter().any(|patch| !patch.matches_committed_path(doc))
-        || peer_paths.iter().any(|(&id, expected)| doc.node(id).and_then(Node::path_data).map(source_path_data) != *expected)
-    {
+    if patches.iter().any(|patch| !patch.matches_committed_path(doc)) {
+        return Err(recorded_path_mismatch());
+    }
+    if peer_paths.is_empty() {
+        return Ok(());
+    }
+    let paths = paths_by_id(doc, |id| peer_paths.contains_key(&id));
+    if peer_paths.iter().any(|(id, expected)| paths.get(id).copied().flatten().map(source_path_data) != *expected) {
         return Err(recorded_path_mismatch());
     }
     Ok(())
+}
+
+/// The path data of the `wanted` nodes, from one walk of the drawing. [`Document::node`] walks the
+/// whole drawing for every ID that is no longer there. As there, the first node with an ID counts.
+fn paths_by_id(doc: &Document, wanted: impl Fn(NodeId) -> bool) -> HashMap<NodeId, Option<&PathData>> {
+    let mut paths = HashMap::new();
+    doc.walk(|node| {
+        if wanted(node.id) {
+            paths.entry(node.id).or_insert_with(|| node.path_data());
+        }
+    });
+    paths
 }
 
 fn recorded_path_mismatch() -> crate::EngineError {
@@ -334,10 +351,12 @@ fn apply_changes(
 /// are not listed.
 fn global_edit_paths(before: &Document, expected: &Document, doc: &Document, explicit_paths: &HashSet<NodeId>) -> PeerPaths {
     let mut paths = BTreeMap::new();
+    let wanted = |id| !explicit_paths.contains(&id);
+    let (expected, actual) = (paths_by_id(expected, wanted), paths_by_id(doc, wanted));
     before.walk(|node| {
         if node.path_data().is_some() && !explicit_paths.contains(&node.id) {
-            let actual = doc.node(node.id).and_then(Node::path_data);
-            if expected.node(node.id).and_then(Node::path_data) != actual {
+            let actual = actual.get(&node.id).copied().flatten();
+            if expected.get(&node.id).copied().flatten() != actual {
                 paths.insert(node.id, actual.map(source_path_data));
             }
         }
@@ -1290,6 +1309,59 @@ mod tests {
         assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], before["source"]);
         assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
         assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+    }
+
+    /// Records and replays an edit in which Global Edit removes `removed` paths from a matching group.
+    /// Returns how many times lookups by ID walked the drawing while recording and while replaying.
+    fn tree_walks_for_removed_peer_paths(removed: usize) -> (u64, u64) {
+        let mut session = editing_session();
+        let mut add_group = |y: i32| {
+            let frame = session.execute("path.create", &json!({"d":format!("M10 {y} L50 {y} L50 {} L10 {} Z", y + 20, y + 20)})).unwrap();
+            let middle = y + 10;
+            let lines: Vec<_> = (0..removed)
+                .map(|_| session.execute("path.create", &json!({"d":format!("M20 {middle} L30 {middle}")})).unwrap()["id"].clone())
+                .collect();
+            let ids: Vec<_> = std::iter::once(frame["id"].clone()).chain(lines.iter().cloned()).collect();
+            session.execute("select.set", &json!({"ids":ids})).unwrap();
+            (session.execute("object.group", &json!({})).unwrap(), lines)
+        };
+        add_group(50);
+        let (model, lines) = add_group(10);
+        assert_eq!(restart_global_edit(&mut session, &model), 2);
+        // The matching group keeps its lines until the model group is edited while selected.
+        session.execute("select.none", &json!({})).unwrap();
+        session.execute("edit.clear", &json!({"ids":lines})).unwrap();
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let source = before["source"].as_str().unwrap();
+        assert_eq!(source.matches("M20 60 L30 60").count(), removed);
+        let draft = source.replace("M10 10 L50 10 L50 30 L10 30 Z", "M10 10 L60 10 L60 30 L10 30 Z");
+
+        let start = session.journal.len();
+        let walks = vectorcraft_doc::tree_walks();
+        assert_eq!(apply_source(&mut session, &before, draft)["changed"], 1);
+        let recording = vectorcraft_doc::tree_walks() - walks;
+        let committed = session.execute(QUERY, &json!({})).unwrap();
+        assert!(!committed["source"].as_str().unwrap().contains("M20 60 L30 60"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        let recorded = params["recorded"]["peer_paths"].as_object().unwrap();
+        assert_eq!(recorded.values().filter(|path| path.is_null()).count(), removed);
+
+        session.execute("edit.undo", &json!({})).unwrap();
+        let walks = vectorcraft_doc::tree_walks();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        let replay = vectorcraft_doc::tree_walks() - walks;
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+        (recording, replay)
+    }
+
+    #[test]
+    fn svg_source_checks_many_removed_peer_paths_without_a_tree_walk_for_each() {
+        // The lookup cache may be built again now and then, whatever the number of removed paths.
+        let (recording, replay) = tree_walks_for_removed_peer_paths(60);
+        assert!(recording <= 3, "recording 60 removed paths walked the drawing {recording} times");
+        assert!(replay <= 3, "replaying 60 removed paths walked the drawing {replay} times");
     }
 
     fn svg_source_agreeing_global_edit_with_rounding(grouped: bool) {
