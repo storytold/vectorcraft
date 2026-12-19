@@ -11042,7 +11042,7 @@ file-filter	Applications	應用程式
 	Show a Center Handle on Radial Repeats	在放射狀重複上顯示中心控制把手
 	Show the Home Screen When No Documents Are Open	沒有開啟文件時顯示首頁
 	Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden.	在「路徑精確工具」選單中顯示「中心線」；即使隱藏，自動化仍可使用此指令。
-	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.  當徑向重複是唯一選取的物件時，在它的中心顯示一個控制柄；拖曳它可以移動實例所在的圓。
+	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	當放射狀重複對象是唯一選取的對象時，在其中心顯示一個控制把手；拖動該把手可移動實例所在的圓形。
 	Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.	以一般半粗體介面字型顯示文件分頁名稱，而不是較窄的壓縮字型。「大型頁籤」不受影響。
 	Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.	在圖稿與邊緣或中心對齊的位置顯示線條，並在圖稿與格線相交的位置顯示虛線參考線。關閉此項後，「靠齊字符」不適用。
 	Shows the shadows around artboards in normal Preview.	在正常預視中顯示工作區域周圍的陰影。
