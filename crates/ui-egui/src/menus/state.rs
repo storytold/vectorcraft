@@ -82,7 +82,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .get("group")
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
-        "window.toolbar" => crate::toolbar::shown(&app.ui),
+        "window.toolbar" => crate::toolbar::shown(&app.ui) && !crate::panel_docking::home_hides_floating_tools(app),
         // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
         // is checked while the Tools panel has it; omitted or null, it turns Advanced on and off. Any other `advanced`,
         // which the command rejects, is never checked.
