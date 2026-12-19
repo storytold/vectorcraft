@@ -5,7 +5,7 @@ use craft_geom::{Affine, BezPath, Point, Rect, shapes};
 use serde::{Deserialize, Serialize};
 
 use super::{LayoutWork, RepeaterGeometry};
-use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_guide, wave_guide};
+use crate::repeater_path::{PathPlacement, PathSpacing, covering_steps, offset_guide, visit_path_guide, wave_guide, whole_steps};
 
 /// The guide shape before offsets or placement. Default means the boundary for Along Path
 /// and a horizontal line for Offset Path.
@@ -131,7 +131,7 @@ impl RepeaterPath {
                 return None;
             }
             let step = if fixed > 0 { depth / f64::from(fixed) } else { natural_step.max(0.001).min(depth) };
-            let count = if fixed > 0 { fixed as usize } else { ((depth / step).ceil() as usize).clamp(1, 1024) };
+            let count = if fixed > 0 { fixed as usize } else { (covering_steps(depth / step) as usize).clamp(1, 1024) };
             // Leave room at both ends of the inset range so every ring has positive size.
             let first = (depth - (count - 1) as f64 * step) / 2.0;
             for i in 0..count {
@@ -144,7 +144,7 @@ impl RepeaterPath {
         }
         let base = offsets.then(|| self.guide(size));
         let step = if fixed > 0 { size.height() / f64::from(fixed) } else { natural_step.max(0.001) };
-        let count = if fixed > 0 { fixed as usize } else { ((size.height() / step).floor() as usize).saturating_add(1).min(1024) };
+        let count = if fixed > 0 { fixed as usize } else { (whole_steps(size.height() / step) as usize).saturating_add(1).min(1024) };
         let center = size.center().y;
         for i in 0..count {
             let offset = (i as f64 - (count - 1) as f64 / 2.0) * step;
