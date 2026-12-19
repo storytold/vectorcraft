@@ -1073,7 +1073,7 @@ fn printing_rechecks_a_damaged_image_when_flattening_makes_the_tile_range_valid(
     let settings = json!({"media": "custom", "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "2",
         "artboards": "ignore", "advanced": {"flattenerPreset": "High Resolution"}});
     let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(settings.clone()).unwrap();
-    let error = vectorcraft_pdf::preview(&s.doc().unwrap().doc, &set).err().expect("the original art has only one tile");
+    let Err(error) = vectorcraft_pdf::preview(&s.doc().unwrap().doc, &set) else { panic!("the original art has only one tile") };
     assert!(error.to_string().contains("tileRange"), "{error}");
     let v = s.execute("file.print", &json!({"format": "pdf", "settings": settings})).unwrap();
     assert!(!warnings(&v).iter().any(|w| w == NOTE), "{}", v["warnings"]);
