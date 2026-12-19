@@ -20,6 +20,7 @@
 use craft::behavior::{IconId, Mixed};
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use craft::ui::dialog::{DialogId, FieldRefusal};
@@ -143,7 +144,7 @@ pub(crate) struct Open {
     preview: LivePreview,
     /// The text the dialog opened on.
     target: FormatTarget,
-    /// The opening story's frame IDs and, for a Type-tool range, their text ([`story_text`]).
+    /// The opening stories' frame IDs and, for a Type-tool range, their text ([`story_text`]).
     text: Option<Vec<(NodeId, Option<String>)>>,
     /// The baseline document and result of the last story comparison.
     story_comparison: Option<(Arc<Document>, bool)>,
@@ -200,13 +201,23 @@ fn story_document<'a>(app: &'a VectorcraftApp, preview: &LivePreview) -> Option<
     })
 }
 
-/// The frames of the target's story in `doc`, in thread order, and for a range the Type tool selects,
-/// the characters of each frame: the range's frame-local offsets name other characters once the text
-/// or the frame it starts in changes, as typing or a resized earlier frame does, and a whole-story
-/// change reaches a frame threaded on since. `None` for selected objects.
+/// The frames of the target's stories in `doc`, each once, a story's frames in thread order, and for a
+/// range the Type tool selects, the characters of each frame: the range's frame-local offsets name other
+/// characters once the text or the frame it starts in changes, as typing or a resized earlier frame does.
+/// For selected objects and a story selected whole, only the frames are listed: the change sets all of
+/// their text, so edited characters do not matter, but a frame threaded on since does.
 fn story_text(doc: &Document, target: &FormatTarget) -> Option<Vec<(NodeId, Option<String>)>> {
     match target {
-        FormatTarget::Objects(..) => None,
+        FormatTarget::Objects(ids, _) => {
+            let mut taken = HashSet::new();
+            let mut frames = Vec::new();
+            for id in ids {
+                if !taken.contains(id) {
+                    frames.extend(doc.story_of(*id).into_iter().filter(|frame| taken.insert(*frame)).map(|frame| (frame, None)));
+                }
+            }
+            Some(frames)
+        }
         FormatTarget::Story(frames) => Some(doc.story_of(*frames.first()?).into_iter().map(|frame| (frame, None)).collect()),
         FormatTarget::Range(id, ..) => doc
             .story_of(*id)
@@ -333,7 +344,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs once per frame: previews the changed values on the text the dialog opened on while Preview
 /// is on, whatever is selected since, and rolls the preview back when Preview goes off, nothing
-/// differs from the opening values, the story's frame list or a Type-tool range's story text
+/// differs from the opening values, a story's frame list or a Type-tool range's story text
 /// changes, or the dialog goes away without OK.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(mut open) = app.warichu.take() else { return };
@@ -1098,6 +1109,56 @@ mod tests {
         driver::cancel(&mut app);
         let doc = &app.session.active().unwrap().doc;
         assert_eq!(doc.story_of(NodeId(a)), [NodeId(a), NodeId(b), NodeId(c)]);
+    }
+
+    /// With the Selection tool, a frame threaded onto the selected story stops the preview on every frame,
+    /// though no characters need to move into the new one, and OK is refused.
+    #[test]
+    fn warichu_preview_stops_when_a_selected_objects_story_gains_a_frame() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "one two three", "size": 12, "area": {"width": 200, "height": 50}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [250, 10, 200, 50]})).unwrap()["id"].as_u64().unwrap();
+        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        assert_eq!(app.warichu.as_ref().unwrap().target, FormatTarget::Objects(vec![NodeId(a), NodeId(b)], None));
+        driver::set(&mut app, "warichuLines", json!(4));
+        driver::pump(&mut app);
+        assert!(settings(&app, a).iter().any(|r| r.1 == 4), "the preview shows");
+
+        let c = app.run("text.thread.add", json!({"from": b, "rect": [500, 10, 200, 50]})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        driver::pump(&mut app);
+        let lines: Vec<u8> = settings(&app, a).iter().map(|r| r.1).collect();
+        assert!(!lines.is_empty() && lines.iter().all(|&n| n == 2), "the preview goes back: {lines:?}");
+        let dialog = craft::ui::dialog::dialog_id(KIND);
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("text changed")
+        ));
+        driver::cancel(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.story_of(NodeId(a)), [NodeId(a), NodeId(b), NodeId(c)]);
+    }
+
+    /// A selected type object's characters can change while the dialog is open: the change sets all of its
+    /// text, so the preview goes on with the inserted characters and OK keeps it on all of them.
+    #[test]
+    fn warichu_preview_goes_on_when_a_selected_objects_characters_change() {
+        let (mut app, id) = app();
+        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        driver::set(&mut app, "warichuLines", json!(4));
+        driver::pump(&mut app);
+        app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "x"})).unwrap();
+        driver::pump(&mut app);
+        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [4], "the preview goes on");
+        driver::ok(&mut app);
+        assert!(!driver::is_open(&app), "OK is not refused");
+        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "xabcd");
+        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [4]);
     }
 
     /// Opening Warichu Settings again while it is open keeps the Preview box of the dialog it replaces.

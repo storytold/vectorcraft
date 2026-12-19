@@ -18978,8 +18978,8 @@ Preview box, which starts as the `warichuPreview` preference sets it (off by def
 dialog opened on shows the changed values as they are edited, and OK keeps them as one undo step; turning Preview off
 or Cancel puts the text back. The dialog writes its Preview box back to `warichuPreview` when it closes or is opened
 again. When the characters of the story a Type tool range is in change while the dialog is open (typing, or an earlier
-threaded frame resized), or a frame is threaded onto the story the Type tool selects all of, the preview goes back and
-OK with changed values returns `The text changed. Reopen this dialog to continue.`
+threaded frame resized), or a frame is threaded onto a selected object's story or the story the Type tool selects all
+of, the preview goes back and OK with changed values returns `The text changed. Reopen this dialog to continue.`
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":2,"end":8,"warichu":true,"warichuLines":2,"warichuScale":50,"warichuAlign":"auto"}}}
