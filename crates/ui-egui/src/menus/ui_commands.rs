@@ -374,6 +374,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} the Align panel's Vertical Align Bottom button: object.align {vertical: \"bottom\"} with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
     ),
     (
+        "align.horizontalOutsideLeft",
+        "Horizontal Align Outside Left",
+        "",
+        "{} the Align panel's Horizontal Align Outside Left button, shown while prefs alignOutsideEdges is on: object.align {horizontal: \"outsideLeft\"} (each object's right edge goes to the reference's left edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.horizontalOutsideRight",
+        "Horizontal Align Outside Right",
+        "",
+        "{} the Align panel's Horizontal Align Outside Right button, shown while prefs alignOutsideEdges is on: object.align {horizontal: \"outsideRight\"} (each object's left edge goes to the reference's right edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.verticalOutsideTop",
+        "Vertical Align Outside Top",
+        "",
+        "{} the Align panel's Vertical Align Outside Top button, shown while prefs alignOutsideEdges is on: object.align {vertical: \"outsideTop\"} (each object's bottom edge goes to the reference's top edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.verticalOutsideBottom",
+        "Vertical Align Outside Bottom",
+        "",
+        "{} the Align panel's Vertical Align Outside Bottom button, shown while prefs alignOutsideEdges is on: object.align {vertical: \"outsideBottom\"} (each object's top edge goes to the reference's bottom edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
         "align.distributeVerticalTop",
         "Vertical Distribute Top",
         "",

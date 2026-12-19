@@ -216,6 +216,44 @@ enum State {
     },
 }
 
+/// Temporary pattern transformation mode for a Selection gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PatternMode {
+    #[default]
+    Preference,
+    Together,
+    Only,
+}
+
+impl PatternMode {
+    fn of(ev: &PointerEvent) -> Self {
+        if ev.backquote {
+            Self::Only
+        } else if ev.mods.ctrl && ev.mods.shift {
+            Self::Together
+        } else {
+            Self::Preference
+        }
+    }
+
+    fn apply(self, params: &mut Value) {
+        if let Some(map) = params.as_object_mut() {
+            map.remove("objects");
+            map.remove("patterns");
+            if self != Self::Preference {
+                map.insert("patterns".into(), json!(true));
+            }
+            if self == Self::Only {
+                map.insert("objects".into(), json!(false));
+            }
+        }
+    }
+
+    fn matches(self, params: &Value) -> bool {
+        params.get("patterns").is_some() == (self != Self::Preference) && params.get("objects").is_some() == (self == Self::Only)
+    }
+}
+
 #[derive(Default)]
 pub struct SelectionTool {
     state: State,
@@ -230,8 +268,8 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
-    /// Held state used for the most recent bounding-box preview.
-    last_backquote: bool,
+    /// Pattern mode used for the most recent bounding-box preview.
+    last_pattern_mode: PatternMode,
     /// Whether Alt was held for the most recent rotation or shear preview.
     last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview. For shear, this stays
@@ -1967,6 +2005,10 @@ impl Tool for SelectionTool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
 
+    fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
+        pattern_link_press(cx, p, mods)
+    }
+
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })
     }
@@ -2174,10 +2216,10 @@ impl Tool for SelectionTool {
                 self.press_art(cx, ev)
             }
             (PointerKind::Drag, State::Moving { start, press, hold, grip, began, exclude, .. }) => {
-                self.drag_moving(cx, p, m, ev.backquote, (start, press, hold, grip, began), exclude)
+                self.drag_moving(cx, p, m, PatternMode::of(ev), (start, press, hold, grip, began), exclude)
             }
             (PointerKind::Drag, State::Scaling { handle, bx, areas }) => {
-                self.last_backquote = ev.backquote;
+                self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
                 // Scale in the box's own frame: along the objects' axes when it is rotated.
                 let mut a = scale_for_drag(bx.rect, handle, bx.to_local(p), m.shift, m.alt);
@@ -2204,14 +2246,11 @@ impl Tool for SelectionTool {
                 if areas {
                     params["typeAreas"] = json!(true);
                 }
-                if ev.backquote {
-                    params["objects"] = json!(false);
-                    params["patterns"] = json!(true);
-                }
+                self.last_pattern_mode.apply(&mut params);
                 vec![Action::Preview(cmd.into(), params)]
             }
             (PointerKind::Drag, State::Rotating { center, start, .. }) => {
-                self.last_backquote = ev.backquote;
+                self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
                 let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
@@ -2225,10 +2264,7 @@ impl Tool for SelectionTool {
                 if m.alt {
                     params["drawBehind"] = json!(true);
                 }
-                if ev.backquote {
-                    params["objects"] = json!(false);
-                    params["patterns"] = json!(true);
-                }
+                self.last_pattern_mode.apply(&mut params);
                 vec![Action::Preview("object.transform".into(), params)]
             }
             (PointerKind::Drag, State::Shearing { handle, bx, start, press, .. }) => {
@@ -2243,17 +2279,14 @@ impl Tool for SelectionTool {
                     }
                     out.push(Action::Begin("Shear".into()));
                 }
-                self.last_backquote = ev.backquote;
+                self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_alt = m.alt;
                 let delta = bx.to_local(p) - start;
                 self.last_box_pos = Some(p);
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
-                if ev.backquote {
-                    params["objects"] = json!(false);
-                    params["patterns"] = json!(true);
-                }
+                self.last_pattern_mode.apply(&mut params);
                 out.push(Action::Preview("object.transform".into(), params));
                 out
             }
@@ -2346,7 +2379,7 @@ impl Tool for SelectionTool {
                 released(b, released_away, |b| b.drag(cx, p, m.cmd), BracketDrag::finish)
             }
             (PointerKind::Up, State::Moving { began, deselect, key, exclude, .. }) => {
-                self.release_move(cx, ev.backquote, began, deselect, key, exclude)
+                self.release_move(cx, PatternMode::of(ev), began, deselect, key, exclude)
             }
             (PointerKind::Up, State::Scaling { .. } | State::Rotating { .. } | State::Shearing { .. }) => self.finish_box_transform(cx, ev),
             (PointerKind::Up, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
@@ -2493,7 +2526,7 @@ impl Tool for SelectionTool {
         // may not reach. The box's handles and the ruler guides take a press before it, so they
         // take the pointer too (on a thin box the centre lies within a handle's reach), and with
         // Cmd/Ctrl held the press selects the object behind instead.
-        if near_selected && !m.cmd && hit_center(cx, p, cx.point_tol()).is_some() {
+        if near_selected && hit_center(cx, p, cx.point_tol()).is_some() && (!m.cmd || pattern_link_press(cx, p, m)) {
             return Cursor::SelectionMove;
         }
         // View → Snap to Point: over an anchor a press would grab the object by, the arrow turns
@@ -2520,6 +2553,7 @@ impl SelectionTool {
     fn press_art(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let m = ev.mods;
+        let link_press = m.cmd && pattern_link_press(cx, p, m);
         let (grabbed, by_anchor) = Self::grabbed_at(cx, ev);
         let grab = grabbed.unwrap_or(p);
         // 2b. A selected object's centre point (Attributes › Show Center), drawn while it
@@ -2527,7 +2561,7 @@ impl SelectionTool {
         // (an unfilled shape), which a press there would otherwise take for a marquee. A
         // click there is a click on that object: it makes it the key object of several,
         // and a Shift-click takes it out of the selection on release.
-        if !m.cmd
+        if (!m.cmd || link_press)
             && let Some((id, center)) = hit_center(cx, p, cx.point_tol())
         {
             let several = cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty();
@@ -2538,6 +2572,7 @@ impl SelectionTool {
         // 3. Objects: once armed, Cmd/Ctrl-click selects the one under the selected one
         // (cycling).
         if m.cmd
+            && !link_press
             && cx.select_behind
             && cx.behind_armed
             && let Some(behind) = object_behind(cx, p)
@@ -2584,7 +2619,7 @@ impl SelectionTool {
     fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         let bx = shown_box(cx)?;
         let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
-        self.last_backquote = false;
+        self.last_pattern_mode = PatternMode::Preference;
         self.last_box_alt = false;
         self.last_box_pos = None;
         self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev, revision: cx.revision };
@@ -2613,13 +2648,13 @@ impl SelectionTool {
         let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
         let replay_pos = if matches!(self.state, State::Shearing { .. }) && self.last_box_pos != Some(ev.pos) {
             Some(ev.pos)
-        } else if ev.backquote || self.last_backquote || alt_changed {
+        } else if PatternMode::of(ev) != PatternMode::Preference || self.last_pattern_mode != PatternMode::Preference || alt_changed {
             self.last_box_pos
         } else {
             None
         };
         let mut out = replay_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }));
-        self.last_backquote = false;
+        self.last_pattern_mode = PatternMode::Preference;
         self.last_box_alt = false;
         self.last_box_pos = None;
         self.state = State::Idle;
@@ -2630,6 +2665,27 @@ impl SelectionTool {
         out.push(Action::Commit);
         out
     }
+}
+
+/// Whether Ctrl+Shift reserves this press for a whole-object pattern transform. Other
+/// Cmd/Ctrl selection gestures still lend the user's last part-selection tool.
+fn pattern_link_press(cx: &ToolContext, p: Point, mods: Mods) -> bool {
+    if !(mods.ctrl && mods.shift) || mods.alt || mods.space {
+        return false;
+    }
+    let patterned = |id| cx.doc.node(id).is_some_and(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
+    let selected_pattern = || cx.selection.objects.iter().copied().any(patterned);
+    if shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some()) || hit_center(cx, p, cx.point_tol()).is_some() {
+        return selected_pattern();
+    }
+    let (hit, scope) = match selected_source_hit(cx, p) {
+        Some((hit, sources)) => (Some(hit), Some(sources)),
+        None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+    };
+    hit.is_some_and(|hit| {
+        let top = hit.top_object(scope);
+        if selected_under(cx, &hit, top).is_some() { selected_pattern() } else { patterned(top) }
+    })
 }
 
 /// Does a Cmd/Ctrl press at `p` with the Selection tool select behind: is Select Behind on and
@@ -2873,7 +2929,7 @@ impl SelectionTool {
     fn release_move(
         &mut self,
         cx: &ToolContext,
-        backquote: bool,
+        pattern_mode: PatternMode,
         began: bool,
         deselect: Option<NodeId>,
         key: Option<NodeId>,
@@ -2888,29 +2944,29 @@ impl SelectionTool {
             self.last_move = None;
             return vec![Action::Exec("select.globalEditExclude".into(), json!({ "id": id.0 }))];
         }
-        let changed_mode = self.last_move.as_ref().is_some_and(|params| params.get("objects").is_some()) != backquote;
+        let changed_mode = self.last_move.as_ref().is_some_and(|params| !pattern_mode.matches(params));
         let last = self.last_move.take().map(|mut params| {
-            if backquote {
-                params["objects"] = json!(false);
-                params["patterns"] = json!(true);
-            } else if let Some(map) = params.as_object_mut() {
-                map.remove("objects");
-                map.remove("patterns");
-            }
+            pattern_mode.apply(&mut params);
             params
         });
         match (began, deselect, key) {
             // In Construction mode, an original shape dropped wholly outside the group's
             // bounds leaves the group, in the move's undo step (`releaseOutside`).
-            (true, ..) if backquote || changed_mode || (construction(cx) && last.as_ref().is_some_and(|p| p["copy"] != json!(true))) => match last {
-                Some(mut params) => {
-                    if construction(cx) && params["copy"] != json!(true) && !backquote {
-                        params["releaseOutside"] = json!(true);
+            (true, ..)
+                if pattern_mode != PatternMode::Preference
+                    || changed_mode
+                    || (construction(cx) && last.as_ref().is_some_and(|p| p["copy"] != json!(true))) =>
+            {
+                match last {
+                    Some(mut params) => {
+                        if construction(cx) && params["copy"] != json!(true) && pattern_mode != PatternMode::Only {
+                            params["releaseOutside"] = json!(true);
+                        }
+                        vec![Action::Preview("object.transform".into(), params), Action::Commit]
                     }
-                    vec![Action::Preview("object.transform".into(), params), Action::Commit]
+                    None => vec![Action::Commit],
                 }
-                None => vec![Action::Commit],
-            },
+            }
             (true, ..) => vec![Action::Commit],
             (false, Some(id), _) => vec![Action::Exec("select.toggle".into(), json!({ "id": id.0 }))],
             // A click on the key object again: no key.
@@ -3052,13 +3108,13 @@ impl SelectionTool {
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
                     self.targets = Some(PointSnap::scaling_selection(cx));
-                    self.last_backquote = false;
+                    self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, areas };
                     return Some(vec![Action::Begin(label.into())]);
                 }
                 Some(BoxHit::Rotate) => {
-                    self.last_backquote = false;
+                    self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_alt = false;
                     self.last_box_pos = None;
                     self.rotation_edges = RotationEdges::begin(cx);
@@ -3099,7 +3155,7 @@ impl SelectionTool {
         cx: &ToolContext,
         p: Point,
         m: Mods,
-        backquote: bool,
+        pattern_mode: PatternMode,
         (start, press, hold, grip, began): (Point, Point, Point, Grip, bool),
         exclude: Option<(NodeId, NodeId)>,
     ) -> Vec<Action> {
@@ -3143,10 +3199,7 @@ impl SelectionTool {
         if m.alt {
             params["drawBehind"] = json!(true);
         }
-        if backquote {
-            params["objects"] = json!(false);
-            params["patterns"] = json!(true);
-        }
+        pattern_mode.apply(&mut params);
         self.last_move = Some(params.clone());
         self.moved = Some(d);
         out.push(Action::Preview("object.transform".into(), params));

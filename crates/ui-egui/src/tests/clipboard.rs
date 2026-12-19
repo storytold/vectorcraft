@@ -1129,7 +1129,7 @@ fn type_paste_clears_unselected_tool_fragments() {
             ..Default::default()
         };
         app.session.set_tool_option("copy", &json!(fragment));
-        crate::panels::character::text_paste(&mut app, Some("A".into()), plain);
+        crate::panels::character::text_paste(&mut app, Some("A".into()), plain).unwrap();
         let pasted = type_at(&app, into);
         assert_eq!(pasted.plain_text(), "xA");
         assert!(!pasted.runs.is_empty());
@@ -1141,7 +1141,7 @@ fn type_paste_clears_unselected_tool_fragments() {
         assert!(!typed.runs.is_empty());
         assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
         app.session.set_tool_option("copy", &json!(fragment));
-        crate::panels::character::text_paste(&mut app, Some(String::new()), plain);
+        crate::panels::character::text_paste(&mut app, Some(String::new()), plain).unwrap();
         app.session.tool_text("A", view).unwrap();
         let typed = type_at(&app, into);
         assert!(!typed.runs.is_empty());
@@ -1149,7 +1149,7 @@ fn type_paste_clears_unselected_tool_fragments() {
         // A rejected control character cannot leave a stale fragment for later input.
         app.session.set_tool_option("copy", &json!(fragment));
         let before = type_at(&app, into);
-        crate::panels::character::text_paste(&mut app, Some("\0".into()), plain);
+        crate::panels::character::text_paste(&mut app, Some("\0".into()), plain).unwrap();
         assert_eq!(type_at(&app, into), before);
         app.session.tool_text("A", view).unwrap();
         let typed = type_at(&app, into);

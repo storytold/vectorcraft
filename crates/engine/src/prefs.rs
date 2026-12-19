@@ -102,6 +102,9 @@ pub struct Prefs {
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
+    /// The Align panel, the Control bar and the Properties panel show the outside-edge align
+    /// buttons (`object.align` with `outsideLeft`, `outsideRight`, `outsideTop` and `outsideBottom`).
+    pub align_outside_edges: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -765,6 +768,7 @@ impl Default for Prefs {
             show_home_screen: true,
             use_preview_bounds: false,
             align_optical_centers: false,
+            align_outside_edges: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,

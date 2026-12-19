@@ -54,6 +54,18 @@ fn the_align_panel_icons_fill_their_square() {
     assert_full_size(align::show, &names);
 }
 
+#[test]
+fn the_outside_edge_align_icons_fill_their_square() {
+    let names: Vec<&str> = align::ALIGN_OUTSIDE.iter().map(|r| r.1).collect();
+    assert_full_size(
+        |app, ui| {
+            app.session.prefs.align_outside_edges = true;
+            align::show(app, ui);
+        },
+        &names,
+    );
+}
+
 /// The colors the icon meshes inside `rect` are tinted with, sorted and without repeats.
 fn icon_tints(shapes: &[Shape], rect: Rect) -> Vec<[u8; 4]> {
     let mut tints: Vec<[u8; 4]> = shapes

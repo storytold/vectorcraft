@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::text::CompositeClasses;
-use vectorcraft_doc::{CharClass, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
+use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
 use super::{Arc, FontDb, FontFace, FontMatch};
@@ -284,17 +284,17 @@ impl FontDb {
     /// each grapheme cluster's part is chosen by its own first character, and the part's face is
     /// checked for the cluster's drawn characters ([`crate::drawn_chars`]).
     pub fn composite_drawn_coverage(&self, name: &str, texts: &[&str], digits: Digits) -> Option<CompositeCoverage> {
-        self.coverage_of(name, texts, Some((digits, false)))
+        self.composite_cased_coverage(name, texts, &CharStyle { digits, ..CharStyle::default() })
     }
 
-    /// [`FontDb::composite_drawn_coverage`] of type set in All Caps when `all_caps` is on: each
-    /// cluster's part is still chosen by its own first character, and the part's face is also
-    /// checked for the capitals layout draws.
-    pub fn composite_cased_coverage(&self, name: &str, texts: &[&str], digits: Digits, all_caps: bool) -> Option<CompositeCoverage> {
-        self.coverage_of(name, texts, Some((digits, all_caps)))
+    /// [`FontDb::composite_drawn_coverage`] in the numeral system and case setting of `style` (All
+    /// Caps, Small Caps): each cluster's part is still chosen by its own first character as typed,
+    /// and the part's face is checked for the characters layout draws ([`crate::cased_chars`]).
+    pub fn composite_cased_coverage(&self, name: &str, texts: &[&str], style: &CharStyle) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, Some(style))
     }
 
-    fn coverage_of(&self, name: &str, texts: &[&str], digits: Option<(Digits, bool)>) -> Option<CompositeCoverage> {
+    fn coverage_of(&self, name: &str, texts: &[&str], style: Option<&CharStyle>) -> Option<CompositeCoverage> {
         let f = self.composite_font(name)?;
         let rank = |m: FontMatch| match m {
             FontMatch::Exact => 0,
@@ -325,17 +325,10 @@ impl FontDb {
             if worst.as_ref().is_none_or(|(w, _)| rank(m) > rank(*w)) {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
-            match digits {
-                Some((d, caps)) => {
-                    let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
-                    lacking.extend(crate::drawn_chars(g, d).filter(missing));
-                    if caps {
-                        let upper: String = g.chars().flat_map(char::to_uppercase).collect();
-                        lacking.extend(crate::drawn_chars(&upper, d).filter(missing));
-                    }
-                }
-                None => lacking
-                    .extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !found.as_ref().is_some_and(|(face, _)| face.covers(*c)))),
+            let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+            match style {
+                Some(st) => lacking.extend(crate::cased_chars(g, st).filter(missing)),
+                None => lacking.extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control()).filter(missing)),
             }
         }
         lacking.sort_unstable();
