@@ -1,7 +1,7 @@
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, drawn_box, extent, join_pieces, letters,
-    same_type, word_pieces, words,
+    private_use, same_type, word_pieces,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
 
@@ -158,15 +158,14 @@ pub(super) fn made_only(
     let looks = infos.iter().any(|i| i.shown && i.look.is_some());
     let mut taken = std::collections::HashSet::new();
     if looks && infos.len().saturating_mul(shown.len()) <= MAX_PAIRS {
-        let spelled: Vec<String> =
-            content.iter().map(|c| if let Content::Made(node, ..) = c { spelling(&plain_text(node)) } else { String::new() }).collect();
+        let spelled = made_evidence(&content);
         // Past the word searches, type where made type draws is taken to be that type.
         let (mut checks, mut unchecked) = (WordChecks::new(), false);
         let mut made_type = |o: &[Arc<Node>]| {
             covered(o, &content, |_| true)
                 && has_made_words(o, &content, &spelled, &mut checks).unwrap_or_else(|| {
                     unchecked = true;
-                    true
+                    !has_private_use(o)
                 })
         };
         let mut spare: Vec<Vec<Arc<Node>>> = shown.iter().filter(|o| !made_type(o)).cloned().collect();
@@ -317,29 +316,53 @@ impl WordChecks {
 /// Has made type that shows and draws where the page's text object `object` lies every word of it
 /// ([`spelling`], each slot's in `spelled`), in any order? `None` once `checks` runs out before
 /// that is known.
-fn has_made_words(object: &[Arc<Node>], content: &[Content], spelled: &[String], checks: &mut WordChecks) -> Option<bool> {
-    let Some(r) = extent(object) else { return Some(true) };
+fn has_made_words(object: &[Arc<Node>], content: &[Content], spelled: &[WordEvidence], checks: &mut WordChecks) -> Option<bool> {
+    let Some(r) = extent(object) else { return Some(!has_private_use(object)) };
     if checks.spent() {
         return None;
     }
-    let near: Vec<&String> = content
+    let near: Vec<_> = content
         .iter()
         .zip(spelled)
         .filter(|(c, _)| matches!(c, Content::Made(_, Some(region), _) if !region.intersect(r).is_zero_area()))
         .map(|(_, s)| s)
         .collect();
-    for w in object_words(object) {
-        let mut found = false;
-        for s in &near {
+    contains_words(near.iter().copied(), &page_words(object), checks)
+}
+
+/// Has a hidden text object with a matching frame accounted for every word of the page object?
+fn has_hidden_words(object: &[Arc<Node>], hidden_at: &[(Rect, Vec<WordEvidence>)], checks: &mut WordChecks) -> Option<bool> {
+    let Some(r) = extent(object) else { return Some(false) };
+    let mut words = Vec::new();
+    for node in object {
+        if let NodeKind::Text(t) = &node.kind {
+            let next = text_words(&t.plain_text(), letters);
+            if next.is_empty() {
+                return Some(false);
+            }
+            words.extend(next);
+        }
+    }
+    if words.is_empty() {
+        return Some(false);
+    }
+    for (place, lines) in hidden_at {
+        if place.intersect(r).area() >= 0.5 * r.area().max(1e-9) && contains_words(lines.iter(), &words, checks)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn contains_words<'a>(evidence: impl Iterator<Item = &'a WordEvidence> + Clone, words: &[PageWord], checks: &mut WordChecks) -> Option<bool> {
+    'words: for word in words {
+        for text in evidence.clone() {
             checks.spend()?;
-            if s.contains(w.as_str()) {
-                found = true;
-                break;
+            if text.contains(word) {
+                continue 'words;
             }
         }
-        if !found {
-            return Some(false);
-        }
+        return Some(false);
     }
     Some(true)
 }
@@ -373,10 +396,120 @@ fn plain_text(n: &Node) -> String {
     if let NodeKind::Text(t) = &n.kind { t.plain_text() } else { String::new() }
 }
 
-/// The words of the page's text object `o` (see [`word_pieces`]), each as its [`spelling`], the
-/// empty ones left out.
-fn object_words(o: &[Arc<Node>]) -> Vec<String> {
-    o.iter().flat_map(|n| word_pieces(&plain_text(n)).map(spelling).collect::<Vec<_>>()).filter(|w| !w.is_empty()).collect()
+fn has_private_use(o: &[Arc<Node>]) -> bool {
+    o.iter().any(|n| match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().any(|run| run.text.chars().any(private_use)),
+        _ => false,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PageTextDisposition {
+    Made,
+    Hidden,
+    Spare,
+}
+
+#[derive(Clone, Copy)]
+enum TextMatch {
+    Made,
+    Hidden,
+}
+
+fn page_text_disposition(mut matches: impl FnMut(TextMatch) -> bool) -> PageTextDisposition {
+    if matches(TextMatch::Made) {
+        PageTextDisposition::Made
+    } else if matches(TextMatch::Hidden) {
+        PageTextDisposition::Hidden
+    } else {
+        PageTextDisposition::Spare
+    }
+}
+
+/// Ordinary words keep the partial spelling match. A word with a private-use glyph requires
+/// exact normalized evidence that retains that glyph.
+enum PageWord {
+    Existing(String),
+    UnknownPrivateUse(String),
+}
+
+#[derive(Default)]
+struct WordEvidence {
+    partial: String,
+    private_use_words: std::collections::BTreeSet<String>,
+}
+
+impl WordEvidence {
+    fn new(text: &str, partial: fn(&str) -> String) -> Self {
+        let private_use_words = text.split_whitespace().filter(|token| token.chars().any(private_use)).map(word_spelling).collect();
+        Self { partial: partial(text), private_use_words }
+    }
+
+    fn contains(&self, word: &PageWord) -> bool {
+        match word {
+            PageWord::Existing(word) => self.partial.contains(word.as_str()),
+            PageWord::UnknownPrivateUse(word) => self.private_use_words.contains(word),
+        }
+    }
+}
+
+fn made_evidence(content: &[Content]) -> Vec<WordEvidence> {
+    content
+        .iter()
+        .map(|c| match c {
+            Content::Made(node, Some(_), _) => WordEvidence::new(&plain_text(node), spelling),
+            _ => WordEvidence::default(),
+        })
+        .collect()
+}
+
+fn text_words(text: &str, partial: fn(&str) -> String) -> Vec<PageWord> {
+    text.split_whitespace()
+        .filter_map(|token| {
+            if token.chars().any(private_use) {
+                Some(PageWord::UnknownPrivateUse(word_spelling(token)))
+            } else {
+                let word = partial(token);
+                (!word.is_empty()).then_some(PageWord::Existing(word))
+            }
+        })
+        .collect()
+}
+
+fn page_words(o: &[Arc<Node>]) -> Vec<PageWord> {
+    o.iter().flat_map(|n| text_words(&plain_text(n), spelling)).collect()
+}
+
+/// Normalize one whole word while retaining private-use glyphs and expanding only the standard
+/// Unicode presentation ligatures whose letters are defined by Unicode.
+fn word_spelling(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if private_use(c) {
+            out.push(c);
+        } else if let Some(letters) = unicode_ligature_letters(c) {
+            out.push_str(letters);
+        } else if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn word_spellings(s: &str) -> Vec<String> {
+    s.split_whitespace().map(word_spelling).filter(|w| !w.is_empty()).collect()
+}
+
+fn unicode_ligature_letters(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB06}' => "st",
+        _ => return None,
+    })
 }
 
 /// Each slot's made type as its content, else nothing yet. Made type that shows has where it draws,
@@ -411,8 +544,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
-    let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
-        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), object_words(o), false)).collect();
+    let mut objects: Vec<(Vec<Rect>, Vec<PageWord>, bool)> =
+        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), page_words(o), false)).collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
@@ -423,13 +556,17 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
         let Content::Made(node, region, _) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let (spelled, holder) = match &node.kind {
+        let (spelled, exact_words, holder) = match &node.kind {
             NodeKind::Text(t) => {
                 let text = t.plain_text();
                 let [a, b, ..] = t.xf.as_coeffs();
-                (spelling(&text), Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))))
+                (
+                    spelling(&text),
+                    word_spellings(&text),
+                    Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))),
+                )
             }
-            _ => (String::new(), None),
+            _ => (String::new(), Vec::new(), None),
         };
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
@@ -437,16 +574,23 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
                 }
-                words.retain(|w| !spelled.contains(w.as_str()));
+                words.retain(|word| match word {
+                    PageWord::Existing(w) => !spelled.contains(w.as_str()),
+                    PageWord::UnknownPrivateUse(w) => !exact_words.contains(w),
+                });
                 by.extend(holder.clone());
             }
         }
     }
     for ((_, words, _), by) in objects.iter_mut().zip(&holders) {
-        if !words.is_empty() && !by.is_empty() {
+        let joined_words = words.iter().filter(|word| matches!(word, PageWord::Existing(_))).count();
+        if joined_words > 0 && !by.is_empty() {
             // Each unmatched word can visit every ordered pair of holders, plus the first-holder scan.
-            budget = budget.checked_sub(words.len().checked_mul(by.len())?.checked_mul(by.len().checked_add(1)?)?)?;
-            words.retain(|w| !joined_by_two(w, by));
+            budget = budget.checked_sub(joined_words.checked_mul(by.len())?.checked_mul(by.len().checked_add(1)?)?)?;
+            words.retain(|word| match word {
+                PageWord::Existing(w) => !joined_by_two(w, by),
+                PageWord::UnknownPrivateUse(_) => true,
+            });
         }
     }
     for slot in seen_slots {
@@ -502,14 +646,14 @@ pub(super) fn plan(
     let made_stories: std::collections::BTreeSet<u32> = infos.iter().zip(&made).filter(|(_, m)| m.is_some()).filter_map(|(i, _)| i.story).collect();
     let open: Vec<bool> = infos.iter().zip(&made).map(|(i, m)| m.is_none() && i.story.is_none_or(|s| !made_stories.contains(&s))).collect();
     let owner = match_page_objects(infos, &lines, &open, shown);
-    // Where the made type that doesn't show lies, and the letters of its lines (it has lines).
-    let hidden_at: Vec<(Rect, Vec<String>)> = infos
+    // Where the made type that doesn't show lies, and its lines' ordinary and exact word evidence.
+    let hidden_at: Vec<(Rect, Vec<WordEvidence>)> = infos
         .iter()
         .zip(&made)
         .enumerate()
         .filter_map(|(k, (info, m))| {
             let place = m.as_ref().filter(|_| !info.shown)?.1?;
-            Some((place, lines.get(k)?.as_ref()?.iter().map(|(text, _)| letters(text)).collect()))
+            Some((place, lines.get(k)?.as_ref()?.iter().map(|(text, _)| WordEvidence::new(text, letters)).collect()))
         })
         .collect();
     // Type the text document makes, shown or not: the page's pieces of it aren't needed. Its box
@@ -517,48 +661,7 @@ pub(super) fn plan(
     // made type that has their words (the copies of an outlined heading), the page's pieces in the
     // box where the made type draws are theirs too, and the made type would take them all.
     let mut content = made_content(infos, made, false);
-    // Is `object` the type of a text object that doesn't show, as the page draws it: in its frame,
-    // with its words? (A copied object's lines are where its original's are, so they don't say.)
-    // `None` once `checks` runs out before that is known.
-    let hidden_type = |object: &[Arc<Node>], checks: &mut WordChecks| -> Option<bool> {
-        let Some(r) = extent(object) else { return Some(false) };
-        let texts: Vec<Vec<String>> =
-            object.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(words(&t.plain_text())) } else { None }).collect();
-        if texts.is_empty() || texts.iter().any(Vec::is_empty) {
-            return Some(false);
-        }
-        for (place, l) in &hidden_at {
-            if place.intersect(r).area() < 0.5 * r.area().max(1e-9) {
-                continue;
-            }
-            let mut all = true;
-            'words: for w in texts.iter().flatten() {
-                for text in l {
-                    checks.spend()?;
-                    if text.contains(w.as_str()) {
-                        continue 'words;
-                    }
-                }
-                all = false;
-                break;
-            }
-            if all {
-                return Some(true);
-            }
-        }
-        Some(false)
-    };
-    // The letters and digits of each slot's made type that shows, in any script, in lower case.
-    let spelled: Vec<String> = content
-        .iter()
-        .map(|c| match c {
-            Content::Made(node, Some(_), _) => match &node.kind {
-                NodeKind::Text(t) => spelling(&t.plain_text()),
-                _ => String::new(),
-            },
-            _ => String::new(),
-        })
-        .collect();
+    let spelled = made_evidence(&content);
     let mut spare: Vec<Vec<Arc<Node>>> = vec![];
     // The word searches below are held to their own budget: past it, type where made type that shows
     // draws is taken to be that type (made type is there either way), and type where only made type
@@ -576,17 +679,20 @@ pub(super) fn plan(
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
-                let theirs = covered(object, &content, |_| true)
-                    && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
-                        unchecked = true;
-                        true
-                    });
-                let hidden = !theirs
-                    && hidden_type(object, &mut checks).unwrap_or_else(|| {
+                let disposition = page_text_disposition(|kind| match kind {
+                    TextMatch::Made => {
+                        covered(object, &content, |_| true)
+                            && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
+                                unchecked = true;
+                                !has_private_use(object)
+                            })
+                    }
+                    TextMatch::Hidden => has_hidden_words(object, &hidden_at, &mut checks).unwrap_or_else(|| {
                         unchecked = true;
                         false
-                    });
-                if !theirs && !hidden {
+                    }),
+                });
+                if disposition == PageTextDisposition::Spare {
                     spare.push(object.clone());
                 }
             }
@@ -664,6 +770,10 @@ fn readable_first(stories: &[Option<Arc<Story>>], open: Vec<usize>) -> Vec<usize
     if open.iter().all(blank) { open } else { open.into_iter().filter(|k| !blank(k)).collect() }
 }
 
+fn object_words(o: &[Arc<Node>]) -> Vec<String> {
+    o.iter().flat_map(|n| word_pieces(&plain_text(n)).map(spelling).collect::<Vec<_>>()).filter(|w| !w.is_empty()).collect()
+}
+
 /// The page's type that doesn't show (`hidden`) goes by painting order into the slots that don't
 /// show and have nothing yet ([`readable_first`]), but for what is the type of made type that doesn't show: a page object
 /// with words and at least half of it where such type draws, while the type has all its words left
@@ -728,8 +838,7 @@ mod tests {
         let everywhere = Rect::new(-1e4, -1e4, 1e4, 1e4);
         let slots = 50;
         let content: Vec<Content> = (0..slots).map(|k| Content::Made(Box::new(text(k, "Other type")), Some(everywhere), false)).collect();
-        let spelled: Vec<String> =
-            content.iter().map(|c| if let Content::Made(n, ..) = c { spelling(&plain_text(n)) } else { String::new() }).collect();
+        let spelled = made_evidence(&content);
         // A word no made type has is searched for in each of them.
         let missing = vec![Arc::new(text(1000, "Alpha beta"))];
         let one_word_everywhere = slots as usize;
@@ -743,6 +852,60 @@ mod tests {
         let mut few = WordChecks(one_word_everywhere);
         assert_eq!(has_made_words(&present, &content, &spelled, &mut few), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
+    }
+
+    #[test]
+    fn known_unicode_ligatures_expand_but_private_use_words_stay_literal() {
+        assert_eq!(word_spellings("of\u{FB01}ce"), ["office"]);
+        assert_eq!(word_spellings("Qual\u{E028}y here"), ["qual\u{E028}y", "here"]);
+        assert_ne!(word_spellings("Qual\u{E028}y"), word_spellings("Qualify"));
+        assert_eq!(word_spellings("Qual\u{E028}y"), word_spellings("Qual\u{E028}y"));
+    }
+
+    #[test]
+    fn page_type_accounting_requires_the_same_private_use_word() {
+        let everywhere = Rect::new(-1e4, -1e4, 1e4, 1e4);
+        for (made, accounted) in [("Qual\u{E028}y", true), ("Quality", false), ("Qualify", false)] {
+            let mut content = vec![Content::Made(Box::new(text(1, made)), Some(everywhere), false)];
+            let mut shown_text = text(2, "Qual\u{E028}y");
+            let NodeKind::Text(t) = &mut shown_text.kind else { panic!("text") };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+            let shown = vec![vec![Arc::new(shown_text)]];
+            assert_eq!(see_page_type(&mut content, &shown), if accounted { Some(0) } else { Some(1) }, "{made}");
+            let Content::Made(_, _, seen) = &content[0] else { panic!("made type") };
+            assert!(seen, "{made}");
+        }
+    }
+
+    #[test]
+    fn mixed_text_keeps_exact_private_use_matches_in_their_own_slots() {
+        let frame = Rect::new(0.0, 0.0, 120.0, 120.0);
+        let far = Rect::new(1000.0, 1000.0, 1010.0, 1010.0);
+        for (page, made, hidden, hidden_place, want) in [
+            ("Qual\u{E028}y here", "Qual\u{E028}y here", "", frame, PageTextDisposition::Made),
+            ("Qual\u{E028}y here", "Quality here", "Qual\u{E028}y here", frame, PageTextDisposition::Hidden),
+            ("Qual\u{E028}y", "Qualify", "Qualify", frame, PageTextDisposition::Spare),
+            ("Qual\u{E028}y", "Qual\u{E029}y", "Qual\u{E029}y", frame, PageTextDisposition::Spare),
+            ("Qual\u{E028}y", "", "Qual\u{E028}y", far, PageTextDisposition::Spare),
+            ("Quality", "Quality here", "", frame, PageTextDisposition::Made),
+            ("Quality", "Other text", "Quality here", frame, PageTextDisposition::Hidden),
+        ] {
+            let mut object = text(2, page);
+            let NodeKind::Text(t) = &mut object.kind else { panic!("text") };
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)) };
+            let object = vec![Arc::new(object)];
+            assert!(extent(&object).is_some_and(|r| r.area() > 0.0));
+            let content = vec![Content::Made(Box::new(text(1, made)), Some(frame), false)];
+            let spelled = made_evidence(&content);
+            let hidden_at = [(hidden_place, vec![WordEvidence::new(hidden, letters)])];
+            let mut checks = WordChecks::new();
+            let disposition = page_text_disposition(|kind| match kind {
+                TextMatch::Made => has_made_words(&object, &content, &spelled, &mut checks).unwrap(),
+                TextMatch::Hidden => has_hidden_words(&object, &hidden_at, &mut checks).unwrap(),
+            });
+            assert_eq!(disposition, want, "{page}, made: {made}, hidden: {hidden}");
+        }
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
