@@ -131,6 +131,14 @@ pub(crate) fn part_frame_uploads(
     out
 }
 
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+/// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
+/// report of a difference (`craft::ui::testing::audit_replays`) included.
+#[track_caller]
+pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
+    panic!("the app caught a panic: {msg}")
+}
+
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the
 /// host's next `embed::before_input` does, without giving the runtime its input: the next frame gives it. A second
 /// input in one frame makes every command state the next frame publishes look changed, and the frame asks for a rerun.

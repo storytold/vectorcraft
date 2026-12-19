@@ -649,9 +649,17 @@ impl VectorcraftApp {
     pub fn tick(&mut self, ctx: &egui::Context) {
         let confined = self.automation_scope(ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic(|| self.tick_frame(ctx))) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
+    }
+
+    /// Shows the panic `msg`, which [`Self::tick`] or [`Self::ui`] caught, in the status bar. In this crate's
+    /// tests it fails the test.
+    fn caught_panic(&mut self, msg: &str) {
+        self.session.set_replaying(false);
+        self.status(format!("Internal error: {msg} (please report this bug)"));
+        #[cfg(test)]
+        crate::testing::fail_on_caught_panic(msg);
     }
 
     /// [`Self::tick`]'s work.
@@ -936,8 +944,7 @@ impl VectorcraftApp {
                 }
             })
         }) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
         // After the pass's UI, which reads whether the pass carries injected input.
         self.poll_input(&ctx);
