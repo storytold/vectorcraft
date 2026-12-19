@@ -10428,8 +10428,10 @@ layer as its own layers draw it (over nothing with `preserveAlpha`), and the art
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
 art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
-the projection. Type on a plane that is the clipping path of a group or layer still clips by its flat glyph outlines, as
-it does on the canvas. With `preserveOverprints`, a grayscale or 1-bit image colorized with a
+the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
+(flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
+painted frame do not clip. What type that is itself the clipping path paints becomes art of that group or layer.
+With `preserveOverprints`, a grayscale or 1-bit image colorized with a
 solid color that overprints (not a white that Discard White Overprint knocks out), that is visible, that is not
 inside a knockout group, clip group or clipping layer, that no other transparency reaches or draws over as a
 backdrop, and that no other art outside template layers reaches with a paint that can print on one of its plates (its spot

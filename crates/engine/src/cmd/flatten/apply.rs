@@ -1,12 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushLookup};
 use vectorcraft_doc::coverage;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, outlined_text_as_drawn, outlined_text_in_place, overlapping,
-    painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -1130,16 +1130,24 @@ fn expand_see_through(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Nod
 }
 
 /// [`expand_see_through`], with `clipping` set for art in the clipping path of a clip group or
-/// clipping layer, whose type clips by its flat outlines.
+/// clipping layer, whose type becomes the region it clips to. Type that is itself the clipping path
+/// paints apart from that region, as [`Scratch::plain`] separates it.
 fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, (preserve_strokes, clipping): (bool, bool)) {
     if !n.visible {
         return;
+    }
+    if clipping && let Some(region) = live_clip_region(n) {
+        *n = region;
+        return;
+    }
+    if !clipping && let Some(group) = effects::separate_type_clip(n) {
+        *n = group;
     }
     // Each placement supplies its fonts while exposing the art that opaque() must reach.
     // Live parents keep control of when their strokes and effects are evaluated.
     let group = match &n.kind {
         NodeKind::Text(_) => {
-            if let Some(outline) = if clipping { outlined_text(n) } else { outlined_text_as_drawn(doc, n) } {
+            if let Some(outline) = if clipping { outlined_clipping_text(n) } else { outlined_text_as_drawn(doc, n) } {
                 *n = outline;
             }
             return;
@@ -1752,6 +1760,8 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
     let linked = expansion.into_linked();
+    // One object of a live object in a clipping path can take the place of them all.
+    ids.retain(|id| d.node(*id).is_some());
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
     Ok((ids, vector, rasterized, linked))
@@ -1944,16 +1954,41 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 /// Do what [`Kept`] `k` found to its object of `d` (`brushes`: the document's brushes, for the
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
 /// type included, then its overprints dropped and the colorized images Preserve Overprints keeps
-/// made opaque. → the id now standing for the object.
+/// made opaque. Type that is a clipping path clips as it did, its fills and strokes art of its group
+/// ([`outline_text_in_place`]). → the id now standing for the object.
 fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept, o: &FlattenOptions, regions: Option<&[Rect]>) -> Result<NodeId> {
     let mut root = k.id;
     let mut replaced = HashSet::new();
+    // Groups and layers whose own fills and strokes a clip group in them took, by id.
+    let mut moved = HashMap::new();
     let dropping = !o.preserve_overprints;
     // Each replacement loses its overprints before it goes in: no new object is looked up.
-    let mut put = |d: &mut Document, old: NodeId, mut new: Node, root: &mut NodeId| -> Result<()> {
+    let finish = |new: &mut Node| {
         if dropping {
-            drop_overprints(&mut new);
+            drop_overprints(new);
         }
+    };
+    // The leaf shapes of each outlined type that only groups and layers hold, by step.
+    let mut outlined: Vec<Vec<Node>> = Vec::with_capacity(k.steps.len());
+    for step in &k.steps {
+        let mut lv = vec![];
+        if let Step::Text { id, leaf } = *step
+            && let Some(out) = outline_text_in_place(d, id, &finish)
+        {
+            if leaf && o.strokes_to_outlines {
+                out.painted.iter().for_each(|n| leaves(n, &mut lv));
+            }
+            replaced.insert(id);
+            moved.extend(out.moved);
+            // The object was that type, or is in the live object replaced with it.
+            if d.node(root).is_none() {
+                root = out.id;
+            }
+        }
+        outlined.push(lv);
+    }
+    let mut put = |d: &mut Document, old: NodeId, mut new: Node, root: &mut NodeId| -> Result<()> {
+        finish(&mut new);
         let nid = new.id;
         *d.node_mut(old).ok_or(EngineError::NoNode(old))? = new;
         replaced.insert(old);
@@ -1962,21 +1997,6 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
         }
         Ok(())
     };
-    // The leaf shapes of each outlined type that only groups and layers hold, by step.
-    let mut outlined: Vec<Vec<Node>> = Vec::with_capacity(k.steps.len());
-    for step in &k.steps {
-        let mut lv = vec![];
-        if let Step::Text { id, leaf } = *step
-            && let Some(out) = d.node(id).and_then(|n| outlined_text_in_place(d, n))
-        {
-            let out = d.reid(&out);
-            if leaf && o.strokes_to_outlines {
-                leaves(&out, &mut lv);
-            }
-            put(d, id, out, &mut root)?;
-        }
-        outlined.push(lv);
-    }
     if o.strokes_to_outlines {
         for (step, lv) in k.steps.iter().zip(outlined) {
             let shapes = match *step {
@@ -2000,7 +2020,7 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             if holder.is_some_and(|h| replaced.contains(&h)) {
                 continue;
             }
-            if let Some(n) = d.node_mut(id) {
+            if let Some(n) = d.node_mut(moved.get(&id).copied().unwrap_or(id)) {
                 drop_own_overprints(n);
             }
         }
@@ -2231,6 +2251,70 @@ mod tests {
             let near = |r: &Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 0.01);
             assert!(got.iter().all(near), "nested {nested}: coverage and plain art {got:?}, clipped to {want:?}");
         }
+    }
+
+    /// Raster coverage and plain art of a clip group that type clips look as the group does, with
+    /// and without a fill and stroke of the group's own.
+    #[test]
+    fn flatten_coverage_keeps_the_letters_and_paint_of_clipping_type() {
+        use crate::tests_typeclip::{TypeClip, outlined, paint_group, picture, same_look, type_clips};
+
+        let _fonts = crate::adding_fonts();
+        let mut wrong = vec![];
+        let clips = type_clips().into_iter().flat_map(|c| {
+            let doc = Document::clone(&c.session.doc().unwrap().doc);
+            let mut own = doc.clone();
+            paint_group(&mut own, c.mask);
+            let painted = TypeClip { name: format!("{}, painted group", c.name), session: Session::new(), mask: c.mask };
+            [(c, doc), (painted, own)]
+        });
+        for (TypeClip { name, mask, .. }, doc) in clips {
+            let masked = doc.node(mask).unwrap();
+            let before = picture(&isolated_doc(&doc, vec![masked.clone()]));
+            let mut covered = masked.clone();
+            expand_see_through(&doc, &mut None, &mut covered);
+            let plain = Scratch::new(doc.clone(), Default::default()).plain(masked);
+            for (what, art) in [("coverage", covered), ("plain art", plain)] {
+                assert!(outlined(&art), "{name}: {what}");
+                wrong.extend(same_look(&format!("{name}, {what}"), &before, &picture(&isolated_doc(&doc, vec![art]))).err());
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A clip group that is itself the clipping path clips by its type's letters, not by what the
+    /// type paints.
+    #[test]
+    fn flatten_coverage_keeps_the_region_of_a_clip_group_that_clips() {
+        use crate::tests_typeclip::{TypeClip, outlined, picture, same_look, type_clips};
+
+        let _fonts = crate::adding_fonts();
+        let mut wrong = vec![];
+        for TypeClip { name, session: s, mask, .. } in type_clips() {
+            let mut doc = Document::clone(&s.doc().unwrap().doc);
+            let art = Node::path(
+                doc.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(400.0, 250.0, 700.0, 500.0)),
+                vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            let mut outer = Node::group(doc.alloc_id(), vec![Arc::new(doc.node(mask).unwrap().clone()), Arc::new(art)]);
+            outer.set_clips(true);
+            let before = picture(&isolated_doc(&doc, vec![outer.clone()]));
+            let mut covered = outer.clone();
+            expand_see_through(&doc, &mut None, &mut covered);
+            let plain = Scratch::new(doc.clone(), Default::default()).plain(&outer);
+            let id = outer.id;
+            doc = isolated_doc(&doc, vec![outer]);
+            let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
+            let p = plan(&doc, &[id], &o, true, None).unwrap();
+            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new()).unwrap();
+            let kept = doc.node(id).unwrap().clone();
+            for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
+                assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
+                wrong.extend(same_look(&format!("{name}, {what}"), &before, &picture(&isolated_doc(&doc, vec![art]))).err());
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -2995,6 +3079,54 @@ mod tests {
         }
     }
 
+    /// An ordinary repeated type and a repeat that serves as a clipping path flatten together:
+    /// the former keeps its placed copies, and the latter becomes the single region that clips.
+    #[test]
+    fn flatten_repeat_text_preserves_placement_and_the_live_clipping_region() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mixed = || {
+            let (mut s, ordinary) = repeated_text_session("object.repeat.grid", false);
+            let id = |value: serde_json::Value| NodeId(value["id"].as_u64().unwrap());
+            let art = id(s.execute("shape.rectangle", &json!({"x": 220, "y": 200, "width": 110, "height": 80})).unwrap());
+            s.execute("paint.setFill", &json!({"ids": [art.0], "color": "#0000ff"})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [art.0], "none": true})).unwrap();
+            s.execute("text.create", &json!({"x": 230, "y": 230, "text": "Hi", "size": 20})).unwrap();
+            let repeat = id(s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 8, "vSpacing": 8})).unwrap());
+            // The clipping command creates a path for live objects. Install the live repeat as
+            // a clipping path, as it can occur in an imported document.
+            let stub = id(s.execute("shape.rectangle", &json!({"x": 220, "y": 200, "width": 10, "height": 10})).unwrap());
+            let mask = id(s.execute("object.clippingMask.make", &json!({"ids": [art.0, stub.0]})).unwrap());
+            s.edit("Live clipping repeat", |d, _| {
+                let mut node = d.remove(repeat)?;
+                Arc::make_mut(&mut node).set_clipping_path(true);
+                d.node_mut(mask).unwrap().children_mut().unwrap()[0] = node;
+                Ok(())
+            })
+            .unwrap();
+            (s, ordinary, mask)
+        };
+        let (mut actual, ordinary, mask) = mixed();
+        let (mut expected, expected_ordinary, expected_mask) = mixed();
+        expected.execute("select.set", &json!({"ids": [expected_ordinary.0]})).unwrap();
+        expected.execute("object.repeat.expand", &json!({})).unwrap();
+        expected
+            .execute("object.flattenTransparency", &json!({"ids": [expected_ordinary.0, expected_mask.0], "textToOutlines": true}))
+            .unwrap();
+        let result = actual.execute("object.flattenTransparency", &json!({"ids": [ordinary.0, mask.0], "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        assert_eq!(result["ids"], json!([ordinary.0, mask.0]));
+        let ordinary = doc.node(ordinary).unwrap();
+        ordinary.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_)), "copies and type are expanded"));
+        let clip = &doc.node(mask).unwrap().children().unwrap()[0];
+        assert!(clip.is_clipping_path() && clip.path_data().is_some(), "the live clipping repeat becomes one marked path");
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "ordinary copy placement and the clipping region both match the explicit placement");
+    }
+
     #[test]
     fn flatten_repeat_without_outline_option_stays_live() {
         let (mut s, id) = repeated_text_session("object.repeat.grid", false);
@@ -3179,12 +3311,10 @@ mod tests {
                     }
                 });
                 for t in texts {
-                    let Some(out) = outlined_text_in_place(d, &t) else { continue };
-                    let out = d.reid(&out);
-                    if t.id == root {
+                    let Some(out) = outline_text_in_place(d, t.id, &|_| {}) else { continue };
+                    if d.node(root).is_none() {
                         id = out.id;
                     }
-                    *d.node_mut(t.id).unwrap() = out;
                 }
             }
             if o.strokes_to_outlines {

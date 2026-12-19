@@ -664,7 +664,7 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 use tests::{
     adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
     links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
-    persp_select as tests_persp_select, textimport as tests_textimport,
+    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
 };
 
 mod command_sets;
