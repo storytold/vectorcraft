@@ -517,15 +517,18 @@ impl ClipRegion {
     fn edges(outline: &BezPath) -> Option<Vec<Line>> {
         let mut edges = Vec::new();
         let (mut start, mut at) = (Point::ZERO, Point::ZERO);
+        // A subpath that ends where it starts needs no closing edge, and before the first subpath
+        // there is nothing to close.
+        let close = |at: Point, start: Point| (at != start).then(|| Line::new(at, start));
         // The last one closes the last subpath.
         for el in outline.iter().chain([PathEl::ClosePath]) {
             match el {
                 PathEl::MoveTo(p) => {
-                    edges.push(Line::new(at, start));
+                    edges.extend(close(at, start));
                     (start, at) = (p, p);
                 }
                 PathEl::ClosePath => {
-                    edges.push(Line::new(at, start));
+                    edges.extend(close(at, start));
                     at = start;
                 }
                 _ => craft_geom::flatten([PathEl::MoveTo(at), el], Self::FLATNESS, |cut| {

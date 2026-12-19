@@ -252,6 +252,21 @@ fn a_clip_groups_effects_spread_from_the_filled_part_of_its_clip() {
 }
 
 #[test]
+fn art_that_reaches_the_origin_is_cut_to_the_clip() {
+    // The clip shows the art's corner from 100 to 110, and the shadow lies 50 pt left of it.
+    let mut d = doc();
+    let clip = path(&mut d, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default());
+    let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 110.0, 110.0)), Appearance::basic(black(), Paint::None, 0.0));
+    let mut g = with(group(&mut d, vec![clip, art]), &[shadow(-50.0, 0.0)]);
+    g.set_clips(true);
+    let id = insert(&mut d, g);
+    let pixels = painted(&d).unwrap();
+    for measured in [effects::preview::bounds_of(&d, &[id], true).unwrap(), selection_box(&d, id, 0.0)] {
+        assert!((measured.x0 - 50.0).abs() < 1e-6 && (pixels.x0 - measured.x0).abs() <= 0.5, "{measured:?}, painted {pixels:?}");
+    }
+}
+
+#[test]
 fn members_past_the_clip_work_limit_are_cut_by_the_clips_box() {
     // Every member lies in the empty corner of a triangle with 2,000 anchors on its slanted side.
     // 2^20 edges are enough to compare 400 members, and not 600.
