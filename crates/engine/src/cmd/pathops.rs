@@ -2462,13 +2462,16 @@ fn add_anchor_points(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// One direction of the grid: the (gutter, total size) of `n` rows or columns. A `size` for each
 /// makes the total; otherwise it is `total`, or `extent` (the selection's) when neither is given.
-fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> (f64, f64) {
+fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> Option<(f64, f64)> {
     let gutter = len_param(p, gutter).or_else(|| len_param(p, "gutter")).unwrap_or(12.0).max(0.0);
     let total = match len_param(p, size) {
         Some(size) => n * size + (n - 1.0) * gutter,
         None => len_param(p, total).unwrap_or(extent),
     };
-    (gutter, total)
+    // Check the requested space before adding the document origin: rounding a fractional
+    // origin into a rectangle can otherwise make zero-sized cells look positive.
+    let room = total - (n - 1.0) * gutter;
+    (room.is_finite() && room > 0.0).then_some((gutter, total))
 }
 
 fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2495,8 +2498,8 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_small());
     };
     let Some(b) = paths.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)) else { return Err(too_small()) };
-    let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
-    let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
+    let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height()).ok_or_else(too_small)?;
+    let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width()).ok_or_else(too_small)?;
     let (rows, cols) = (rows as usize, cols as usize);
     let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
     if cells.is_empty() {
