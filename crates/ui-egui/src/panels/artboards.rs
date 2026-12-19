@@ -530,7 +530,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let uid = app.session.active().map_or(0, |d| d.uid);
     let anchor = app.ui.artboards_ui.anchor.filter(|(u, _)| *u == uid).map(|(_, row)| row);
     let mut picked = Selection::new(picked(app, n), Some(active), anchor);
-    let mut list = PageList::new(tl!("Artboards"), &rows, &mut picked, active);
+    // Select All's keys with the rows focused are the app's ([`selects_all`]): every artboard with the Artboard tool,
+    // the art with another tool.
+    let mut list = PageList::new(tl!("Artboards"), &rows, &mut picked, active).select_all(false);
     if let Some(row) = app.ui.artboards_ui.rename.take() {
         list = list.start_rename(row);
     }
@@ -575,19 +577,9 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
             _ => None,
         })
         .collect();
-    // The list's Select All (its keys while a row has the focus) picks every row and goes to none of them. With the
-    // Artboard tool it selects every artboard and the active one stays active; with another tool it selects the art.
-    let went = events.iter().any(|e| matches!(e, PageListEvent::Go(_)));
     for event in events {
         match event {
             PageListEvent::Go(row) if !chosen.contains(&row) => select(app, row),
-            PageListEvent::Selection(SelectionChange::Set(keys)) if !went && keys.len() > 1 && keys.len() == n => {
-                if app.session.tool_id() == "artboard" {
-                    select_all(app);
-                } else {
-                    crate::menus::invoke(app, "select.all", json!({}));
-                }
-            }
             PageListEvent::Selection(SelectionChange::Set(keys)) if keys.len() > 1 => select_several(app, keys, n),
             PageListEvent::Selection(SelectionChange::Set(keys)) => {
                 if let Some(&row) = keys.first() {

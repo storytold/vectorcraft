@@ -445,7 +445,7 @@ impl Pass<'_> {
         let kind = draft.kind();
         let types: Vec<Entry<u8>> = (1..=3).zip(TYPES).map(|(k, name)| Entry::new(k, word(name))).collect();
         choose(ui, "Type:", "type", &types, kind, |k| draft.def.kind = k);
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
+        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, word(u.label()))).collect();
         choose(ui, "Units:", "units", &units, draft.def.unit(), |u| draft.set_units(u));
 
         let unit = draft.def.unit();

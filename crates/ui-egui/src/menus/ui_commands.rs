@@ -260,6 +260,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle: drawing snaps to live-text glyph bounds, and on a single line of type to its baseline, x-height, character widths and glyph anchor points",
     ),
     (
+        "file.saveToFileAutomatically",
+        "Save Changes to File Automatically",
+        "",
+        "{} toggle File Handling › Save Changes to File Automatically: the desktop app saves the document in front to its own .vectorcraft file every saveToFileInterval minutes while it has unsaved changes → true when on",
+    ),
+    (
         "view.preciseCursors",
         "Use Precise Cursors",
         "",

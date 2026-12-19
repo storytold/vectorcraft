@@ -21,15 +21,15 @@ fn pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
     pass_then(app, ctx, |_| ());
 }
 
-/// [`pass`], then `read` at the end of the pass: what it returns.
-fn pass_then<T>(app: &mut VectorcraftApp, ctx: &egui::Context, read: impl FnOnce(&egui::Context) -> T) -> T {
+/// [`pass`], then `read` at the end of the pass: what it returns. A frame may run more than one pass; the last one's
+/// reading counts.
+fn pass_then<T>(app: &mut VectorcraftApp, ctx: &egui::Context, read: impl Fn(&egui::Context) -> T) -> T {
     let time = ctx.input(|i| i.time) + 1.0;
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 800.0));
-    let mut read = Some(read);
     let mut got = None;
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
         show(app, ui);
-        got = read.take().map(|read| read(ui.ctx()));
+        got = Some(read(ui.ctx()));
     });
     out.textures_delta.clear();
     got.expect("the pass ran")

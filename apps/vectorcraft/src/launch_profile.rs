@@ -19,20 +19,6 @@ pub fn prepare_launch(flavor: BuildFlavor, args: impl IntoIterator<Item = OsStri
     craft_nightly::prepare_launch(flavor, &spec, args, &StartupOptions::default())
 }
 
-/// Whether the arguments only ask for the version: `--version` or `-V` alone, with or without the
-/// launcher's profile header and its `--`. The arguments are read without preparing the profile
-/// root, so the answer does not create any folder.
-pub fn asks_only_for_version(flavor: BuildFlavor, args: &[OsString]) -> bool {
-    let spec = crate::profile_root::app_profile_spec();
-    craft_nightly::parse_startup(flavor, &spec, args.iter().cloned(), &StartupOptions::default()).is_ok_and(|launch| is_version_query(&launch))
-}
-
-/// The Linux wrappers put `--` in front of every argument they pass on, so a `--` after the
-/// profile header does not make `--version` or `-V` a file name.
-fn is_version_query(launch: &Launch) -> bool {
-    crate::build_flavor::version_query(&launch.passthrough_args)
-}
-
 /// The arguments a child of this process starts with: a nightly launch hands its profile on, so the
 /// child opens the same private profile, and `--` keeps a file whose name starts with '-' a file.
 /// Stable's child arguments are unchanged. Only `single_instance` starts a child, and macOS does
@@ -61,7 +47,6 @@ mod tests {
     use super::VERSION;
     #[cfg(not(target_os = "macos"))]
     use super::child_args_for;
-    use super::{asks_only_for_version, is_version_query};
     use crate::profile_root::app_profile_spec;
 
     fn args(values: &[&str]) -> Vec<OsString> {
@@ -117,30 +102,15 @@ mod tests {
                 args(&[flag]),
                 args(&["--launch-profile", VERSION, "--profile-root", absolute(), flag]),
                 args(&["--profile-root", absolute(), "--launch-profile", VERSION, flag]),
-                args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", flag]),
             ] {
                 let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::default()).unwrap();
-                assert!(is_version_query(&launch), "{argv:?}");
+                assert!(launch.is_version_query(), "{argv:?}");
             }
+            // After the launcher's `--`, the flag is a document name, as `build_flavor::version_query` reads it.
+            let argv = args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", flag]);
+            let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::default()).unwrap();
+            assert!(!launch.is_version_query());
         }
-    }
-
-    #[test]
-    fn a_launcher_version_query_leaves_the_profile_root_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("profile");
-        let root_arg = root.to_str().unwrap();
-        for flag in ["--version", "-V"] {
-            for argv in [
-                args(&["--launch-profile", VERSION, "--profile-root", root_arg, flag]),
-                args(&["--launch-profile", VERSION, "--profile-root", root_arg, "--", flag]),
-            ] {
-                assert!(asks_only_for_version(BuildFlavor::NightlyV1, &argv), "{argv:?}");
-            }
-            let with_file = args(&["--launch-profile", VERSION, "--profile-root", root_arg, "--", flag, "art.svg"]);
-            assert!(!asks_only_for_version(BuildFlavor::NightlyV1, &with_file));
-        }
-        assert!(!root.exists());
     }
 
     #[test]
@@ -153,7 +123,7 @@ mod tests {
                 args(&["--profile-root", absolute(), "--launch-profile", VERSION, flag, "art with spaces.svg"]),
             ] {
                 let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::default()).unwrap();
-                assert!(!is_version_query(&launch));
+                assert!(!launch.is_version_query());
                 assert_eq!(launch.passthrough_args, args(&[flag, "art with spaces.svg"]));
             }
         }

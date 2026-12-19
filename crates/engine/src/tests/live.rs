@@ -799,16 +799,18 @@ fn blend_align_to_path_rotates_steps() {
     let a = rect(&mut s, 0.0, 0.0, 40.0, 4.0);
     let b = rect(&mut s, 100.0, 0.0, 40.0, 4.0);
     sel(&mut s, &[a, b]);
-    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 1, "orientation": "path"})).unwrap());
-    let spine = id_of(&s.execute("path.create", &json!({"d": "M300 100 L300 300"})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3, "orientation": "path"})).unwrap());
+    // Down 200 pt and then right 200 pt: the steps are 100 pt apart along it.
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M300 100 L300 300 L500 300"})).unwrap());
     sel(&mut s, &[g, spine]);
     s.execute("object.blend.replaceSpine", &json!({})).unwrap();
     let st = steps_of(&s, g);
-    let b1 = st[1].geometric_bounds().unwrap();
-    assert!(b1.height() > b1.width(), "vertical spine turns the bars upright: {b1:?}");
+    let (b1, b3) = (st[1].geometric_bounds().unwrap(), st[3].geometric_bounds().unwrap());
+    assert!(b1.width() > b1.height(), "a step on the first stretch keeps the bars' drawn orientation: {b1:?}");
+    assert!(b3.height() > b3.width(), "the spine's quarter turn turns the bars on the second stretch upright: {b3:?}");
     s.execute("object.blend.options", &json!({"orientation": "page"})).unwrap();
-    let b1 = steps_of(&s, g)[1].geometric_bounds().unwrap();
-    assert!(b1.width() > b1.height());
+    let b3 = steps_of(&s, g)[3].geometric_bounds().unwrap();
+    assert!(b3.width() > b3.height());
 }
 
 #[test]
