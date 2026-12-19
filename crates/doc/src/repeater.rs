@@ -1040,6 +1040,21 @@ fn recursion_instances(
     Some(result)
 }
 
+/// The largest scale and rotation the backdrop gives a Template copy.
+fn largest_template_modifiers(grid: &RepeaterGrid) -> (f64, f64) {
+    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
+    grid.backdrop.modifiers(darkest)
+}
+
+/// How far the art of a Template copy can reach from the center of its area: fitted art is
+/// centered and contained in its area, and the backdrop scales and turns it about that center.
+pub(crate) fn template_copy_reach(grid: &RepeaterGrid) -> Option<f64> {
+    let template = grid.template.as_deref()?;
+    let (max_scale, _) = largest_template_modifiers(grid);
+    let half_diagonal = template.areas().iter().fold(0.0_f64, |reach, area| reach.max(area.bounds.width().hypot(area.bounds.height()) / 2.0));
+    Some(max_scale.max(1.0) * half_diagonal)
+}
+
 fn template_instances(
     grid: &RepeaterGrid,
     region: Rect,
@@ -1049,8 +1064,7 @@ fn template_instances(
     shared: Option<&dyn Fn(u64) -> Option<()>>,
 ) -> Option<Vec<RepeatInstance>> {
     let template = grid.template.as_deref()?;
-    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
-    let (max_scale, max_rotation) = grid.backdrop.modifiers(darkest);
+    let (max_scale, max_rotation) = largest_template_modifiers(grid);
     let candidates = if grid.clipped && (max_scale > 1.0 || max_rotation != 0.0) {
         // Fitted art is centered and contained in its authored area. Account for
         // growth along each axis and for the other axis turning into it.
@@ -1125,7 +1139,8 @@ fn guide_instances(
     // Set when a copy's transform is not finite, which fails the layout rather than running out of work.
     let non_finite = std::cell::Cell::new(false);
     // The copy at a sampled placement, or `Some(None)` for one that a clipped boundary leaves out.
-    // Each candidate is charged, rejected ones included.
+    // Each candidate is charged, rejected ones included. The caller sets the copy's ordinal, which
+    // counts every candidate, so rejecting one does not change the others' sources.
     let instance = |place: crate::repeater_path::PathPlacement, work: &mut LayoutWork<'_>| {
         work.charge(1)?;
         let at = local_to_guide * place.at;
@@ -1177,6 +1192,7 @@ fn guide_instances(
         let required = grid.scatter_options.count as usize;
         let mut judged = 0usize;
         let finished = grid.scatter_options.visit(grid.geometry, bounds, footprint, |place| {
+            let ordinal = judged as u64;
             judged += 1;
             // A candidate the minimum separation rejects is still charged.
             let Some(place) = place else {
@@ -1185,7 +1201,7 @@ fn guide_instances(
             };
             let accepted = instance(place, &mut work)?;
             let kept = accepted.is_some();
-            result.extend(accepted);
+            result.extend(accepted.map(|copy| RepeatInstance { ordinal, ..copy }));
             Some(kept)
         });
         // An exhausted shared allowance interrupts the measurement, and a copy without a finite
@@ -1197,14 +1213,15 @@ fn guide_instances(
     } else if grid.geometry == RepeaterGeometry::Sunflower {
         // The selection keeps the copies it tested, so no candidate is measured twice.
         let mut exhausted = false;
-        let mut kept = grid.radial_options.sunflower_select(bounds, p, source.height(), |place| {
+        let mut kept = grid.radial_options.sunflower_select(bounds, p, source.height(), |index, place| {
             if exhausted {
                 return None;
             }
-            instance(place, &mut work).unwrap_or_else(|| {
+            let copy = instance(place, &mut work).unwrap_or_else(|| {
                 exhausted = true;
                 None
-            })
+            })?;
+            Some(RepeatInstance { ordinal: index as u64, ..copy })
         });
         if exhausted {
             return None;
@@ -1983,6 +2000,39 @@ mod tests {
                 for (copy, center) in copies.iter().zip(&initial) {
                     assert!((*copy * (movement * source.center()) - movement * *center).hypot() < 1e-7, "{geometry:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scattered_and_sunflower_copies_count_rejected_candidates_in_their_ordinals() {
+        let source = Rect::new(0.0, 0.0, 4.0, 4.0);
+        // Half of its bounding box, so the boundary rejects candidates.
+        let mut half = BezPath::new();
+        half.move_to((0.0, 0.0));
+        half.line_to((100.0, 0.0));
+        half.line_to((0.0, 100.0));
+        half.close_path();
+        for geometry in [
+            RepeaterGeometry::Random,
+            RepeaterGeometry::Dispersed,
+            RepeaterGeometry::Halton,
+            RepeaterGeometry::Hammersley,
+            RepeaterGeometry::Scattered,
+            RepeaterGeometry::Sunflower,
+        ] {
+            let mut grid = RepeaterGrid { geometry, clipped: false, ..RepeaterGrid::for_source(source) };
+            grid.scatter_options.count = 60;
+            grid.scatter_options.minimum_separation = 6.0;
+            grid.path_options.fixed_count = 60;
+            let cut = measured_repeater_instances(&grid, source, &half, FillRule::NonZero, None).expect("a layout");
+            assert!(cut.len() > 10, "{geometry:?} places {} copies", cut.len());
+            assert!(cut.windows(2).all(|pair| pair[0].ordinal < pair[1].ordinal), "{geometry:?} numbers its copies in order");
+            assert!(cut.last().unwrap().ordinal >= cut.len() as u64, "{geometry:?} counts the candidates the boundary rejected");
+            // Cycle and Random then use more than one source.
+            for selection in [crate::repeater_sources::SourceSelection::Cycle, crate::repeater_sources::SourceSelection::Random] {
+                let used: std::collections::HashSet<_> = cut.iter().filter_map(|copy| selection.index(3, copy.ordinal, 1, None)).collect();
+                assert_eq!(used.len(), 3, "{geometry:?} {selection:?}");
             }
         }
     }

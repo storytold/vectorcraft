@@ -799,6 +799,7 @@ impl Renderer {
             return;
         }
         self.geom.retain(|_, e| !Reads::of(&e.node).three_d);
+        self.forget_wide_layers(|n| Reads::of(n).three_d);
         self.fx_arts.retain(|e| !Reads::of(&e.0).three_d);
         let mut freed = 0;
         self.measured.retain(|_, m| {

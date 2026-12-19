@@ -724,11 +724,21 @@ mod tests {
         let (g, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
         let key = |id, x| Arc::new(Node::path(id, rectangle(Rect::new(x, x, x + 40.0, x + 40.0)), Appearance::default_art()));
         let keys = vec![key(a, 0.0), key(b, 200.0)];
-        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
+        // Right from the first key's center and then down to the second's: Align to Path turns the
+        // second key a quarter turn, so its anchors are displayed away from where they are stored.
+        let corner = [Point::new(20.0, 20.0), Point::new(220.0, 20.0), Point::new(220.0, 220.0)];
+        let spine = Some(craft_geom::PathData::single(craft_geom::SubPath::polyline(&corner, false)));
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine,
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
         let drawn = vectorcraft_doc::blend::blend_expand(&keys, &spec);
         let first = vectorcraft_doc::blend::start_point(&drawn[0], 0).unwrap();
         let last = vectorcraft_doc::blend::start_point(drawn.last().unwrap(), 2).unwrap();
-        assert!(first.distance(vectorcraft_doc::blend::start_point(&keys[0], 0).unwrap()) > 5.0);
+        assert!(last.distance(vectorcraft_doc::blend::start_point(&keys[1], 2).unwrap()) > 5.0);
         d.insert(Some(l), 1, Node::new(g, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
         let (s, p) = (Selection::default(), paint());
         let c = cx(&d, &s, &p);
