@@ -1182,7 +1182,10 @@ it carries `keep`.
 
 `keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
 lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and
-`skippedLayers` is true for the layer list's order. The reply's `step` names the undo step the patch recorded or extended;
+`skippedLayers` is true for the layer list's order. An order is left out when it writes a list that changed, its own or
+one it takes an object out of, and so is a thread through a frame that changed or whose thread did. During a drag, an
+insert into a container only the drag's preview has is left out too: `skippedInserts` lists it by index, its `ids`
+entry is null, and the other inserts keep their `{new: k}`. An insert into a list that changed goes on top. The reply's `step` names the undo step the patch recorded or extended;
 without it, as during a drag or when nothing changed, none was. `extend` with it adds the next patch to that step while it is the
 newest one, also once the edits after it are undone; otherwise the patch records its own. A patch that fails changes
 nothing.

@@ -1362,3 +1362,143 @@ fn images_go_in_under_their_content_keys() {
         assert!(patch(&mut s, &json!({"images": images})).is_err(), "{images}");
     }
 }
+
+/// An order that takes an object out of a list `keep` names is left out: the list keeps it.
+#[test]
+fn keep_leaves_out_an_order_that_takes_an_object_out_of_a_kept_list() {
+    let (mut s, [a, b, _], group) = grouped();
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    let copy = s.active().unwrap().doc.clone();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
+    let (before_group, mut layer_children) = (children(&s, group), children(&s, layer));
+    // b moves from the group, whose order changed, to the layer, whose order didn't:
+    layer_children.push(b);
+    let result = patch(&mut s, &json!({"order": [{"parent": layer, "children": layer_children}], "keep": keep})).unwrap();
+    assert_eq!(result["skipped"], json!([layer]));
+    assert_eq!(children(&s, group), before_group, "b stays in the group");
+}
+
+/// An order left out keeps a new object where it went in, also in a container the same patch
+/// makes, so that container's order is left out too.
+#[test]
+fn keep_leaves_out_the_order_of_a_new_container_a_new_object_stays_in() {
+    let (mut s, [_, _, c], group) = grouped();
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    let copy = s.active().unwrap().doc.clone();
+    s.execute("select.set", &json!({"ids": [c]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
+    let mut empty = node(&mut s, group);
+    empty["kind"] = json!({"type": "group", "children": []});
+    let mut layer_children: Vec<Value> = children(&s, layer).into_iter().map(Value::from).collect();
+    layer_children.extend([json!({"new": 0}), json!({"new": 1})]);
+    let params = json!({
+        "insert": [{"parent": layer, "node": empty}, {"parent": {"new": 0}, "node": node(&mut s, c)}],
+        "order": [{"parent": layer, "children": layer_children}, {"parent": {"new": 0}, "children": []}],
+        "keep": keep,
+    });
+    let result = patch(&mut s, &params).unwrap();
+    let (container, inside) = (result["ids"][0].as_u64().unwrap(), result["ids"][1].as_u64().unwrap());
+    assert_eq!(children(&s, container), [inside], "the new object stays in the new container");
+}
+
+/// A thread through a frame that changed since the caller's copy is left out, and reported.
+#[test]
+fn keep_leaves_out_a_thread_through_a_changed_frame() {
+    let (mut s, _, [a, b, _]) = three_frames();
+    let result = patch(&mut s, &json!({"threads": [[a, b]], "keep": {"objects": [b], "lists": []}})).unwrap();
+    assert!(threads(&s).is_empty(), "b isn't linked");
+    assert_eq!(result["skipped"], json!([a, b]));
+}
+
+/// During a drag, an insert into a container only the drag's preview has is left out, as is an
+/// order for it; the rest of the patch applies, and the other inserts keep their `{new: k}`.
+#[test]
+fn a_patch_beneath_a_drag_leaves_out_what_goes_into_the_drags_new_container() {
+    let (mut s, layer, [a, b, c]) = three_rectangles();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.begin_interaction("Group").unwrap();
+    s.preview("object.group", &json!({})).unwrap();
+    let group = *children(&s, layer).iter().find(|id| ![a, b, c].contains(id)).unwrap();
+    let params = json!({
+        "insert": [{"parent": group, "node": node(&mut s, c)}, {"parent": layer, "node": node(&mut s, c)}],
+        "order": [{"parent": group, "children": [b, a]}],
+        "replace": [renamed(&s.active().unwrap().doc.clone(), c)],
+    });
+    let result = patch(&mut s, &params).unwrap();
+    assert_eq!(result["skippedInserts"], json!([0]));
+    assert!(result["ids"][0].is_null() && result["ids"][1].is_u64(), "{result}");
+    assert_eq!(node(&mut s, c)["name"], "script", "the rest applies");
+}
+
+/// A frame that leaves a thread starts its own story: its first paragraph continues no other.
+#[test]
+fn a_frame_taken_out_of_a_thread_continues_no_paragraph() {
+    let (mut s, _, [a, b, _]) = three_frames();
+    let continues = |s: &Session, id: u64| match &s.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.first_para_continues,
+        _ => panic!("{id} isn't text"),
+    };
+    patch(&mut s, &json!({"threads": [[a, b]]})).unwrap();
+    assert!(continues(&s, b), "b goes on with a's paragraph");
+    patch(&mut s, &json!({"threads": [[a]]})).unwrap();
+    assert!(!continues(&s, b));
+}
+
+/// A pattern a patch adds beneath a drag stays when the drag is undone, and goes with the step
+/// before it, which tells the swatches' subscribers.
+#[test]
+fn undoing_the_step_before_a_drag_tells_swatch_subscribers_of_a_pattern_added_beneath_it() {
+    let (mut s, _, [a, b, _]) = three_rectangles();
+    s.subscribe_swatch_changes();
+    let art = node(&mut s, a);
+    s.execute("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"ids": [b], "dx": 5, "dy": 0})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Dots", "art": [art]}]})).unwrap();
+    s.commit_interaction().unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.pattern("Dots").is_some(), "the drag's undo keeps it");
+    s.take_swatch_notifications();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.pattern("Dots").is_none());
+    assert!(!s.take_swatch_notifications().0.is_empty());
+}
+
+/// A patch beneath a drag is journaled with what the drag changed in its `keep`, so a replay,
+/// which runs it before the drag, leaves out what the live run left out.
+#[test]
+fn a_patch_beneath_a_drag_journals_what_the_drag_changed() {
+    let (mut s, _, [a, b, _]) = three_rectangles();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
+    let start = s.journal.len();
+    let result = patch(&mut s, &json!({"remove": [a, b]})).unwrap();
+    assert_eq!(result["skipped"], json!([a]));
+    let journaled = s.journal.since(start).iter().find(|(id, _)| id == "document.patch").unwrap();
+    assert!(journaled.1["keep"]["objects"].as_array().unwrap().contains(&json!(a)), "{}", journaled.1);
+}
+
+/// An insert at an index into a list that changed since the caller's copy goes on top: the
+/// index counts children that are no longer where they were.
+#[test]
+fn keep_puts_an_insert_into_a_changed_list_on_top() {
+    let (mut s, layer, [a, ..]) = three_rectangles();
+    let copy = s.active().unwrap().doc.clone();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
+    let copy_of_a = node(&mut s, a);
+    let result = patch(&mut s, &json!({"insert": [{"parent": layer, "index": 0, "node": copy_of_a}], "keep": keep})).unwrap();
+    assert_eq!(children(&s, layer).last().copied(), result["ids"][0].as_u64());
+}
+
+/// An empty thread list names no frame: a patch of only that changes nothing and records no step.
+#[test]
+fn an_empty_thread_list_changes_nothing() {
+    let (mut s, ..) = three_frames();
+    let result = patch(&mut s, &json!({"threads": [[]]})).unwrap();
+    assert!(result.get("step").is_none(), "{result}");
+}
