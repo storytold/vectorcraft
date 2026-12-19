@@ -8,6 +8,10 @@ use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, Ruby
 const MAX_RUBY_LAYOUT_WORK: usize = 200_000;
 const RUBY_LAYOUT_WORK_PER_BASE_GLYPH: usize = 1_024;
 
+/// Each nonempty piece starts a separate reading layout. Allow ordinary readings over
+/// the base glyphs plus a small amount of overlap without multiplying that layout work.
+const EXTRA_RUBY_LAYOUT_PIECES: usize = 64;
+
 pub(super) fn work_limit_for_base_glyphs(glyphs: usize) -> usize {
     MAX_RUBY_LAYOUT_WORK.saturating_add(glyphs.saturating_mul(RUBY_LAYOUT_WORK_PER_BASE_GLYPH))
 }
@@ -163,6 +167,7 @@ fn ruby_layout_within_budget(
     limit: usize,
 ) -> bool {
     let mut work = 0usize;
+    let mut pieces_left = by_byte.len().saturating_add(EXTRA_RUBY_LAYOUT_PIECES);
     for span in spans {
         work = work.saturating_add(1);
         if work > limit {
@@ -219,6 +224,10 @@ fn ruby_layout_within_budget(
             done += count;
             let upto = ruby_reading_split(reading_len, done, total);
             if upto > taken {
+                if pieces_left == 0 {
+                    return false;
+                }
+                pieces_left -= 1;
                 let before = remaining.as_str();
                 let Some(_) = remaining.nth(upto - taken - 1) else { return false };
                 let consumed_bytes = before.len().saturating_sub(remaining.as_str().len());

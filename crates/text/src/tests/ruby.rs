@@ -97,6 +97,30 @@ fn ruby_budget_omission_is_reported_and_base_text_and_annotations_survive() {
     assert!(!default_budget.ruby.is_empty(), "default proportional budget preserves ordinary disjoint readings");
 }
 
+#[test]
+fn ruby_piece_limit_omits_overlaps_and_keeps_disjoint_readings() {
+    let text = "A\nB\nC\nD";
+    let mut object = TextObject::point(Point::ZERO, text, style(20.0));
+    let plain = layout(db(), &object);
+    assert_eq!(plain.lines.len(), 4);
+    assert_eq!(plain.glyphs.len(), 4);
+
+    object.ruby = vec![RubySpan::new(0, text.len(), "abcd"); 18];
+    let omitted = layout(db(), &object);
+    assert!(omitted.ruby_omitted);
+    assert!(omitted.ruby.is_empty());
+    assert_eq!(omitted.glyphs.len(), plain.glyphs.len());
+
+    object.ruby = text
+        .char_indices()
+        .filter(|(_, character)| *character != '\n')
+        .map(|(start, character)| RubySpan::new(start, start + character.len_utf8(), "x"))
+        .collect();
+    let disjoint = layout(db(), &object);
+    assert!(!disjoint.ruby_omitted);
+    assert_eq!(disjoint.ruby.len(), plain.lines.len());
+}
+
 /// Bullets: a reading over a list paragraph's first characters is centered over those characters,
 /// not over the bullet and the gap before them.
 #[test]
