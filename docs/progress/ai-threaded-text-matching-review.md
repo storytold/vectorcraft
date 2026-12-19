@@ -1,0 +1,1 @@
+Threaded text import compares all glyphs of a page word, including combining marks and their glyph identities. Repainting the same word's fill and stroke still uses one occurrence. Text matching and story flow have bounded work, and the fallback planner uses each threaded frame's displayed words when checking whether page text was retained.
