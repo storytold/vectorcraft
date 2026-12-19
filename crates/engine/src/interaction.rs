@@ -49,7 +49,8 @@ pub struct Interaction {
     /// (commands that read the preview, such as Copy and Export, still run inside it).
     pub dialog: bool,
     /// A dialog's live preview began this interaction and still owns it.
-    /// A canvas press or the start of a tool edit cancels it, including a failed preview.
+    /// A canvas press or the start of a tool edit cancels it, including a failed preview. A panel gesture
+    /// that takes over the interaction clears it, and saves then write the drawing on show.
     pub dialog_preview: bool,
     /// A tool edit whose start or press canceled a dialog's live preview
     /// ([`crate::Session::leave_dialog_preview`]). The dialog waits for the edit to end.

@@ -1324,6 +1324,36 @@ fn a_frontend_place_after_a_failed_dialog_preview_has_its_own_undo_step() {
     assert_eq!(s.doc().unwrap().doc, original);
 }
 
+/// A dialog preview that opened after the press is canceled when the release hands the place cursor's file to the
+/// frontend, so the frontend's `file.place` records its own undo step.
+#[test]
+fn a_frontend_place_release_cancels_a_preview_opened_after_the_press() {
+    let (mut s, _, _) = two_squares(true);
+    s.place_cursor_requests = true;
+    let original = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>"#;
+    let file = json!({"name": "square.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    assert_eq!(s.execute("file.place.queue", &json!({"files": [file]})).unwrap()["count"], 1);
+
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), view()).unwrap();
+    assert!(!s.in_interaction(), "the release canceled the preview");
+    assert_eq!(s.doc().unwrap().doc, original);
+    let Some(UiRequest::Place(params)) = requests.first() else { panic!("{requests:?}") };
+    let mut params = params.clone();
+    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
+        params.as_object_mut().unwrap().remove(key);
+    }
+    s.execute("file.place", &params).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
+}
+
 /// A move run from outside a drag that canceled a failed dialog preview records its own undo step
 /// and stays when the drag is canceled.
 #[test]

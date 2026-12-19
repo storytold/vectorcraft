@@ -2391,7 +2391,10 @@ impl Session {
                     self.cancel_interaction()?
                 }
                 // The place cursor's file, placed by the frontend that asked for it.
-                Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => ui.push(UiRequest::Place(p)),
+                Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => {
+                    self.leave_dialog_preview_for_direct_edit(&cmd)?;
+                    ui.push(UiRequest::Place(p));
+                }
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
                     self.leave_dialog_preview_for_direct_edit(&cmd)?;
