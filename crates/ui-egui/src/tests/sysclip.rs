@@ -54,6 +54,8 @@ pub(super) struct Board {
     copy_after_first_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of a bitmap alone.
     copy_before_bitmap_read: Option<Vec<Flavour>>,
+    /// Another app copies this right before the app's next read of text alone.
+    copy_before_text_read: Option<Vec<Flavour>>,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
@@ -137,6 +139,9 @@ impl ClipboardBackend for Fake {
             b.text_reads += 1;
             if b.busy_text_probe {
                 return Err(ClipboardError::Busy);
+            }
+            if let Some(copied) = b.copy_before_text_read.take() {
+                b.copy_elsewhere(copied);
             }
         }
         if mimes == [BITMAP] {
@@ -228,6 +233,14 @@ pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
     let (fake, board) = fake();
     copy_elsewhere(&board, vec![(TEXT, held.as_bytes().to_vec())]);
     refuse_writes(&board, true);
+    fake
+}
+
+/// A clipboard that holds the text `held` until a write empties it and fails.
+pub(crate) fn write_emptying_clipboard(held: &str) -> impl ClipboardBackend {
+    let (fake, board) = fake();
+    copy_elsewhere(&board, vec![(TEXT, held.as_bytes().to_vec())]);
+    fail_writes_after_emptying(&board, false);
     fake
 }
 
@@ -1216,6 +1229,182 @@ fn a_refused_copy_stays_replaced_when_the_older_text_comes_back() {
     run(&mut app, "edit.paste", json!({}));
     let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
     assert_eq!(t.plain_text(), "Old");
+}
+
+/// After a Copy whose formats could not be written, another app's copy of the same text the clipboard
+/// held is noticed by the clipboard's change counter: Paste and a paste into text take it, not the art
+/// copied here. Without a counter the text alone can't tell it.
+#[test]
+fn a_refused_copy_is_replaced_by_the_same_text_copied_again() {
+    for (counter, paste) in [(true, "canvas"), (true, "text"), (false, "text")] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        if !counter {
+            app.services.clipboard_changes = None;
+        }
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        refuse_writes(&board, false);
+        let kept = app.field_paste_text().unwrap();
+        assert_ne!(kept.as_deref(), Some("Old"), "nothing was copied since");
+
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        let taken = match paste {
+            "canvas" => {
+                run(&mut app, "edit.paste", json!({}));
+                let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
+                Some(t.plain_text())
+            }
+            _ => app.field_paste_text().unwrap(),
+        };
+        assert_eq!(taken, if counter { Some("Old".to_owned()) } else { kept }, "counter {counter}, {paste}");
+    }
+}
+
+/// The same copy of the older text, made after a paste has checked the change counter and before it reads the
+/// clipboard's text, is noticed too: Paste and a paste into text take it, not the art copied here.
+#[test]
+fn a_refused_copy_is_replaced_by_the_same_text_copied_during_a_paste() {
+    for paste in ["canvas", "text"] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        refuse_writes(&board, false);
+        board.lock().unwrap().copy_before_text_read = Some(vec![Flavour { mime: TEXT, data: b"Old".to_vec() }]);
+        let taken = if paste == "canvas" {
+            run(&mut app, "edit.paste", json!({}));
+            let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
+            t.plain_text()
+        } else {
+            app.field_paste_text().unwrap().unwrap()
+        };
+        assert!(board.lock().unwrap().copy_before_text_read.is_none(), "{paste}: the other app copied during the paste");
+        assert_eq!(taken, "Old", "{paste}");
+    }
+}
+
+/// While another app holds the clipboard open, the Edit menu's Paste into a text field and into type pastes nothing, not
+/// the art copied here either, and the status bar says why and what to do. A paste once the clipboard is free goes in.
+#[test]
+fn a_paste_into_text_from_a_busy_clipboard_says_so() {
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    let (mut app, board) = app();
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    copy_elsewhere(&board, vec![(TEXT, b"Words".to_vec())]);
+    let objects = count(&app);
+    let (ctx, id, mut field) = (crate::testing::ui_context(), egui::Id::unique("field"), String::new());
+    for (busy, paste) in [(true, false), (true, true), (false, true)] {
+        board.lock().unwrap().busy_text_probe = busy;
+        app.status("");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if paste {
+                craft::ui::runtime::commands::fire(ui.ctx(), "edit.paste", craft::ui::runtime::commands::FireSource::Menu);
+                for fired in &craft::ui::runtime::frame::take_output(ui.ctx()).fired {
+                    crate::shortcuts::run_fired(&mut app, ui.ctx(), fired);
+                }
+            }
+            ui.add(egui::TextEdit::singleline(&mut field).id(id)).request_focus();
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.ui.status, if busy && paste { BUSY } else { "" }, "busy {busy}, paste {paste}");
+        assert_eq!(field, if busy { "" } else { "Words" });
+        assert_eq!(count(&app), objects, "nothing is pasted onto the canvas");
+    }
+
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+    let v = app.view_info();
+    app.session.select_tool("type", v).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": text, "start": 5, "end": 5}));
+    app.ui_ctx = Some(ctx);
+    for (busy, status, expected) in [(true, BUSY, "Own: "), (false, "", "Own: Words")] {
+        board.lock().unwrap().busy_text_probe = busy;
+        app.status("");
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+        assert_eq!(r["ok"], !busy, "{r}");
+        if busy {
+            assert_eq!(r["error"], status, "{r}");
+        }
+        assert_eq!(app.ui.status, status);
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind else { panic!() };
+        assert_eq!(t.plain_text(), expected);
+    }
+}
+
+/// After a Copy whose write emptied the clipboard and failed, a paste while another app holds the clipboard open takes
+/// nothing and says why: that read does not show whether the clipboard still holds what the failed write left. The copy
+/// is kept, so the same paste once the clipboard is free takes it.
+#[test]
+fn a_busy_clipboard_is_not_the_one_a_failed_write_emptied() {
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    for paste in ["text", "canvas"] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        fail_writes_after_emptying(&board, false);
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        let objects = count(&app);
+
+        board.lock().unwrap().busy_text_probe = true;
+        let error = match paste {
+            "text" => app.field_paste_text().map_err(|e| format!("Couldn't paste from the clipboard: {e}")).map(drop),
+            _ => app.adopt_system_clipboard(),
+        };
+        assert_eq!(error, Err(BUSY.to_owned()), "{paste}");
+
+        board.lock().unwrap().busy_text_probe = false;
+        match paste {
+            "text" => assert!(app.field_paste_text().unwrap().is_some_and(|text| text.contains("<svg")), "the kept copy's text"),
+            _ => {
+                run(&mut app, "edit.paste", json!({}));
+                assert_eq!(count(&app), objects + 1, "the kept copy");
+            }
+        }
+    }
+}
+
+/// The text a paste event brought into text while another app holds the clipboard open, after a Copy whose formats could
+/// not be written: the text the clipboard held when the write failed is not pasted, and the status bar says why; once
+/// the clipboard is free, the copy's text takes its place. Other text is another app's copy and goes in.
+#[test]
+fn a_paste_event_into_text_keeps_a_failed_copy_while_the_clipboard_is_busy() {
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    for delivered in ["Old", "New"] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        let copied = run(&mut app, "text.create", json!({"x": 20, "y": 250, "text": "Copied"}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [copied]}));
+        run(&mut app, "edit.copy", json!({}));
+        background::wait_all(&mut app);
+        let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+        let v = app.view_info();
+        app.session.select_tool("type", v).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"id": text, "start": 5, "end": 5}));
+        // A context without the framework's input stage: the paste events stay in egui's input, as for a field egui draws.
+        let ctx = egui::Context::default();
+        let pasted = |app: &mut VectorcraftApp| {
+            let mut pasted = vec![];
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![egui::Event::Paste(delivered.into())], ..Default::default() }, |ui| {
+                app.write_formats_before_text_input(ui.ctx());
+                pasted = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect());
+            });
+            out.textures_delta.clear();
+            pasted
+        };
+
+        board.lock().unwrap().busy_text_probe = true;
+        app.status("");
+        let busy = if delivered == "Old" { (vec![], BUSY) } else { (vec!["New".to_owned()], "") };
+        assert_eq!((pasted(&mut app), app.ui.status.as_str()), busy, "busy, {delivered}");
+
+        board.lock().unwrap().busy_text_probe = false;
+        let free = if delivered == "Old" { "Copied" } else { "New" };
+        assert_eq!(pasted(&mut app), [free], "free, {delivered}");
+    }
 }
 
 /// A paste chord into type being edited, before the formats are written: the formats are written
