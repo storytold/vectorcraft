@@ -302,6 +302,34 @@ fn flattening_type_in_perspective_to_outlines_keeps_it_on_its_plane() {
     assert!(near, "{got:?} drawn {drawn:?}");
 }
 
+/// Type on a perspective plane that clips keeps clipping by the region the canvas clips by once its
+/// outlines replace it; in a group that clips, too, where the art is opaque and stays objects.
+#[test]
+fn flattening_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
+    use vectorcraft_render::effects::clip_outline;
+
+    for (nested, opacity) in [(false, 100), (true, 100), (false, 50)] {
+        let (mut s, rect) = persp_session();
+        s.execute("edit.clear", &json!({"ids": [rect.0]})).unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 400, "y": 250, "width": 300, "height": 250})).unwrap()["id"].as_u64().unwrap();
+        let mut clip = persp_text(&mut s).0;
+        if nested {
+            s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+            clip = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        let mask = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [art], "opacity": opacity})).unwrap();
+        let want = clip_outline(&node(&s, NodeId(clip))).unwrap().0.bounding_box();
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [mask], "textToOutlines": true})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        out.walk(&mut |c| assert!(!matches!(c.kind, NodeKind::Text(_)), "outlined"));
+        // Opaque art keeps its clip group; transparent art becomes the regions inside the clip.
+        let got = if opacity == 100 { clip_outline(&out).unwrap().0.bounding_box() } else { out.geometric_bounds().unwrap() };
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 0.01), "nested {nested}, opacity {opacity}: {got:?}, clipped to {want:?}");
+    }
+}
+
 #[test]
 fn moving_type_in_perspective_moves_its_projection() {
     let (mut s, rect) = persp_session();

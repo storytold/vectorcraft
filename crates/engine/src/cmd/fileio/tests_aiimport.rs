@@ -2046,6 +2046,40 @@ fn outlined_type_of_the_editing_data_keeps_its_transparency_and_effects() {
     assert_eq!(o.name.as_deref(), Some("Title"));
 }
 
+/// Type of the editing data on a perspective plane, outlined: clipping type keeps the region it
+/// clips to on the canvas, and other type keeps its place on the plane.
+#[test]
+fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() {
+    use craft_geom::Shape;
+    use vectorcraft_render::effects;
+
+    let (mut s, rect) = crate::tests_persp_select::persp_session();
+    let mut text = |y: f64| {
+        let id = s.execute("text.create", &json!({"x": 430, "y": y, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+        s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+        id
+    };
+    let (clip, drawn) = (text(400.0), text(300.0));
+    let mask = s.execute("object.clippingMask.make", &json!({"ids": [rect.0, clip]})).unwrap()["id"].as_u64().unwrap();
+    let doc = s.doc().unwrap().doc.as_ref().clone();
+    let region = |d: &vectorcraft_doc::Document| effects::clip_outline(d.node(NodeId(mask)).unwrap()).unwrap().0.bounding_box();
+    let want = region(&doc);
+    let place = effects::bake_document(&doc).unwrap().node(NodeId(drawn)).unwrap().geometric_bounds().unwrap();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let (doc, _) = load::outlined_if_asked(doc, vec![], &opts);
+    let mut on_plane = vec![];
+    doc.walk(|n| {
+        assert!(!matches!(n.kind, NodeKind::Text(_)), "outlined");
+        if n.geometric_bounds().is_some_and(|b| (b.x0 - place.x0).abs() < 1e-6 && (b.y1 - place.y1).abs() < 1e-6) {
+            on_plane.push(n.id);
+        }
+    });
+    assert!(!on_plane.is_empty(), "the outlines at {place:?}");
+    let got = region(&doc);
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
+}
+
 /// Threaded type of the editing data, its story all in its first frame as the editing data gives
 /// it, outlined: each frame's outlines show the text that flows into it.
 #[test]

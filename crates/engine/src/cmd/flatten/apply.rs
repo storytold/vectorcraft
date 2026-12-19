@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use super::analysis::{
-    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, outlined_text_as_drawn, outlined_text_in_place, overlapping,
+    painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -1044,10 +1045,12 @@ fn raster_scale(rect: Rect, ppi: f64) -> f64 {
 /// The placed documents and symbol instances of `n`, art of `doc`, whose art shows transparency
 /// replaced by that art, for [`opaque`].
 fn expand_see_through(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node) {
-    expand_coverage(doc, scratch, n, false);
+    expand_coverage(doc, scratch, n, (false, false));
 }
 
-fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, preserve_strokes: bool) {
+/// [`expand_see_through`], with `clipping` set for art in the clipping path of a clip group or
+/// clipping layer, whose type clips by its flat outlines.
+fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, (preserve_strokes, clipping): (bool, bool)) {
     if !n.visible {
         return;
     }
@@ -1055,7 +1058,7 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
     // Live parents keep control of when their strokes and effects are evaluated.
     let group = match &n.kind {
         NodeKind::Text(_) => {
-            if let Some(outline) = outlined_text_as_drawn(doc, n) {
+            if let Some(outline) = if clipping { outlined_text(n) } else { outlined_text_as_drawn(doc, n) } {
                 *n = outline;
             }
             return;
@@ -1068,7 +1071,8 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
             let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
             let clips = n.clips();
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-                expand_coverage(doc, scratch, Arc::make_mut(c), preserve_strokes || (clips && i == 0));
+                let clip = clips && i == 0;
+                expand_coverage(doc, scratch, Arc::make_mut(c), (preserve_strokes || clip, clipping || clip));
             }
             return;
         }
@@ -1646,7 +1650,7 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step
-            && let Some(out) = d.node(id).and_then(|n| outlined_text_as_drawn(d, n))
+            && let Some(out) = d.node(id).and_then(|n| outlined_text_in_place(d, n))
         {
             let out = d.reid(&out);
             if leaf && o.strokes_to_outlines {
@@ -1873,6 +1877,35 @@ mod tests {
             }
         }
         assert!(render_raster(&d, &[n], Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &Default::default()).is_ok());
+    }
+
+    /// Raster coverage and plain art keep the flat region that type on a perspective plane clips to
+    /// on the canvas, as the clipping path and in a group that is the clipping path.
+    #[test]
+    fn flatten_coverage_keeps_the_clip_of_type_in_perspective() {
+        for nested in [false, true] {
+            let (mut s, rect) = crate::tests_persp_select::persp_session();
+            let mut clip = s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+            s.execute("perspective.attach", &json!({"ids": [clip], "plane": "right"})).unwrap();
+            if nested {
+                s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+                clip = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            }
+            let mask = s.execute("object.clippingMask.make", &json!({"ids": [rect.0, clip]})).unwrap()["id"].as_u64().unwrap();
+            let doc = Document::clone(&s.doc().unwrap().doc);
+            let masked = doc.node(NodeId(mask)).unwrap();
+            let region = |n: &Node| craft_geom::Shape::bounding_box(&effects::clip_outline(n).unwrap().0);
+            let want = region(masked);
+            let mut covered = masked.clone();
+            expand_see_through(&doc, &mut None, &mut covered);
+            let plain = Scratch::new(doc.clone(), Default::default()).plain(masked);
+            let got = [covered, plain].map(|art| {
+                art.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "outlined"));
+                region(&art)
+            });
+            let near = |r: &Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 0.01);
+            assert!(got.iter().all(near), "nested {nested}: coverage and plain art {got:?}, clipped to {want:?}");
+        }
     }
 
     #[test]
@@ -2296,7 +2329,7 @@ mod tests {
                     }
                 });
                 for t in texts {
-                    let Some(out) = outlined_text_as_drawn(d, &t) else { continue };
+                    let Some(out) = outlined_text_in_place(d, &t) else { continue };
                     let out = d.reid(&out);
                     if t.id == root {
                         id = out.id;

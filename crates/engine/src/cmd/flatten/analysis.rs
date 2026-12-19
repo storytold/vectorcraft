@@ -122,6 +122,8 @@ pub(super) struct Scratch {
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
     preserve_strokes: bool,
+    /// The art being converted is in the clipping path of a clip group or clipping layer.
+    clipping: bool,
     ancestor_opacity: f32,
     parent_knockout: bool,
     /// Private names retain each placed file's definition until actual output regions choose it.
@@ -182,6 +184,7 @@ impl Scratch {
             depth: 0,
             preparing: false,
             preserve_strokes: false,
+            clipping: false,
             ancestor_opacity: 1.0,
             parent_knockout: false,
             placed_swatches: Default::default(),
@@ -276,6 +279,7 @@ impl Scratch {
             return self.plain_in(&group, output);
         }
         let made = match &n.kind {
+            NodeKind::Text(_) if self.clipping => outlined_text(n),
             NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
             NodeKind::SymbolInstance { .. } => {
                 if self.symbol_nodes_left == 0 {
@@ -332,6 +336,7 @@ impl Scratch {
         let previous = self.preserve_strokes;
         let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
         let clips = m.clips();
+        let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children()
         {
@@ -348,6 +353,7 @@ impl Scratch {
                         return c.clone();
                     }
                     self.preserve_strokes = preserve_strokes || (clips && i == 0);
+                    self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     Arc::new(self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o })))
                 })
@@ -358,6 +364,7 @@ impl Scratch {
             }
         }
         self.preserve_strokes = previous;
+        self.clipping = clipping;
         m
     }
 
@@ -568,6 +575,31 @@ pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
         return drawn_in_perspective(doc, n, None);
     }
     outlined_text(n)
+}
+
+/// The outlines that replace type `n` of `doc`: [`outlined_text_as_drawn`], except that type in a
+/// clipping path keeps its flat outlines, which the canvas clips by ([`effects::clip_outline`]).
+pub(crate) fn outlined_text_in_place(doc: &Document, n: &Node) -> Option<Node> {
+    if n.projection().is_some() && in_clipping_path(doc, n.id) {
+        return outlined_text(n);
+    }
+    outlined_text_as_drawn(doc, n)
+}
+
+/// Whether object `id` of `d` is the clipping path of a clip group or clipping layer, or in it.
+fn in_clipping_path(d: &Document, id: NodeId) -> bool {
+    let mut nodes = &d.layers;
+    let mut clips = false;
+    for i in d.index_path(id).unwrap_or_default() {
+        if clips && i == 0 {
+            return true;
+        }
+        let Some(n) = nodes.get(i) else { return false };
+        clips = n.clips();
+        let Some(children) = n.children() else { return false };
+        nodes = children;
+    }
+    false
 }
 
 /// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
