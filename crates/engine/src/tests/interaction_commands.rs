@@ -1455,6 +1455,19 @@ fn undo_ends_the_marking_of_unchanged_text() {
     assert_eq!(plain_text(&s, id), "QOne");
 }
 
+/// A batch that fails after its Undo step is rolled back, and the text an IME left unchanged is marked again, so the
+/// IME's commit replaces it.
+#[test]
+fn a_failed_batch_with_undo_keeps_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    let steps = json!({"commands": [{"command": "edit.undo"}, {"command": "no.suchCommand"}]});
+    s.execute("command.batch", &steps).unwrap_err();
+    assert_eq!(plain_text(&s, id), "XYOne");
+    assert!(s.tool_composing());
+    s.tool_typed_text("ON", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "XYONe");
+}
+
 /// A command that changes the text ends the marking of text an IME left unchanged, and one that changes the formatting
 /// alone keeps it.
 #[test]

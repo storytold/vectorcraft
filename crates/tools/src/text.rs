@@ -195,6 +195,7 @@ struct HistoryState {
     known: Option<(NodeId, String)>,
     edits: Vec<OwnEdit>,
     stepped: bool,
+    preedit: Option<Preedit>,
 }
 
 /// How many undo steps [`TypeTool::edits`] keeps.
@@ -894,6 +895,7 @@ impl TypeTool {
                 known: self.known.clone(),
                 edits: self.edits.clone(),
                 stepped: self.stepped,
+                preedit: self.preedit.clone(),
             }),
             "batch.end" => {
                 self.batches.pop();
@@ -903,7 +905,7 @@ impl TypeTool {
                     && s.editing == self.editing
                 {
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
-                    (self.known, self.edits, self.stepped) = (s.known, s.edits, s.stepped);
+                    (self.known, self.edits, self.stepped, self.preedit) = (s.known, s.edits, s.stepped, s.preedit);
                 }
             }
             _ => {}
