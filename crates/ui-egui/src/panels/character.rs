@@ -978,7 +978,9 @@ pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId
 }
 
 /// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
-/// steps. A font hover is dismissed. A failure appears in the status bar and stops the edit.
+/// steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
+/// the edit's command would before it runs, with the selected characters kept ([`lay_out_in_fonts_now`]).
+/// A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     try_end_typing(app)?;
     if app.text_preview {
@@ -998,7 +1000,32 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
             }
         }
     }
+    if let Err(e) = lay_out_in_fonts_now(app) {
+        app.status(e);
+        return Err(e.into());
+    }
     Ok(text_editing(app))
+}
+
+/// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
+/// threaded story it can flow into other frames, so the characters the Type tool selects are found
+/// again from their place in the story, and the tool edits the frame that holds them now. An error
+/// when it cannot select them all there: they are in more than one frame, or in a frame it cannot
+/// enter. A caret, and the whole story selected by Select All, stay as the tool keeps them.
+fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
+    let range = text_editing(app).filter(|(_, a, b)| a != b && text_story(app).is_none());
+    let Some(((text, start, end), before)) = range.zip(app.session.active().map(|st| st.doc.clone())) else {
+        app.session.poll_fonts();
+        return Ok(());
+    };
+    let o = app.session.tool_options();
+    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
+    app.session.poll_fonts();
+    let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
+    let at_story = crate::menus::story_start(&before, text) + start;
+    crate::menus::select_in_story(app, text, at_story, end - start, backward);
+    let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
+    if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
 }
 
 /// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.

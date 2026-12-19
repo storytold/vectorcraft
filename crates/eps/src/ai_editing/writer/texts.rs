@@ -609,11 +609,14 @@ struct FontRecord {
     truetype: bool,
     /// For a variable font, where in its design space the type is set (`/4`): each `fvar` axis in
     /// the font's order, in the axis's own units. Empty for a static font, which has none: without
-    /// it, an app that opens the file takes a variable font's default instance (#6388).
+    /// it, an app that opens the file takes a variable font's default instance (#6388). A static
+    /// face whose PostScript name an installed variable font's named instance also has is written
+    /// as that instance, with its design vector, unless the run selects the static version (#6756).
     design: Vec<f32>,
-    /// Its version string (`/5`, name ID 5): for a variable font, and for a static font whose
-    /// PostScript name alone gives the reader another installed copy (two copies of one font, see
-    /// the reader's `document_font`); else empty.
+    /// Its version string (`/5`, name ID 5): for a variable font (including the variable instance
+    /// a static face is written as, #6756), and for a static font whose PostScript name alone gives
+    /// the reader another installed copy (two copies of one font, see the reader's
+    /// `document_font`); else empty.
     version: String,
 }
 
@@ -622,6 +625,9 @@ struct FontRecord {
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
 /// `family-style` (the family alone for Regular), the form the reader's `family_style` splits.
+/// A static face whose PostScript name an installed variable font's named instance also has is
+/// written as that instance, with its design vector and the variable font's version, unless the run
+/// selects the static version, which keeps the static face's own record (#6756).
 /// A family named by another of its names (a localized family name, a full name or a PostScript
 /// name) is the installed face that name gives, as [`FontDb::canonical`] finds it. When another of
 /// a family's names asks for a style the family has no face in, the record keeps the name and
@@ -635,12 +641,28 @@ fn font_name(st: &CharStyle) -> FontRecord {
     let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
     match db.face_version(&family, &style, st.font_version.as_deref()).filter(|f| f.family == family && f.style == style) {
         Some(face) => {
+            // A static face whose PostScript name is also an installed variable font's named
+            // instance's: an app that opens the file takes the name for that instance and, without
+            // its design vector, sets the variable font's default instance (#6756). So the record
+            // names the instance, at its own setting, unless the run selects that static version.
+            // VectorCraft's own reader takes that record for the variable face, so `font_kept`
+            // reports the change. Only a family whose traits are variable has its installed files
+            // loaded for the search; before the font catalog scan has run, only loaded faces count.
+            let instance =
+                if st.font_version.as_deref() != Some(face.version.as_str()) && face.axes().is_empty() && db.family_traits(&face.family).variable {
+                    let name = face.postscript_name();
+                    db.versions(&face).into_iter().find(|f| !f.axes().is_empty() && f.postscript_name().eq_ignore_ascii_case(&name))
+                } else {
+                    None
+                };
+            let own_face = instance.is_none();
+            let face = instance.unwrap_or(face);
             let axes = face.axes();
             let design: Vec<f32> = axes
                 .iter()
                 .map(|a| {
                     let own = face.axis_value(a.tag).unwrap_or(a.default);
-                    let set = st.font_axes.get(String::from_utf8_lossy(&a.tag).as_ref()).copied().filter(|v| v.is_finite());
+                    let set = st.font_axes.get(String::from_utf8_lossy(&a.tag).as_ref()).copied().filter(|v| own_face && v.is_finite());
                     set.map_or(own, |v| (v as f32).clamp(a.min.min(a.max), a.max.max(a.min)))
                 })
                 .collect();
@@ -690,8 +712,9 @@ fn fixed(v: f32) -> i64 {
 /// the record it is written as (its name, and its version as the reader takes it, as its
 /// `char_style` does) the style's own, and the face they and the version read back resolve to the
 /// face of the style? A version that isn't installed draws in the face the font resolves to anyway.
-/// A family named by another of its names may come back under the family's own name
-/// ([`FontDb::canonical`]), which counts as itself.
+/// A static face whose record names a variable instance (#6756) reads back as that variable face,
+/// so it isn't kept. A family named by another of its names may come back under the family's own
+/// name ([`FontDb::canonical`]), which counts as itself.
 ///
 /// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_kept(st: &CharStyle) -> bool {

@@ -973,6 +973,38 @@ fn select_all_returns_to_the_art_after_closing_a_focused_artboards_window() {
     assert_eq!(crate::panels::artboards::picked(&h.app, 3), vec![1], "the closed panel no longer handles the shortcut");
 }
 
+/// With the Selection tool, Select All's keys while the Artboards list has key focus select the art, with one
+/// artboard and with several; the list picks no rows of its own.
+#[test]
+fn select_all_in_a_focused_artboards_list_selects_the_art_with_the_selection_tool() {
+    for artboards in [1, 3] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 30, "height": 40})).unwrap();
+        for x in (1..artboards).map(|i| i * 500) {
+            h.app.run("artboard.new", json!({"x": x, "y": 0, "width": 400, "height": 300})).unwrap();
+        }
+        h.app.run("select.none", json!({})).unwrap();
+        h.app.select_tool("selection");
+        let viewport = h.float("artboards");
+        h.frames(3);
+        let row = h.host.borrow().windows[&viewport].texts.iter().find(|(name, _)| name == "Artboard 1").expect("Artboard 1 row").1.center();
+        for events in [vec![Event::PointerMoved(row)], vec![button(row, true)], vec![button(row, false)]] {
+            h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend(events);
+            h.frame(vec![]);
+        }
+        assert_eq!(h.app.session.tool_id(), "selection", "{artboards} artboards: a row click keeps the tool");
+        assert_eq!(h.app.session.active().unwrap().selection.objects.len(), 0, "{artboards} artboards: no art is selected yet");
+        h.host.borrow_mut().focus = viewport;
+        let key = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.push(key);
+        h.frame(vec![]);
+        h.frames(2);
+        assert_eq!(h.app.session.active().unwrap().selection.objects.len(), 2, "{artboards} artboards: Select All selects the art");
+        assert_eq!(crate::panels::artboards::picked(&h.app, artboards), vec![0], "{artboards} artboards: the list picks no rows");
+    }
+}
+
 /// Art dragged off the canvas onto a panel in an OS window of its own, which lies over the
 /// canvas: that panel takes it, and the art stays where it was.
 #[test]
