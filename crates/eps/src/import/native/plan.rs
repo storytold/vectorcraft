@@ -794,6 +794,7 @@ fn compare_page_type(
                 // Ordinary matches do not change any occurrence table. A path-box match must
                 // remain in the object transaction until every piece has been accepted.
                 if !counted && !unknown_held[index] {
+                    budget = words.iter().try_fold(budget, |left, (word, _)| left.checked_sub(holder.spelled.len().saturating_add(word.len()).max(1)))?;
                     words.retain(|(word, _)| !holder.spelled.contains(word.as_str()));
                 }
                 let path_pieces = if two && !threaded {
@@ -1067,7 +1068,7 @@ fn reserve_threaded_matches_with_usage<'a>(
         let local_words: Option<Vec<_>> = component.iter().map(|&j| {
             if let Some(holders) = holders {
                 let by: Vec<_> = holders[j].iter().collect();
-                if by.iter().any(|page| !page.path_pieces.is_empty()) || has_join_candidate(words[j].iter().copied(), &by, budget)? {
+                if has_join_candidate(words[j].iter().copied(), &by, budget)? {
                     return Some(vec![]);
                 }
             }
@@ -1600,10 +1601,21 @@ fn match_page_object<'a>(
     budget: &mut usize,
     unlimited: bool,
 ) -> Option<ThreadReservation> {
+    // The original path box spends its available words before glyph-only words, regardless of
+    // the order in which the page paints its pieces. Both sets share one rollback log.
+    let (mut priority, mut remaining) = (Vec::new(), Vec::new());
+    for entry @ (_, at) in words {
+        *budget = budget.checked_sub(by.len())?;
+        if by.iter().any(|page| page.counted && page.permissive(at)) {
+            priority.push(entry);
+        } else {
+            remaining.push(entry);
+        }
+    }
     let mut undo = ObjectUndo::new();
     let accepted = (|| {
         let mut result = ThreadReservation::Matched;
-        for (word, at) in words {
+        for (word, at) in priority.into_iter().chain(remaining) {
             *budget = budget.checked_sub(by.len())?;
             let eligible: Vec<_> = by.iter().copied().filter(|page| !unlimited || page.permissive(at)).collect();
             let direct = reserve_direct(word, at, &eligible, takes, uncertain, &mut undo, budget)?;
@@ -2684,17 +2696,20 @@ mod tests {
             t.xf = Affine::translate((x, 50.0));
             Arc::new(n)
         };
-        let result = |s, x| {
+        let result = |s, x, reverse| {
             let mut content = vec![Content::Made(Box::new(text(1, s)), Some(region), false)];
-            let shown = [vec![page_piece(2, 20.0), page_piece(3, x)]];
+            let mut shown = [vec![page_piece(2, 20.0), page_piece(3, x)]];
+            if reverse { shown[0].reverse(); }
             see_page_type(&mut content, &[Some([path, glyphs])], &shown, Some(std::slice::from_ref(&info)))
         };
-        let mixed = result("TOP", 200.0);
-        assert_eq!((mixed.left_out, mixed.unchecked), (1, false));
-        let enough = result("TOP TOP", 200.0);
-        assert_eq!((enough.left_out, enough.unchecked), (0, false));
-        let legacy = result("TOP", 60.0);
-        assert_eq!((legacy.left_out, legacy.unchecked), (0, false));
+        for reverse in [false, true] {
+            let mixed = result("TOP", 200.0, reverse);
+            assert_eq!((mixed.left_out, mixed.unchecked), (1, false));
+            let enough = result("TOP TOP", 200.0, reverse);
+            assert_eq!((enough.left_out, enough.unchecked), (0, false));
+            let legacy = result("TOP", 60.0, reverse);
+            assert_eq!((legacy.left_out, legacy.unchecked), (0, false));
+        }
     }
 
     #[test]
