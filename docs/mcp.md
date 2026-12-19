@@ -13712,17 +13712,23 @@ Shadow adds a copy of the art moved by its X and Y Offset and grown by its Blur,
 Blur and a Gaussian Blur by its Radius, a pixel filter by how far it paints, and Effect › Rasterize adds its image
 with Add Around Object. Create Clipping Mask clips the image and any earlier effects it contains to the art's
 outline, or after an earlier Rasterize with a white background, to that image. When the outline fills nothing, as a
-straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG filter add no reach. A later Transform effect that moves the image also moves that outline. Each Transform copy is measured
-with the effects it carries. A clipping group or layer clips the effects of its own fills and strokes as well as
-those of its members. Objects at 0% opacity retain their editing bounds, and a fill at 0% opacity adds no reach
-unless it has an SVG filter or a Rasterize with a white background. Inner Glow and Feather paint inside the
-object, and shadows and glows at 0% opacity add no reach. Raster effects in a symbol's art and in a repeat's source
-art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG
+filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
+room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
+effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
+the art outside its clipping path, and its editing box is added to that. A later Transform effect that moves the
+image also moves that outline. Each Transform copy is measured with the effects it carries. A clipping group or
+layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
+their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
+with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
+reach. Raster effects in a symbol's art and in a repeat's source art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
-the distance from the shadow's edge where blurring occurs. In one object, the art of at
+the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
+are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
+of the path. In one object, the art of at
 most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
 without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
