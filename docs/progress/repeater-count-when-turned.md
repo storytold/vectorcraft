@@ -1,0 +1,1 @@
+Turning a Repeater keeps its number of copies when the boundary or guide holds a whole number of steps. Sunflower, Offset Path, ZigZag, Waves, Concentric, Shapes, Template, Recursion, Distance spacing along a guide and Grid with Fixed Tile Count all count steps with a tolerance of one part in a billion.
