@@ -117,7 +117,9 @@ inspecting existing files locally. All fixtures checked into this repository are
 
 * Unit tests on the synthetic files, including an empty group, a content fill, a hidden layer,
   each supported version, each refused version, a symbol that contains itself, and groups nested
-  past the depth cap.
+  past the depth cap. The gradient test builds its own MX records with the synthetic
+  drawing helpers. It checks a rotated or reflected group and a mirrored symbol that
+  reuses the group, including an off-centre fill on a non-square rectangle.
 * Property tests of random bytes and of mutations of a synthetic file.
 * `crates/engine/tests/import_fuzz.rs` mutates a synthetic file and checks that whatever opens also
   renders and exports. A file with groups nested 10_000 deep, and a file with a record cycle,
@@ -135,7 +137,7 @@ inspecting existing files locally. All fixtures checked into this repository are
   cargo +nightly fuzz run synth -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10
   ```
 
-  Run the seed command from the repository root. `FREEHAND_SEED_DIR=/path cargo test -p vectorcraft-freehand -- --ignored write_fuzz_seeds`
+  Run the seed command from the repository root. `cargo run -p vectorcraft-freehand --features synth --example write_fuzz_seeds -- /path`
   writes the synthetic fixtures into that directory. Use them in `crates/freehand/fuzz/corpus/read`. The `synth` target takes selector bytes as input.
 
 ## Safety limits

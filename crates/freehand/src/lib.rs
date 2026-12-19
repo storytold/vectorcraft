@@ -5,6 +5,7 @@
 //! The byte layout is the one described for this crate (see the README). Nothing here writes
 //! FreeHand files. Product versions older than 8 are recognised and refused.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod container;
 mod cursor;

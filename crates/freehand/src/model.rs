@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect};
+
 use crate::Error;
 use crate::container::{self, Limits};
 use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec};
@@ -483,7 +485,7 @@ impl<'a> Builder<'a> {
             even |= even_odd;
             self.charge_geometry(segs)?;
             let built = match self.raw.get(id) {
-                Some(Rec::Path { nodes, .. }) => subpath(nodes, closed, matrix)?,
+                Some(Rec::Path { nodes, .. }) => subpath(nodes, closed)?,
                 _ => None,
             };
             match built {
@@ -501,8 +503,7 @@ impl<'a> Builder<'a> {
         if subpaths.is_empty() {
             return Ok(None);
         }
-        let (fill, stroke, contents) = self.paint(paint_style)?;
-        let path = Path { subpaths, even_odd: even, fill, stroke };
+        let (path, contents) = self.paint(paint_style, matrix, subpaths, even)?;
         Ok(Some(self.with_content(path, true, contents, matrix)?))
     }
 
@@ -514,7 +515,7 @@ impl<'a> Builder<'a> {
         // The node count is known and the segment budget is spent before the cubic vector exists.
         self.charge_geometry(segs)?;
         let built = match self.raw.get(id) {
-            Some(Rec::Path { nodes, .. }) => subpath(nodes, closed, matrix)?,
+            Some(Rec::Path { nodes, .. }) => subpath(nodes, closed)?,
             _ => None,
         };
         let Some(sub) = built else {
@@ -526,8 +527,7 @@ impl<'a> Builder<'a> {
             return Err("the FreeHand file claims more path geometry than can be read".into());
         }
         self.refund_geometry(segs - used);
-        let (fill, stroke, contents) = self.paint(style)?;
-        let path = Path { subpaths: vec![sub], even_odd, fill, stroke };
+        let (path, contents) = self.paint(style, matrix, vec![sub], even_odd)?;
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
 
@@ -548,8 +548,7 @@ impl<'a> Builder<'a> {
             return Ok(None);
         };
         let m = mul(matrix, local);
-        let sub = map_sub(sub, m);
-        if !sub.start.iter().chain(sub.cubics.iter().flatten().flatten()).all(|v| v.is_finite()) {
+        if !std::iter::once(&sub.start).chain(sub.cubics.iter().flatten()).all(|p| finite_pt(apply(m, *p))) {
             self.refund_geometry(bound);
             self.note("non-finite shape coordinates were left out");
             return Ok(None);
@@ -562,8 +561,7 @@ impl<'a> Builder<'a> {
         if used == 0 {
             return Ok(None);
         }
-        let (fill, stroke, contents) = self.paint(style)?;
-        let path = Path { subpaths: vec![sub], even_odd, fill, stroke };
+        let (path, contents) = self.paint(style, m, vec![sub], even_odd)?;
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
 
@@ -750,7 +748,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn paint(&mut self, style: u32) -> Result<(Fill, Option<Stroke>, u32), Error> {
+    fn paint(&mut self, style: u32, matrix: Matrix, mut subpaths: Vec<Subpath>, even_odd: bool) -> Result<(Path, u32), Error> {
         let (fill_id, stroke_id, contents) = self.styles(style)?;
         if let Some(Rec::Fill(FillRec::Linear { stops, .. } | FillRec::Radial { stops, .. })) = self.raw.get(fill_id) {
             let count = match self.raw.get(*stops) {
@@ -764,7 +762,16 @@ impl<'a> Builder<'a> {
         {
             self.charge_attributes(entries.len().saturating_mul(size_of::<f64>()))?;
         }
-        Ok((self.fill_of(fill_id), self.stroke_of(stroke_id), contents))
+        // Resolve bounds-relative paint while the local outline is still available.
+        let fill = self.fill_of(fill_id, matrix, &subpaths);
+        let stroke = self.stroke_of(stroke_id);
+        for sub in &mut subpaths {
+            sub.start = apply(matrix, sub.start);
+            for p in sub.cubics.iter_mut().flatten() {
+                *p = apply(matrix, *p);
+            }
+        }
+        Ok((Path { subpaths, even_odd, fill, stroke }, contents))
     }
 
     fn styles(&mut self, style: u32) -> Result<(u32, u32, u32), Error> {
@@ -895,7 +902,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn fill_of(&mut self, id: u32) -> Fill {
+    fn fill_of(&mut self, id: u32, matrix: Matrix, subpaths: &[Subpath]) -> Fill {
         let Some(Rec::Fill(fill)) = self.raw.get(id) else { return Fill::None };
         match fill {
             FillRec::Solid(c) => self.rgba(*c, 0).map(Fill::Solid).unwrap_or(Fill::None),
@@ -919,12 +926,16 @@ impl<'a> Builder<'a> {
             FillRec::Linear { c1, c2, angle, stops, note } => {
                 self.grad_note(*note, false);
                 let stops = self.stops(*stops, *c1, *c2);
-                if stops.is_empty() { Fill::None } else { Fill::Linear { angle: gradient_angle(*angle), stops } }
+                if stops.is_empty() { Fill::None } else { Fill::Linear { angle: gradient_angle(*angle, matrix), stops } }
             }
             FillRec::Radial { c1, c2, cx, cy, stops, note } => {
                 self.grad_note(*note, true);
                 let stops = self.stops(*stops, *c1, *c2);
-                if stops.is_empty() { Fill::None } else { Fill::Radial { cx: *cx, cy: 1.0 - *cy, stops } }
+                if stops.is_empty() {
+                    return Fill::None;
+                }
+                let [cx, cy] = gradient_centre(*cx, *cy, matrix, subpaths);
+                Fill::Radial { cx, cy, stops }
             }
         }
     }
@@ -1040,10 +1051,49 @@ fn normalize_text(chars: impl Iterator<Item = char>) -> String {
         .collect()
 }
 
-/// FreeHand's angle is counterclockwise from +x in y-up space. After the page flip that is the
-/// same angle [`vectorcraft_color::GradientGeom::fit`] uses (0 = +x, positive toward the top).
-fn gradient_angle(fh_deg: f64) -> f64 {
-    if fh_deg.is_finite() { fh_deg } else { 0.0 }
+/// Transform the FreeHand direction without translation. The matrix includes the page flip,
+/// and VectorCraft measures positive angles toward the top of the y-down page.
+fn gradient_angle(fh_deg: f64, m: Matrix) -> f64 {
+    let (sin, cos) = fh_deg.to_radians().sin_cos();
+    let x = m[0] * cos + m[1] * sin;
+    let y = m[3] * cos + m[4] * sin;
+    if !finite_pt([x, y]) || (x == 0.0 && y == 0.0) {
+        return 0.0;
+    }
+    (-y).atan2(x).to_degrees()
+}
+
+/// Both formats store fractions of the outline bounds. Map the actual point, then express
+/// it in the new bounds. Rotating the old bounding rectangle would overestimate curved art.
+fn gradient_centre(cx: f64, cy: f64, m: Matrix, subpaths: &[Subpath]) -> [f64; 2] {
+    // Translation cancels out of the fractions. Omit it to preserve small local offsets.
+    let transform = Affine::new([m[0], m[3], m[1], m[4], 0.0, 0.0]);
+    let point = |[x, y]: [f64; 2]| Point::new(x, y);
+    let mut bounds: Option<(Rect, Rect)> = None;
+    for sub in subpaths {
+        let mut start = sub.start;
+        for &[a, b, end] in &sub.cubics {
+            let curve = CubicBez::new(point(start), point(a), point(b), point(end));
+            let transformed = transform * curve;
+            if !transformed.is_finite() {
+                return [0.5, 0.5];
+            }
+            let local = curve.bounding_box();
+            let mapped = transformed.bounding_box();
+            bounds = Some(match bounds {
+                Some((before, after)) => (before.union(local), after.union(mapped)),
+                None => (local, mapped),
+            });
+            start = end;
+        }
+    }
+    let Some((before, after)) = bounds else { return [0.5, 0.5] };
+    let centre = transform * Point::new(before.x0 + cx * before.width(), before.y0 + cy * before.height());
+    let fraction = |offset: f64, span: f64| {
+        let value = offset / span;
+        if value.is_finite() { value } else { 0.5 }
+    };
+    [fraction(centre.x - after.x0, after.width()), fraction(centre.y - after.y0, after.height())]
 }
 
 fn rgba(r: f64, g: f64, b: f64, a: f64) -> Rgba {
@@ -1132,7 +1182,7 @@ fn path_segments(path: &Path) -> usize {
     path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
-fn subpath(nodes: &[Node3], closed: bool, matrix: Matrix) -> Result<Option<Subpath>, Error> {
+fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
     let Some(first) = nodes.first() else { return Ok(None) };
     if !finite_pt(first.a) {
         return Ok(None);
@@ -1148,34 +1198,26 @@ fn subpath(nodes: &[Node3], closed: bool, matrix: Matrix) -> Result<Option<Subpa
     for pair in nodes.windows(2) {
         let Some(a) = pair.first() else { continue };
         let Some(b) = pair.get(1) else { continue };
-        push_cubic(&mut cubics, matrix, a.cout, b.cin, b.a);
+        push_cubic(&mut cubics, a.cout, b.cin, b.a);
     }
     if closed && nodes.len() >= 2 {
         let Some(last) = nodes.last() else { return Ok(None) };
-        push_cubic(&mut cubics, matrix, last.cout, cin, start);
+        push_cubic(&mut cubics, last.cout, cin, start);
     }
     if cubics.is_empty() && !closed {
         return Ok(None);
     }
-    Ok(Some(Subpath { start: apply(matrix, start), cubics, closed: closed && nodes.len() >= 2 }))
+    Ok(Some(Subpath { start, cubics, closed: closed && nodes.len() >= 2 }))
 }
 
-fn push_cubic(out: &mut Vec<[[f64; 2]; 3]>, matrix: Matrix, c1: [f64; 2], c2: [f64; 2], end: [f64; 2]) {
+fn push_cubic(out: &mut Vec<[[f64; 2]; 3]>, c1: [f64; 2], c2: [f64; 2], end: [f64; 2]) {
     if finite_pt(c1) && finite_pt(c2) && finite_pt(end) {
-        out.push([apply(matrix, c1), apply(matrix, c2), apply(matrix, end)]);
+        out.push([c1, c2, end]);
     }
 }
 
 fn finite_pt(p: [f64; 2]) -> bool {
     p[0].is_finite() && p[1].is_finite()
-}
-
-fn map_sub(sub: Subpath, m: Matrix) -> Subpath {
-    Subpath {
-        start: apply(m, sub.start),
-        cubics: sub.cubics.into_iter().map(|[c1, c2, e]| [apply(m, c1), apply(m, c2), apply(m, e)]).collect(),
-        closed: sub.closed,
-    }
 }
 
 fn line_to(end: [f64; 2]) -> [[f64; 2]; 3] {

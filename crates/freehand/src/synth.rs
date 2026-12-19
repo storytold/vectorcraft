@@ -441,15 +441,21 @@ fn symbol_class(group: u32) -> Vec<u8> {
     w.0
 }
 
-fn symbol_instance(class: u32) -> Vec<u8> {
+fn symbol_instance(class: u32, reflected: bool) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(0);
     w.id(0);
     w.zeros(8);
     w.id(class);
-    // Identity matrix: the flag bit that means "no components".
-    w.u8(0x04);
-    w.u8(0);
+    if reflected {
+        // Only the horizontal scale differs from identity.
+        w.u8(0x20);
+        w.u8(0);
+        w.fixed(-1.0);
+    } else {
+        w.u8(0x04);
+        w.u8(0);
+    }
     w.0
 }
 
@@ -725,7 +731,7 @@ pub fn cyclic_symbol() -> Vec<u8> {
         ("MName", mname("pages")),
         ("MName", mname("Ink")),
         ("SymbolClass", symbol_class(6)),
-        ("SymbolInstance", symbol_instance(3)),
+        ("SymbolInstance", symbol_instance(3, false)),
         ("MList", list(&[4])),
         ("Group", group(5, 0)),
         ("MList", list(&[6])),
@@ -796,6 +802,21 @@ pub fn demo_at(version: u8) -> Vec<u8> {
     pack_at(&demo_records(version), 26, 25, version)
 }
 
+/// Named synthetic inputs for the reader fuzz target.
+pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
+    let mut seeds: Vec<_> = (8..=11).map(|v| (format!("demo-v{v}.fh"), demo_at(v))).collect();
+    seeds.extend([
+        ("hidden.fh".into(), hidden_layer()),
+        ("content.fh".into(), content_fill()),
+        ("empty-group.fh".into(), empty_group_and_content_fill()),
+        ("nested.fh".into(), nested_groups(4)),
+        ("shared-63.fh".into(), shared_groups(63)),
+        ("many-paths.fh".into(), many_paths(32, 4)),
+        ("compound-children.fh".into(), compound_children(32, 4)),
+    ]);
+    seeds
+}
+
 fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
     // Record ids are the 1-based positions in this list.
     vec![
@@ -826,6 +847,37 @@ fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
         ("PropLst", prop_list(3, 24)),                                      // 25
         ("Block", block_at(22, version)),                                   // 26
     ]
+}
+
+/// A FreeHand MX group with two gradients and a reflected symbol instance of the same art.
+#[cfg(test)]
+pub(crate) fn grouped_gradients([a, b, c, d]: [f64; 4]) -> Vec<u8> {
+    let mut transform = Buf(Vec::new());
+    transform.u8(0x03);
+    transform.u8(0x60);
+    for v in [a, c, b, d, 80.0, 5.0] {
+        transform.fixed(v);
+    }
+    transform.u8(0x04);
+    transform.u8(0);
+    let mut radial = Buf(Vec::new());
+    radial.id(5);
+    radial.id(6);
+    radial.fixed(0.25);
+    radial.fixed(0.625);
+    radial.zeros(4);
+
+    let mut records = demo_records(11);
+    records[11] = ("Xform", transform.0);
+    records[12] = ("MList", list(&[19, 15]));
+    records[14] = ("Rectangle", rectangle_at(28, [10.0, 10.0, 50.0, 30.0], 11));
+    records[16] = ("TaperedFillX", gradient(5, 6, 30.0, 16));
+    records[19] = ("MList", list(&[14, 30]));
+    records.push(("RadialFill", radial.0)); // 27
+    records.push(("ElemPropLst", elem_at(&[(1, 27)], 11))); // 28
+    records.push(("SymbolClass", symbol_class(14))); // 29
+    records.push(("SymbolInstance", symbol_instance(29, true))); // 30
+    pack_at(&records, 26, 25, 11)
 }
 
 /// A shown layer and a hidden layer that still holds a path.

@@ -76,6 +76,27 @@ fn demo_file_is_detected_and_places_art_on_the_page() {
     assert!(paths.iter().any(|p| matches!(p.fill, Fill::Linear { .. })));
 }
 
+#[test]
+fn gradient_angle_and_centre_follow_the_group_transform() {
+    for (matrix, degrees, x, y) in [
+        ([1.0, 0.0, 0.0, 1.0], 30.0, 0.25, 0.375),
+        ([0.0, -1.0, 1.0, 0.0], 120.0, 0.375, 0.75),
+        ([-1.0, 0.0, 0.0, 1.0], 150.0, 0.75, 0.375),
+        ([1.0, -1.0, 1.0, 1.0], 75.0, 17.5 / 60.0, 37.5 / 60.0),
+    ] {
+        let doc = read(&synth::grouped_gradients(matrix), Limits::default()).expect("grouped gradients");
+        let layer = doc.layers.first().expect("layer");
+        let [Item::Group(group), Item::Group(symbol)] = layer.items.as_slice() else { panic!("expected group and symbol") };
+        for (children, expected_angle, expected_x) in [(group, degrees, x), (symbol, 180.0 - degrees, 1.0 - x)] {
+            let [Item::Path(oval), Item::Path(rect)] = children.as_slice() else { panic!("expected two shapes") };
+            let Fill::Linear { angle, .. } = &oval.fill else { panic!("linear fill") };
+            let Fill::Radial { cx, cy, .. } = &rect.fill else { panic!("radial fill") };
+            assert!(near(*angle, expected_angle), "{matrix:?}: angle {angle}");
+            assert!(near(*cx, expected_x) && near(*cy, y), "{matrix:?}: centre {cx}, {cy}");
+        }
+    }
+}
+
 fn message(bytes: &[u8]) -> String {
     read(bytes, Limits::default()).unwrap_err().to_string()
 }
@@ -104,7 +125,8 @@ proptest::proptest! {
 
     #[test]
     fn random_bytes_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048)) {
-        fuzz_read::exercise(&bytes);
+        let result = fuzz_read::exercise(&bytes);
+        assert!(result.is_err() || is_freehand(&bytes));
     }
 
     #[test]
@@ -118,7 +140,8 @@ proptest::proptest! {
                 *slot = b;
             }
         }
-        fuzz_read::exercise(&bytes);
+        let result = fuzz_read::exercise(&bytes);
+        assert!(result.is_err() || is_freehand(&bytes));
     }
 
     // Group A_k names List[A_{k-1}, A_{k-1}]. Level 63 is weighted so that shape is in the run.
@@ -557,8 +580,8 @@ fn a_style_referenced_twice_is_applied_once() {
 fn repeated_zero_id_lists_spend_the_work_budget() {
     let once = read(&synth::repeated_zero_list(40, 1), Limits { max_items: 100, ..Limits::default() }).expect("one group of zeros fits");
     let once_layer = once.layers.first().expect("layer");
-    assert!(once_layer.items.iter().all(|item| matches!(item, Item::Group(kids) if kids.is_empty())));
-    assert!(once.warnings.iter().all(|w| !w.contains("more objects")), "{:?}", once.warnings);
+    assert!(matches!(once_layer.items.as_slice(), [Item::Group(kids)] if kids.is_empty()));
+    assert!(!once.warnings.iter().any(|w| w.contains("more objects")), "{:?}", once.warnings);
 
     let limits = Limits { max_items: 100, ..Limits::default() };
     let err = read(&synth::repeated_zero_list(40, 8), limits).expect_err("eight walks of the zero list pass the budget");
@@ -617,24 +640,13 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
     usize::try_from(data_len).unwrap_or(0).saturating_sub(12)
 }
 
-/// Writes synthetic fixtures into `$FREEHAND_SEED_DIR` for a fuzz corpus. Does nothing when the
-/// variable is unset. Not run by `cargo test`.
 #[test]
-#[ignore]
-fn write_fuzz_seeds() {
-    let Ok(dir) = std::env::var("FREEHAND_SEED_DIR") else { return };
-    std::fs::create_dir_all(&dir).expect("seed dir");
-    for version in 8u8..=11 {
-        std::fs::write(format!("{dir}/demo-v{version}.fh"), synth::demo_at(version)).expect("write");
+fn fuzz_seeds_have_complete_drawing_containers() {
+    let seeds = synth::fuzz_seeds();
+    assert_eq!(seeds.len(), 11);
+    for (name, bytes) in seeds {
+        assert!(has_drawing_structure(&bytes), "{name}");
     }
-    std::fs::write(format!("{dir}/hidden.fh"), synth::hidden_layer()).expect("write");
-    std::fs::write(format!("{dir}/content.fh"), synth::content_fill()).expect("write");
-    std::fs::write(format!("{dir}/empty-group.fh"), synth::empty_group_and_content_fill()).expect("write");
-    std::fs::write(format!("{dir}/nested.fh"), synth::nested_groups(4)).expect("write");
-    // Group A_k -> List[A_{k-1}, A_{k-1}] for k = 1..=63, one path at the bottom.
-    std::fs::write(format!("{dir}/shared-63.fh"), synth::shared_groups(63)).expect("write");
-    std::fs::write(format!("{dir}/many-paths.fh"), synth::many_paths(32, 4)).expect("write");
-    std::fs::write(format!("{dir}/compound-children.fh"), synth::compound_children(32, 4)).expect("write");
 }
 
 #[test]
