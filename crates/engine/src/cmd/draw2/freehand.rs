@@ -533,6 +533,26 @@ fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     }
 }
 
+/// The strokes of a Paintbrush click's dot (`path.freehand` with `dot: true`). A butt cap, dashes,
+/// a width profile or a brush paint nothing on a zero-length segment, and arrowheads have no
+/// direction there: each stroke gets a round cap and a plain, solid line of its weight, without
+/// what the new-art look carries of these.
+fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
+    for item in items {
+        if let vectorcraft_doc::AppearanceItem::Stroke(st) = item {
+            if st.cap == vectorcraft_doc::LineCap::Butt {
+                st.cap = vectorcraft_doc::LineCap::Round;
+            }
+            st.dash = None;
+            st.profile = None;
+            st.start_arrow = None;
+            st.end_arrow = None;
+            st.brush = None;
+            st.brush_options.clear();
+        }
+    }
+}
+
 /// `path.freehand`, with the stroke painted with brush `brush_name` (one `brush.freehand` has
 /// checked) in the same undo step as the path. A path without a stroke is an error before
 /// anything changes.
@@ -567,6 +587,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     let extend = p.get("extend").filter(|v| !v.is_null());
     if extend.is_none() && p.get("connect").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "connect needs extend"));
+    }
+    // A Paintbrush click's dot (General › Paintbrush Click Draws a Dot): one point, drawn as a new
+    // open path of one zero-length segment, which the renderer paints as a dot under a round or
+    // square cap.
+    let dot = switch_or(p, "dot", false, C)?;
+    if dot {
+        let redraw = p.get("redraw").is_some_and(|v| !v.is_null());
+        if pts.len() != 1 || !brush || brush_name.is_some() || closed || preview || extend.is_some() || redraw {
+            return Err(bad(C, "dot needs one point and style \"brush\", without a named brush, closed, preview, extend or redraw"));
+        }
     }
     if let Some(ext) = extend {
         let id = object_param(ext, "id", C)?.ok_or_else(|| bad(C, "extend needs id"))?;
@@ -711,7 +741,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             let drawn = old.extended(old_len, &pen, drawn_len - old_len);
             if connect.is_some() { drawn.extended(drawn_len, &other, other_len) } else { drawn }
         });
-        s.edit(label, |d, sel| {
+        let continue_path = |d: &mut Document, sel: &mut Selection| {
             let reverse = at_start && !sp.closed;
             // Resolve the key before removing the connected contour or resetting selection.
             let joined_key = sel.key_anchor.and_then(|(key, (sub, i))| {
@@ -779,7 +809,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                 sel.remove(id);
             }
             Ok(())
-        })?;
+        };
+        s.edit_with_unselected_geometry(label, continue_path, |()| (!keep_selected).then_some(id))?;
         return Ok(json!({ "id": id.0 }));
     }
     if let Some(rd) = p.get("redraw").filter(|v| !v.is_null()) {
@@ -803,7 +834,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             {
                 return Err(no_stroke(name));
             }
-            s.edit(label, |d, sel| {
+            let redraw = |d: &mut Document, sel: &mut Selection| {
                 *path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| bad(C, "no such subpath"))? = sp;
                 if let Some(name) = brush_name {
                     set_brush(d, whole, name);
@@ -814,14 +845,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                     sel.remove(whole);
                 }
                 Ok(())
-            })?;
+            };
+            s.edit_with_unselected_geometry(label, redraw, |()| (!keep_selected).then_some(whole))?;
             return Ok(json!({ "id": id.0 }));
         }
     }
-    if pts.len() < 2 {
-        return Err(bad(C, "need at least two points"));
-    }
-    let sp = stroke_subpath(&pts, fit_tol, closed);
+    let sp = match pts.as_slice() {
+        [at] if dot => SubPath::new(vec![Anchor::corner(*at), Anchor::corner(*at)], false),
+        _ if pts.len() < 2 => return Err(bad(C, "need at least two points")),
+        _ => stroke_subpath(&pts, fit_tol, closed),
+    };
     let fill = if filled { s.paint.fill.clone() } else { Paint::None };
     // A pencil path with a fill keeps a stroke of None (#1679); only one that would show nothing
     // gets black. A brush is its stroke.
@@ -829,6 +862,9 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     let mut look = s.new_art_look(fill, stroke, s.paint.stroke_width.max(0.1));
     if let Some(st) = look.appearance.stroke_mut() {
         pen.write(st);
+    }
+    if dot {
+        dot_strokes(&mut look.appearance.items);
     }
     if let Some(name) = brush_name {
         if !can_brush(&look.appearance) {
@@ -1002,7 +1038,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         return insert_look(s, "Blob Brush", path_kind(region), ap, None, keep_selected);
     };
     let others: Vec<NodeId> = merge_ids.iter().map(|m| m.0).filter(|id| *id != keep).collect();
-    s.edit("Blob Brush", |d, sel| {
+    let grow = |d: &mut Document, sel: &mut Selection| {
         *path_mut(d, keep)? = merged;
         remove_each(d, &others)?;
         if keep_selected {
@@ -1011,7 +1047,8 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             sel.remove(keep);
         }
         Ok(())
-    })?;
+    };
+    s.edit_with_unselected_geometry("Blob Brush", grow, |()| (!keep_selected).then_some(keep))?;
     Ok(json!({ "id": keep.0 }))
 }
 

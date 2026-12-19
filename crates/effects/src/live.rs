@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
+use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{bake_appearance, bake_type_appearance, outline_text};
@@ -20,7 +21,7 @@ pub fn text_outliner() -> Outliner<'static> {
     Some(&outline_text)
 }
 
-/// Type outlined, or a symbol instance as its symbol's art (from `doc`) placed by the instance,
+/// Type outlined, or a symbol instance as its painted symbol art (from `doc`) placed by the instance,
 /// through the symbol's 9-slice guides when it has them ([`Document::place_symbol_art`], `None`
 /// past its object limit). As an [`OutlineHook`](crate::OutlineHook), it gives compound shapes and
 /// Pathfinder operations the symbol instances among their members. The group around the art takes
@@ -30,8 +31,17 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
             let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
-            let art = vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, n);
-            let mut art = doc.place_symbol_art(symbol, &art, *xf)?;
+            let mut source_count = 0;
+            if !live::reserve_placement_work(|| {
+                source_count = sym.art.count_with_masks();
+                source_count.saturating_add(1)
+            }) {
+                return None;
+            }
+            let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            let mut art = doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
+                live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
+            })?;
             let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
             if turn != 0.0 {
                 art.turn_boxes(turn);
@@ -46,28 +56,155 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
-fn with_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
+fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
-    let outline = |n: &Node| outline_object(doc, n);
-    let tiles = |name: &str, xf: Affine, region: Rect| Some(doc?.pattern(name)?.instances_in(xf, region));
+    let outline = |n: &Node| {
+        let mut placed = outline_object(doc, n)?;
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            rebase_materialized_art(&mut placed, origin);
+        }
+        Some(placed)
+    };
+    let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
-    f(Hooks { outline: Some(&outline), appearance: Some(&appearance), type_appearance: Some(&type_appearance), pattern: Some(&tiles), symbols: doc })
+    f(Hooks {
+        outline: Some(&outline),
+        appearance: Some(&appearance),
+        type_appearance: Some(&type_appearance),
+        pattern: Some(&tiles),
+        symbols: doc,
+        ..Default::default()
+    })
+}
+
+fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
+    with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
-    with_hooks(doc, |h| live::expand_live_hooks(n, h))
+    with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
+}
+
+/// One level of live evaluation for drawing, checking only drawn appearance when outlines must be complete.
+pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
+    with_drawing_hooks(doc, |h| live::expand_live_hooks(n, h))
 }
 
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
 pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, |h| live::expanded_group_hooks(n, h))
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
+}
+
+/// Expand for placement, charging generated copies and image pieces before allocating them.
+pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usize) -> Option<(Node, usize)> {
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_bounded(n, h, limit))
+}
+
+/// Expand for placement and debit generation work even if the expansion is refused.
+pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<(Node, usize)> {
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
+}
+
+/// Evaluate a live object for drawing into a plain group.
+pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
+    with_drawing_hooks(doc, |h| live::expanded_group_hooks(n, h))
 }
 
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
 /// what the exporters write for live objects.
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, |h| live::expand_deep_hooks(n, h))
+    with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
+}
+
+/// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
+pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
+    with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
+}
+
+/// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.
+pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
+    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::shapes;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::{Appearance, ImageObject, NodeId, PatternDef, Symbol};
+
+    #[test]
+    fn review_refused_warp_charges_symbol_art() {
+        assert_refused_warp_charges_art(false);
+    }
+
+    #[test]
+    fn review_refused_warp_charges_pattern_art() {
+        assert_refused_warp_charges_art(true);
+    }
+
+    fn assert_refused_warp_charges_art(use_pattern: bool) {
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = || {
+            Node::path(
+                NodeId(1),
+                shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                Appearance::basic(
+                    vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
+                    vectorcraft_doc::color::Paint::None,
+                    0.0,
+                ),
+            )
+        };
+        let art = Arc::new(Node::group(NodeId(2), (0..12).map(|_| Arc::new(shape())).collect()));
+        doc.symbols.push(Symbol { name: "Source".into(), dynamic: true, art: art.clone() });
+        let mut pattern = PatternDef::new("Tiles", vec![art]);
+        pattern.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(pattern);
+        let mut symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Source".into(), xf: Affine::IDENTITY });
+        symbol.extras_mut().repeater_color = Some(Box::new(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK)));
+        let mut patterned = shape();
+        patterned.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tiles"));
+        let image = Node::new(
+            NodeId(4),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "fixture".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let warp = |content| {
+            Node::new(
+                NodeId(5),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+                    fidelity: 0.0,
+                    editing: false,
+                },
+            )
+        };
+        let (_, image_cost) = expanded_live_group_bounded(Some(&doc), &warp(vec![Arc::new(image.clone())]), 1000).unwrap();
+        let node = Arc::new(if use_pattern { patterned } else { symbol });
+        // Supply a geometric frame even when the symbol instance has no bounds of its own.
+        let mark = Arc::new(shape());
+        let (_, art_cost) = expanded_live_group_bounded(Some(&doc), &warp(vec![mark.clone(), node.clone()]), 1000).unwrap();
+        let mut left = image_cost - 2;
+        let start = left;
+        assert!(left >= art_cost && left < image_cost);
+        assert!(expanded_live_group_charged(Some(&doc), &warp(vec![mark.clone(), node.clone(), Arc::new(image)]), &mut left).is_none());
+        assert!(start - left >= art_cost - 1, "the earlier warp hook's discarded art spent generation capacity");
+        let mut insufficient = art_cost / 2;
+        assert!(expanded_live_group_charged(Some(&doc), &warp(vec![mark, node]), &mut insufficient).is_none(), "the outlined art cannot fit");
+        assert!(insufficient > 0, "refusing the hook before cloning leaves capacity for another branch");
+    }
 }

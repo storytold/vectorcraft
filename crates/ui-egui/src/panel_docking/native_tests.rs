@@ -161,14 +161,14 @@ impl Host {
     }
 }
 
-struct Harness {
-    app: VectorcraftApp,
+pub(crate) struct Harness {
+    pub(crate) app: VectorcraftApp,
     ctx: egui::Context,
     host: Rc<RefCell<Host>>,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
@@ -210,7 +210,7 @@ impl Harness {
     }
 
     /// Float `panel` into a native window and give that window the keyboard.
-    fn float(&mut self, panel: &str) -> ViewportId {
+    pub(crate) fn float(&mut self, panel: &str) -> ViewportId {
         self.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
         self.frames(3);
         let viewport = self.viewport(panel);
@@ -221,7 +221,7 @@ impl Harness {
 
     /// Press and release `key` in the window `viewport`, with the text a letter types, then let
     /// the main window run.
-    fn key_in(&mut self, viewport: ViewportId, key: Key) {
+    pub(crate) fn key_in(&mut self, viewport: ViewportId, key: Key) {
         let letter = key.name().len() == 1 && key.name().chars().all(|c| c.is_ascii_alphabetic());
         for pressed in [true, false] {
             let mut events = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
@@ -973,6 +973,38 @@ fn select_all_returns_to_the_art_after_closing_a_focused_artboards_window() {
     assert_eq!(crate::panels::artboards::picked(&h.app, 3), vec![1], "the closed panel no longer handles the shortcut");
 }
 
+/// With the Selection tool, Select All's keys while the Artboards list has key focus select the art, with one
+/// artboard and with several; the list picks no rows of its own.
+#[test]
+fn select_all_in_a_focused_artboards_list_selects_the_art_with_the_selection_tool() {
+    for artboards in [1, 3] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 30, "height": 40})).unwrap();
+        for x in (1..artboards).map(|i| i * 500) {
+            h.app.run("artboard.new", json!({"x": x, "y": 0, "width": 400, "height": 300})).unwrap();
+        }
+        h.app.run("select.none", json!({})).unwrap();
+        h.app.select_tool("selection");
+        let viewport = h.float("artboards");
+        h.frames(3);
+        let row = h.host.borrow().windows[&viewport].texts.iter().find(|(name, _)| name == "Artboard 1").expect("Artboard 1 row").1.center();
+        for events in [vec![Event::PointerMoved(row)], vec![button(row, true)], vec![button(row, false)]] {
+            h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend(events);
+            h.frame(vec![]);
+        }
+        assert_eq!(h.app.session.tool_id(), "selection", "{artboards} artboards: a row click keeps the tool");
+        assert_eq!(h.app.session.active().unwrap().selection.objects.len(), 0, "{artboards} artboards: no art is selected yet");
+        h.host.borrow_mut().focus = viewport;
+        let key = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.push(key);
+        h.frame(vec![]);
+        h.frames(2);
+        assert_eq!(h.app.session.active().unwrap().selection.objects.len(), 2, "{artboards} artboards: Select All selects the art");
+        assert_eq!(crate::panels::artboards::picked(&h.app, artboards), vec![0], "{artboards} artboards: the list picks no rows");
+    }
+}
+
 /// Art dragged off the canvas onto a panel in an OS window of its own, which lies over the
 /// canvas: that panel takes it, and the art stays where it was.
 #[test]
@@ -1047,6 +1079,95 @@ fn delete_after_a_row_click_in_a_native_appearance_window_removes_the_row() {
 
 /// The text of the selected label.
 const LABEL: &str = "234 pt";
+
+/// Image Trace's eye button pressed and held in a floating panel's OS window: the canvas in the
+/// main window renders with the selected traced object listed for its source image (its frame
+/// key's `trace_source`) until the button is released in that window, while the main window's
+/// own pointer stays up.
+#[test]
+fn holding_the_eye_button_in_a_floating_image_trace_window_shows_the_source_image() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = place_and_trace(&mut h);
+    let viewport = h.float("imageTrace");
+    h.frames(3);
+    let eye = h.host.borrow().windows[&viewport]
+        .nodes
+        .iter()
+        .find(|(name, _)| name == "Press and hold to view the source image")
+        .map(|(_, r)| r.center())
+        .expect("the eye button");
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(eye)]);
+    frame_in(&mut h, viewport, vec![button(eye, true)]);
+    for held in 0..3 {
+        frame_in(&mut h, viewport, vec![]);
+        assert_eq!(h.app.ui.trace_hold_source.as_deref(), Some(&vec![id]), "frame {held} of the hold lists the traced object");
+        let key = h.app.canvas.key.as_ref().expect("the canvas was drawn");
+        assert_eq!(key.trace_source.as_deref(), Some(&vec![id]), "frame {held} of the hold draws the source image");
+    }
+    frame_in(&mut h, viewport, vec![button(eye, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.trace_hold_source, None, "the release in the floating window ends the hold");
+    assert!(h.app.canvas.key.as_ref().is_some_and(|key| key.trace_source.is_none()), "the canvas shows the object's View again");
+}
+
+/// Image Trace's eye button pressed and held in the docked panel, in the main window: the canvas
+/// renders with the selected traced object listed for its source image (its frame key's
+/// `trace_source`) until the button is released.
+#[test]
+fn holding_the_eye_button_in_the_docked_image_trace_panel_shows_the_source_image() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = place_and_trace(&mut h);
+    h.app.run("window.panel.dock", json!({"panel": "imageTrace"})).unwrap();
+    h.app.run("window.panel.activate", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(3);
+    let full = h.main_frame(vec![]);
+    let eye = main_node(&full, "Press and hold to view the source image").expect("the docked panel's eye button").center();
+    h.main_frame(vec![Event::PointerMoved(eye)]);
+    h.main_frame(vec![button(eye, true)]);
+    for held in 0..3 {
+        h.main_frame(vec![]);
+        assert_eq!(h.app.ui.trace_hold_source.as_deref(), Some(&vec![id]), "frame {held} of the hold lists the traced object");
+        let key = h.app.canvas.key.as_ref().expect("the canvas was drawn");
+        assert_eq!(key.trace_source.as_deref(), Some(&vec![id]), "frame {held} of the hold draws the source image");
+    }
+    h.main_frame(vec![button(eye, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.trace_hold_source, None, "the release ends the hold");
+    assert!(h.app.canvas.key.as_ref().is_some_and(|key| key.trace_source.is_none()), "the canvas shows the object's View again");
+}
+
+/// With the documents tiled, the canvas still ends the eye button's hold at the release when the
+/// Image Trace panel is not drawn to end it, so a later press does not show the source image.
+#[test]
+fn a_release_ends_the_image_trace_hold_while_the_documents_are_tiled() {
+    let mut h = Harness::new();
+    let id = place_and_trace(&mut h);
+    h.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    assert_eq!(h.app.run("window.arrange.tile", json!({"layout": "2up"})).unwrap()["tiled"], json!(true));
+    h.frames(3);
+    let at = SCREEN.center();
+    h.main_frame(vec![Event::PointerMoved(at), button(at, true)]);
+    h.app.ui.trace_hold_source = Some(std::sync::Arc::new(vec![id]));
+    h.main_frame(vec![]);
+    assert!(h.app.ui.trace_hold_source.is_some(), "held while the button is down");
+    h.main_frame(vec![button(at, false)]);
+    assert_eq!(h.app.ui.trace_hold_source, None, "the release ends the hold");
+}
+
+/// Place a 20 by 20 pixel image, half black and half white, and trace it with the Default
+/// preset: the traced object, which stays selected.
+fn place_and_trace(h: &mut Harness) -> vectorcraft_doc::NodeId {
+    let img = image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba(if x < 10 { [0, 0, 0, 255] } else { [255; 4] }));
+    let (w, ht) = img.dimensions();
+    let raw = craft_image_codecs::Image::from_raw(w, ht, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
+        .unwrap();
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    h.app.run("file.place", json!({"name": "half.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    h.app.run("imageTrace.make", json!({"preset": "Default"})).unwrap();
+    h.app.session.active().unwrap().selection.objects[0]
+}
 
 /// One frame with `events` sent to the native window `viewport`: the main window's output.
 fn frame_in(h: &mut Harness, viewport: ViewportId, events: Vec<Event>) -> egui::FullOutput {

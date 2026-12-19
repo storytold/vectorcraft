@@ -517,6 +517,8 @@ pub struct HoverObjectKey {
     at: Point,
     mods: Mods,
     doc: (u64, u64),
+    /// The stroke trimming key for hit testing and color sampling.
+    trim: u64,
     selection: vectorcraft_doc::Selection,
     isolation: Option<NodeId>,
     options: serde_json::Value,
@@ -538,12 +540,14 @@ pub struct HoverObjectKey {
 fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewInfo) -> Option<HoverTarget> {
     let st = app.session.active()?;
     let s = &app.session;
+    let trim = vectorcraft_render::effects::stroke::trim_key();
     let cached = app.canvas.hover_object.as_ref().filter(|(k, _)| {
         let HoverObjectKey {
             tool,
             at: k_at,
             mods: k_mods,
             doc,
+            trim: k_trim,
             selection,
             isolation,
             options,
@@ -561,6 +565,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
             && *tool == s.tool_id()
             && *k_mods == mods
             && *doc == (st.uid, st.revision)
+            && *k_trim == trim
             && *isolation == st.isolation
             && *fill_active == s.fill_active
             && *stop == s.shown_stop()
@@ -582,6 +587,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
         at,
         mods,
         doc: (st.uid, st.revision),
+        trim,
         selection: st.selection.clone(),
         isolation: st.isolation,
         options: app.session.tool_options(),

@@ -681,6 +681,22 @@ fn question(app: &VectorcraftApp) -> craft::ui::dialog::DialogId {
 }
 
 #[test]
+fn cut_saves_summa_files_with_the_extension_the_cutter_lists() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-summa");
+    let picked = dir.join("job").to_string_lossy().to_string();
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    set(&mut app, "machine", json!("summa-s2-75"));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+
+    assert!(!dir.join("job.dmpl").exists(), "the Cut Save panel used the generic .dmpl extension");
+    let bytes = std::fs::read(dir.join("job.dmp")).unwrap();
+    assert!(bytes.starts_with(b";:\nEC1\nA\n"));
+}
+
+#[test]
 fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_changed() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-selection");
@@ -1036,6 +1052,40 @@ fn send_pressed_by_automation_starts_nothing_and_the_person_s_press_writes_the_f
     assert_eq!(sent["file"], json!(target.to_string_lossy()));
     assert_eq!(sent_text(&sent), format!("Wrote {} bytes to {}.", sent["bytes"], target.to_string_lossy()));
     assert_eq!(sent_text(&json!({"ok": true, "bytes": 12})), "Sent 12 bytes to the cutter.");
+}
+
+#[test]
+fn a_send_that_needs_registration_replies_leaves_file_destinations_alone() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    app.run("shape.rectangle", json!({"x": 140, "y": 170, "width": 28, "height": 28})).unwrap();
+    app.run("cut.marks", json!({"system": "silhouette"})).unwrap();
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("file"));
+
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-marks-file");
+    let existing = dir.join("previous-cut.gpgl");
+    let missing = dir.join("new-cut.gpgl");
+    let previous = b"the previous cut file";
+    std::fs::write(&existing, previous).unwrap();
+    for path in [&existing, &missing] {
+        set(&mut app, "devicePath", json!(path.to_string_lossy()));
+        send_pressed(&mut app);
+        wait_for_send(&mut app);
+        frame(&mut app);
+        let sent = reply(&app, SENT);
+        assert_eq!(sent["ok"], false, "{sent}");
+        assert_eq!(sent["message"], vectorcraft_cut::send::SendError::NoReplies.to_string(), "{sent}");
+    }
+    assert_eq!(std::fs::read(&existing).unwrap(), previous);
+    assert!(!missing.exists(), "a refused Send created an empty cut file");
+
+    let export = dir.join("export.gpgl");
+    set(&mut app, PATH, json!(export.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!std::fs::read(&export).unwrap().is_empty(), "Export Cut File still writes the marked program");
 }
 
 #[test]

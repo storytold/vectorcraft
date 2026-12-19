@@ -88,6 +88,119 @@ fn canvas_accessibility_exposes_an_angled_ruler_guide() {
 }
 
 #[test]
+fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    let request = |action, target_node| {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action,
+            target_node,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![]);
+    let (id, node) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    assert!(node.supports_action(egui::accesskit::Action::Click) && node.supports_action(egui::accesskit::Action::Focus));
+    // A screen reader's click hides the grid, and the hidden grid has no button.
+    frame(&mut app, vec![request(egui::accesskit::Action::Click, id)]);
+    assert!(!visible(&app));
+    assert!(button(frame(&mut app, vec![])).is_none());
+    // With the keyboard: the button takes the focus and Enter hides the grid.
+    app.run("perspective.grid.show", json!({"visible": true})).unwrap();
+    let (id, _) = button(frame(&mut app, vec![])).expect("the button is back with the grid");
+    frame(&mut app, vec![request(egui::accesskit::Action::Focus, id)]);
+    assert!(ctx.memory(|m| m.has_focus(super::hide_grid::button_id(crate::doc_windows::current(&app).unwrap()))));
+    assert!(visible(&app), "focusing the button does not press it");
+    let nodes = frame(&mut app, vec![enter(true)]);
+    assert!(nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Status
+        && node.live() == Some(egui::accesskit::Live::Polite)
+        && node.label().is_some_and(|label| label.contains("Perspective grid hidden."))));
+    frame(&mut app, vec![enter(false)]);
+    assert!(!visible(&app));
+    // The button goes with the grid, and the canvas has the focus again.
+    assert!(ctx.memory(|m| m.has_focus(super::canvas_id(crate::doc_windows::current(&app).unwrap()))));
+    // Without the widget there is no button.
+    app.run("perspective.grid.show", json!({"visible": true})).unwrap();
+    app.run("perspective.widget.options", json!({"show": false})).unwrap();
+    frame(&mut app, vec![]);
+    assert!(button(frame(&mut app, vec![])).is_none());
+}
+
+#[test]
+fn the_perspective_hide_grid_button_takes_no_press_under_a_modal_window() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default()
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    frame(&mut app, vec![]);
+    let (id, _) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    let click = || {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_node: id,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    // Under the Command Palette.
+    app.ui.palette_open = true;
+    let (_, node) = button(frame(&mut app, vec![])).expect("the button stays in the tree under the palette");
+    assert!(node.is_disabled() && !node.supports_action(egui::accesskit::Action::Click));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under the Command Palette leaves the grid shown");
+    app.ui.palette_open = false;
+    // Under Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    frame(&mut app, vec![]);
+    assert!(crate::panel_docking::modal_window_up(&app));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under Preferences leaves the grid shown");
+}
+
+#[test]
+fn hide_gradient_annotator_keeps_the_perspective_widget_and_its_hide_grid_button() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    app.select_tool("gradient");
+    app.ui.view.gradient_annotator = false;
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    let view = app.view_info();
+    assert!(view.screen.is_some());
+    // The canvas draws the widget and the button whose presses the session still takes with the Gradient tool.
+    let shown = super::tool_adapter::session_overlays(&mut app, view);
+    let is_button = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { color: [0xff, 0xff, 0xff, 200], .. });
+    assert!(shown.iter().any(is_button), "{shown:?}");
+    assert_eq!(shown, app.session.grid_overlays(view));
+}
+
+#[test]
 fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
@@ -516,6 +629,244 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
     out.textures_delta.clear();
 }
 
+/// A Selection hover goes through the canvas tool host and paints the Smart Guides label itself.
+#[test]
+fn selection_canvas_labels_an_anchor_when_hovered_within_reach() {
+    let mut missing = Vec::new();
+    for (zoom, scale) in [(0.75, 1.0), (2.0, 2.0)] {
+        for (filled, stroked, selected) in [(true, true, false), (false, true, false), (true, true, true), (false, true, true), (true, false, false)]
+        {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+            let path = app.run("path.create", json!({"d": "M100 100 L180 100 L180 160 Z"})).unwrap()["id"].clone();
+            let fill = if filled { json!({"color": "#305080", "ids": [path]}) } else { json!({"none": true, "ids": [path]}) };
+            app.run("paint.setFill", fill).unwrap();
+            let stroke = if stroked { json!({"color": "#000000", "ids": [path]}) } else { json!({"none": true, "ids": [path]}) };
+            app.run("paint.setStroke", stroke).unwrap();
+            if !selected {
+                app.run("select.none", json!({})).unwrap();
+            }
+            let labels = selection_canvas_anchor_labels(&mut app, zoom, scale);
+            if labels != [true, true, false] {
+                missing.push((zoom, scale, filled, stroked, selected, labels));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "zoom, density, filled, stroked, selected, at anchor / near / outside: {missing:?}");
+}
+
+#[test]
+fn selection_canvas_labels_an_unselected_one_point_path() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), [true, true, false]);
+}
+
+#[test]
+fn selection_canvas_labels_anchors_on_a_clip_boundary() {
+    let lone = json!({"anchors": [{"x": 100, "y": 100}]});
+    let closest_is_clipped = json!({"d": "M98 97 L100 100 L130 120 L130 80 Z"});
+    for (path, edge) in [(lone, 50), (closest_is_clipped, 100)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", path).unwrap()["id"].clone();
+        let mask = app.run("shape.rectangle", json!({"x": edge, "y": 70, "width": 50, "height": 60})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [path, mask]})).unwrap();
+        app.run("object.clippingMask.make", json!({})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), [true, true, false], "clip begins at {edge}");
+    }
+}
+
+#[test]
+fn selection_canvas_labels_a_source_anchor_retained_by_a_live_effect() {
+    for (copies, expected) in [(0, [false, false, false]), (1, [true, true, false])] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", json!({"d": "M100 100 L180 100 L180 160 Z"})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#305080", "ids": [path]})).unwrap();
+        app.run("effect.apply", json!({"ids": [path], "effect": "distort.transform", "item": null, "params": {"moveH": 100, "copies": copies}}))
+            .unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), expected, "effect copies: {copies}");
+    }
+}
+
+#[test]
+fn selection_canvas_labels_only_retained_compound_shape_anchors() {
+    for (mode, expected) in [("add", true), ("intersect", false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let back = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap()["id"].clone();
+        let front = app.run("shape.rectangle", json!({"x": 130, "y": 70, "width": 90, "height": 110})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#305080", "ids": [back, front]})).unwrap();
+        app.run("select.set", json!({"ids": [back, front]})).unwrap();
+        app.run("object.compoundShape.make", json!({"mode": mode})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], expected, "{mode} near the back operand's corner");
+    }
+}
+
+#[test]
+fn selection_canvas_checks_effects_inside_a_shared_clip_group() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    let path = app.run("path.create", json!({"d": "M100 100 L180 100 L180 160 Z"})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#305080", "ids": [path]})).unwrap();
+    let mask = app.run("shape.rectangle", json!({"x": 50, "y": 70, "width": 280, "height": 120})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [path, mask]})).unwrap();
+    app.run("object.clippingMask.make", json!({})).unwrap();
+    let sibling = app.run("shape.rectangle", json!({"x": 280, "y": 220, "width": 30, "height": 30})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#305080", "ids": [sibling]})).unwrap();
+    app.run("effect.apply", json!({"ids": [sibling], "effect": "distort.transform", "item": null, "params": {"moveH": 50}})).unwrap();
+    // The layer can return drawn art thanks to the sibling, while sharing the clip group.
+    app.run("effect.apply", json!({"ids": [layer.0], "effect": "stylize.dropShadow", "item": null})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+    app.run("effect.apply", json!({"ids": [path], "effect": "distort.transform", "item": null, "params": {"moveH": 100}})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+}
+
+#[test]
+fn selection_canvas_labels_nearby_anchors_according_to_paint_order() {
+    let paint_rectangle = |app: &mut VectorcraftApp, left| {
+        let rect = app.run("shape.rectangle", json!({"x": left, "y": 30, "width": 190, "height": 210})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    };
+    let regular = json!({"d": "M100 100 L180 100 L180 160 Z"});
+    let lone = json!({"anchors": [{"x": 100, "y": 100}]});
+    for (covered, path, expected) in
+        [(false, regular.clone(), [true, true, false]), (true, regular, [false, false, false]), (true, lone, [false, false, false])]
+    {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        if !covered {
+            paint_rectangle(&mut app, 20);
+        }
+        let path = app.run("path.create", path).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#305080", "ids": [path]})).unwrap();
+        if covered {
+            paint_rectangle(&mut app, 98);
+        }
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), expected, "anchor covered: {covered}");
+    }
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_under_locked_art() {
+    let mut app = selection_canvas_with_locked_anchor_cover();
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_under_locked_art_in_path_only_mode() {
+    let mut app = selection_canvas_with_locked_anchor_cover();
+    app.session.prefs.object_selection_by_path_only = true;
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "the locked rectangle covers the anchor even in path-only mode");
+}
+
+fn selection_canvas_with_locked_anchor_cover() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 90, "y": 70, "width": 90, "height": 80})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    app.run("object.lock", json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app
+}
+
+#[test]
+fn selection_canvas_anchor_label_respects_template_visibility() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    let layer = app.run("layer.new", json!({})).unwrap()["id"].clone();
+    let rect = app.run("shape.rectangle", json!({"x": 90, "y": 70, "width": 90, "height": 80})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    app.run("layer.template", json!({"ids": [layer], "on": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let mut draw = selection_canvas_anchor_frames(&mut app, 1.0, 1.0);
+    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    draw(&mut app, vec![egui::Event::PointerMoved(anchor + vec2(-4.0, -4.0))]);
+    assert!(!draw(&mut app, vec![]), "the visible template covers the anchor");
+    app.run("view.template", json!({})).unwrap();
+    assert!(draw(&mut app, vec![]), "Hide Template exposes the anchor under the stationary pointer");
+    assert!(draw(&mut app, vec![]), "the anchor remains visible");
+    app.run("view.template", json!({})).unwrap();
+    assert!(!draw(&mut app, vec![]), "Show Template covers the anchor under the stationary pointer");
+    app.session.prefs.anchor_path_labels = false;
+    app.run("view.template", json!({})).unwrap();
+    assert!(!draw(&mut app, vec![]), "labels are off with the anchor exposed");
+    app.session.prefs.anchor_path_labels = true;
+    assert!(draw(&mut app, vec![]), "enabling labels refreshes the stationary hover");
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_only_under_image_frame() {
+    let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 120, 40, 255]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    for (left, expected) in [(130, true), (99, false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+        app.run("file.place", json!({"name": "cover.png", "dataBase64": data, "link": false, "rect": [left, 80, 40, 40]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], expected, "image frame starts at {left}");
+    }
+}
+
+fn selection_canvas_anchor_labels(app: &mut VectorcraftApp, zoom: f64, scale: f32) -> [bool; 3] {
+    let mut draw = selection_canvas_anchor_frames(app, zoom, scale);
+    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    [vec2(0.0, 0.0), vec2(-4.0, -4.0), vec2(-12.0, -12.0)].map(|offset| {
+        draw(app, vec![egui::Event::PointerMoved(anchor + offset)]);
+        draw(app, vec![])
+    })
+}
+
+fn selection_canvas_anchor_frames(
+    app: &mut VectorcraftApp,
+    zoom: f64,
+    scale: f32,
+) -> impl FnMut(&mut VectorcraftApp, Vec<egui::Event>) -> bool + use<> {
+    app.select_tool("selection");
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.ui.view.smart_guides = true;
+    app.ui.view.snap_to_grid = false;
+    app.ui.view.pixel_preview = false;
+    app.session.prefs.anchor_path_labels = true;
+    let view = app.view_mut().unwrap();
+    view.center = Point::new(200.0, 150.0);
+    view.zoom = zoom;
+    view.fitted = true;
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut draw = move |app: &mut VectorcraftApp, events| {
+        time += 1.0;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+        let mut output = ctx.run_ui(raw, |ui| show(app, ui));
+        output.textures_delta.clear();
+        flat_shapes(output.shapes).iter().any(|shape| matches!(shape, Shape::Text(t) if t.galley.text() == "anchor"))
+    };
+    draw(app, vec![]);
+    draw
+}
+
 /// A press between a Live Paint Bucket triple-click's clicks that the view tools take (a
 /// middle-button pan, a pan with Space held) counts as a press that paints nothing: the
 /// triple-click matches the fill the face had before the first click.
@@ -594,6 +945,27 @@ fn a_release_ends_the_image_trace_hold_without_the_panel() {
     frame(&mut app, &ctx, vec![press(false)]);
 }
 
+/// A secondary button still down does not keep the eye-button hold past the primary button's
+/// release. The passes run only the hold's release check: a secondary press on the canvas opens
+/// its menu, which takes the pointer.
+#[test]
+fn a_secondary_button_down_does_not_keep_the_image_trace_hold() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = egui::Context::default();
+    let at = pos2(400.0, 300.0);
+    let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+    let pass = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| end_released_trace_hold(app, ui.ctx())).drop_without_applying_deltas();
+    };
+    pass(&mut app, vec![egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, true), button(egui::PointerButton::Secondary, true)]);
+    app.ui.trace_hold_source = Some(std::sync::Arc::new(vec![vectorcraft_doc::NodeId(1)]));
+    pass(&mut app, vec![]);
+    assert!(app.ui.trace_hold_source.is_some(), "held while the primary button is down");
+    pass(&mut app, vec![button(egui::PointerButton::Primary, false)]);
+    assert_eq!(app.ui.trace_hold_source, None, "the primary release ends the hold while the secondary button is down");
+}
+
 /// The canvas decides which tool's marks and widgets to show for the pointer where it is in the same frame: once a
 /// Cmd-click has armed Select Behind, over the selected blend a Cmd press selects behind, so the Selection tool's
 /// stay; moved away in the next frame, where Cmd lends Direct Selection, they are Direct Selection's in that frame.
@@ -632,7 +1004,7 @@ fn the_shown_tool_follows_the_pointer_in_the_frame_it_moves() {
 
 /// One headless canvas frame with `events` → the points it paints: the centres of circles and rectangles and the
 /// points of lines and paths. The selection's anchor marks paint as the shapes their mesh is made of.
-fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
+pub(super) fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
     super::selection::tests::RAW_MARKS.with(|on| on.set(true));
     let mut out = ctx.run_ui(raw, |ui| show(app, ui));
@@ -2843,7 +3215,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
     jobs: crate::render_worker::Jobs,
-    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: crate::render_worker::TestDoneSender,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
 }
@@ -3134,10 +3506,10 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
 /// A Pen drag over a frame the worker drew draws the press's anchor and each move's curve into
 /// that frame, here, in the frame of the press or the move: each shows the document's revision and
 /// queues nothing on the worker. When the frame shown drew effect rasters
-/// from before their objects moved, when a part drawn here would have differed from it, or when
-/// the part's share of the whole frame's time is over 8 ms, the next move renders on the worker,
-/// and the moves after the worker's frame are drawn here again. A frame of an older revision on
-/// its way does not hold a move back.
+/// from before their objects moved, or when a part drawn here would have differed from it, the
+/// next move renders on the worker, and the moves after the worker's frame are drawn here again.
+/// A frame of an older revision on its way does not hold a move back. After a move whose patch
+/// took over 8 ms, the moves render on the worker.
 #[test]
 fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -3181,11 +3553,10 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         assert_eq!(shown(&app), revision(&app), "move {step}: the curve is drawn in its own frame");
         assert!(side.jobs.try_recv().is_err(), "move {step}: nothing is queued on the worker");
     }
-    for case in ["moved", "differs", "slow"] {
+    for case in ["moved", "differs"] {
         match case {
             "moved" => app.canvas.moved = true,
-            "differs" => app.canvas.whole_frames = true,
-            _ => app.canvas.last_ms = 10_000.0,
+            _ => app.canvas.whole_frames = true,
         }
         drag(&mut app);
         assert!(shown(&app) < revision(&app), "{case}: the move is not drawn here");
@@ -3218,6 +3589,16 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         }
         drag(&mut app);
         assert_eq!(shown(&app), revision(&app), "drawn here, the frame on its way arrived: {late}");
+    }
+    let previous = super::raster::TEST_RENDER_MS.replace(20.0);
+    drag(&mut app);
+    super::raster::TEST_RENDER_MS.set(previous);
+    assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
+    assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
+    for step in 0..3 {
+        drag(&mut app);
+        assert!(shown(&app) < revision(&app), "move {step} after the costly patch is not drawn here");
+        assert!(side.render(), "move {step} after the costly patch renders on the worker");
     }
     frame(&mut app, &ctx, vec![button(at, false)]);
     app.canvas.worker = None;
@@ -3398,6 +3779,7 @@ fn cached_frames_keep_their_scale() {
                 reused: false,
                 view_sized: false,
                 deferred: false,
+                contour_fallback: false,
             })
             .unwrap();
         frame(&mut app, size, new_ppp);
@@ -3540,7 +3922,18 @@ fn a_pan_fills_the_area() {
     let img = app.canvas.renderer.render_words(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false, deferred: false })
+        .send(crate::render_worker::Done {
+            key: fill_job.key,
+            doc,
+            opts,
+            img,
+            ms: 5.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+            contour_fallback: false,
+        })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
     assert!(fill_jobs.try_recv().is_err(), "the fill covers the canvas");
@@ -3597,6 +3990,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
@@ -3613,6 +4007,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
     let (meshes, _) = frame(&mut app);
@@ -4370,6 +4765,32 @@ fn a_worker_frame_of_other_color_settings() {
     frame(&mut app);
     let back = jobs.try_recv().expect("the pan's frame is asked for again");
     assert_eq!(back.key, pan.key);
+}
+
+#[test]
+fn a_worker_frame_of_the_other_stroke_trimming_setting_is_not_shown() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    keeping_color_settings(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        app.canvas.worker_started = true;
+        let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+        app.canvas.worker = Some(worker);
+        let ctx = crate::testing::ui_context();
+        let done = with_trim_inner_lobes(true, || {
+            shapes(&mut app, &ctx);
+            let job = jobs.try_recv().expect("the first frame goes to the worker");
+            assert!(job.key.trim_inner_stroke_lobes);
+            crate::render_worker::render(&mut vectorcraft_render::Renderer::new(), &mut None, job)
+        });
+        let key_doc = done.key.doc;
+        with_trim_inner_lobes(false, || {
+            done_tx.send(done).unwrap();
+            ctx.run_ui(egui::RawInput::default(), |ui| poll_worker(&mut app, ui, key_doc)).textures_delta.clear();
+            assert!(app.canvas.key.is_none(), "the frame drawn with trimming enabled is not shown");
+        });
+    });
 }
 
 #[test]
@@ -5595,20 +6016,37 @@ fn plain(app: &VectorcraftApp, id: u64) -> String {
     }
 }
 
-/// While the Type tool edits text, a click in the text and an arrow key, which move the caret without an edit, build
-/// the menus' states again: the type rows read the caret's range.
+/// While the Type tool edits text, keys typed at a caret, Backspace and caret moves inside text of one style leave the
+/// menus as they are: what the rows read from the text stays the same. A caret move into text of another style, a
+/// selected range and a press that moves the caret there build the menus' states again, and the rows show the new state.
 #[test]
-fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
+fn keys_in_edited_text_rebuild_the_menus_only_when_the_rows_read_a_change() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The menus' key holds the process's plug-in revision and font generation: another test's plug-in or font, or the
+    // end of the installed-font scan, would build them again.
+    if !crate::testing::in_own_process("canvas::tests::keys_in_edited_text_rebuild_the_menus_only_when_the_rows_read_a_change") {
+        return;
+    }
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     let ctx = crate::testing::ui_context();
     let id = start_typing(&mut app, &ctx);
     typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
     typing_frame(&mut app, &ctx, vec![]);
-    let at = app.canvas_view().unwrap().to_screen(Point::new(101.0, 100.0));
-    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    let left = |pressed| Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    // "bc" underlined, the caret after it: typed characters take the underline.
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
+    app.run("ui.character.toggle", json!({"key": "underline"})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 3, "end": 3}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let underline = CommandRef::with_params("ui.character.toggle", json!({"key": "underline"}));
+    let underlined = |app: &VectorcraftApp| app.menus.states.get(&underline).and_then(CommandState::is_checked);
+    assert_eq!(underlined(&app), Some(true), "the caret takes the underline");
+    let key = |key, pressed, modifiers| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let tapped = |k| vec![vec![key(k, true, egui::Modifiers::NONE)], vec![key(k, false, egui::Modifiers::NONE)]];
     let rebuilds = |app: &mut VectorcraftApp, steps: Vec<Vec<Event>>| {
         let before = app.menus.rebuilds;
         for events in steps {
@@ -5616,15 +6054,146 @@ fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
         }
         app.menus.rebuilds - before
     };
-    let click = || vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]];
-    // The first click puts the caret there; the second leaves the document's revision as it is.
-    rebuilds(&mut app, click());
+    // A real key sends its press with the character, then its release.
+    let typed: Vec<Vec<Event>> = (0..20)
+        .flat_map(|_| {
+            [vec![key(egui::Key::X, true, egui::Modifiers::NONE), Event::Text("x".into())], vec![key(egui::Key::X, false, egui::Modifiers::NONE)]]
+        })
+        .collect();
+    assert_eq!(rebuilds(&mut app, typed), 0, "20 characters typed at a caret");
+    let backspaces: Vec<Vec<Event>> = (0..10).flat_map(|_| tapped(egui::Key::Backspace)).collect();
+    assert_eq!(rebuilds(&mut app, backspaces), 0, "10 Backspaces at a caret");
+    assert_eq!(plain(&app, id), format!("abc{}", "x".repeat(10)));
+    // The first caret move ends the typing session, an undo step of its own; the next ones move the caret alone.
+    let undo = |app: &VectorcraftApp| app.session.active().map(|d| d.history.undo.len());
+    let steps = undo(&app);
+    assert_eq!(rebuilds(&mut app, tapped(egui::Key::ArrowLeft)), 1, "the typing session ends");
+    assert_eq!(undo(&app), steps.map(|n| n + 1), "the typing is one undo step");
+    let lefts: Vec<Vec<Event>> = (0..5).flat_map(|_| tapped(egui::Key::ArrowLeft)).collect();
+    assert_eq!(rebuilds(&mut app, lefts), 0, "5 caret moves inside underlined text");
+    assert_eq!(app.session.tool_options()["caret"], json!(7));
+    assert_eq!(underlined(&app), Some(true));
+    // Home moves the caret before "a", which has no underline.
+    assert_eq!(rebuilds(&mut app, tapped(egui::Key::Home)), 1, "a caret move into text of another style");
+    assert_eq!(underlined(&app), Some(false), "the row follows the caret's style");
+    // A click at the caret leaves what the rows read as it is.
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let revision = app.session.active().map(|d| d.revision);
-    assert!(rebuilds(&mut app, click()) > 0, "a click in the text");
+    assert_eq!(rebuilds(&mut app, vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]]), 0, "a click at the caret");
     assert_eq!(app.session.active().map(|d| d.revision), revision, "the click changes no revision");
-    assert!(rebuilds(&mut app, vec![vec![left(true)], vec![left(false)]]) > 0, "an arrow key in the text");
-    assert_eq!(plain(&app, id), "abc", "neither edits the text");
+    // Shift+Right selects "a": the range comes, and each Shift+Right that grows it reads the new range.
+    let shift_right =
+        vec![vec![key(egui::Key::ArrowRight, true, egui::Modifiers::SHIFT)], vec![key(egui::Key::ArrowRight, false, egui::Modifiers::SHIFT)]];
+    assert_eq!(rebuilds(&mut app, shift_right.clone()), 1, "a selected range");
+    assert_eq!(rebuilds(&mut app, shift_right), 1, "a grown range");
+    assert_eq!(app.session.tool_options()["end"], json!(2));
+    // A press inside the underlined text moves the caret there before the release comes.
+    let inside = app.canvas_view().unwrap().to_screen(Point::new(140.0, 100.0));
+    let press = |pressed| Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    assert_eq!(rebuilds(&mut app, vec![vec![Event::PointerMoved(inside), press(true)]]), 1, "a press in underlined text");
+    rebuilds(&mut app, vec![vec![press(false)]]);
+    assert_eq!(underlined(&app), Some(true));
     assert!(app.session.tool_wants_text(), "editing goes on");
+}
+
+/// With Show East Asian Options on, the Glyphs panel menu's glyph form rows read all the text of the edited object at a
+/// caret: a Delete that leaves the caret's style as it was but changes the forms the text has builds the menus again.
+#[test]
+fn a_delete_that_changes_the_glyph_forms_of_edited_text_rebuilds_the_menus() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    app.session.prefs.show_east_asian_options = true;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    // "a" in Traditional Forms, the caret after it: "bc" keep the default forms.
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    app.run("ui.glyphs.glyphForm", json!({"form": "traditional"})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let traditional = CommandRef::with_params("ui.glyphs.glyphForm", json!({"form": "traditional"}));
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&traditional).and_then(CommandState::is_checked);
+    assert_eq!(checked(&app), Some(false), "not all of the text is in Traditional Forms");
+    let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let before = app.menus.rebuilds;
+    for _ in 0..2 {
+        typing_frame(&mut app, &ctx, vec![delete(true)]);
+        typing_frame(&mut app, &ctx, vec![delete(false)]);
+    }
+    assert_eq!(plain(&app, id), "a");
+    assert!(app.menus.rebuilds > before, "the forms of the text changed");
+    assert_eq!(checked(&app), Some(true), "all of the text is in Traditional Forms");
+}
+
+/// At a caret, the Character panel menu's Superscript row checks all the text of the edited object: a Delete that
+/// leaves the caret's style as it was but takes away the last character in another position builds the menus again.
+#[test]
+fn a_delete_that_changes_the_styles_of_edited_text_rebuilds_the_menus() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    // "a" in superscript, the caret after it: "bc" keep the normal position.
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    app.run("type.superscript", json!({})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let superscript = CommandRef::with_params("type.superscript", serde_json::Value::Null);
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&superscript).and_then(CommandState::is_checked);
+    assert_eq!(checked(&app), Some(false), "not all of the text is superscript");
+    let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let before = app.menus.rebuilds;
+    for _ in 0..2 {
+        typing_frame(&mut app, &ctx, vec![delete(true)]);
+        typing_frame(&mut app, &ctx, vec![delete(false)]);
+    }
+    assert_eq!(plain(&app, id), "a");
+    assert!(app.menus.rebuilds > before, "the styles of the text changed");
+    assert_eq!(checked(&app), Some(true), "all of the text is superscript");
+}
+
+/// The first Backspace in the edited text of a saved document gives it unsaved changes: File › Save turns on at that
+/// key, though the caret's style and the menus' revision stay as they were.
+#[test]
+fn a_key_that_leaves_unsaved_changes_in_edited_text_turns_save_on() {
+    use craft::keymap::CommandRef;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let st = app.session.active_mut().unwrap();
+    st.path = Some("saved.vectorcraft".into());
+    st.mark_saved();
+    // A caret move ends the typing session; the document is saved as it stands.
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::End, true)]);
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::End, false)]);
+    app.session.active_mut().unwrap().mark_saved();
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let save = CommandRef::new("file.save");
+    let enabled = |app: &VectorcraftApp| app.menus.states.get(&save).map(|s| s.is_enabled());
+    assert_eq!(enabled(&app), Some(false), "a saved document");
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::Backspace, true)]);
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::Backspace, false)]);
+    assert_eq!(plain(&app, id), "ab");
+    assert!(app.session.active().is_some_and(|d| d.is_dirty()), "the deleted character is an unsaved change");
+    assert_eq!(enabled(&app), Some(true), "Save turns on");
 }
 
 /// Starts editing new point type with the Type tool; returns its id.
@@ -6460,7 +7029,10 @@ fn the_task_bar_lock_button_locks_selected_art_in_isolation_mode() {
     app.session.execute("select.set", &json!({"ids": [a.clone(), b.clone()]})).unwrap();
     let g = app.session.execute("object.group", &json!({})).unwrap()["id"].clone();
     app.select_tool("selection");
-    let click_lock = |app: &mut VectorcraftApp| click(app, "Lock (⌘2)");
+    let click_lock = |app: &mut VectorcraftApp| {
+        let name = lock_name(app);
+        click(app, &name);
+    };
     let locked = |app: &VectorcraftApp, id: &serde_json::Value| {
         app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().locked
     };
@@ -6474,6 +7046,102 @@ fn the_task_bar_lock_button_locks_selected_art_in_isolation_mode() {
     app.session.execute("select.set", &json!({"ids": [g.clone()]})).unwrap();
     click_lock(&mut app);
     assert!(locked(&app, &g), "the group is locked outside isolation mode");
+}
+
+/// #6333: the Contextual Task Bar's Unite is the Pathfinder panel's Shape Mode. A click unites
+/// the selection into one path; Alt-click makes a live compound shape and keeps the originals;
+/// selected members of a compound shape take Add instead of being united; the Compound Shapes
+/// setting swaps click and Alt-click.
+#[test]
+fn the_task_bar_unite_makes_a_compound_shape_on_alt_click() {
+    let two_squares = || {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let a = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let b = app.session.execute("shape.rectangle", &json!({"x": 180, "y": 130, "width": 60, "height": 60})).unwrap()["id"].clone();
+        app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        app.select_tool("selection");
+        app
+    };
+    let click_unite = |app: &mut VectorcraftApp, mods: egui::Modifiers| on_canvas(app, |rig| rig.click_with("Unite", mods));
+    let top = |app: &VectorcraftApp| {
+        let top = app.session.active().unwrap().doc.layers[0].children().unwrap();
+        (top.len(), top.iter().filter(|n| n.is_compound_shape()).count())
+    };
+    let mut app = two_squares();
+    click_unite(&mut app, egui::Modifiers::NONE);
+    assert_eq!(top(&app), (1, 0), "a click unites into one path");
+
+    let mut app = two_squares();
+    click_unite(&mut app, egui::Modifiers::ALT);
+    assert_eq!(top(&app), (1, 1), "Alt-click makes a compound shape");
+
+    // Both members selected and set to Minus Front: Unite gives them Add, keeping the shape.
+    let shape = app.session.active().unwrap().selection.objects[0];
+    let members: Vec<_> = app.session.active().unwrap().doc.node(shape).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
+    app.session.execute("select.set", &json!({"ids": members})).unwrap();
+    app.session.execute("object.compoundShape.setMode", &json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&app.session),
+        [vectorcraft_doc::ShapeMode::Subtract, vectorcraft_doc::ShapeMode::Subtract]
+    );
+    click_unite(&mut app, egui::Modifiers::NONE);
+    assert_eq!(top(&app), (1, 1), "the compound shape is kept");
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&app.session),
+        [vectorcraft_doc::ShapeMode::Add, vectorcraft_doc::ShapeMode::Add],
+        "the members take Add"
+    );
+
+    // With the Compound Shapes setting on, click and Alt-click swap.
+    let mut app = two_squares();
+    app.run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    click_unite(&mut app, egui::Modifiers::NONE);
+    assert_eq!(top(&app), (1, 1), "with the setting on, a click makes a compound shape");
+    let mut app = two_squares();
+    app.run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    click_unite(&mut app, egui::Modifiers::ALT);
+    assert_eq!(top(&app), (1, 0), "with the setting on, Alt-click is permanent");
+}
+
+/// The name of the Contextual Task Bar's Lock button: Lock with the key Object › Lock › Selection has, as
+/// the menus write it on this platform.
+fn lock_name(app: &mut VectorcraftApp) -> String {
+    on_canvas(app, |rig| {
+        rig.fx.settle();
+        match crate::menus::shortcut_of(&rig.app(), "object.lock") {
+            Some(chord) => format!("Lock ({})", chord.display(crate::keymap::platform())),
+            None => "Lock".to_string(),
+        }
+    })
+}
+
+/// The Contextual Task Bar's Lock button names Lock's key as the menus write it on this platform
+/// (Ctrl+2 on Windows and Linux, ⌘2 on macOS), follows a key set in Keyboard Shortcuts, and names no
+/// key when Lock has none.
+#[test]
+fn the_task_bar_lock_button_names_the_key_of_this_platform() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.session.execute("shape.rectangle", &json!({"x": 80, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    app.session.execute("object.group", &json!({})).unwrap();
+    app.select_tool("selection");
+    let shown = |app: &mut VectorcraftApp, name: &str| on_canvas(app, |rig| rig.target(name).is_some());
+    let mac = crate::keymap::platform() == craft::keymap::Platform::Mac;
+    let default = if mac { "Lock (⌘2)" } else { "Lock (Ctrl+2)" };
+    assert_eq!(lock_name(&mut app), default, "Lock's default key on this platform");
+    assert!(shown(&mut app, default), "the button is named {default:?}");
+    if !mac {
+        assert!(!shown(&mut app, "Lock (⌘2)"), "no macOS key name on this platform");
+    }
+    app.run("shortcuts.set", json!({"id": "object.lock", "shortcut": "Cmd+Shift+9", "force": true})).unwrap();
+    let rebound = if mac { "Lock (⇧⌘9)" } else { "Lock (Ctrl+Shift+9)" };
+    assert_eq!(lock_name(&mut app), rebound, "the key set in Keyboard Shortcuts");
+    assert!(shown(&mut app, rebound), "the button follows the key set in Keyboard Shortcuts");
+    app.run("shortcuts.set", json!({"id": "object.lock", "shortcut": ""})).unwrap();
+    assert!(shown(&mut app, "Lock"), "no key: the button is named Lock alone");
 }
 
 /// The Contextual Task Bar shows Image Trace first for a selected image: it traces the image
@@ -7262,6 +7930,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7287,6 +7956,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7311,6 +7981,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7335,6 +8006,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7561,6 +8233,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         reused: false,
         view_sized: false,
         deferred: false,
+        contour_fallback: false,
     }
 }
 
@@ -7696,6 +8369,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 reused,
                 view_sized: false,
                 deferred,
+                contour_fallback: frame.contour_fallback,
             })
             .unwrap();
         }
@@ -8571,6 +9245,7 @@ fn a_pan_after_the_settling_frame() {
             reused: f.reused,
             view_sized: f.view_sized,
             deferred: f.deferred,
+            contour_fallback: f.contour_fallback,
         };
         done_tx.send(done).unwrap();
     };
@@ -8980,7 +9655,7 @@ struct WorkerCanvas {
     group: serde_json::Value,
     square: serde_json::Value,
     jobs: crate::render_worker::Jobs,
-    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: crate::render_worker::TestDoneSender,
 }
 
 /// Draw canvas frames, finishing each frame the canvas asks the worker for ([`finished`]), until
@@ -8989,7 +9664,7 @@ fn finish_worker_frames(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     jobs: &crate::render_worker::Jobs,
-    done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: &crate::render_worker::TestDoneSender,
 ) {
     for _ in 0..8 {
         shapes(app, ctx);
@@ -9323,6 +9998,86 @@ fn the_canvas_measures_a_linked_image_again_when_the_file_grows() {
     assert_eq!(app.content_bounds(), Some(expanded));
 }
 
+#[test]
+fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canvas() {
+    use crate::dialogs::confirm::{ReplaceFilesPrompt, ask_replace_files};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let at = app.canvas_view().unwrap().to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(app.hover_doc.is_some() && marked(&mut app), "hovering the anchor shows its ring");
+
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "file.export", json!({}));
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(is_open::<ReplaceFilesPrompt>(&app));
+    assert!(app.hover_doc.is_none() && !marked(&mut app), "the modal clears the ring under a resting pointer");
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(app.hover_doc.is_some() && marked(&mut app), "closing the modal restores the ring without moving the pointer");
+
+    app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    assert!(app.hover_doc.is_none());
+    assert!(!marked(&mut app), "leaving the canvas clears the ring");
+}
+
+#[test]
+fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_pointer() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let canvas = app.canvas_view().unwrap();
+    let at = canvas.to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(marked(&mut app), "hovering the anchor shows its ring");
+
+    app.view_mut().unwrap().center = canvas.center + craft_geom::Vec2::new(50.0, 25.0);
+    // Empty frames advance the clock past HOVER_STILL_SECS while the pointer stays still.
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(app.hover_doc.is_some() && !marked(&mut app), "the pan moves the anchor away from the resting pointer");
+
+    app.view_mut().unwrap().center = canvas.center;
+    app_step(&mut app, &ctx, vec![]);
+    assert!(!marked(&mut app), "returning to the same view does not revive the old ring during the pan");
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
+}
+
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
 /// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
 /// still for `HOVER_STILL_SECS`, the tool is asked again.
@@ -9448,6 +10203,7 @@ fn a_frame_that_left_stacks_renders_again() {
         reused: f.reused,
         view_sized: f.view_sized,
         deferred: f.deferred,
+        contour_fallback: f.contour_fallback,
     };
     done_tx.send(done).unwrap();
     frame(&mut app, 1.0);
@@ -9726,4 +10482,93 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     frame(&mut app, 1.0 + STILL_SECS + 0.2);
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
+}
+
+/// A change during a render discards that frame, clears it from pending, and lets the next job finish.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_discards_a_frame_when_stroke_trimming_changes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+
+    let (doc, key) = pan_doc();
+    let generation = Arc::new(AtomicU64::new(0));
+    let generation_at_render = Arc::clone(&generation);
+    let (started, rendering) = mpsc::sync_channel(0);
+    let (resume, paused) = mpsc::sync_channel(0);
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        move || generation_at_render.load(Ordering::Acquire),
+        move |renderer, kept, job| {
+            assert_eq!(trims_inner_lobes(), job.key.trim_inner_stroke_lobes);
+            if !trims_inner_lobes() {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+            }
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+
+    with_trim_inner_lobes(false, || {
+        let key = CacheKey { trim_inner_stroke_lobes: trims_inner_lobes(), ..key };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+        rendering.recv().unwrap();
+        with_trim_inner_lobes(true, || {
+            generation.store(u64::from(trims_inner_lobes()), Ordering::Release);
+            resume.send(()).unwrap();
+            assert!(worker.wait_for_completion().is_none(), "the stale pixels were discarded");
+            assert!(worker.pending.is_none());
+
+            let key = CacheKey { trim_inner_stroke_lobes: trims_inner_lobes(), ..key };
+            let job = pan_job(&doc, &key, (0.0, 0.0));
+            let expected = job.key.clone();
+            assert!(worker.submit(job));
+            assert_eq!(worker.wait_for_completion().unwrap().key, expected);
+            assert!(worker.pending.is_none());
+        });
+    });
+}
+
+/// An Objects on Path click that attaches nothing says why in the status bar. The click that then
+/// attaches clears that message, and leaves a message set since in place.
+#[test]
+fn an_objects_on_path_click_says_why_it_attached_nothing_until_one_attaches() {
+    use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 200, "x2": 350, "y2": 200})).unwrap();
+    let square = id(app.session.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("objectsOnPath");
+    let view = app.view_info();
+    let click = |app: &mut VectorcraftApp, x: f64, y: f64| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        }
+    };
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, SELECT_OBJECTS, "nothing is selected");
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH, "the click missed the path");
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, "", "the click that attaches clears the message");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    app.status("A newer message");
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, "A newer message", "a message set since stays");
+
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 250, "x2": 350, "y2": 250})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    click(&mut app, 200.0, 250.0);
+    assert!(app.ui.status.contains("an object already on a path can't be attached again"), "the refusal replaces the guidance: {}", app.ui.status);
 }

@@ -764,6 +764,39 @@ fn bounding_box_placement_measures_only_the_art_that_shows() {
     }
 }
 
+/// A clip frame around hidden SVG artwork adds no size. An explicit viewBox crop still defines the
+/// frame of the placed art.
+#[test]
+fn svg_placement_ignores_a_clip_around_hidden_art() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+        <defs>
+            <clipPath id="window"><rect x="225" y="155" width="100" height="80"/></clipPath>
+            <clipPath id="inner"><rect x="230" y="160" width="60" height="50"/></clipPath>
+        </defs>
+        <rect x="10" y="10" width="10" height="20"/>
+        <g clip-path="url(#window)">
+            <g clip-path="url(#inner)"><rect x="240" y="170" width="30" height="40" style="display:none"/></g>
+        </g>
+    </svg>"#;
+    let mut zipped = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    std::io::Write::write_all(&mut zipped, svg).unwrap();
+    let zipped = zipped.finish().unwrap();
+    for (name, bytes) in [("empty-clip.svg", svg.as_slice()), ("empty-clip.svgz", zipped.as_slice())] {
+        let mut s = session();
+        let natural = place(&mut s, name, bytes, json!({}));
+        assert_eq!((natural["width"].as_f64(), natural["height"].as_f64()), (Some(10.0), Some(20.0)), "{name}: {natural}");
+        assert_eq!(info_size(&mut s, name, bytes, json!({})), (10.0, 20.0));
+        assert_eq!(hidden_in(&node(&s, &natural["ids"][0])), 1, "{name}: editing can still reach the hidden rectangle");
+        let fitted = place(&mut s, name, bytes, json!({"crop": "bounding", "rect": [100, 100, 80, 80]}));
+        assert_eq!((fitted["width"].as_f64(), fitted["height"].as_f64()), (Some(40.0), Some(80.0)), "{name}: {fitted}");
+        let cropped = place(&mut s, name, bytes, json!({"crop": "crop"}));
+        assert_eq!((cropped["width"].as_f64(), cropped["height"].as_f64()), (Some(400.0), Some(300.0)), "{name}: {cropped}");
+    }
+    let shown = std::str::from_utf8(svg).unwrap().replace("display:none", "display:inline");
+    let live_clip = place(&mut session(), "visible-clip.svg", shown.as_bytes(), json!({}));
+    assert_eq!((live_clip["width"].as_f64(), live_clip["height"].as_f64()), (Some(315.0), Some(225.0)), "{live_clip}");
+}
+
 /// With crop "bounding", an effect's reach counts in the art's box, as in an export of the art.
 #[test]
 fn bounding_box_placement_counts_a_drop_shadow() {
@@ -1473,6 +1506,38 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     let read = c.prepare_place_queue(&none).unwrap().read().unwrap();
     assert!(c.place_queue_read(read).unwrap_err().to_string().contains("not a format"));
     assert_eq!(c.tool_id(), "selection");
+}
+
+#[test]
+fn canceling_the_place_queue_keeps_the_existing_cursor() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut s = session();
+    let png = png(40, 20, [9, 9, 9, 255], None);
+    let previous = json!({"files": [file("previous.png", &png)]});
+    s.execute("file.place.queue", &previous).unwrap();
+    let previous_options = s.tool_options();
+
+    let pdf = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f")], None);
+    let params = json!({"files": [file("photo.png", &png), file("page.pdf", &pdf), file("notes.xyz", b"hello")]});
+    let token = CancelToken::new();
+    token.cancel();
+
+    let result = cancel::scope(&token, None, || s.execute("file.place.queue", &params));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let job = s.prepare_place_queue(&params).unwrap();
+    assert!(matches!(cancel::scope(&token, None, || job.read()), Err(EngineError::Cancelled)));
+    let read = s.prepare_place_queue(&params).unwrap().read().unwrap();
+    let result = cancel::scope(&token, None, || s.place_queue_read(read));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let result = s.execute("file.place.queue", &params).unwrap();
+    assert_eq!(s.tool_options()["names"], json!(["photo.png", "page.pdf"]));
+    assert_eq!(result["skipped"][0]["name"], "notes.xyz");
 }
 
 /// A file whose pixels `file.place` can't read (a PNG cut short) is skipped by the place cursor's

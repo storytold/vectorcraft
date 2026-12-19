@@ -238,6 +238,41 @@ fn combine_puts_glyph_pieces_back_together_where_they_were() {
 }
 
 #[test]
+fn point_text_cleanup_reports_contour_scale_refusals() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    for command in ["addon.cleanup.combineText", "addon.cleanup.joinText"] {
+        let mut s = session();
+        let a = text(&mut s, json!({"x": 50, "y": 120, "text": "Water", "size": 30}));
+        let b = text(&mut s, json!({"x": 145, "y": 120, "text": "Lily", "size": 30}));
+        let refused = text(&mut s, json!({"x": 20, "y": 60, "text": "Contour", "size": 30}));
+        s.edit("Set character contour", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(refused).unwrap().kind else { panic!("expected text") };
+            t.runs[0].style.fill = contour.clone();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.scale", &json!({"ids": [refused.0], "sx": 200, "sy": 300})).unwrap();
+        let before = obj(&s, refused);
+        assert!(other(s.execute(command, &json!({"ids": [a.0, refused.0]}))).contains("character contour"));
+        assert_eq!(obj(&s, refused), before);
+
+        select(&mut s, &[a, b, refused]);
+        let reply = s.execute(command, &json!({})).unwrap();
+        assert!(reply["warning"].as_str().unwrap().contains("character contour"));
+        assert_eq!(reply["skipped"][0]["id"], refused.0);
+        assert!(reply["skipped"][0]["reason"].as_str().unwrap().contains("character contour"));
+        assert_eq!(obj(&s, a).plain_text(), "Water Lily");
+        assert!(s.doc().unwrap().doc.node(b).is_none());
+        assert_eq!(obj(&s, refused), before);
+    }
+}
+
+#[test]
 fn combine_joins_only_pieces_on_one_line_turned_alike() {
     let mut s = session();
     let a = text(&mut s, json!({"x": 50, "y": 100, "text": "Left", "size": 20}));

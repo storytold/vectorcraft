@@ -52,7 +52,7 @@ pub mod send;
 #[cfg(test)]
 mod tests;
 
-pub use collect::{Design, collect, ignored_appearance};
+pub use collect::{Design, collect, ignored_appearance, straight_curve};
 pub use craft_plotter::gpgl::silhouette::Generation;
 pub use layout::{Layout, Origin};
 pub use machines::{Conditions, MACHINES, Machine, ROLAND_USB_VENDOR, Tool, machine};
@@ -309,6 +309,12 @@ impl Language {
         }
     }
 
+    /// A coordinate rounded to the language's device step, in millimeters.
+    fn round_coordinate_mm(self, mm: f64) -> f64 {
+        let per_mm = self.units_per_mm();
+        (mm * per_mm).round() / per_mm
+    }
+
     /// Whether the program sets the tool's speed.
     pub fn sets_speed(self) -> bool {
         matches!(self, Self::Hpgl | Self::Gpgl | Self::Silhouette(_))
@@ -451,12 +457,6 @@ impl Plan {
         self.y_up_bottom_mm() - self.bounds_mm[3]
     }
 
-    /// The media `y` of `y` in HP-GL or DMPL device units (`per_mm` to the millimeter), computed as
-    /// craft-plotter's encoders do: `(bottom - y) + origin_down_mm`, then rounded.
-    fn y_up_units(&self, y: f64, per_mm: f64) -> f64 {
-        ((self.bounds_mm[3] - y + self.y_up_origin_down_mm()) * per_mm).round()
-    }
-
     /// Seconds to cut the job in `language` when the head cuts and travels at `speed_mm_s`.
     pub fn estimated_seconds(&self, speed_mm_s: f64, language: Language) -> f64 {
         (self.cut_length_mm + self.travel_length_in(language)) / speed_mm_s
@@ -485,25 +485,27 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         _ => (0.0, 0.0),
     };
     let mut warnings = design.warnings;
+    let marks = options.print_and_cut.map(|p| p.marks);
+    let (ox, oy) = marks.map_or((0.0, 0.0), |m| m.origin_mm());
+    let overcut_box = |path: &craft_plotter::Path| craft_plotter::find_bbox(&[craft_plotter::overcut_path(path, options.overcut_mm)]);
+    let fits_overcut = |(y0, x0, y1, x1): craft_plotter::BBoxMm| {
+        let bounds = [x0 - ox, y0 - oy, x1 - ox, y1 - oy];
+        // Across the media, each path rounds from the same origin as the whole cut.
+        let round_x = |x| options.language.round_coordinate_mm(x) + ox;
+        check_cut_bounds(&bounds, options, &limits).is_ok() && check_media(&[round_x(bounds[0]), y0, round_x(bounds[2]), y1], &limits).is_ok()
+    };
     let (paths, partly) = if options.overcut_mm > 0.0 {
-        order::order_fitting(placed.paths, start, |path| {
-            let cut = craft_plotter::overcut_path(path, options.overcut_mm);
-            let (ox, oy) = options.print_and_cut.map_or((0.0, 0.0), |p| p.marks.origin_mm());
-            craft_plotter::find_bbox(&[cut])
-                .is_none_or(|(y0, x0, y1, x1)| check_cut_bounds(&[x0 - ox, y0 - oy, x1 - ox, y1 - oy], options, &limits).is_ok())
-        })
+        order::order_fitting(placed.paths, start, |path| overcut_box(path).is_none_or(fits_overcut))
     } else {
         order(placed.paths, start)
     };
-    warnings.extend(partly.map(str::to_string));
     let path_count = paths.len();
     check_toolpath_points(&paths, options)?;
     let tooling = &options.tooling;
-    warnings.extend(worked_out(options));
     // Plain GP-GL writes the speed with the tool condition ([`gpgl_tool_commands`]), not as
     // craft-plotter writes it.
     let job_speed = if options.language == Language::Gpgl { None } else { tooling.speed };
-    let job = craft_plotter::Job {
+    let mut job = craft_plotter::Job {
         operations: vec![craft_plotter::Operation {
             pen: tooling.tool.is_pen(),
             holder: 1,
@@ -521,11 +523,20 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         registration: options.print_and_cut.map(|p| p.marks.registration()),
         ..craft_plotter::Job::default()
     };
-    let prepared = job.prepare()?.ok_or(Error::NothingToCut)?;
+    let mut prepared = job.prepare()?.ok_or(Error::NothingToCut)?;
+    let feed_warning = match (options.language, limits.media_length_mm, marks) {
+        (Language::Hpgl | Language::Dmpl, Some(length), None) if options.overcut_mm > 0.0 => {
+            fit_overcut_feed(&mut job, &mut prepared, start, length, options, |path| {
+                overcut_box(path).filter(|&bounds| fits_overcut(bounds)).map(|(top, _, bottom, _)| (top, bottom))
+            })?
+        }
+        _ => None,
+    };
+    warnings.extend(partly.or(feed_warning).map(str::to_string));
+    warnings.extend(worked_out(options));
     // The box of the toolpaths, overcut included: an overcut can reach past the laid-out paths.
     let (y0, x0, y1, x1) = prepared.bbox_mm;
     let bounds_mm = [x0, y0, x1, y1];
-    let marks = options.print_and_cut.map(|p| p.marks);
     check_cut_bounds(&bounds_mm, options, &limits)?;
     if marks.is_some_and(|m| m.system().is_roland()) {
         warnings.push(ROLAND_MARKS_UNVERIFIED.to_string());
@@ -573,6 +584,35 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         marks,
         warnings,
     })
+}
+
+/// Try other open-path directions only when the rounded feed coordinates of the first cut fail.
+fn fit_overcut_feed(
+    job: &mut craft_plotter::Job,
+    prepared: &mut craft_plotter::Prepared,
+    start: (f64, f64),
+    length: f64,
+    options: &Options,
+    span: impl Fn(&craft_plotter::Path) -> Option<(f64, f64)>,
+) -> Result<Option<&'static str>, Error> {
+    let units = options.language.units_per_mm();
+    let fits = |top, bottom| {
+        rounded_feed_y(top, bottom, length, units) >= -EDGE_SLACK_MM && rounded_feed_y(bottom, bottom, length, units) <= length + EDGE_SLACK_MM
+    };
+    let (top, _, bottom, _) = prepared.bbox_mm;
+    if fits(top, bottom) {
+        return Ok(None);
+    }
+    let Some(operation) = job.operations.first_mut() else { return Ok(None) };
+    if !operation.paths.iter().any(|path| path.len() > 2 && path.first() != path.last()) {
+        return Ok(None);
+    }
+    let Some(directions) = order::fitting_feed_directions(&operation.paths, span, fits) else { return Ok(None) };
+    let (paths, warning) = order::order_directions(std::mem::take(&mut operation.paths), start, &directions);
+    check_toolpath_points(&paths, options)?;
+    operation.paths = paths;
+    *prepared = job.prepare()?.ok_or(Error::NothingToCut)?;
+    Ok(warning)
 }
 
 /// An error when the toolpaths craft-plotter would make of `paths`, each pass and the overcut
@@ -781,7 +821,7 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// A print-and-cut plan's coordinates are rounded from the marks' origin, then placed on the page.
 pub fn check_rounded_fit(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
-    let q = |mm: f64| (mm * per_mm).round() / per_mm;
+    let q = |mm| plan.language.round_coordinate_mm(mm);
     let (right, down) = match plan.language {
         Language::Hpgl | Language::Dmpl | Language::Camm(_) => (0.0, 0.0),
         Language::Gpgl | Language::Silhouette(_) => (plan.job.origin_right_mm, plan.job.origin_down_mm),
@@ -794,7 +834,10 @@ pub fn check_rounded_fit(plan: &Plan) -> Result<(), Error> {
         // `y` is rounded with the encoders' own operation order, which can round one step
         // differently from `from - y`.
         Language::Hpgl | Language::Dmpl => match plan.media_length_mm {
-            Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
+            Some(from) => {
+                let cut_bottom = plan.bounds_mm[3];
+                (rounded_feed_y(y0, cut_bottom, from, per_mm), rounded_feed_y(y1, cut_bottom, from, per_mm))
+            }
             None => (y0, y1),
         },
         Language::Camm(_) if plan.marks.is_some() => (-q(-y0), -q(-y1)),
@@ -808,6 +851,14 @@ pub fn check_rounded_fit(plan: &Plan) -> Result<(), Error> {
     let limits =
         Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, cut_width_mm: plan.cut_width_mm, ..Limits::default() };
     check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
+}
+
+/// The media `y` of a written HP-GL or DMPL coordinate. The encoders subtract from the cut's
+/// bottom before adding the job offset and rounding.
+fn rounded_feed_y(y: f64, cut_bottom: f64, media_bottom: f64, per_mm: f64) -> f64 {
+    let origin_down = media_bottom - cut_bottom;
+    let units = ((cut_bottom - y + origin_down) * per_mm).round();
+    media_bottom - units / per_mm
 }
 
 /// The plan's job as HP-GL, written by [`craft_plotter::hpgl::encode_with`]: `IN;` and `SP1;`, then

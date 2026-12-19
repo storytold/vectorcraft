@@ -50,6 +50,51 @@ fn poll(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn saving_the_covered_document_keeps_home_open() {
+    let folder = vectorcraft_testkit::TempDir::new("save-under-home");
+    let path = folder.join("covered.vectorcraft");
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("app.home", json!({})).unwrap();
+    assert!(menus::enabled(&app, "file.save"));
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let modified = 1_234_567_890;
+
+    app.run("file.save", json!({"path": path, "modified": modified})).unwrap();
+    crate::background::wait_all(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+
+    let st = app.session.active().unwrap();
+    assert!(path.is_file(), "Save wrote the file without a dialog");
+    assert_eq!(st.doc.metadata.modified, Some(modified));
+    assert_ne!(before.metadata.modified, st.doc.metadata.modified);
+    assert!(!std::sync::Arc::ptr_eq(&before, &st.doc));
+    assert_eq!(st.history.undo.len(), undo);
+    assert!(!st.is_dirty());
+    assert!(app.ui.home.is_some(), "the date stamp leaves Home up");
+}
+
+#[test]
+fn revert_shows_warnings_from_the_reloaded_file() {
+    let folder = vectorcraft_testkit::TempDir::new("revert-warnings");
+    let path = folder.join("damaged.pdf");
+    let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+    std::fs::write(&path, pdf).unwrap();
+    let mut app = app();
+    io::open_path(&mut app, path.to_str().unwrap()).unwrap();
+    rect(&mut app);
+    app.status("Before Revert");
+
+    let reply = app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+    assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+}
+
+#[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");
     let path = d.join("a.vectorcraft").to_string_lossy().to_string();

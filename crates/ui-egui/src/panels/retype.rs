@@ -126,8 +126,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             .select(SelectMode::Single)
             .activate(ActivateOn::Click)
             .row_menu()
-            .show_items(ui, &source, &mut |key, _| {
+            .show_items(ui, &source, &mut |key, row| {
                 let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
+                let sample = crate::font_menu::covered_sample(row, family, style, sample);
                 ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
                     crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
                 })

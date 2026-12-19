@@ -20,6 +20,336 @@ fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
 }
 
 #[test]
+fn a_hidden_symbol_root_recovers_its_printed_link_and_warns_until_it_can() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-hidden-symbol-root");
+    let source = dir.file("photo.png");
+    let saved = dir.file("poster.vectorcraft");
+    let pixels = png(600, 300, RED);
+    write(&source, &pixels);
+    let mut s = session();
+    let id = place(&mut s, &source);
+    let mut hidden = s.doc().unwrap().doc.node(id).unwrap().clone();
+    hidden.visible = false;
+    s.execute("symbol.new", &json!({"name": "Photo", "ids": [id.0]})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols[0].art = std::sync::Arc::new(hidden);
+    save(&mut s, &saved);
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+
+    let fallback = "linked image output as its preview";
+    let (_, reply) = print(&mut s, json!({}));
+    assert!(reply["warnings"].to_string().contains(fallback), "{}", reply["warnings"]);
+    write(&source, &pixels);
+    let (_, reply) = print(&mut s, json!({}));
+    assert!(!reply["warnings"].to_string().contains(fallback), "{}", reply["warnings"]);
+}
+
+fn print_with_a_missing_link_warns(format: &str, signature: &[u8]) {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new(&format!("print-missing-link-{format}"));
+    let source = dir.file("photo.png");
+    let saved = dir.file("poster.vectorcraft");
+    write(&source, &png(600, 300, RED));
+    let mut s = session();
+    place(&mut s, &source);
+    save(&mut s, &saved);
+    let params = json!({"format": format});
+    let (bytes, ready) = print(&mut s, params.clone());
+    assert!(bytes.starts_with(signature));
+    let fallback = "linked image output as its preview";
+    assert!(!ready["warnings"].to_string().contains(fallback), "{ready}");
+
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+    let (bytes, missing) = print(&mut s, params);
+    assert!(bytes.starts_with(signature));
+    assert!(missing["warnings"].to_string().contains(fallback), "{format} did not report the linked preview fallback");
+}
+
+#[test]
+fn printing_pdf_warns_when_a_linked_image_falls_back_to_its_preview() {
+    print_with_a_missing_link_warns("pdf", b"%PDF-");
+}
+
+#[test]
+fn printing_postscript_warns_when_a_linked_image_falls_back_to_its_preview() {
+    print_with_a_missing_link_warns("postscript", b"%!PS-Adobe");
+}
+
+#[test]
+fn printing_warns_only_when_the_missing_link_layer_prints() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+    use std::sync::Arc;
+
+    let dir = Folder::new("print-missing-link-layer");
+    let source = dir.file("photo.png");
+    let saved = dir.file("poster.vectorcraft");
+    write(&source, &png(600, 300, RED));
+    let mut s = session();
+    place(&mut s, &source);
+    save(&mut s, &saved);
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+
+    for (visible, printable, template, print_layers, expect_warning) in [
+        (false, true, false, "visiblePrintable", false),
+        (false, true, false, "visible", false),
+        (false, true, false, "all", true),
+        (true, false, false, "visiblePrintable", false),
+        (true, false, false, "visible", true),
+        (true, true, true, "all", false),
+    ] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        layer.visible = visible;
+        match &mut layer.kind {
+            NodeKind::Layer { printable: prints, template: is_template, .. } => {
+                *prints = printable;
+                *is_template = template;
+            }
+            kind => panic!("expected a layer, got {kind:?}"),
+        }
+        for format in ["pdf", "postscript"] {
+            let (_, reply) = print(&mut s, json!({"format": format, "settings": {"printLayers": print_layers}}));
+            let warnings = &reply["warnings"];
+            let warned = warnings.to_string().contains("linked image output as its preview");
+            assert_eq!(warned, expect_warning, "{format}, {print_layers}, layer flags {visible}/{printable}/{template}: {warnings}");
+        }
+    }
+}
+
+#[test]
+fn print_preview_and_output_keep_missing_link_warnings_off_hidden_objects() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-hidden-object");
+    let source = dir.file("photo.png");
+    let saved = dir.file("poster.vectorcraft");
+    write(&source, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &source);
+    save(&mut s, &saved);
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+
+    for visible in [true, false] {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().visible = visible;
+        for (command, format) in [("print.preview", None), ("file.print", Some("pdf")), ("file.print", Some("postscript"))] {
+            let mut params = json!({"settings": {"printLayers": "all"}});
+            if let Some(format) = format {
+                params["format"] = json!(format);
+            }
+            let warnings = s.execute(command, &params).unwrap()["warnings"].to_string();
+            assert_eq!(warnings.contains("linked image output as its preview"), visible, "{command}: {warnings}");
+        }
+    }
+}
+
+#[test]
+fn print_fallback_warnings_follow_the_selected_sheets() {
+    use crate::tests_links::{Folder, RED, open, png, save, write};
+
+    let dir = Folder::new("print-fallback-on-selected-sheets");
+    let image = dir.file("photo.png");
+    let placed = dir.file("placed.vectorcraft");
+    let saved = dir.file("poster.vectorcraft");
+    write(&image, &png(600, 300, RED));
+    let (child, _) = session();
+    write(&placed, &vectorcraft_format::save_file(&child.doc().unwrap().doc));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[1].rect = craft_geom::Rect::new(1000.0, 0.0, 1300.0, 200.0);
+    s.execute("file.place", &json!({"path": image, "at": [1150, 100]})).unwrap();
+    s.execute("file.place", &json!({"path": placed, "at": [1150, 100]})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&image).unwrap();
+    std::fs::remove_file(&placed).unwrap();
+    open(&mut s, &saved);
+
+    for (range, expects_warning) in [(2, true), (1, false)] {
+        let settings = json!({"artboards": "range", "range": range.to_string()});
+        for (command, params, field) in [
+            ("print.preview", json!({"settings": settings}), "warnings"),
+            ("file.print", json!({"settings": settings, "format": "pdf"}), "warnings"),
+            ("file.print", json!({"settings": settings, "format": "postscript"}), "warnings"),
+            ("document.preflight", json!({"output": "print", "artboards": [range - 1]}), "outputWarnings"),
+        ] {
+            let warnings = s.execute(command, &params).unwrap()[field].to_string();
+            for kind in ["linked image", "placed document"] {
+                assert_eq!(warnings.contains(&format!("{kind} output as its preview")), expects_warning, "{command}, sheet {range}: {warnings}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+    let (mut s, _) = session();
+    let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let placement = |key: String| PlacedDocument {
+        key,
+        link: LinkInfo::new("/missing/vectorcraft-print-preflight-fixture.vectorcraft"),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::translate((10.0, 10.0)),
+        bounding: false,
+        page_box: Default::default(),
+        placement: Default::default(),
+    };
+    let preview = Arc::new(crate::tests_links::png(2, 2, crate::tests_links::RED));
+    let data = ImageBlob::new("application/json", b"verified-test-placement".to_vec());
+    let mut parent = Document::new(40.0, 40.0);
+    let mut children = Vec::new();
+    for i in 0..=MAX_PLACED_READS {
+        let child = placement(format!("preflight-policy-child-{i}"));
+        let id = NodeId(1000 + i as u64);
+        parent.images.insert(child.key.clone(), ImageBlob { proxy: Some(preview.clone()), ..data.clone() });
+        let art = Node::group(id, vec![]);
+        parent.keep_placed_read(&child, data.bytes.clone(), (Document::new(20.0, 20.0), art, frame));
+        children.push(Arc::new(Node::new(id, NodeKind::PlacedDocument(Box::new(child)))));
+    }
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let root = placement("preflight-policy-root".into());
+    let art = Node::group(NodeId(800), children);
+    doc.keep_placed_read(&root, data.bytes.clone(), (parent, art, frame));
+    doc.images.insert(root.key.clone(), data);
+    let id = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(root)))).unwrap();
+    for bitmap in [false, true] {
+        let settings = json!({"advanced": {"printAsBitmap": bitmap}});
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+        for output in [&preflight["outputWarnings"], &preview["warnings"]] {
+            assert_eq!(output.to_string().contains("source search reached its read limit"), !bitmap, "{output}");
+        }
+    }
+}
+
+#[test]
+fn printing_recovers_shared_raster_art_from_an_excluded_layer() {
+    use crate::tests_links::{BLUE, Folder, RED, image, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-shared-raster-art");
+    let missing = dir.file("missing.png");
+    let alternate = dir.file("alternate.png");
+    let saved = dir.file("parent.vectorcraft");
+    let original = png(600, 300, RED);
+    write(&missing, &original);
+    write(&alternate, &original);
+
+    let mut s = session();
+    let printed = place(&mut s, &missing);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let excluded = place(&mut s, &alternate);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&missing).unwrap();
+    std::fs::remove_file(&alternate).unwrap();
+    open(&mut s, &saved);
+
+    let key = image(&s, printed).key;
+    assert_eq!(key, image(&s, excluded).key);
+    let preview = &s.doc().unwrap().doc.images[&key];
+    assert!(preview.is_proxy());
+    let (preview_width, _) = vectorcraft_doc::placed_document::image_size(&preview.bytes).unwrap();
+
+    let fallback = "linked image output as its preview";
+    write(&alternate, &png(600, 300, BLUE));
+    for format in ["pdf", "postscript"] {
+        let (_, reply) = print(&mut s, json!({"format": format}));
+        assert!(reply["warnings"].to_string().contains(fallback), "{format}: {}", reply["warnings"]);
+    }
+
+    // Keep the header but remove the pixel data. The matching alternate must still be tried.
+    let truncated = &original[..original.windows(4).position(|w| w == b"IDAT").unwrap() + 5];
+    assert!(crate::cmd::place::dcs::raster(truncated, Some(&missing)).is_ok());
+    write(&missing, truncated);
+    write(&alternate, &original);
+    for format in ["pdf", "postscript"] {
+        let (bytes, reply) = print(&mut s, json!({"format": format}));
+        assert!(!reply["warnings"].to_string().contains(fallback), "{format}: {}", reply["warnings"]);
+        if format == "pdf" {
+            let back = vectorcraft_pdf::import(&bytes).unwrap();
+            let mut full_size = false;
+            back.visit_images(|_, image| full_size |= image.width > preview_width);
+            assert!(full_size, "the printed raster should be wider than its saved preview");
+        }
+    }
+    std::fs::remove_file(&alternate).unwrap();
+    for format in ["pdf", "postscript"] {
+        let (_, reply) = print(&mut s, json!({"format": format}));
+        assert!(reply["warnings"].to_string().contains(fallback), "{format}: {}", reply["warnings"]);
+    }
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy(), "printing leaves the open document's preview intact");
+}
+
+#[test]
+fn printing_finds_restored_relative_raster_and_placed_links_after_a_move() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, write};
+
+    let old = Folder::new("print-relative-old");
+    let moved = Folder::new("print-relative-moved");
+    let saved = old.file("parent.vectorcraft");
+    let moved_doc = moved.file("parent.vectorcraft");
+    let raster = old.file("photo.png");
+    let child = old.file("child.vectorcraft");
+    let pixels = png(600, 300, RED);
+    write(&raster, &pixels);
+    let (mut source, _) = session();
+    save(&mut source, &child);
+    let child_bytes = std::fs::read(&child).unwrap();
+
+    let (mut s, _) = session();
+    let visible = s.doc().unwrap().doc.layers[0].id.0;
+    place(&mut s, &raster);
+    s.execute("file.place", &json!({"path": child})).unwrap();
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let alternate = old.file("alternate.png");
+    write(&alternate, &pixels);
+    place(&mut s, &alternate);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    s.execute("layer.setCurrent", &json!({"id": visible})).unwrap();
+    save(&mut s, &saved);
+
+    std::fs::rename(&saved, &moved_doc).unwrap();
+    for path in [&raster, &child, &alternate] {
+        std::fs::remove_file(path).unwrap();
+    }
+    open(&mut s, &moved_doc);
+    let (_, missing) = print(&mut s, json!({}));
+    let warnings = missing["warnings"].to_string();
+    assert!(warnings.contains("linked image output as its preview") && warnings.contains("placed document output as its preview"), "{warnings}");
+
+    write(&moved.file("alternate.png"), &pixels);
+    write(&moved.file("child.vectorcraft"), &child_bytes);
+    for format in ["pdf", "postscript"] {
+        let (bytes, reply) = print(&mut s, json!({"format": format}));
+        assert!(!reply["warnings"].to_string().contains("output as its preview"), "{format}: {}", reply["warnings"]);
+        if format == "pdf" {
+            let (output, _) = crate::cmd::fileio::page_document(&bytes, 0, &Default::default()).unwrap();
+            let mut full_size = false;
+            output.visit_images(|_, image| full_size |= image.width > vectorcraft_doc::links::PROXY_SIZE);
+            assert!(full_size);
+        }
+    }
+}
+
+#[test]
 fn print_preview_uses_output_format_for_graphics_and_ink_warnings() {
     let (mut s, _) = session();
     let settings = json!({
@@ -575,6 +905,74 @@ fn print_warnings_include_art_visible_in_a_later_copy_on_the_sheet() {
     }
 }
 
+#[test]
+fn zero_opacity_group_skips_preview_warnings_but_preflight_still_reports_its_missing_link() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-zero-opacity-link");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let warning = "linked image output as its preview";
+    let initial = s.execute("print.preview", &json!({})).unwrap();
+    assert!(initial["warnings"].to_string().contains(warning));
+
+    s.edit("Hide linked artwork under a zero-opacity group", |d, _| {
+        let art = d.remove(image)?;
+        let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![art]);
+        group.opacity = 0.0;
+        d.insert(d.default_layer(), usize::MAX, group)?;
+        Ok(())
+    })
+    .unwrap();
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(!preview["warnings"].to_string().contains(warning));
+    let preflight = s.execute("document.preflight", &json!({"output":"print"})).unwrap();
+    assert!(!preflight["outputWarnings"].to_string().contains(warning));
+    assert!(preflight["findings"].to_string().contains("missingLink"));
+}
+
+#[test]
+fn zero_opacity_image_that_shapes_a_knockout_still_warns_about_its_preview() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+    use vectorcraft_doc::{Knockout, Node, NodeId};
+
+    let dir = Folder::new("print-knockout-preview-link");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let below = s.execute("shape.rectangle", &json!({"x": 190, "y": 140, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let group = s
+        .edit("Use the linked image as a knockout shape", |d, _| {
+            let below = d.remove(NodeId(below))?;
+            let mut upper = d.remove(image)?;
+            std::sync::Arc::make_mut(&mut upper).opacity = 0.0;
+            let id = d.alloc_id();
+            let mut group = Node::group(id, vec![below, upper]);
+            group.knockout = Knockout::On;
+            d.insert(d.default_layer(), usize::MAX, group)?;
+            Ok(id)
+        })
+        .unwrap();
+    let warning = "linked image output as its preview";
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    assert!(preview["warnings"].to_string().contains(warning) && preflight["outputWarnings"].to_string().contains(warning), "{preview} {preflight}");
+    s.execute("transparency.set", &json!({"ids": [group.0], "knockout": "off"})).unwrap();
+    let plain = s.execute("print.preview", &json!({})).unwrap();
+    assert!(!plain["warnings"].to_string().contains(warning), "{plain}");
+}
+
 /// The warnings of `file.print` (PDF and PostScript) and `print.preview` list what the job
 /// leaves out of the document or prints differently first, then the notes on the options.
 #[test]
@@ -709,4 +1107,191 @@ fn a_spot_ink_converted_to_process_is_saved_and_listed_without_a_plate() {
     assert_eq!(names(&pv["documentInks"]), ["Cyan", "Magenta", "Yellow", "Black", "Gold"]);
     assert_eq!(pv["documentInks"][4]["convertToProcess"], json!(true));
     assert_eq!(pv["documentInks"][0].get("convertToProcess"), None, "written only when on");
+}
+
+#[test]
+fn print_warnings_follow_a_translated_clipping_group() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, Node, NodeKind};
+
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-translated-clip");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let group = s
+        .edit("Clip the image", |doc, _| {
+            let mut image = doc.remove(image)?;
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut image).kind else { panic!("expected a linked image") };
+            im.xf = Affine::translate((-195.0, 40.0)) * Affine::scale_non_uniform(20.0 / f64::from(im.width), 20.0 / f64::from(im.height));
+            let path = craft_geom::shapes::rectangle(Rect::new(-200.0, 35.0, -170.0, 65.0));
+            let clip = Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::None, Paint::None, 0.0)));
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), usize::MAX, Node::new(id, NodeKind::Group { children: vec![clip, image], clip: true }))?;
+            Ok(id)
+        })
+        .unwrap();
+    let check = |s: &mut Session, visible| {
+        for (command, params, field) in [
+            ("print.preview", json!({}), "warnings"),
+            ("file.print", json!({"format": "pdf"}), "warnings"),
+            ("file.print", json!({"format": "postscript"}), "warnings"),
+            ("document.preflight", json!({"output": "print"}), "outputWarnings"),
+        ] {
+            let warnings = s.execute(command, &params).unwrap()[field].to_string();
+            assert_eq!(warnings.contains("linked image output as its preview"), visible, "{command}: {warnings}");
+        }
+    };
+    check(&mut s, false);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [group.0], "params": {"moveH": 250}})).unwrap();
+    check(&mut s, true);
+    s.execute("object.move", &json!({"ids": [image.0], "dx": 45, "dy": 0})).unwrap();
+    check(&mut s, false);
+}
+
+#[test]
+fn print_knockout_warning_excludes_the_gap_between_lower_objects() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+    use vectorcraft_doc::{Knockout, Node, NodeId, NodeKind};
+
+    let dir = Folder::new("print-disjoint-knockout");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let mut rectangle =
+        |x, width| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 140, "width": width, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let left = rectangle(100, 30);
+    let right = rectangle(270, 30);
+    let silhouette = rectangle(100, 200);
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let shape = s
+        .edit("Make a knockout with disjoint lower objects", |d, _| {
+            let (left, right, silhouette, mut image) = (d.remove(left)?, d.remove(right)?, d.remove(silhouette)?, d.remove(image)?);
+            let NodeKind::Image(im) = &mut std::sync::Arc::make_mut(&mut image).kind else { panic!("expected a linked image") };
+            im.xf = craft_geom::Affine::translate((180.0, 140.0))
+                * craft_geom::Affine::scale_non_uniform(40.0 / f64::from(im.width), 20.0 / f64::from(im.height));
+            let shape_id = d.alloc_id();
+            let mut shape = Node::group(shape_id, vec![silhouette, image]);
+            shape.opacity = 0.0;
+            let mut group = Node::group(d.alloc_id(), vec![left, right, std::sync::Arc::new(shape)]);
+            group.knockout = Knockout::On;
+            d.insert(d.default_layer(), usize::MAX, group)?;
+            Ok(shape_id)
+        })
+        .unwrap();
+
+    let warns =
+        |s: &mut Session| s.execute("print.preview", &json!({})).unwrap()["warnings"].to_string().contains("linked image output as its preview");
+    let in_gap = warns(&mut s);
+    let move_right = |s: &mut Session, dx| {
+        s.edit("Move lower art", |d, _| {
+            d.node_mut(right).unwrap().transform(craft_geom::Affine::translate((dx, 0.0)), vectorcraft_doc::Scaling::default());
+            Ok(())
+        })
+        .unwrap();
+    };
+    move_right(&mut s, -80.0);
+    assert!(!in_gap && warns(&mut s), "only the overlap with lower artwork should warn (gap warned: {in_gap})");
+    move_right(&mut s, 80.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [shape.0], "params": {"moveH": 15}})).unwrap();
+    assert!(!warns(&mut s), "moving within the gap still leaves the image clear of lower art");
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [shape.0], "params": {"moveH": 70}})).unwrap();
+    assert!(warns(&mut s), "moving the image over the right object makes its preview matter");
+}
+
+#[test]
+fn print_knockout_warning_includes_the_artboard_fill() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-artboard-fill-knockout");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+    s.edit("Knock out the artboard fill", |d, _| {
+        d.page_knockout = true;
+        d.node_mut(image).unwrap().opacity = 0.0;
+        Ok(())
+    })
+    .unwrap();
+
+    let warning = "linked image output as its preview";
+    let mut wrong = Vec::new();
+    for format in ["pdf", "postscript"] {
+        for command in ["print.preview", "file.print"] {
+            for include in [true, false] {
+                let reply = s.execute(command, &json!({"format": format, "includeArtboardFill": include})).unwrap();
+                if reply["warnings"].to_string().contains(warning) != include {
+                    wrong.push(format!("{command}/{format}/includeArtboardFill={include}: {}", reply["warnings"]));
+                }
+            }
+        }
+    }
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    if !preflight["outputWarnings"].to_string().contains(warning) {
+        wrong.push(format!("document.preflight: {}", preflight["outputWarnings"]));
+    }
+    write(&photo, &png(600, 300, RED));
+    let restored = s.execute("print.preview", &json!({})).unwrap();
+    assert!(!restored["warnings"].to_string().contains(warning));
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn print_keeps_a_hidden_symbol_root_visible_inside_its_recovered_file_clip() {
+    use crate::tests_links::{Folder, open, write};
+    use std::sync::Arc;
+    use vectorcraft_render::Renderer;
+
+    let dir = Folder::new("print-hidden-root-file-clip");
+    let source = dir.file("photo.eps");
+    let svg = dir.file("art.svg");
+    write(
+        &svg,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><image id="photo" href="photo.eps" width="200" height="100"/></svg>"#,
+    );
+    let mut s = Session::new();
+    open(&mut s, &svg);
+    let mut image = None;
+    s.doc().unwrap().doc.visit_images(|n, _| image = Some(n.id));
+    let id = image.expect("the missing EPS has an SVG placeholder");
+    s.execute("symbol.new", &json!({"name": "Photo", "ids": [id.0]})).unwrap();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let symbol = Arc::make_mut(&mut doc.symbols[0].art);
+    assert!(matches!(symbol.kind, vectorcraft_doc::NodeKind::Image(_)));
+    symbol.visible = false;
+
+    let render = || {
+        let (reply, art) = cmd::print::preview_with_art(&s, &json!({}), &mut cmd::print::PreviewArtCache::default()).unwrap();
+        let img = Renderer::new().render_region(&art, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, false);
+        (reply["warnings"].to_string().contains("linked image output as its preview"), img)
+    };
+    assert!(render().0, "the missing EPS uses its placeholder");
+    let clipped = crate::tests::dcs::two_plates();
+    let unclipped = String::from_utf8(clipped.clone()).unwrap().replacen("closepath clip newpath", "closepath newpath     ", 1);
+    write(&source, unclipped.as_bytes());
+    let (warns, img) = render();
+    assert!(!warns && img.pixel(25, 25)[3] > 0 && img.pixel(175, 25)[3] > 0, "the unclipped source paints both halves");
+
+    write(&source, &clipped);
+    let (warns, img) = render();
+    assert!(!warns && img.pixel(25, 25)[3] > 0 && img.pixel(175, 25)[3] == 0, "the restored file clip keeps the left half of the hidden symbol root");
 }

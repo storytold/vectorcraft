@@ -923,6 +923,65 @@ fn shape_modes_keep_the_precision_for_a_group_among_other_objects() {
     assert!((craft_pathops::area(&path, rule) - (10_000.0 - 200.0)).abs() < 1.0, "the thicker member cuts a notch");
 }
 
+/// A group whose union is empty still occupies its position for Intersect and Minus. A group
+/// of lines keeps the Outline Stroke hint. An empty result leaves the art and history intact.
+#[test]
+fn shape_modes_keep_a_group_with_an_empty_union_as_an_operand() {
+    fn bars_of(s: &mut Session) -> u64 {
+        let ids = [rect(s, -10.0, 20.0, 120.0, 0.5), rect(s, -10.0, 70.0, 120.0, 0.5)];
+        s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+    fn lines_of(s: &mut Session) -> u64 {
+        let ids = [
+            s.execute("shape.line", &json!({"x1": -10, "y1": 20, "x2": 110, "y2": 20})).unwrap()["id"].as_u64().unwrap(),
+            s.execute("shape.line", &json!({"x1": -10, "y1": 70, "x2": 110, "y2": 70})).unwrap()["id"].as_u64().unwrap(),
+        ];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    type Build = fn(&mut Session) -> u64;
+    // The group builder, its name, the operation, whether the group is behind the square,
+    // and whether the error names Outline Stroke.
+    let cases: [(Build, &str, &str, bool, bool); 6] = [
+        (bars_of, "bars", "intersect", false, false),
+        (bars_of, "bars", "minusFront", true, false),
+        (bars_of, "bars", "minusBack", false, false),
+        (lines_of, "lines", "intersect", false, true),
+        (lines_of, "lines", "minusFront", true, true),
+        (lines_of, "lines", "minusBack", false, true),
+    ];
+    for (build, what, op, behind, named) in cases {
+        let mut s = session();
+        let (back, front) = if behind {
+            let group = build(&mut s);
+            (group, rect(&mut s, 0.0, 0.0, 100.0, 100.0).0)
+        } else {
+            let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0).0;
+            (square, build(&mut s))
+        };
+        s.execute("select.set", &json!({"ids": [back, front]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute(&format!("object.pathfinder.{op}"), &json!({"precision": 1}));
+        let Err(error) = result else { panic!("{what}, {op} should find an empty result: {result:?}") };
+        let error = error.to_string();
+        assert!(error.contains("produced an empty result"), "{what}, {op}: {error}");
+        assert_eq!(error.contains("Outline Stroke"), named, "{what}, {op}: {error}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{what}, {op}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}, {op}");
+    }
+
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let group = bars_of(&mut s);
+    s.execute("select.set", &json!({"ids": [square.0, group]})).unwrap();
+    let result = ids(&s.execute("object.pathfinder.exclude", &json!({"precision": 1})).unwrap());
+    let [only] = result.as_slice() else { panic!("Exclude should keep only the square: {result:?}") };
+    assert!((area_of(&s, *only) - 10_000.0).abs() < 1.0, "Exclude leaves the empty group out");
+}
+
 /// A path of 3,000 chords through one center: every pair of their bounds overlaps there, so the
 /// path is too complex to combine on its own.
 fn too_complex_star(s: &mut Session) -> NodeId {

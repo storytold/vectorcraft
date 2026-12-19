@@ -72,6 +72,7 @@ impl VectorcraftApp {
         let uids: Vec<u64> = docs.iter().map(|d| d.uid).collect();
         if documents_changed {
             self.ui.image_trace_panel.retain_open_drawings(&uids);
+            self.ui.svg_source_editor.retain_documents(docs);
         }
         if let Some(ctx) = &self.ui_ctx {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
@@ -402,6 +403,7 @@ impl VectorcraftApp {
             outline: self.outline_view(),
             smart_guides: self.ui.view.smart_guides,
             guides: self.ui.view.guides_shown(),
+            hide_templates: !self.ui.view.templates,
             snap_to_grid: self.ui.view.snap_to_grid,
             pixel_preview: self.ui.view.pixel_preview,
             snap_to_pixel: self.ui.view.snap_to_pixel,
@@ -451,13 +453,13 @@ impl VectorcraftApp {
 
 impl VectorcraftApp {
     /// The selection's bounding box, rotated with rotated objects ([`Session::transform_box`]); with
-    /// anchors selected with Direct Selection, the box around them square to the page, which
-    /// `object.setBounds` then edits (#1824). The canvas and the transform fields read it every
+    /// anchors selected with Direct Selection, the box around them and any whole objects, square to the page, which
+    /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
         let measure = self.session.bounds_measure();
-        let key = (st.uid, st.revision, measure);
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
         if let Some((k, b)) = self.canvas.selection_box
             && k == key
         {
@@ -469,6 +471,27 @@ impl VectorcraftApp {
         };
         self.canvas.selection_box = Some((key, b));
         b
+    }
+
+    /// The selection's page-aligned box for X, Y, W and H and the Info panel. Its reference
+    /// points are used unless the symbol registration point is active.
+    pub fn selection_page_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
+        self.selection_page_readout().map(|measured| vectorcraft_doc::OrientedBox::aligned(measured.rect))
+    }
+
+    /// The panel readout is measured once per document revision and measurement preference.
+    pub(crate) fn selection_page_readout(&mut self) -> Option<vectorcraft_effects::preview::PageBoundsReadout> {
+        let st = self.session.active()?;
+        let measure = self.session.bounds_measure();
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        if let Some((k, measured)) = self.canvas.selection_page_bounds
+            && k == key
+        {
+            return measured;
+        }
+        let measured = self.session.selection_page_readout();
+        self.canvas.selection_page_bounds = Some((key, measured));
+        measured
     }
 
     /// The selection's visual bounds (strokes included, effects left out), square to the page:

@@ -680,30 +680,57 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// opacity mask and appearance.
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
-    let mut g = n.clone();
-    g.kind = NodeKind::Group { children: vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect(), clip: false };
+    let mut g = blend_group(n);
     fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
 
-/// Object › Expand: every blend in the subtrees of `roots` (outer ones first) becomes a group of
-/// its steps ([`expand_blend`]). Returns how many.
-pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
-    let mut blends = vec![];
-    for r in roots {
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| {
-                if is_blend(c) {
-                    blends.push(c.id);
-                }
-            });
+fn blend_group(mut n: Node) -> Node {
+    let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
+    n.kind = NodeKind::Group { children, clip: false };
+    n
+}
+
+/// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
+/// All selected roots share the same generation budget.
+pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
+    fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
+        if is_blend(n) {
+            out.push(n.id);
+        } else {
+            for child in n.children().into_iter().flatten() {
+                blend_roots(child, out);
+            }
         }
     }
-    for b in &blends {
-        expand_blend(d, *b)?;
+
+    let mut blends = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        blend_roots(n, &mut blends);
     }
-    Ok(blends.len())
+    live::with_generation_budget(live::MAX_GENERATED, || {
+        for id in blends {
+            let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            expand_blend_tree(&mut n)?;
+            fix_ids(d, &mut n);
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
+        }
+        Ok(())
+    })
+}
+
+fn expand_blend_tree(n: &mut Node) -> Result<()> {
+    if is_blend(n) {
+        *n = blend_group(n.clone());
+        if !live::charge_generated(n.count_with_masks()) {
+            return Err(EngineError::Other("Expand: the blends would make too many objects".into()));
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        expand_blend_tree(Arc::make_mut(child))?;
+    }
+    Ok(())
 }
 
 /// Move the keys onto their spine positions (so what's stored matches what's drawn): onto their

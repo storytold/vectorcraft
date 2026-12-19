@@ -53,10 +53,10 @@ fn refusal(id: &str, params: serde_json::Value) -> String {
 fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert_eq!(refusal("file.new", json!({"widht": 300})), "unknown parameter `widht`; did you mean `width`?");
     assert_eq!(refusal("file.new", json!({"Width": 300})), "unknown parameter `Width`; did you mean `width`?");
-    assert_eq!(refusal("select.all", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
+    assert_eq!(refusal("select.none", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
     assert_eq!(
         refusal("shape.line", json!({"x1": 0, "y1": 0, "x2": 5, "y2": 5, "colour": "red"})),
-        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill"
+        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, select"
     );
     for (id, ok) in [
         ("file.new", json!({"width": 300, "title": "a", "artboardLayout": {"anything": 1}})),
@@ -1230,7 +1230,7 @@ fn saved_same_appearance_can_be_reselected_without_null_item() {
         s.replay("select.same.appearanceAttribute", &json!({"item": item})).unwrap();
         let selected = s.doc().unwrap().selection.objects.clone();
         assert_eq!(selected.len(), 2);
-        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1;
+        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params;
         assert_eq!(params.get("item"), if item.is_null() { None } else { Some(&item) });
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
@@ -1265,7 +1265,7 @@ fn saved_selection_filters_can_be_reselected_without_null_options() {
         s.replay(command, &params).unwrap();
         let selected = s.doc().unwrap().selection.objects.clone();
         assert!(!selected.is_empty());
-        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1.get(key).is_none());
+        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params.get(key).is_none());
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
         assert!(s.execute(command, &params).is_err());

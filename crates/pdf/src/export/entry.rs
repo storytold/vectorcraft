@@ -1,3 +1,5 @@
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
 use super::writer::{Sheet, Writer, date_time};
 use super::{Affine, Document, ExportReport, Exporter, HashSet, PageBoxes, PdfError, PdfOptions, Rect, krilla, write};
 use crate::{ActiveProfiles, Compatibility, PdfSettings, Standard, page_bleed, printer_marks};
@@ -13,7 +15,13 @@ pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
 pub fn export_with_report(doc: &Document, opts: &PdfOptions) -> Result<ExportReport, PdfError> {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    write::guard(|| leaving_out_undecodable(doc, |left_out| export_with_report_inner(doc, opts, left_out)))
+    let (report, fallback) =
+        with_lobe_fallback(|| write::guard(|| leaving_out_undecodable(doc, |left_out| export_with_report_inner(doc, opts, left_out))));
+    let mut report = report?;
+    if fallback {
+        report.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(report)
 }
 
 /// Run `write` (a whole PDF written by a [`Writer`]), and run it again each time it fails on an
@@ -62,6 +70,12 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     };
     // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
     // on the baked pieces so only pieces that survive export report lost ink.
+    let scoped = (doc.has_placed() || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY)).then(|| {
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped
+    });
+    let doc = scoped.as_ref().unwrap_or(doc);
     let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
@@ -131,6 +145,7 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     for (written, (i, boxes)) in pages.into_iter().enumerate() {
         // The page count and the page being written, for a client that asked for progress.
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+        log::trace!(target: "vectorcraft_pdf::page", "Writing page {} of {total}", written + 1);
         vectorcraft_doc::cancel::progress(written as u64 + 1, total, &format!("Writing page {} of {total}", written + 1));
         let (m, r) = (boxes.media, boxes.bleed);
         let info = if marks.page_info { crate::marks::page_info(doc, name, i, now) } else { String::new() };
@@ -163,6 +178,10 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         w.page(&mut ex, &sheet).map_err(|_| PdfError::BadArtboard(i))?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if ex.translucent_contour {
+        let kind = if set.standard.flattens() { set.standard.label() } else { "PDF 1.3" };
+        return Err(crate::pdfx::transparency_error(kind, "translucent contour gradients"));
+    }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {

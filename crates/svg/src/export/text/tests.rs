@@ -8,6 +8,13 @@ use craft_geom::{Point, shapes};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{Appearance, Document, JustificationOptions, Mojikumi, TextRun};
 
+#[test]
+fn a_shear_keeps_document_coordinate_precision() {
+    let shear = Affine::new([7.0, 0.0, 7.0, 1.0, 0.0, 0.0]);
+    let scale = stroke_scale(shear).unwrap();
+    assert_eq!(scale.extra_decimals, 2, "both coordinate rounding errors can add horizontally");
+}
+
 /// The advances with `t` laid out again as a reader sets it, whatever it holds.
 fn laid_out_again(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: bool) -> HashMap<usize, (f64, f64)> {
     let mut set = TextObject { kind: TextKind::Point, ..t.clone() };
@@ -481,6 +488,23 @@ fn baked_type_frame_keeps_one_text_identity() {
         assert_eq!(svg.matches("data-role=\"sample\"").count(), 1, "{svg}");
         assert!(svg.contains("<text"), "characters stay editable: {svg}");
     }
+}
+
+#[test]
+fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::FillLayer;
+
+    let items = vec![
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))),
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 60, 200)))),
+    ];
+    let mut doc = doc_of(point("A"), items);
+    doc.node_mut_at(&[0, 0]).unwrap().appearance.set_contents_at(2);
+
+    let source = crate::source::project(&doc).source;
+    assert_eq!(source.matches("<path ").count(), 2, "{source}");
+    assert!(!source.contains(crate::source::PATH_KEY), "{source}");
 }
 
 /// Pattern definitions keep independent artwork attributes when first used by a frame.

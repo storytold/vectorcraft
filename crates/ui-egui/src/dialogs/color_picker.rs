@@ -89,7 +89,8 @@ impl Target {
     /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
-    /// for one opened on the default for new art when art comes behind the proxy.
+    /// for one opened on the default for new art when art comes behind the proxy, or when a text
+    /// range supplies a solid color or None while the object and row stay the same.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, defaults_only) = match self {
             Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
@@ -97,7 +98,11 @@ impl Target {
             _ => return None,
         };
         let current_owner = app.session.proxy_source_id(stroke);
-        (current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
+        let character_color = app.session.proxy_text_selection().is_some() && {
+            let (fill, line) = crate::panels::current_paints(app);
+            !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
+        };
+        (character_color || current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
@@ -447,13 +452,16 @@ fn script_pick(picked: &PickedColor, cmyk: bool, profiles: &(Option<String>, Opt
 
 /// `ui.colorPicker {stroke?, artboard?, color?}`: open the picker for the fill (or stroke) proxy,
 /// or for artboard `artboard`'s background color, starting from `color`, else the proxy's color
-/// or the artboard's color (white when it has none).
+/// or the artboard's color (white when it has none). An error with no document open.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     open_on(app, p, None)
 }
 
 /// [`open`], with `paint` in place of the fill (or stroke) proxy's paint: the selected characters'.
 pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err("no document open".into());
+    }
     // Queued session edits predate this picker and belong only to dialogs already open.
     follow_swatch_renames(app);
     let stroke = p.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active);

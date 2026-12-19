@@ -239,6 +239,8 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                // Headless has no status bar to clear.
+                UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
                 UiRequest::Place(p) => {
                     self.session.execute("file.place", &p).map_err(|e| e.to_string())?;
@@ -312,6 +314,14 @@ impl Headless {
             let reqs = self.session.tool_typed_text(&text, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
+        }
+        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app. Automation
+        // without the app has no system clipboard, so the key fails instead of pasting objects.
+        if self.session.tool_value_box_open()
+            && let Some(c) = vectorcraft_engine::command_specs().iter().find(|c| c.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods)))
+            && matches!(c.id, "edit.paste" | "edit.pasteWithoutFormatting")
+        {
+            return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
         }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.

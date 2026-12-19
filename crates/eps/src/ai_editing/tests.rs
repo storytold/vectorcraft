@@ -826,7 +826,7 @@ fn an_artboard_larger_than_the_canvas_is_written_on_a_large_canvas() {
     let mut page = Document::new(20_000.0, 20_000.0);
     add_rect(&mut page, Rect::new(1000.0, 1000.0, 3000.0, 2000.0));
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     assert_eq!(read.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 20_000.0, 20_000.0)], "{notes:?}");
     let bounds = read.layers.iter().filter_map(|l| l.visual_bounds()).reduce(|a, b| a.union(b)).unwrap();
@@ -849,7 +849,7 @@ fn an_artboard_larger_than_the_canvas_is_written_on_a_large_canvas() {
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     let mut all = vec![];
     paths(read.layers[0].children().unwrap(), &mut all);
@@ -3453,6 +3453,80 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
+}
+
+/// An image in a pattern's tile reads back where it was: the tile's images are written about the
+/// canvas point of art space's origin, and the header marks them so the reader takes them that way.
+#[test]
+fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    // Turned a little and skewed, so the pixels' rows running downwards count too.
+    let xf = Affine::translate((8.0, 4.0)) * Affine::rotate(0.1) * Affine::skew(0.1, 0.0) * Affine::scale(7.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut def = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 30.0);
+    doc.patterns.push(def);
+    let n = painted(
+        &mut doc,
+        shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)),
+        vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }))],
+    );
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let tile = back.patterns.iter().find(|p| p.name == "Pic").expect("the pattern is defined");
+    let mut found = vec![];
+    let mut stack: Vec<&Node> = tile.art.iter().map(|a| a.as_ref()).collect();
+    while let Some(n) = stack.pop() {
+        match &n.kind {
+            NodeKind::Image(im) => found.push(im.xf),
+            _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+        }
+    }
+    let [got] = found[..] else { panic!("{:#?}", tile.art) };
+    for p in [craft_geom::Point::ZERO, craft_geom::Point::new(3.0, 0.0), craft_geom::Point::new(0.0, 2.0)] {
+        assert!((got * p - xf * p).hypot() < 1e-6, "pixel {p:?}: {:?}, want {:?}", got * p, xf * p);
+    }
+}
+
+/// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile
+/// (the `Xh` and the raster's own) are in the canvas's space turned y up about art space's origin,
+/// as Illustrator writes them, and the image reopens with the same place and pixels. A round trip
+/// alone would pass with the writer and the reader wrong the same way.
+#[test]
+fn a_pattern_raster_is_saved_about_the_canvas_origin() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::new([2.0, 1.0, -1.0, 3.0, 5.0, 7.0]);
+    let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+    pattern.tile = Rect::new(0.0, 0.0, 16.0, 16.0);
+    doc.patterns.push(pattern);
+    let filled = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 80.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+
+    let text = program_shown(&doc);
+    // This 200 × 100 board's origin is (8091, 8141) on the canvas: pixel (u, v) at
+    // (2u - v + 5, u + 3v + 7) in the pattern's y-down space is (2u + v - 8086, u - 3v + 8148) there,
+    // applied to (u, -v).
+    assert!(text.contains("%AI3_TemplateBox: 100.5 -50.5 100.5 -50.5"), "{text}");
+    let matrix = "[2 1 1 -3 -8086 8148]";
+    let (_, tile) = text.split_once("%AI3_BeginPattern: (Pic)").unwrap();
+    let (tile, _) = tile.split_once("%AI3_EndPattern").unwrap();
+    assert!(tile.contains(&format!("{matrix} 3 2 0 Xh")), "{tile}");
+    assert!(tile.contains(&format!("{matrix} 0 0 3 2 3 2 8 3")), "{tile}");
+
+    let back = read_back(&doc);
+    let mut want = vec![];
+    pictures(&doc, &doc.pattern("Pic").unwrap().art, "", &mut want);
+    let mut got = vec![];
+    pictures(&back, &back.pattern("Pic").unwrap().art, "", &mut got);
+    assert_eq!(want.len(), 1);
+    assert_eq!(got, want);
 }
 
 /// A pattern fill in another pattern's tile is written there as its tiles cut to the shape; the
@@ -9566,7 +9640,34 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
     });
     assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
     assert!(p.contains("(BSVariableWidthTValuesArray)") && p.contains("(BSLeftWidthsArray)") && p.contains("(BSRightWidthsArray)"), "{p}");
-    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile));
+    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile.clone()));
+    // A closed stroke with a slid profile_start rotates into path coordinates on save and reopens matching the drawn widths.
+    let mut orig_shifted = StrokeLayer::new(black_fill(), 4.0);
+    orig_shifted.profile = Some(profile.clone());
+    orig_shifted.profile_start = 0.25;
+    let (shifted_back, shifted_warnings, shifted_p) = read_one(|doc| {
+        let ap = Appearance { items: vec![AppearanceItem::Stroke(orig_shifted.clone())], effects: vec![drop_shadow()], contents_index: None };
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+    });
+    assert!(!shifted_warnings.iter().any(|w| w == writer::EFFECTS || w == writer::STROKES), "{shifted_warnings:?}");
+    assert!(shifted_p.contains("(BSVariableWidthTValuesArray)"), "{shifted_p}");
+    let back_st = shifted_back.appearance.stroke().expect("reopened stroke");
+    assert_eq!(back_st.profile_start_norm(), 0.0);
+    let back_prof = back_st.profile.as_ref().expect("reopened width profile");
+    let (sb, sa) = back_prof.seam_limits();
+    let want_seam = profile.at(0.75);
+    assert!(
+        (sb.0 - want_seam.0).abs() < 1e-3
+            && (sb.1 - want_seam.1).abs() < 1e-3
+            && (sa.0 - want_seam.0).abs() < 1e-3
+            && (sa.1 - want_seam.1).abs() < 1e-3,
+        "reopened seam limits match shifted start: got ({sb:?}, {sa:?}), want {want_seam:?}"
+    );
+    for path_t in [0.05, 0.15, 0.24, 0.26, 0.5, 0.75, 0.95] {
+        let want = orig_shifted.profile_width_at(&profile, path_t, true);
+        let got = back_prof.at(path_t);
+        assert!((got.0 - want.0).abs() < 2e-2 && (got.1 - want.1).abs() < 2e-2, "t={path_t}: got={got:?} want={want:?}");
+    }
     // A CMYK document: a CMYK and a spot fill, a CMYK stroke, and an effect's CMYK color stay as they are.
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -13786,7 +13887,7 @@ fn read_with_page(doc: &Document) -> (Vec<Arc<Node>>, Vec<String>, Vec<String>) 
             *n = vectorcraft_effects::expand_live_deep(Some(doc), n);
         }
     }
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
     assert!(layers, "{notes:?}");
     (read.layers[0].children().cloned().unwrap_or_default(), warnings, notes)
 }
@@ -13869,7 +13970,7 @@ fn type_in_an_envelope_keeps_its_text_variable() {
                     *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
                 }
             }
-            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
             assert!(layers, "{what}: {notes:?}");
             let top = read.layers[0].children().cloned().unwrap_or_default();
             let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
@@ -14304,7 +14405,7 @@ fn text_wrap_offsets_on_a_large_canvas_come_back_at_their_size() {
     same_wraps(&wraps(&[back.symbols[0].art.clone()]), &symbol);
     // Beside a page of the artboard's size in points.
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     same_wraps(&wraps(read.layers[0].children().unwrap()), &want);
     same_wraps(&wraps(&[read.symbols[0].art.clone()]), &symbol);
@@ -17400,4 +17501,19 @@ fn static_symbols_write_no_dynamic_entries() {
     let kids = back.layers[0].children().unwrap();
     assert_eq!(kids.len(), 2);
     assert!(kids.iter().all(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().symbol_overrides.is_empty()));
+}
+
+#[test]
+fn generated_symbol_color_is_written_as_resolved_art() {
+    for dynamic in [false, true] {
+        let mut doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![]);
+        doc.symbols[0].dynamic = dynamic;
+        let color = solid(Color::rgb(1.0, 0.0, 0.0));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.node_mut(id).unwrap().extras_mut().repeater_color = Some(Box::new(color.clone()));
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|p| p == &color), "{fills:?}");
+        assert_ne!(doc.symbols[0].art.appearance.fill_paint(), color);
+    }
 }

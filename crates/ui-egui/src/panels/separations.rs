@@ -818,9 +818,12 @@ mod tests {
             panel.app().run(id, json!({})).unwrap();
             panel.frame();
             assert!(!panel.app().ui.color_settings_scroll, "{id}: the pass that read the request spent it");
-            // The scroll glides; let it end.
-            panel.advance(1.0);
-            panel.frame();
+            // The glide starts in a later pass, its clock starts when it leaves rest, and its aim is
+            // worked out again from where the section was placed after each run; let it end.
+            for _ in 0..4 {
+                panel.advance(1.0);
+                panel.frame();
+            }
             panel.frame();
             let shown = panel.rect(BPC);
             assert!(panel.in_view(BPC) && shown.top() >= 0.0 && shown.bottom() <= HEIGHT, "{id} scrolls the section into the view: {shown:?}");

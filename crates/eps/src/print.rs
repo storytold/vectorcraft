@@ -217,6 +217,18 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
 /// Write the sheets `pages` in `order` (indices into `pages`; copies repeat them) as one
 /// PostScript file of `order.len()` pages. Each sheet is drawn once and repeated for its copies.
 pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Write the PostScript print job and collect its warnings.
+fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
     if order.is_empty() {
         return Err("nothing to print".into());
     }

@@ -282,6 +282,51 @@ impl Ink {
         }
     }
 
+    /// Whether this paints one of the ink planes.
+    pub(crate) fn is_plane(self) -> bool {
+        matches!(self.base(), Ink::Cmy | Ink::K)
+    }
+
+    /// The screen colors this plane's are separated from, adjusted the same way.
+    pub(crate) fn screen(self) -> Self {
+        match self {
+            Self::Darkened(_, amount, black) => Self::Darkened(InkSpace::Display, amount, black),
+            _ => Self::Display,
+        }
+    }
+
+    /// The two ink planes with the same source-color adjustment.
+    pub(crate) fn planes(self) -> [Self; 2] {
+        match self {
+            Self::Darkened(_, amount, black) => [Self::Darkened(InkSpace::Cmy, amount, black), Self::Darkened(InkSpace::K, amount, black)],
+            _ => [Self::Cmy, Self::K],
+        }
+    }
+
+    /// Separate premultiplied screen RGBA8 into this ink plane, or paint white with each pixel's
+    /// alpha for black coverage, as placed images do.
+    pub(crate) fn separate(self, pixels: &mut [u8]) {
+        if self.base() == Self::BlackCoverage {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                *px = [px[3]; 4];
+            }
+            return;
+        }
+        let (luts, _) = separation();
+        let lut = &luts[(self.base() == Ink::K) as usize];
+        // Runs of one color convert once.
+        let mut last = ([0; 4], [0; 4]);
+        for px in pixels.as_chunks_mut::<4>().0 {
+            if *px != last.0 {
+                let [.., a] = *px;
+                let un = |v: u8| if a == 0 { 0.0 } else { (f32::from(v) / f32::from(a)).min(1.0) };
+                let [r, g, b] = lut.apply([un(px[0]), un(px[1]), un(px[2])]).map(|v| (v.clamp(0.0, 1.0) * f32::from(a)).round() as u8);
+                last = (*px, [r, g, b, a]);
+            }
+            *px = last.1;
+        }
+    }
+
     fn plane(self, inks: [f32; 4]) -> [f32; 3] {
         cmyk_planes(inks)[(self.base() == Ink::K) as usize]
     }

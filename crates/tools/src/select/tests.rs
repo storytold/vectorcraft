@@ -64,6 +64,149 @@ fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
     PointerEvent::new(kind, x, y)
 }
 
+#[test]
+fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let first = d.alloc_id();
+    let second = d.alloc_id();
+    let anchor = Point::new(40.0, 40.0);
+    for (id, at) in [(first, anchor), (second, Point::new(80.0, 80.0))] {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[at], false));
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    }
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    let label = Some((anchor, "anchor"));
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+    let measured = memo.measurements();
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label, "repeated hover with the same scope");
+    assert_eq!(memo.measurements(), measured, "the second hover reuses the source boxes");
+    for (id, expected) in [(second, None), (first, label), (NodeId(u64::MAX), None)] {
+        let isolated = ToolContext { isolation: Some(id), ..c };
+        assert_eq!(SelectionTool::nearby_guide_anchor(&isolated, p), expected, "isolation scope {id:?}");
+    }
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+}
+
+thread_local! {
+    /// How many covering-art hit tests [`SelectionTool::nearby_guide_anchor`] made on this thread.
+    pub(super) static COVERING_ART_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds an open path with an anchor at each of `anchors` to `d`'s first layer, under its other art.
+fn add_anchors_below(d: &mut Document, anchors: &[Point]) -> NodeId {
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(anchors, false));
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    id
+}
+
+/// Hovering back and forth over anchors, most of them covered by a filled rectangle, tests each
+/// anchor for covering art once, and labels the same anchors as testing them on every move.
+#[test]
+fn hovering_over_the_same_anchors_tests_each_for_covering_art_once() {
+    let (mut d, _) = doc_with_rect();
+    let anchors: Vec<Point> = (0..26).map(|i| Point::new(84.0 + 4.0 * f64::from(i), 130.0)).collect();
+    add_anchors_below(&mut d, &anchors);
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let every_move = ToolContext { revision: (1, 1), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let kept = ToolContext { preview_memo: Some(&memo), ..every_move };
+    let hover = |c: &ToolContext| {
+        let before = COVERING_ART_TESTS.with(std::cell::Cell::get);
+        let mut tool = SelectionTool::default();
+        let labels: Vec<HoverPoint> = (0..120)
+            .map(|i| {
+                let step = i % 40;
+                tool.pointer(c, &ev(PointerKind::Move, 84.0 + 5.0 * f64::from(step.min(40 - step)), 127.0));
+                tool.hover
+            })
+            .collect();
+        (labels, COVERING_ART_TESTS.with(std::cell::Cell::get) - before)
+    };
+    let (expected, tested_every_move) = hover(&every_move);
+    // A test running beside this one can read a placed file, and each read drops the kept answers once.
+    let reads = vectorcraft_doc::placed_document::reads_revision();
+    let (labels, tested) = hover(&kept);
+    let passes = 1 + (vectorcraft_doc::placed_document::reads_revision() - reads) as usize;
+    assert!(expected.contains(&None) && expected.iter().any(Option::is_some), "some anchors are covered and some are not: {expected:?}");
+    assert_eq!(labels, expected);
+    assert!(tested_every_move >= 120, "without a memo each move tests the anchors near it again: {tested_every_move}");
+    assert!(tested <= passes * anchors.len(), "{tested} covering-art tests for {} anchors ({tested_every_move} without a memo)", anchors.len());
+
+    // Reading a placed file can change what covers an anchor without a new revision.
+    read_a_placed_preview();
+    let before = COVERING_ART_TESTS.with(std::cell::Cell::get);
+    SelectionTool::default().pointer(&kept, &ev(PointerKind::Move, 150.0, 127.0));
+    assert!(COVERING_ART_TESTS.with(std::cell::Cell::get) > before, "the anchors are tested again once a placed file is read");
+}
+
+/// Reads the saved preview of a placed document, which `placed_document::reads_revision` counts.
+fn read_a_placed_preview() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let image = Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, vec![0, 0, 0, 255]).unwrap();
+    let png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/pdf", Vec::new());
+    blob.proxy = Some(std::sync::Arc::new(png));
+    let mut d = Document::new(200.0, 200.0);
+    let id = add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "page.pdf");
+    let NodeKind::PlacedDocument(placed) = &d.node(id).unwrap().kind else { panic!("not a placed document") };
+    assert!(vectorcraft_doc::placed_document::read_saved_preview(placed, &blob).is_some(), "the preview is read");
+}
+
+/// An edit that uncovers or covers an anchor changes its label on the next move, and so does a
+/// hit-test option that changes what covers it, at the same revision.
+#[test]
+fn an_anchor_label_follows_the_art_covering_it() {
+    let (mut d, cover) = doc_with_rect();
+    let anchor = Point::new(120.0, 130.0);
+    add_anchors_below(&mut d, &[anchor]);
+    let mut clear = d.clone();
+    clear.node_mut(cover).unwrap().transform(Affine::translate((200.0, 0.0)), false);
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let covered = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    let label = Some((anchor, "anchor"));
+    assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
+    let uncovered = ToolContext { revision: (1, 2), doc: &clear, ..covered };
+    assert_eq!(SelectionTool::nearby_guide_anchor(&uncovered, p), label, "the rectangle moved away");
+    let covered = ToolContext { revision: (1, 3), ..covered };
+    assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None, "the rectangle moved back");
+    let outline = ToolContext { outline: true, ..covered };
+    assert_eq!(SelectionTool::nearby_guide_anchor(&outline, p), label, "nothing covers an anchor in Outline view");
+    assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
+}
+
+/// Two paths with an anchor at the same place, one over some art and one under it, each keep their
+/// own answer.
+#[test]
+fn anchors_at_the_same_place_are_tested_for_covering_art_by_path() {
+    let mut coverage = AnchorCoverage::new(vectorcraft_doc::hit::HitOptions::default());
+    let at = Point::new(1.0, 2.0);
+    assert!(coverage.uncovered(NodeId(1), at, || true));
+    assert!(!coverage.uncovered(NodeId(2), at, || false), "another path's anchor at the same place");
+    assert!(coverage.uncovered(NodeId(1), at, || false), "kept");
+}
+
+/// The checked anchors of a large drawing do not pile up while the pointer crosses it, and the
+/// anchors of two full hovers are kept together.
+#[test]
+fn the_kept_anchor_checks_have_a_limit_above_two_full_hovers() {
+    let mut coverage = AnchorCoverage::new(vectorcraft_doc::hit::HitOptions::default());
+    let two_hovers = 2 * ANCHOR_BUDGET as u64;
+    for id in 0..two_hovers {
+        assert!(coverage.uncovered(NodeId(id), Point::ZERO, || true));
+    }
+    assert!((0..two_hovers).all(|id| coverage.uncovered(NodeId(id), Point::ZERO, || false)), "every answer is kept");
+    let last = 2 * AnchorCoverage::KEPT as u64;
+    for id in two_hovers..=last {
+        assert!(coverage.uncovered(NodeId(id), Point::ZERO, || true));
+        assert!(coverage.uncovered.len() <= AnchorCoverage::KEPT);
+    }
+    assert!(coverage.uncovered(NodeId(last), Point::ZERO, || false), "the last one is kept");
+}
+
 /// A Selection tool press on a clip group's mask edge, where the art it clips lies over it,
 /// selects the clip group, as a press on the art inside does.
 #[test]
@@ -862,6 +1005,48 @@ fn hovering_labels_the_centre_and_anchors_and_a_press_grabs_by_them() {
     let mut t = SelectionTool::default();
     t.pointer(&off, &ev(PointerKind::Move, 152.0, 151.0));
     assert!(!t.overlays(&off).iter().any(|o| matches!(o, Overlay::Label { .. })));
+}
+
+/// A nearby guide anchor takes precedence over the display-only unfilled-center label.
+#[test]
+fn nearby_guide_anchor_label_precedes_unfilled_center_label() {
+    let (mut d, _) = doc_with_live_rect();
+    let layer = d.layers[0].id;
+    let anchor = Point::new(150.0, 150.0);
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[anchor], false));
+    d.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+
+    let selection = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &selection, &p);
+    let mut tool = SelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Move, anchor.x, anchor.y));
+
+    assert!(tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { p, text, .. } if *p == anchor && text == "anchor")));
+    assert!(!tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { text, .. } if text == "center")));
+}
+
+/// An unselected unfilled path shows its center guide without making its interior a press target.
+#[test]
+fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
+    let (d, _) = doc_with_live_rect();
+    let selection = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &selection, &p);
+    let center = Point::new(150.0, 150.0);
+    let mut tool = SelectionTool::default();
+
+    tool.pointer(&cx, &ev(PointerKind::Move, center.x, center.y));
+    assert!(
+        tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { p, text, .. } if *p == center && text == "center")),
+        "the unfilled path's center should be identified"
+    );
+    assert!(!tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::SelectionMarquee { .. })), "hovering only identifies the center");
+
+    let press = tool.pointer(&cx, &ev(PointerKind::Down, center.x, center.y));
+    assert!(press.is_empty(), "the guide label must not turn the interior into a selection hit: {press:?}");
+    assert!(matches!(tool.overlays(&cx).first(), Some(Overlay::SelectionMarquee { .. })), "the ordinary marquee still starts");
 }
 
 /// [`doc_with_rect`] (100, 100)–(200, 200), selected, and a second rectangle `other`.
@@ -2470,6 +2655,77 @@ fn escape_cancels_a_scale_or_a_rotation() {
     }
 }
 
+/// The Selection tool turning a 100 pt square about its center by a drag from just outside its
+/// bottom-right corner to `deg` degrees further on (clockwise on the canvas) with `mods` held
+/// during the drag: the preview's turn, tick count, and measure label.
+fn box_turn(c: &ToolContext, deg: f64, mods: Mods) -> (f64, usize, Option<String>) {
+    let center = Point::new(150.0, 150.0);
+    let press = Point::new(210.0, 210.0);
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(c, &ev(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Rotate".into())]);
+    let to = center + Vec2::from_angle((45.0 + deg).to_radians()) * (press - center).hypot();
+    let a = t.pointer(c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+    let Some(Action::Preview(_, v)) = a.iter().find(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.transform")) else {
+        panic!("a rotate preview: {a:?}")
+    };
+    let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let m = Affine::new([m[0], m[1], m[2], m[3], m[4], m[5]]);
+    assert!((m * center).distance(center) < 1e-9);
+    let overlays = t.overlays(c);
+    let is_tick = |o: &Overlay| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color);
+    let ticks = overlays.iter().filter(|o| is_tick(o)).count();
+    let label = overlays.into_iter().find_map(|o| if let Overlay::Measure { text, .. } = o { Some(text) } else { None });
+    assert_eq!(t.pointer(c, &ev(PointerKind::Up, to.x, to.y).with_mods(mods)), vec![Action::Commit]);
+    assert!(!t.overlays(c).iter().any(is_tick));
+    let [a, b, ..] = m.as_coeffs();
+    (b.atan2(a).to_degrees(), ticks, label)
+}
+
+/// #12272: with Smart Guides › Angle Ticks While Rotating on, a bounding-box rotation shows a tick
+/// every 5° around its pivot and a turn near one takes its angle; off, or with Smart Guides off, the
+/// turn follows the pointer and no tick shows.
+#[test]
+fn a_bounding_box_rotation_snaps_to_angle_ticks_with_the_preference_on() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    let mods = Mods::default();
+    let (turn, ticks, _) = box_turn(&on, 31.0, mods);
+    assert!((turn - 30.0).abs() < 1e-9, "{turn}");
+    assert_eq!(ticks, 72);
+    // A turn 1° either way snaps to the 0° tick, which the readout shows as 0.0°, not -0.0°.
+    for deg in [1.0, -1.0] {
+        let (turn, _, label) = box_turn(&on, deg, mods);
+        assert!(turn.abs() < 1e-9, "{deg}: {turn}");
+        assert_eq!(label.as_deref(), Some("0.0°"), "{deg}");
+    }
+    // 2° from a tick lies 2.96 pt away at 84.9 pt: within a 4 px Snapping Tolerance at 100%, beyond
+    // a 2 px one.
+    assert!((box_turn(&on, 32.0, mods).0 - 30.0).abs() < 1e-9);
+    assert!((box_turn(&ToolContext { snapping_tolerance: 2.0, ..on }, 32.0, mods).0 - 32.0).abs() < 1e-9);
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    for off in [ToolContext { rotation_angle_ticks: false, ..cx(&d, &s, &p) }, ToolContext { smart_guides: false, ..on }] {
+        let (turn, ticks, _) = box_turn(&off, 31.0, mods);
+        assert!((turn - 31.0).abs() < 1e-9, "{turn}");
+        assert_eq!(ticks, 0);
+    }
+}
+
+/// Cmd/Ctrl pressed during a bounding-box rotation suspends snapping to the angle ticks.
+#[test]
+fn cmd_pressed_during_a_bounding_box_rotation_suspends_angle_snapping() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let (turn, _, _) = box_turn(&on, 31.0, cmd);
+    assert!((turn - 31.0).abs() < 1e-9, "{turn}");
+}
+
 #[test]
 fn handle_drag_snaps_to_the_other_objects_with_smart_guides() {
     use vectorcraft_doc::{Appearance, Node};
@@ -3937,6 +4193,40 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
         hidden.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true });
         assert!(raster_coverage(&c, &hidden, Point::ORIGIN, &mut 100, &mut |_| None), "failed evaluation keeps a conservative hit");
     }
+}
+
+/// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
+#[test]
+fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::{
+        curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, with_trim_inner_lobes,
+    };
+
+    vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+    let center = Point::new(200.0, 150.0);
+    let mut path = BezPath::new();
+    path.move_to(center + (30.0, 0.0));
+    let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    stroke.cap = LineCap::Butt;
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let mut d = Document::new(800.0, 400.0);
+    let mut n = Node::path(d.alloc_id(), PathData::from_bezpath(&path), appearance);
+    let offset = Vec2::new(300.0, 0.0);
+    n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": offset.x, "y": offset.y, "blur": 0}), visible: true });
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let covers = |p| raster_coverage(&c, &n, p, &mut 100, &mut |_| None);
+    let lobe = center + offset + (14.0, -14.0);
+    assert!(with_trim_inner_lobes(false, || covers(lobe)));
+    with_trim_inner_lobes(true, || {
+        assert!(!covers(lobe));
+        assert!(covers(center + offset + (-42.0, 42.0)));
+    });
 }
 
 #[test]

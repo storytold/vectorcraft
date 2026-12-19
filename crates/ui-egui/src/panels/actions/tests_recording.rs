@@ -1194,7 +1194,7 @@ fn web_asset_export_downloads_are_not_recorded() {
     check_multi_file_export_download(|app| {
         let assets = app.run("assets.list", json!({})).unwrap();
         let id = assets["assets"][0]["id"].as_u64().unwrap();
-        crate::panels::asset_export::export(app, vec![id], 1);
+        crate::panels::asset_export::export(app, vec![id]);
     });
 }
 

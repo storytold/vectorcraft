@@ -485,6 +485,34 @@ fn grouped_mask_anchor_visibility_requires_every_member() {
 }
 
 #[test]
+fn source_anchor_visibility_reuses_mask_preparation_and_limits_repeated_checks() {
+    let mut doc = Document::new(200.0, 200.0);
+    let inside = Point::new(50.0, 50.0);
+    let boundary = Point::new(100.0, 50.0);
+    let outside = Point::new(101.0, 50.0);
+    let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let owner = doc.alloc_id();
+    let path = PathData::single(craft_geom::SubPath::polyline(&[inside, boundary, outside], false));
+    let art = Node::path(owner, path, Appearance::default_art());
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    group.set_clips(true);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+    let (prepared_before, checked_before) = CLIP_WORK.with(std::cell::Cell::get);
+    let mut hover = SourceAnchorVisibility::new(&doc, SELECTING, 128);
+    assert!(hover.shows(owner, inside));
+    assert!(hover.shows(owner, boundary));
+    assert!(!hover.shows(owner, outside));
+    let (prepared_after, checked_after) = CLIP_WORK.with(std::cell::Cell::get);
+    assert_eq!(prepared_after - prepared_before, 1, "the three candidates share a prepared clip");
+    assert_eq!(checked_after - checked_before, 3);
+
+    let mut limited = SourceAnchorVisibility::new(&doc, SELECTING, 1);
+    assert!(limited.shows(owner, inside));
+    assert!(!limited.shows(owner, boundary), "one complex check can consume the remaining budget");
+}
+
+#[test]
 fn blend_clip_boundaries_respect_curves_holes_and_canceled_contours() {
     let leaf = |path| Arc::new(Node::path(NodeId(0), path, Appearance::default_art()));
     let outer = leaf(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));
@@ -823,6 +851,78 @@ fn a_click_in_a_plain_group_evaluates_only_its_member_with_effects() {
         assert_eq!(objects_at(&d, Point::new(125.0, 25.0), opt, None), [g]);
     }
     assert_eq!(evaluated(), before + 1, "only the member with effects, once");
+}
+
+/// A document with a pattern and a group of 20 squares that a geometry effect of the group moves
+/// 100 pt to the right, and the group's id.
+fn shifted_group() -> (Document, NodeId) {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let tile = square(&mut d, 0.0, 0.0);
+    d.patterns.push(crate::PatternDef::new("Squares", vec![Arc::new(tile)]));
+    let members = (0..20).map(|_| Arc::new(square(&mut d, 0.0, 0.0))).collect();
+    let g = d.alloc_id();
+    let mut group = Node::group(g, members);
+    group.appearance.effects.push(effect("test.shift"));
+    d.insert(Some(l), 0, group).unwrap();
+    (d, g)
+}
+
+/// Over an unchanged document, a hover finds the kept art of a group with effects without reading
+/// the group's members or the art of the document's patterns: at most the group itself is compared
+/// with its kept copy, when it is culled and when its art is tested.
+#[test]
+fn a_second_hover_compares_no_member_of_a_group_with_effects() {
+    let (d, _) = shifted_group();
+    let opt = HitOptions::default();
+    let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
+    let compared = || crate::node::NODES_COMPARED.with(std::cell::Cell::get);
+    assert_eq!(hit_at(&d, 125.0, 25.0, opt).map(|h| h.1), Some(HitKind::Fill));
+    let before = (evaluated(), compared());
+    assert_eq!(hit_at(&d, 126.0, 25.0, opt).map(|h| h.1), Some(HitKind::Fill));
+    assert_eq!(evaluated(), before.0);
+    let read = compared() - before.1;
+    assert!(read <= 2, "{read} nodes compared");
+}
+
+/// The kept art of a group with effects is evaluated again when the group's effect, a member of it,
+/// or a pattern or a swatch of the document changes, and is found again for copies that are equal.
+#[test]
+fn a_hover_evaluates_a_groups_art_again_only_after_a_change() {
+    let (mut d, g) = shifted_group();
+    let opt = HitOptions::default();
+    let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
+    let hover = |d: &Document| {
+        let before = evaluated();
+        let hit = hit_at(d, 125.0, 25.0, opt).is_some();
+        (hit, evaluated() - before)
+    };
+    assert_eq!(hover(&d), (true, 1), "the first hover");
+    assert_eq!(hover(&d), (true, 0), "nothing changed");
+
+    // Equal art, none of it shared with the kept copy.
+    if let Some(members) = d.node_mut(g).and_then(Node::children_mut) {
+        for m in members.iter_mut() {
+            *m = Arc::new(Node::clone(m));
+        }
+    }
+    let tile = Arc::new(Node::clone(&d.patterns[0].art[0]));
+    d.patterns[0].art[0] = tile;
+    d.swatches = d.swatches.to_vec().into();
+    assert_eq!(hover(&d), (true, 0), "equal copies");
+
+    Arc::make_mut(&mut d.patterns[0].art[0]).opacity = 0.5;
+    assert_eq!(hover(&d), (true, 1), "a pattern's art");
+    d.swatches.push(vectorcraft_color::Swatch { name: "Added".into(), paint: Paint::solid(Color::BLACK), global: false, spot: false });
+    assert_eq!(hover(&d), (true, 1), "a swatch");
+    if let Some(members) = d.node_mut(g).and_then(Node::children_mut) {
+        Arc::make_mut(&mut members[19]).opacity = 0.5;
+    }
+    assert_eq!(hover(&d), (true, 1), "a member");
+    d.node_mut(g).unwrap().appearance.effects.push(effect("test.other"));
+    assert_eq!(hover(&d), (true, 1), "the group's effects");
+    assert_eq!(hover(&d), (true, 0), "nothing changed since");
 }
 
 /// A compound path that a geometry effect moves keeps its hole where it is drawn, for clicks and
@@ -1388,10 +1488,11 @@ fn a_selected_path_in_a_shaper_groups_hidden_shapes_counts_only_in_construction_
     assert_eq!(selected_hidden_at(&d, hidden, HitOptions { scope: Some(sources_id), ..opt }, &[path_id]), Some(path_id));
 }
 
-/// On a layer whose Preview is off, a click hits art in outline: a selected object's hidden art
-/// counts on its outline, not inside its fill.
+/// On a layer whose Preview is off, a click hits art in outline, and the canvas draws a clip
+/// group's art whole there: no mask hides a selected object's art, on its outline or inside its
+/// fill. With Preview on, the mask hides the art inside its fill.
 #[test]
-fn a_selected_objects_hidden_art_on_a_preview_off_layer_counts_on_its_outline() {
+fn a_selected_objects_art_on_a_preview_off_layer_is_not_hidden_by_its_mask() {
     let mut d = Document::new(300.0, 200.0);
     let l = d.layers[0].id;
     let (mask, art) = half_clipped(&mut d);
@@ -1399,12 +1500,14 @@ fn a_selected_objects_hidden_art_on_a_preview_off_layer_counts_on_its_outline() 
     let mut clip = Node::group(g, vec![Arc::new(mask), Arc::new(art)]);
     clip.set_clips(true);
     d.insert(Some(l), 0, clip).unwrap();
+    let opt = HitOptions::default();
+    assert_eq!(selected_hidden_at(&d, Point::new(150.0, 50.0), opt, &[art_id]), Some(art_id), "Preview on, inside the fill");
     if let NodeKind::Layer { preview, .. } = &mut d.node_mut(l).unwrap().kind {
         *preview = false;
     }
-    let opt = HitOptions::default();
     assert_eq!(selected_hidden_at(&d, Point::new(150.0, 50.0), opt, &[art_id]), None, "inside the fill");
-    assert_eq!(selected_hidden_at(&d, Point::new(200.0, 50.0), opt, &[art_id]), Some(art_id), "on the outline");
+    assert_eq!(selected_hidden_at(&d, Point::new(200.0, 50.0), opt, &[art_id]), None, "on the outline");
+    assert_eq!(hit_test(&d, Point::new(200.0, 50.0), opt).map(|h| h.leaf), Some(art_id), "a click on the outline hits it");
 }
 
 /// #2345: a marquee touches a clip group only where its art shows. Over the clipped-away
@@ -1620,6 +1723,91 @@ fn a_marquee_meets_blends_and_envelopes_by_their_box() {
     }
 }
 
+/// Path Only and Outline select evaluated blend/envelope art, not their broad bounds.
+#[test]
+fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let square = |id, x: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), Appearance::default_art()));
+    let blend = d.alloc_id();
+    let keys = vec![square(d.alloc_id(), 0.0), square(d.alloc_id(), 100.0)];
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+
+    let between_steps = Point::new(25.0, 30.0);
+    let on_step_fill = Point::new(60.0, 30.0);
+    let on_step_outline = Point::new(60.0, 20.5);
+    assert_eq!(hit_test(&d, between_steps, HitOptions::default()).map(|h| h.leaf), Some(blend), "default retains bounding-box selection");
+    for options in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
+        assert_eq!(hit_test(&d, between_steps, options), None, "no evaluated step at this point");
+    }
+    assert_eq!(
+        hit_test(&d, on_step_fill, HitOptions { path_only: true, ..Default::default() }),
+        None,
+        "Path Only does not select a step by its fill"
+    );
+    assert_eq!(
+        hit_test(&d, on_step_outline, HitOptions { path_only: true, ..Default::default() }).map(|h| h.leaf),
+        Some(blend),
+        "Path Only hits the step path, not its fill"
+    );
+    assert_eq!(hit_test(&d, on_step_outline, HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(blend));
+
+    let envelope = d.alloc_id();
+    let outline_art = Arc::new(Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(150.0, 20.0, 250.0, 40.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    ));
+    d.insert(
+        Some(l),
+        0,
+        Node::new(
+            envelope,
+            NodeKind::Envelope {
+                content: vec![outline_art],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".to_string(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 100.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            },
+        ),
+    )
+    .unwrap();
+    let envelope_interior = Point::new(200.0, 30.0);
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
+    assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
+}
+
+/// Outline clicks reach the art of a clip group inside an envelope, even past the clipping path.
+#[test]
+fn outline_clicks_reach_a_clip_group_inside_an_envelope() {
+    let p = Point::new(0.5, 90.0);
+    let outline = HitOptions { outline: true, ..SELECTING };
+    let (mut d, group, _, _) = masked_square(false);
+    let mut clip = d.node(group).unwrap().clone();
+    clip.id = d.alloc_id();
+    let envelope = Node::new(
+        group,
+        NodeKind::Envelope {
+            content: vec![Arc::new(clip)],
+            kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 100.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        },
+    );
+    *d.node_mut(group).unwrap() = envelope;
+    // The old reach was measured from the mask, whose left edge is at x = 40.
+    let old_reach = plain_reach(d.node(group).unwrap(), &d.symbol_boxes()).unwrap();
+    assert!(!old_reach.inflate(outline.tol, outline.tol).contains(p));
+    assert_eq!(hit_test(&d, p, SELECTING), None);
+    assert_eq!(hit_test(&d, p, outline).map(|h| (h.leaf, h.kind)), Some((group, HitKind::Outline)));
+}
+
 /// A click just outside a blend's bounds, in the reach of its keys' strokes, tests only the steps
 /// whose own reach holds the point, not every step of the evaluated blend.
 #[test]
@@ -1777,8 +1965,9 @@ fn painted_far_away(_: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, A
         NodeKind::Image(im) if im.key == "FillAndStrokeFrame" => {
             let fill_rect = shapes::rectangle(Rect::new(-20.0, -20.0, 120.0, 120.0)).to_bezpath();
             let stroke_rect = shapes::rectangle(Rect::new(-40.0, -40.0, 140.0, 140.0)).to_bezpath();
+            let fill = n.appearance.fill().cloned().unwrap_or_else(|| crate::FillLayer::new(Paint::solid(Color::BLACK)));
             vec![
-                (fill_rect, FillRule::NonZero, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK)))),
+                (fill_rect, FillRule::NonZero, AppearanceItem::Fill(fill)),
                 (stroke_rect, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0))),
             ]
         }
@@ -1910,6 +2099,8 @@ const SELECTING: HitOptions = HitOptions {
     outline: false,
     path_only: false,
     fill_only: false,
+    painted_coverage: false,
+    hide_templates: false,
     type_path_only: false,
     skip_guides: false,
     clip_outlines: true,
@@ -1932,6 +2123,238 @@ fn a_clipping_path_is_hit_on_its_outline_before_its_art() {
     assert_eq!((h.leaf, h.top_object(None)), (art, g));
     // Beyond the tolerance outside it, the clipped art is not there to hit.
     assert!(hit_test(&d, Point::new(150.0, 90.0), SELECTING).is_none());
+}
+
+/// Outline view draws the art a clip group (or a layer with a clipping mask) holds whole, so a
+/// click on that art's edge outside the clipping path hits it there, and the objects at the point
+/// list it. In Preview the clipping path hides it there.
+#[test]
+fn outline_view_hits_clipped_art_outside_its_clipping_path() {
+    // The art's left edge, outside the clipping path (40 to 140).
+    let p = Point::new(0.5, 20.0);
+    let outline = HitOptions { outline: true, ..SELECTING };
+    for layer in [false, true] {
+        let (d, top, clip, art) = masked_square(layer);
+        // The object a click selects: the clip group, or the art on a clipping layer.
+        let object = if layer { art } else { top };
+        assert_eq!(hit_test(&d, p, outline).map(|h| h.leaf), Some(art), "outline, layer {layer}");
+        assert_eq!(objects_at(&d, p, outline, None), [object], "objects at the point, layer {layer}");
+        assert!(locked_objects_at(&d, p, outline).is_empty(), "nothing locked there, layer {layer}");
+        assert_eq!(hit_test(&d, p, SELECTING).map(|h| h.leaf), None, "preview, layer {layer}");
+        assert!(objects_at(&d, p, SELECTING, None).is_empty(), "preview objects, layer {layer}");
+        // Locked, the art is listed where Outline view draws it.
+        let mut locked = d.clone();
+        locked.node_mut(art).unwrap().locked = true;
+        assert_eq!(locked_objects_at(&locked, p, outline), [art], "locked in outline, layer {layer}");
+        assert!(locked_objects_at(&locked, p, SELECTING).is_empty(), "locked in preview, layer {layer}");
+        // The clipping path's own outline is still hit before the art.
+        assert_eq!(hit_test(&d, Point::new(140.0, 90.0), outline).map(|h| h.leaf), Some(clip), "the mask's edge, layer {layer}");
+    }
+}
+
+/// A layer whose Preview is off draws a clip group in it in outline, so the clipped art is hit
+/// outside the clipping path there too.
+#[test]
+fn a_layer_with_preview_off_hits_clipped_art_outside_its_clipping_path() {
+    let (mut d, g, _, art) = masked_square(false);
+    let p = Point::new(0.5, 20.0);
+    assert_eq!(hit_test(&d, p, SELECTING).map(|h| h.leaf), None, "preview");
+    if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
+        *preview = false;
+    }
+    assert_eq!(hit_test(&d, p, SELECTING).map(|h| h.leaf), Some(art));
+    assert_eq!(objects_at(&d, p, SELECTING, None), [g]);
+    let ignored = HitOptions { ignore_layer_preview: true, ..SELECTING };
+    assert_eq!(hit_test(&d, p, ignored).map(|h| h.leaf), None, "Preview ignored");
+    assert!(objects_at(&d, p, ignored, None).is_empty(), "Preview ignored: no objects");
+    d.node_mut(art).unwrap().locked = true;
+    assert_eq!(locked_objects_at(&d, p, SELECTING), [art], "locked");
+    assert!(locked_objects_at(&d, p, ignored).is_empty(), "locked, Preview ignored");
+}
+
+/// A layer whose Preview is off, inside a sublayer whose Preview is on, draws a clip group in it in
+/// outline too: the click reaches the clipped art outside its clipping path through both layers.
+#[test]
+fn a_nested_layer_with_preview_off_hits_clipped_art_outside_its_clipping_path() {
+    let (mut d, g, _, art) = masked_square(false);
+    let top = d.layers[0].id;
+    let group = d.remove(g).unwrap();
+    let mut inner = Node::layer(d.alloc_id(), "Outlined", crate::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, preview, .. } = &mut inner.kind {
+        (*children, *preview) = (vec![group], false);
+    }
+    let mut outer = Node::layer(d.alloc_id(), "Shown", crate::LayerColor::Preset(2));
+    if let NodeKind::Layer { children, .. } = &mut outer.kind {
+        *children = vec![Arc::new(inner)];
+    }
+    d.insert(Some(top), 0, outer).unwrap();
+    let p = Point::new(0.5, 20.0);
+    assert_eq!(hit_test(&d, p, SELECTING).map(|h| h.leaf), Some(art));
+    assert_eq!(objects_at(&d, p, SELECTING, None), [g]);
+    assert_eq!(hit_test(&d, p, HitOptions { ignore_layer_preview: true, ..SELECTING }).map(|h| h.leaf), None, "Preview ignored");
+}
+
+/// Outline view draws a template layer in Preview, so its clip groups still hide their art
+/// outside their clipping paths from a click that reaches templates.
+#[test]
+fn a_template_layer_keeps_its_masks_in_outline_view() {
+    let (mut d, _, _, art) = masked_square(false);
+    if let NodeKind::Layer { template, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
+        *template = true;
+    }
+    let outline = HitOptions { outline: true, ..HitOptions::default() };
+    assert_eq!(hit_test_visible(&d, Point::new(0.5, 20.0), outline).map(|h| h.leaf), None, "outside the clipping path");
+    assert_eq!(hit_test_visible(&d, Point::new(0.5, 90.0), outline).map(|h| h.leaf), None, "outside it on the left");
+    if let NodeKind::Layer { template, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
+        *template = false;
+    }
+    assert_eq!(hit_test_visible(&d, Point::new(0.5, 20.0), outline).map(|h| h.leaf), Some(art), "not a template");
+}
+
+/// In symbol art, Outline view draws a clipping layer's art whole, so a click picks the art past
+/// the clipping path and its outline is not cut; a template layer in the art keeps its mask.
+#[test]
+fn outline_view_picks_symbol_art_past_its_mask_except_on_a_template_layer() {
+    let instance = |template: bool| {
+        let mut d = Document::new(300.0, 200.0);
+        let l = d.layers[0].id;
+        let (mask, art) = half_clipped(&mut d);
+        let mut layer = Node::layer(d.alloc_id(), "Masked", crate::LayerColor::Preset(2));
+        if let NodeKind::Layer { children, template: t, .. } = &mut layer.kind {
+            (*children, *t) = (vec![Arc::new(mask), Arc::new(art)], template);
+        }
+        layer.set_clips(true);
+        let root = Node::group(d.alloc_id(), vec![Arc::new(layer)]);
+        d.symbols.push(crate::Symbol { dynamic: true, name: "Clipped".into(), art: Arc::new(root) });
+        let inst = d.alloc_id();
+        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+        (d, inst)
+    };
+    let outline = HitOptions { outline: true, ..HitOptions::default() };
+    // The art's top edge past the clipping path (0 to 100).
+    let past = Point::new(150.0, 0.5);
+    for (template, picked, right) in [(false, Some(vec![0, 1]), 200.0), (true, None, 100.0)] {
+        let (d, inst) = instance(template);
+        let n = d.node(inst).unwrap();
+        assert_eq!(symbol_part_at(&d, n, past, outline), picked, "template {template}");
+        let o = symbol_part_outline_in_view(&d, n, &[0, 1], outline).unwrap();
+        let b = craft_geom::kurbo::Shape::bounding_box(&o);
+        assert!(b.x0.abs() < 1e-6 && (b.x1 - right).abs() < 1e-6, "template {template}: {b:?}");
+    }
+    // A click on the instance itself, in Preview, with the template layer inside a layer of the
+    // art whose Preview is off: the template still draws in Preview and keeps its mask.
+    let (mut d, inst) = instance(true);
+    let symbol = Arc::make_mut(&mut d.symbols[0].art);
+    let template = symbol.children_mut().unwrap().remove(0);
+    let mut off = Node::layer(NodeId(900), "Off", crate::LayerColor::Preset(3));
+    if let NodeKind::Layer { children, preview, .. } = &mut off.kind {
+        (*children, *preview) = (vec![template], false);
+    }
+    symbol.children_mut().unwrap().push(Arc::new(off));
+    let hits = |d: &Document, p: Point| hit_test(d, p, HitOptions::default()).map(|h| h.leaf);
+    assert_eq!(hits(&d, Point::new(50.0, 50.0)), Some(inst), "inside the mask");
+    assert_eq!(hits(&d, past), None, "past the template's mask");
+}
+
+/// Outline view draws no effects, so a click there measures a member of a clip group without
+/// evaluating the geometry effects on it, hit or missed.
+#[test]
+fn outline_clicks_past_a_clip_group_evaluate_no_effects() {
+    set_drawn_art(shifted_art);
+    let (mut d, _, _, art) = masked_square(false);
+    d.node_mut(art).unwrap().appearance.effects.push(effect("test.shift"));
+    let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
+    let before = evaluated();
+    let outline = HitOptions { outline: true, ..SELECTING };
+    assert_eq!(hit_test(&d, Point::new(0.5, 20.0), outline).map(|h| h.leaf), Some(art), "its own outline");
+    assert_eq!(hit_test(&d, Point::new(190.0, 190.0), outline).map(|h| h.leaf), None, "inside, unfilled");
+    assert_eq!(hit_test(&d, Point::new(260.0, 20.0), outline).map(|h| h.leaf), None, "far past it");
+    assert_eq!(evaluated(), before);
+}
+
+/// A selected object outside its clipping path is hidden by the mask in Preview only: Outline
+/// view draws it, and a click there hits it.
+#[test]
+fn clipped_art_outside_its_clipping_path_is_hidden_in_preview_only() {
+    let (d, _, _, art) = masked_square(false);
+    let p = Point::new(0.5, 20.0);
+    assert_eq!(selected_hidden_at(&d, p, SELECTING, &[art]), Some(art));
+    assert_eq!(selected_hidden_at(&d, p, HitOptions { outline: true, ..SELECTING }, &[art]), None);
+}
+
+/// The glyph outlines of live type in evaluated art keep the clip box of a color glyph in Outline
+/// view, as the canvas clips its filled layers there; type converted to outlines does not.
+#[test]
+fn outline_view_keeps_the_clip_box_of_live_types_color_glyph() {
+    use crate::{CharStyle, TextObject};
+    let mut d = Document::new(300.0, 300.0);
+    let text = d.alloc_id();
+    let t = TextObject::point(Point::new(250.0, 250.0), "A", CharStyle::default());
+    let source = d.alloc_id();
+    let blend =
+        Node::new(source, NodeKind::Blend { children: vec![Arc::new(Node::new(text, NodeKind::Text(Box::new(t))))], spec: Default::default() });
+    let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 140.0, 140.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+        *clipping = true;
+    }
+    // A filled layer whose left edge lies outside the clip box and whose right edge inside it.
+    let layer = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(39.0, 0.0, 100.0, 200.0)), Appearance::default_art());
+    let glyph = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(layer)], clip: true });
+    let other = d.alloc_id();
+    let glyphs = |id: NodeId, converted: bool| {
+        let mut g = Node::group(id, vec![Arc::new(glyph.clone())]);
+        g.extras_mut().type_outlines = true;
+        g.extras_mut().converted_type = converted;
+        g
+    };
+    let outline = HitOptions { outline: true, ..SELECTING };
+    // Just outside the clip box but still within the tolerance used to check reach.
+    let p = Point::new(39.0, 90.0);
+    let check = |d: &Document, source: &Node| {
+        let symbols = d.symbol_boxes();
+        let hit = |art, p| hit_live_art(source, &[art], p, outline, &symbols);
+        assert_eq!(hit(glyphs(text, false), p), None, "live type");
+        assert_eq!(hit(glyphs(text, false), Point::new(100.0, 90.0)), Some(HitKind::Outline), "inside the clip box");
+        assert_eq!(hit(glyphs(text, true), p), Some(HitKind::Outline), "converted type");
+        assert_eq!(hit(glyphs(other, false), p), Some(HitKind::Outline), "outlines of no live type");
+        assert_eq!(hit(glyph.clone(), p), Some(HitKind::Outline), "a plain clip group");
+        assert_eq!(hit_any(&glyphs(text, false), p, outline, &symbols), Some(HitKind::Outline), "outside the evaluated art walk");
+    };
+    d.symbols.push(crate::Symbol { dynamic: true, name: "Color type".into(), art: Arc::new(blend.clone()) });
+    assert!(d.node(text).is_none());
+    check(&d, &d.symbols[0].art);
+    d.symbols.clear();
+    d.insert(Some(d.layers[0].id), 0, blend).unwrap();
+    check(&d, d.node(source).unwrap());
+}
+
+/// Scans of the same symbol from different live objects share the click's art limit.
+#[test]
+fn outline_type_id_scans_share_the_art_limit() {
+    let mut d = Document::new(300.0, 300.0);
+    let text = d.alloc_id();
+    let t = crate::TextObject::point(Point::new(20.0, 20.0), "A", crate::CharStyle::default());
+    group_symbol(&mut d, "Type", vec![Arc::new(Node::new(text, NodeKind::Text(Box::new(t))))]);
+    let mut source = || {
+        let id = d.alloc_id();
+        Node::new(id, NodeKind::Blend { children: vec![instance_of(&mut d, "Type")], spec: Default::default() })
+    };
+    let first = source();
+    let second = source();
+    let symbols = d.symbol_boxes();
+    let ids = || OUTLINE_TYPE_IDS.with_borrow(|stack| stack.last().unwrap().clone());
+
+    with_art_limit(7, || {
+        let _walk = ArtWalk::open();
+        {
+            let _type_ids = OutlineTypeIds::enter(&first, &symbols);
+            assert!(ids().contains(&text));
+            assert_eq!(ART_WALK_LEFT.get(), Some(3), "the blend, instance, symbol group and text");
+        }
+        let _type_ids = OutlineTypeIds::enter(&second, &symbols);
+        assert!(ArtWalk::used_up());
+        assert!(ids().is_empty(), "the remaining work reaches the symbol group but skips its text");
+    });
 }
 
 /// Without `clip_outlines` (the tools that act on what is drawn) and for read-only sampling
@@ -2131,6 +2554,196 @@ fn path_only_picks_paths_through_images() {
     assert_eq!(hit(path_edge, path_only), Some(path), "path only: the path through the image");
     assert_eq!(hit(inside, path_only), None, "path only: not inside the image");
     assert_eq!(hit(image_edge, path_only), Some(image), "path only: the image's frame");
+}
+
+#[test]
+fn hit_covering_art_skips_zero_object_ancestor_and_fill_opacity() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let group = d.alloc_id();
+    let leaf = d.alloc_id();
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let path = Node::path(leaf, shapes::rectangle(frame), Appearance::default_art());
+    d.insert(Some(layer), 0, Node::group(group, vec![Arc::new(path)])).unwrap();
+    let p = frame.center();
+    let cover = |d: &Document| hit_test_covering_art(d, p, SELECTING).map(|h| h.leaf);
+
+    for id in [leaf, group, layer] {
+        d.node_mut(id).unwrap().opacity = 0.25;
+        assert_eq!(cover(&d), Some(leaf), "partly opaque {id:?}");
+        d.node_mut(id).unwrap().opacity = 0.0;
+        assert_eq!(hit_test(&d, p, SELECTING).map(|h| h.leaf), Some(leaf), "editable geometry on {id:?}");
+        d.node_mut(leaf).unwrap().locked = true;
+        assert_eq!(cover(&d), None, "zero opacity on {id:?}");
+        d.node_mut(leaf).unwrap().locked = false;
+        d.node_mut(id).unwrap().opacity = 1.0;
+    }
+
+    d.node_mut(leaf).unwrap().appearance.fill_mut().unwrap().opacity = 0.0;
+    assert_eq!(hit_test_fill(&d, p, SELECTING).map(|h| h.leaf), Some(leaf));
+    assert_eq!(cover(&d), None, "zero fill opacity");
+    d.node_mut(leaf).unwrap().appearance.fill_mut().unwrap().opacity = 0.25;
+    assert_eq!(cover(&d), Some(leaf));
+}
+
+#[test]
+fn hit_covering_art_finds_locked_paint_in_front_of_editable_art() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let back = d.alloc_id();
+    let front = d.alloc_id();
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    d.insert(Some(layer), 0, Node::path(back, shapes::rectangle(frame), Appearance::default_art())).unwrap();
+    let mut locked = Node::path(front, shapes::rectangle(frame), Appearance::default_art());
+    locked.locked = true;
+    d.insert(Some(layer), 1, locked).unwrap();
+
+    let p = frame.center();
+    let opt = HitOptions { path_only: true, ..SELECTING };
+    assert_eq!(hit_test_covering_art(&d, p, opt).map(|h| h.leaf), Some(front));
+    assert_eq!(hit_test_fill(&d, p, SELECTING).map(|h| h.leaf), Some(back));
+    d.node_mut(front).unwrap().opacity = 0.0;
+    assert_eq!(hit_test_covering_art(&d, p, opt).map(|h| h.leaf), Some(back));
+}
+
+#[test]
+fn hit_covering_art_checks_symbol_ancestors_before_falling_through() {
+    set_image_paint(painted_far_away);
+    set_instance_reshapes(reshapes_when_painted);
+    let mut d = Document::new(400.0, 200.0);
+    let layer = d.layers[0].id;
+    let instance = d.alloc_id();
+    let frame = Rect::new(300.0, 0.0, 320.0, 20.0);
+    let mut art = Node::group(NodeId(0), vec![Arc::new(Node::path(NodeId(1), shapes::rectangle(frame), Appearance::default_art()))]);
+    art.opacity = 0.25;
+    let symbol = "FillAndStrokeSymbol".to_string();
+    d.symbols.push(crate::Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
+    let node = Node::new(instance, NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+    d.insert(Some(layer), 0, node).unwrap();
+    let p = frame.center();
+    let cover = |d: &Document| hit_test_covering_art(d, p, SELECTING).map(|h| h.leaf);
+    assert_eq!(cover(&d), Some(instance));
+
+    Arc::make_mut(&mut d.symbols[0].art).opacity = 0.0;
+    assert_eq!(hit_test_fill(&d, p, SELECTING).map(|h| h.leaf), Some(instance), "ordinary picking retains the symbol fill");
+    assert_eq!(cover(&d), None, "the flattened fill cannot restore coverage");
+
+    let reshaped = painted_instance_of(&mut d, "FillAndStrokeSymbol");
+    let id = reshaped.id;
+    d.insert(Some(layer), 1, Arc::unwrap_or_clone(reshaped)).unwrap();
+    assert_eq!(cover(&d), None, "the row-effect walk also respects ancestor opacity");
+    Arc::make_mut(&mut d.symbols[0].art).opacity = 0.25;
+    assert_eq!(cover(&d), Some(id), "paint from the front instance covers the point");
+}
+
+/// Shapes that a symbol instance's fill effect draws past its walked art, such as a reshaped live
+/// object, cover a point unless an object in the art, or in a symbol it places, is transparent.
+#[test]
+fn hit_covering_art_tests_painted_instance_shapes_past_the_walked_art() {
+    set_image_paint(painted_far_away);
+    set_instance_reshapes(reshapes_when_painted);
+    let mut d = Document::new(400.0, 200.0);
+    let layer = d.layers[0].id;
+    let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    d.symbols.push(crate::Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(square.clone()) });
+    let inner = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: craft_geom::Affine::IDENTITY });
+    let art = Node::group(NodeId(2), vec![Arc::new(square), Arc::new(inner)]);
+    d.symbols.push(crate::Symbol { dynamic: false, name: "Painted cover".into(), art: Arc::new(art) });
+    let instance = painted_instance_of(&mut d, "Painted cover");
+    let id = instance.id;
+    d.insert(Some(layer), 0, Arc::unwrap_or_clone(instance)).unwrap();
+    let p = Point::new(310.0, 10.0);
+    let cover = |d: &Document| hit_test_covering_art(d, p, SELECTING).map(|h| h.leaf);
+
+    assert_eq!(cover(&d), Some(id), "the painted shape past the art covers the point");
+    Arc::make_mut(&mut d.symbols[0].art).opacity = 0.0;
+    assert_eq!(cover(&d), None, "a transparent object in a nested symbol");
+    Arc::make_mut(&mut d.symbols[0].art).opacity = 1.0;
+    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    assert_eq!(cover(&d), None, "a hidden object in the art");
+    Arc::make_mut(&mut d.symbols[1].art).visible = true;
+
+    // A second instance of the same symbol is looked into with its own overrides.
+    let mut faded = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: craft_geom::Affine::IDENTITY });
+    faded.extras_mut().symbol_overrides = vec![crate::SymbolOverride { opacity: Some(0.0), ..Default::default() }];
+    Arc::make_mut(&mut d.symbols[1].art).children_mut().unwrap().push(Arc::new(faded));
+    assert_eq!(cover(&d), None, "an override that makes a second instance transparent");
+    Arc::make_mut(&mut d.symbols[1].art).children_mut().unwrap().pop();
+    assert_eq!(cover(&d), Some(id));
+
+    // Art too large to look through is treated as hiding something.
+    let many =
+        (0..4100u64).map(|i| Arc::new(Node::path(NodeId(10 + i), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default_art())));
+    Arc::make_mut(&mut d.symbols[1].art).children_mut().unwrap().extend(many);
+    assert_eq!(cover(&d), None, "art past the scan limit");
+}
+
+#[test]
+fn hit_covering_art_keeps_type_frame_fill_in_type_path_only_mode() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    let mut d = Document::new(400.0, 400.0);
+    let frame = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+    let mut t = TextObject::point(Point::new(100.0, 100.0), "", CharStyle::default());
+    t.kind = TextKind::Area { frame };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let frame = t.type_path_outline().unwrap().bounds().unwrap();
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let opt = HitOptions { type_path_only: true, ..SELECTING };
+
+    assert_eq!(hit_test_covering_art(&d, frame.center(), opt).map(|h| h.leaf), Some(id));
+    assert_eq!(hit_test(&d, frame.center(), opt).map(|h| h.leaf), None, "ordinary picking uses the edge");
+    let outside = Point::new(frame.x1 + 4.0, frame.y1 + 4.0);
+    assert_eq!(hit_test_covering_art(&d, outside, opt).map(|h| h.leaf), None);
+}
+
+#[test]
+fn hit_covering_art_uses_the_affine_image_frame_without_tolerance() {
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    // Shear a 40 pt square so its left edge runs from (20, 20) to (60, 60).
+    let xf = craft_geom::Affine::new([1.0, 0.0, 1.0, 1.0, 20.0, 20.0]);
+    let im = crate::ImageObject { key: "sheared".into(), width: 40, height: 40, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let opt = HitOptions::default();
+    let cover = |d: &Document, p| hit_test_covering_art(d, p, opt).map(|h| h.leaf);
+    let inside = Point::new(60.0, 40.0);
+    let corner = Point::new(25.0, 55.0);
+    let near_edge = Point::new(39.0, 40.0);
+    assert_eq!(cover(&d, inside), Some(id), "inside the sheared frame");
+    assert_eq!([cover(&d, corner), cover(&d, near_edge)], [None, None], "empty corner and just outside the edge");
+    assert_eq!(hit_test(&d, corner, opt).map(|h| h.leaf), Some(id), "ordinary clicks still use the bounds");
+    d.node_mut(id).unwrap().opacity = 0.0;
+    assert_eq!(cover(&d, inside), None, "zero object opacity also applies to intrinsic image frames");
+}
+
+#[test]
+fn hit_covering_art_finds_image_effect_fills_beyond_the_frame() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "FillAndStrokeFrame".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let opt = HitOptions::default();
+    let fill = Point::new(110.0, 50.0);
+    let stroke = Point::new(140.0, 50.0);
+    assert_eq!(hit_test_covering_art(&d, fill, opt).map(|h| (h.leaf, h.kind)), Some((id, HitKind::Fill)));
+    assert!(hit_test_covering_art(&d, stroke, opt).is_none(), "the stroke alone does not cover the point");
+    d.node_mut(id).unwrap().appearance = Appearance::default_art().into();
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.0;
+    assert_eq!(hit_test_fill(&d, fill, opt).map(|h| h.leaf), Some(id));
+    assert_eq!(hit_test_covering_art(&d, fill, opt).map(|h| h.leaf), None, "a transparent image fill does not cover outside the frame");
 }
 
 /// #6437: in outline mode an image is drawn as its frame and a gradient mesh as its mesh lines,
@@ -3239,15 +3852,17 @@ fn a_symbol_part_follows_the_region_its_clipping_layers_effects_give_it() {
     let b = outline_box(&d, inst, opt);
     assert!((b.x0 - 100.0).abs() < 1e-6 && (b.x1 - 200.0).abs() < 1e-6, "the outline is cut to the moved region: {b:?}");
     let b = outline_box(&d, inst, HitOptions { outline: true, ..opt });
-    assert!(b.x0.abs() < 1e-6 && (b.x1 - 100.0).abs() < 1e-6, "in Outline view, to the plain clipping path: {b:?}");
-    // With Preview off, the art's top edge counts within the plain clipping path.
+    assert!(b.x0.abs() < 1e-6 && (b.x1 - 200.0).abs() < 1e-6, "in Outline view, the whole art: {b:?}");
+    // With Preview off, the canvas draws the whole art in outline: its top edge counts past the
+    // clipping path too.
     for (preview, what) in [([false, true], "the layer in the art"), ([true, false], "the layer the instance is on")] {
         let (d, inst) = instance("test.move", preview);
         let n = d.node(inst).unwrap();
         assert_eq!(symbol_part_at(&d, n, Point::new(50.0, 0.5), opt), Some(vec![0, 1]), "on the edge the canvas draws, Preview off for {what}");
-        assert_eq!(symbol_part_at(&d, n, Point::new(150.0, 0.5), opt), None, "past the plain clipping path, Preview off for {what}");
+        assert_eq!(symbol_part_at(&d, n, Point::new(150.0, 0.5), opt), Some(vec![0, 1]), "past the plain clipping path, Preview off for {what}");
+        assert_eq!(symbol_part_at(&d, n, Point::new(150.0, 50.0), opt), None, "inside the unfilled outline, Preview off for {what}");
         let b = outline_box(&d, inst, opt);
-        assert!(b.x0.abs() < 1e-6 && (b.x1 - 100.0).abs() < 1e-6, "Preview off for {what}: the plain clipping path: {b:?}");
+        assert!(b.x0.abs() < 1e-6 && (b.x1 - 200.0).abs() < 1e-6, "Preview off for {what}: the whole art: {b:?}");
     }
     // An effect that leaves the clipping path no region hides the art: no pick and no outline.
     let (d, inst) = instance("test.empty", [true, true]);

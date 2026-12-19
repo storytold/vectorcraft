@@ -326,10 +326,18 @@ impl FontDb {
         paths.sort();
         paths.dedup();
         // Each file's size and time are read before its bytes, so a file written meanwhile is seen
-        // as changed by the next rescan ([`FontDb::load_system_fonts`]).
+        // as changed by the next rescan ([`FontDb::load_system_fonts`]). A file that gives no bytes
+        // (removed or no longer readable since the stamp) still has its stamp checked, with no bytes:
+        // when it changed, none of the family's faces join and the next lookup reads the files again.
         let files = paths.into_iter().flat_map(|p| {
             let stamp = file_stamp(&p);
-            font_files(&p).into_iter().map(move |data| (data, Some(p.clone()), stamp))
+            #[cfg(test)]
+            super::traits::file_stamped(&p);
+            let mut read = font_files(&p);
+            if read.is_empty() {
+                read.push(Vec::new());
+            }
+            read.into_iter().map(move |data| (data, Some(p.clone()), stamp))
         });
         self.add_fonts(files) > 0 || self.is_loaded(family)
     }
@@ -409,7 +417,9 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let key = family.to_ascii_lowercase();
-            if self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            // The guard goes before the files load: a file written again meanwhile clears the set.
+            let first = self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if first {
                 self.load_cataloged(family);
             }
         }

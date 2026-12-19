@@ -898,6 +898,25 @@ fn collect_for_export_menu_items_insert_engine_steps() {
     }
 }
 
+/// An inserted Ungroup step holds `includeClipGroups` as Ungroup Keeps Clipping Masks sets it at insertion, and
+/// plays that way whatever the preference is at playback.
+#[test]
+fn an_inserted_ungroup_step_holds_the_ungroup_keeps_clipping_masks_setting() {
+    for on in [false, true] {
+        let (mut app, _, ids) = app_with_two_rectangles();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.ungroup"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.ungroup".to_string(), json!({"includeClipGroups": !on}))]);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": !on})).unwrap();
+        let clip = app.run("object.clippingMask.make", json!({"ids": ids})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [clip]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let kept = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(clip)).is_some();
+        assert_eq!(kept, on, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]
@@ -968,8 +987,8 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
 /// A listed menu item runs from the menu what its step runs in playback: the click opens no
 /// dialog, and it journals the item's own command with the params its step holds. An Object ›
 /// Align item's step holds the Align To choice that the click sends, an Effect › Pathfinder
-/// item's step holds the Pathfinder Options that the click applies, and the app adds the active
-/// artboard to both.
+/// item's step holds the Pathfinder Options that the click applies, and a command that journals
+/// stroke trimming holds that setting. The app adds the active artboard to both.
 #[test]
 fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
     // The View menu's proof items change the whole process's proof view.
@@ -1008,6 +1027,23 @@ fn an_inserted_align_item_keeps_the_align_to_of_its_insertion() {
     let steps = steps(&app, 0, 0);
     assert_eq!(steps[3], ("object.align".to_string(), json!({"horizontal": "left", "to": "artboard"})));
     assert_eq!(steps[4], ("object.align".to_string(), json!({"horizontal": "left", "to": "selection"})));
+}
+
+/// Each inserted Outline Stroke item keeps the trimming setting in force when it was inserted.
+#[test]
+fn an_inserted_outline_stroke_item_keeps_the_trimming_of_its_insertion() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let (mut app, _) = app_with_three_moves();
+    let command = "object.path.outlineStroke";
+    let item = json!({"set": 0, "action": 0, "command": command});
+    with_trim_inner_lobes(true, || app.run(INSERT_MENU_ITEM, item.clone()).unwrap());
+    with_trim_inner_lobes(false, || {
+        app.run(INSERT_MENU_ITEM, item).unwrap();
+        let steps = steps(&app, 0, 0);
+        assert_eq!(steps[3], (command.to_string(), json!({"trimInnerStrokeLobes": true})));
+        assert_eq!(steps[4], (command.to_string(), json!({"trimInnerStrokeLobes": false})));
+    });
 }
 
 /// An Effect › Pathfinder item's step holds the Pathfinder Options in force at insertion, as the

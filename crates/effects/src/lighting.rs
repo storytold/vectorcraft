@@ -768,6 +768,7 @@ mod tests {
             angle: 0.0,
             swatch: None,
             freeform: None,
+            contour: None,
         };
         let paint = Paint::Gradient(Box::new(g.clone()));
         let items = fills(&paint, [1.0, 0.25, 0.25], 1.0, true);
@@ -811,7 +812,7 @@ mod tests {
         let ramp = |b| ShadeGradient { start: Point::new(10.0, 20.0), end: Point::new(50.0, 20.0), brightness: [b, 1.0] };
         let light = RgbGradient { channels: [ramp(0.2), ramp(0.5), ramp(0.8)] };
         let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
-        let unplaced = GradientPaint { gradient: Gradient::new(GradientKind::Linear, stops), geom: None, angle: 0.0, swatch: None, freeform: None };
+        let unplaced = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
         let placed = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(80.0, 0.0), aspect: 1.0, focal: None };
         let fitted = unplaced.resolve(Rect::new(9.0, 19.0, 51.0, 41.0));
         for (geom, expected) in [(None, fitted), (Some(placed), placed)] {

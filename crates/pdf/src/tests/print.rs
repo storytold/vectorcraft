@@ -1218,6 +1218,33 @@ fn overprinting_type_leaves_the_inks_below_on_separations() {
 }
 
 #[test]
+fn composite_simulation_darkens_overprinting_character_fills_and_strokes() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for (fill, stroke) in [(true, false), (false, true)] {
+        let style = vectorcraft_doc::CharStyle {
+            size: 48.0,
+            fill: if fill { yellow.clone() } else { Paint::None },
+            stroke: if stroke { yellow.clone() } else { Paint::None },
+            stroke_width: 4.0,
+            overprint_fill: fill,
+            overprint_stroke: stroke,
+            ..Default::default()
+        };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let d = over_cyan(vec![Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))]);
+        let discard = job(&d, json!({"advanced": {"overprints": "discard"}}));
+        assert!(!String::from_utf8_lossy(&discard.bytes).contains("/Darken"));
+        let simulate = job(&d, json!({"advanced": {"overprints": "simulate"}}));
+        let pdf = String::from_utf8_lossy(&simulate.bytes);
+        assert!(pdf.contains("/Darken"), "the composite simulates its overprinting character fill={fill} stroke={stroke}");
+        if fill {
+            // The PDF exporter embeds filled characters and draws their strokes as paths.
+            assert!(pdf.contains("/ToUnicode"), "the simulated character fill still carries live text");
+        }
+    }
+}
+
+#[test]
 fn a_type_objects_own_black_fill_overprints_on_separations() {
     // No character fill: the type object's own fill paints the characters.
     let style = vectorcraft_doc::CharStyle { fill: Paint::None, ..Default::default() };
@@ -1702,5 +1729,150 @@ fn ppd_square_layout_rotates_edges_for_orientation_and_transverse() {
         };
         let pv = crate::preview(&doc, &set).unwrap();
         assert_eq!(pv.sheets[0].imageable, expected, "{orientation:?}, {transverse}");
+    }
+}
+
+#[test]
+fn review_sampled_repeater_color_is_judged_before_black_overprint() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec, Symbol};
+    let art = Arc::new(Node::path(
+        NodeId(1),
+        shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+    ));
+    let symbol = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Default::default() }));
+    let boundary = Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0)), Appearance::default_art()));
+    let mut spec = RepeatSpec::repeater(vec![symbol], boundary);
+    let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("grid") };
+    g.clipped = false;
+    g.fixed_tile_count = true;
+    g.backdrop.colorizer = BackdropMode::BackdropContent;
+    g.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+    let mut d = over_cyan(vec![Node::new(NodeId(4), NodeKind::Repeat(spec))]);
+    d.symbols.push(Symbol { name: "Black".into(), dynamic: false, art });
+    for overprint_black in [true, false] {
+        let opts =
+            PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":overprint_black}})), ..Default::default() };
+        let p = plan(&d, &opts).unwrap();
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cyan = render_region(&p.plates[0], region, 1.0);
+        let magenta = render_region(&p.plates[1], region, 1.0);
+        assert!(cyan.over_white(20, 25)[0] > 200, "generated red knocks out cyan with Overprint Black {overprint_black}");
+        assert!(magenta.over_white(20, 25)[0] < 150, "the red copy deposits magenta with Overprint Black {overprint_black}");
+    }
+}
+
+#[test]
+fn sampled_type_path_fill_and_stroke_separate_into_plate_coverage() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{CharStyle, NodeId, RepeatKind, RepeatSpec, TextKind, TextObject};
+
+    let frame = shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0));
+    let mut text = TextObject::point(kurbo::Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: frame.clone() };
+    text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 4.0)));
+    let boundary = Arc::new(Node::path(NodeId(2), frame, Appearance::default_art()));
+    let source = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+    let mut spec = RepeatSpec::repeater(vec![source], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    grid.backdrop.colorizer = BackdropMode::BackdropContent;
+    grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+    let doc = over_cyan(vec![Node::new(NodeId(3), NodeKind::Repeat(spec))]);
+    let set = settings(json!({"output":{"mode":"separations"}}));
+    let cyan = crate::print::plate_document(&doc, &set, "Cyan");
+    let magenta = crate::print::plate_document(&doc, &set, "Magenta");
+    let paints = |plate: &Document| {
+        let mut paints = vec![];
+        plate.walk(|node| {
+            if let NodeKind::Text(text) = &node.kind
+                && let Some(frame) = text.type_path_appearance()
+            {
+                paints.extend([frame.fill().unwrap().paint.color().unwrap(), frame.stroke().unwrap().paint.color().unwrap()]);
+            }
+        });
+        paints
+    };
+    let cyan = paints(&cyan);
+    let magenta = paints(&magenta);
+    assert!(!cyan.is_empty());
+    assert_eq!(cyan.len(), magenta.len());
+    assert_ne!(cyan, magenta);
+    assert!(cyan.into_iter().chain(magenta).all(|color| matches!(color, Color::Gray { .. })));
+}
+
+#[test]
+fn review_separation_preserves_enclosing_repeat_layout() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec, Symbol};
+
+    let rect = |id, r| Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::default_art()));
+    let mut inner = RepeatSpec::repeater(vec![rect(10, Rect::new(-4.0, -4.0, 4.0, 4.0))], rect(11, Rect::new(8.0, -4.0, 16.0, 4.0)));
+    let RepeatKind::Repeater(grid) = &mut inner.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    (grid.space_x, grid.space_y) = (0.0, 0.0);
+    grid.backdrop.colorizer = BackdropMode::BackdropContent;
+    grid.backdrop.sample =
+        Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::new([100.0, 0.0, 0.0, 100.0, -50.0, -50.0]), vec![[255, 0, 0]]).unwrap()));
+    let symbol = Symbol { name: "Sampled".into(), dynamic: false, art: Arc::new(Node::new(NodeId(12), NodeKind::Repeat(inner))) };
+    let instance = Arc::new(Node::new(NodeId(13), NodeKind::SymbolInstance { symbol: symbol.name.clone(), xf: Default::default() }));
+    let mut outer = RepeatSpec::repeater(vec![instance], rect(14, Rect::new(20.0, 15.0, 60.0, 35.0)));
+    let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    (grid.space_x, grid.space_y) = (0.0, 0.0);
+    let live = Node::new(NodeId(15), NodeKind::Repeat(outer));
+    let mut d = over_cyan(vec![live.clone()]);
+    d.symbols.push(symbol);
+    let expanded = vectorcraft_doc::live::expanded_group_hooks(&live, vectorcraft_doc::live::Hooks { symbols: Some(&d), ..Default::default() });
+    let mut reference = over_cyan(vec![expanded]);
+    reference.symbols.clone_from(&d.symbols);
+    for overprint_black in [false, true] {
+        let options =
+            PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":overprint_black}})), ..Default::default() };
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let actual = render_region(&plan(&d, &options).unwrap().plates[0], region, 1.0);
+        let expected = render_region(&plan(&reference, &options).unwrap().plates[0], region, 1.0);
+        assert!(expected.over_white(42, 25)[0] > 200, "the placed sampled copy knocks out cyan");
+        assert!(expected.over_white(30, 25)[0] < 100, "cyan remains outside the placed sampled copy");
+        for x in 20..70 {
+            assert_eq!(actual.over_white(x, 25), expected.over_white(x, 25), "x={x}, Overprint Black={overprint_black}");
+        }
+    }
+}
+
+#[test]
+fn separation_uses_the_paint_of_a_symbol_inside_a_warp() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{NodeId, Symbol};
+
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    let shape = Node::path(NodeId(10), shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0)), Appearance::basic(black, Paint::None, 0.0));
+    let ink = Symbol { name: "Ink".into(), dynamic: false, art: Arc::new(shape) };
+    for stain in [Paint::None, red] {
+        let mut stamp = Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: ink.name.clone(), xf: kurbo::Affine::IDENTITY });
+        stamp.appearance.set_fill(stain.clone());
+        let warp = Node::new(
+            NodeId(12),
+            NodeKind::Envelope {
+                content: vec![Arc::new(stamp)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(kurbo::Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut d = over_cyan(vec![warp]);
+        d.symbols.push(ink.clone());
+        let options = PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":true}})), ..Default::default() };
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cyan = render_region(&plan(&d, &options).unwrap().plates[0], region, 1.0);
+        assert!(cyan.over_white(5, 25)[0] < 100, "the backdrop keeps its cyan outside the warp");
+        assert_eq!(cyan.over_white(20, 25)[0] > 200, !stain.is_none(), "only the red symbol knocks out the cyan");
     }
 }
