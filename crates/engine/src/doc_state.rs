@@ -1,5 +1,5 @@
 use super::error::{EngineError, Result};
-use super::history::{History, HistoryEntry};
+use super::history::{History, HistoryEntry, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
@@ -138,6 +138,12 @@ pub struct DocState {
     /// `corners` when it scales; a drag keeps the params of its last preview with the values that
     /// preview noted ([`Session::note_journal`]).
     pub last_transform: Option<LastTransform>,
+    /// The current history state's repeat value, saved when a history move preserves the live
+    /// value or when a transform updates the live value without a history edit. `None` uses the
+    /// live value ([`crate::history::TransformAgain::at`]).
+    pub(crate) history_transform_again: Option<TransformAgain>,
+    /// The last captured live repeat, shared by consecutive history entries.
+    cached_transform_again: TransformAgain,
     /// What Select → Reselect repeats, including the selection modes used by the reference.
     pub last_selection_cmd: Option<LastSelectionCommand>,
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
@@ -657,6 +663,8 @@ impl DocState {
             undo_group: None,
             effect_step: None,
             last_transform: None,
+            history_transform_again: None,
+            cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -957,12 +965,27 @@ impl DocState {
             e.recost_paints();
         }
     }
+
+    /// What Transform Again repeats now (`last_transform` and `last_perspective`), as a snapshot
+    /// that undo steps share while it stays the same.
+    pub(crate) fn live_transform_again(&mut self) -> TransformAgain {
+        self.cached_transform_again = self.cached_transform_again.capture(&self.last_transform, &self.last_perspective);
+        self.cached_transform_again.clone()
+    }
+
+    /// Keep `repeat`, which `last_transform` and `last_perspective` now hold, as the snapshot
+    /// [`DocState::live_transform_again`] shares.
+    pub(crate) fn cache_transform_again(&mut self, repeat: TransformAgain) {
+        self.cached_transform_again = repeat;
+    }
+
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits
     /// after it extend that step. A new step named after the effect in [`DocState::effect_step`]
     /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. The step keeps
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
-    /// with default-paint marks taken from the start of the undo group when one is open.
+    /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
+    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]).
     pub(crate) fn push_undo(
         &mut self,
         mut label: String,
@@ -989,6 +1012,7 @@ impl DocState {
         let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         e.gradient_marks = gradient_marks;
+        e.transform_again = TransformAgain::at(self);
         self.history.undo.push(e);
         let group_redo = self.undo_group.as_mut().map(|group| {
             group.earlier_redo.extend(group.redo.drain(..).filter(|e| !e.group_redo));
