@@ -1274,6 +1274,97 @@ fn a_click_without_an_edit_does_not_suspend_the_next_dialog_during_typing() {
     assert!(!s.dialog_preview_suspended(), "the next dialog can keep the typing before it previews");
 }
 
+/// An edit of the text at the Type tool's caret, made while a dialog's preview shows and with no press before it.
+type TextEdit = fn(&mut Session);
+
+/// Every edit the Type tool makes of its text while a dialog previews reads the text without the preview: the text it
+/// leaves is the text the same edit leaves with no dialog open, and one Undo takes back the edit alone.
+#[test]
+fn text_edits_during_a_dialog_preview_take_none_of_its_formatting() {
+    let edits: [(&str, bool, TextEdit); 9] = [
+        ("typed text", true, |s| drop(s.tool_text("ab", view()).unwrap())),
+        ("typed text in two inputs", true, |s| {
+            s.tool_typed_text("a", view()).unwrap();
+            s.tool_typed_text("b", view()).unwrap();
+        }),
+        ("marked text", true, |s| drop(s.tool_preedit("ab", None, view()).unwrap())),
+        ("an IME deletion", true, |s| drop(s.tool_ime_delete_surrounding(1, 1, vectorcraft_tools::SurroundingUnit::Chars, view()).unwrap())),
+        ("Enter", true, |s| drop(s.tool_key(ToolKey::Enter, Mods::default(), view()).unwrap())),
+        ("Backspace", true, |s| drop(s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap())),
+        ("Delete", true, |s| drop(s.tool_key(ToolKey::Delete, Mods::default(), view()).unwrap())),
+        ("Tab, a list level down", false, |s| drop(s.tool_key(ToolKey::Tab, Mods::default(), view()).unwrap())),
+        ("Alt+Right, a kerning step", false, |s| drop(s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap())),
+    ];
+    for real_time in [true, false] {
+        for (name, types, edit) in &edits {
+            let case = format!("{name}, real time {real_time}");
+            let run = |previews: bool| {
+                let (mut s, _) = session(real_time);
+                let text = json!({"x": 100, "y": 200, "text": "One\nTwo\nThree", "size": 12});
+                let id = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+                s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet"})).unwrap();
+                s.select_tool("type", view()).unwrap();
+                s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+                let before = s.doc().unwrap().doc.clone();
+                let steps = s.doc().unwrap().history.undo.len();
+                if previews {
+                    s.begin_interaction("Format").unwrap();
+                    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+                    let format = json!({"ids": [id], "leftIndent": 40, "listLevel": 3, "warichuLines": 4, "tracking": 100, "kerning": 50});
+                    s.preview("text.setFormat", &format).unwrap();
+                    assert_ne!(s.doc().unwrap().doc, before, "{case}: the preview shows");
+                }
+                edit(&mut s);
+                if previews {
+                    assert_eq!(s.dialog_preview_suspended(), *types, "{case}: the dialog waits for typing alone");
+                }
+                if s.in_interaction() {
+                    s.keep_typing().unwrap();
+                }
+                assert!(!s.dialog_preview_suspended(), "{case}");
+                let edited = s.doc().unwrap().doc.clone();
+                assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{case}: the edit is one step");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc().unwrap().doc, before, "{case}: Undo takes back the edit alone");
+                edited
+            };
+            assert_eq!(run(true), run(false), "{case}");
+        }
+    }
+}
+
+/// Keys and typed or IME text that leave the text as it is, as the keys that move the caret do, leave a dialog's
+/// preview on show.
+#[test]
+fn input_that_edits_no_text_leaves_a_dialog_preview_on_show() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "One\nTwo", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet"})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "listLevel": 3})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+
+    for key in [ToolKey::Left, ToolKey::Up, ToolKey::End] {
+        s.tool_key(key, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    }
+    for (key, caret) in [(ToolKey::Backspace, 0), (ToolKey::Delete, 7)] {
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": caret, "caret": caret}));
+        s.tool_key(key, Mods::default(), view()).unwrap();
+    }
+    s.tool_preedit("", None, view()).unwrap();
+    s.tool_ime_delete_surrounding(0, 1, vectorcraft_tools::SurroundingUnit::Chars, view()).unwrap();
+    s.tool_text("", view()).unwrap();
+    // Without the preview the paragraph is at the first list level already.
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+    s.tool_key(ToolKey::Tab, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview));
+    assert!(!s.dialog_preview_suspended());
+}
+
 /// A headless Place release after a failed dialog preview keeps the placement as its own undo step.
 #[test]
 fn a_place_release_after_a_failed_dialog_preview_has_its_own_undo_step() {
