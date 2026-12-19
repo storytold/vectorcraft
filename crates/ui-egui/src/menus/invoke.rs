@@ -446,7 +446,8 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
 /// one of them. Repeat Options checks its opening selection in the dialog and applies through the selection-based
 /// command.
 fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
-    if p.as_object().is_some_and(|o| !o.is_empty()) {
+    // Params that are not an empty object or omitted go to the command, which rejects a value that is not an object.
+    if !p.is_null() && p.as_object().is_none_or(|o| !o.is_empty()) {
         return false;
     }
     // Radial, Grid and Mirror with Preferences › General › Repeat › Open Repeat Options After Making

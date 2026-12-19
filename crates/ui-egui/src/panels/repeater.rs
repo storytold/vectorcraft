@@ -66,8 +66,9 @@ pub(crate) fn any_selected(app: &mut VectorcraftApp) -> bool {
     selected(app).is_some()
 }
 
-/// The options of Repeater Options in a dialog, in the panel's order: the Grid layout's own, then those of every
-/// layout. The layouts' option objects (`pathOptions` and the others) stay in the panel.
+/// The options of Repeater Options in a dialog, in the panel's order. Every layout reads the last seven
+/// ([`EVERY_LAYOUT_KEYS`]), most layouts read Rotation (`angle`, see [`dialog_keys`]), and the rest are the Grid
+/// layout's own. The layouts' option objects (`pathOptions` and the others) stay in the panel.
 pub(crate) const DIALOG_KEYS: &[&str] = &[
     "extentW",
     "extentH",

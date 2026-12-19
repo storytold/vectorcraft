@@ -13835,7 +13835,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   it, and their menu labels end in "…". OK applies the dialog's values as a second undo step after the make. Cancel
   also undoes a standalone make while its document is active, the make is still the last edit, and no undo group
   or interaction is open. If the history step changed after a standalone make (another edit or an Undo), or an
-  undo group or interaction is in progress, Cancel keeps the repeat and the status bar explains why. A make
+  undo group or interaction is in progress, Cancel leaves the document as it is and the status bar explains why. A make
   inside an open undo group joins the group's step and stays on Cancel. Calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
   the repeat only. When Cancel takes the make and its Undo out of the recorded Action, it also removes the make from
