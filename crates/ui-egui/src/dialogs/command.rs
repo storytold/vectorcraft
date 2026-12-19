@@ -116,13 +116,13 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
     };
     let fixed = match params.remove("__params") {
+        Some(_) if command == "object.repeat.options" => {
+            return Err("Repeat Options edits the selected repeats and takes no `__params`".into());
+        }
         Some(Value::Object(m)) => m,
         Some(_) => return Err("`__params` must be an object".into()),
         None => Map::new(),
     };
-    if command == "object.repeat.options" && !fixed.is_empty() {
-        return Err("Repeat Options edits the selected repeats and takes no `__params`".into());
-    }
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
     if command == "object.repeat.options"
@@ -152,8 +152,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid)).map(|st| st.history_restores);
     params.retain(|k, _| !k.starts_with("__"));
     let radial_mirror = app.session.prefs.repeat_preview_radial_mirror;
-    let previews =
-        first_selected_previews(app, command, repeat_targets.as_ref(), radial_mirror).unwrap_or_else(|| previews(command, &params, radial_mirror));
+    let previews = if repeat_targets.is_some() { first_selected_previews(app, radial_mirror) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
@@ -333,6 +332,10 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         open.preview.cancel(app);
     }
     let Some(CancelUndo { step: (uid, reverts, step), journal, command }) = open.undoes else { return };
+    // An edit a tool computes on another thread is applied before the history is checked: Undo would apply it
+    // first and then take it back instead of the make.
+    let requests = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, requests);
     let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
         app.status(tl!("Cancel did not undo the repeat because another document is active."));
         return;
@@ -522,47 +525,40 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     tr(lang, label).to_string()
 }
 
-/// Does this dialog show a Preview checkbox? Grid Repeat Options does: the public page for the
-/// grid options lists one, and the radial and mirror pages do not. Radial and Mirror Repeat Options
-/// do too while `radial_mirror` (Preferences › General › Repeat › Preview in Radial and Mirror
-/// Repeat Options) is on. Type on a Path Options does
-/// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
+/// Does this dialog show a Preview checkbox? Repeat Options is decided by its target
+/// ([`first_selected_previews`]). Type on a Path Options does (#5360), as public tutorials of the
+/// dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
 /// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
-fn previews(command: &str, opening: &Map<String, Value>, radial_mirror: bool) -> bool {
-    match command {
-        "object.repeat.options" => {
-            opening.contains_key("gridType") || (radial_mirror && (opening.contains_key("instances") || opening.contains_key("angle")))
-        }
+fn previews(command: &str) -> bool {
+    matches!(
+        command,
         "type.pathOptions"
-        | crate::addons::typetools::RELEASE
-        | crate::addons::image::REMOVE_BACKGROUND
-        | crate::addons::image::COLOR_MASK
-        | crate::addons::cutting::WEED
-        | crate::addons::cutting::BANNER
-        | crate::addons::cutting::NEST
-        | crate::addons::pathtools::BOUNDING_RECTANGLE
-        | crate::addons::pathtools::CENTERLINE
-        | crate::addons::pathtools::BOUNDING_CIRCLE => true,
-        _ => false,
-    }
+            | crate::addons::typetools::RELEASE
+            | crate::addons::image::REMOVE_BACKGROUND
+            | crate::addons::image::COLOR_MASK
+            | crate::addons::cutting::WEED
+            | crate::addons::cutting::BANNER
+            | crate::addons::cutting::NEST
+            | crate::addons::pathtools::BOUNDING_RECTANGLE
+            | crate::addons::pathtools::CENTERLINE
+            | crate::addons::pathtools::BOUNDING_CIRCLE
+    )
 }
 
 /// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
-/// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]): a Grid repeat does, and a Radial
-/// or Mirror repeat does while `radial_mirror` is on. `None` for other dialogs and when no repeat is selected.
-fn first_selected_previews(app: &VectorcraftApp, command: &str, targets: Option<&RepeatTargets>, radial_mirror: bool) -> Option<bool> {
-    if command != "object.repeat.options" || targets.is_none() {
-        return None;
-    }
-    let id = *vectorcraft_engine::cmd::selected_repeats(&app.session).first()?;
-    let NodeKind::Repeat(spec) = &app.session.active()?.doc.node(id)?.kind else { return None };
-    Some(match spec.kind {
+/// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid repeat does: the public page
+/// for the grid options lists a Preview checkbox, and the radial and mirror pages do not. A Radial or Mirror repeat
+/// does while `radial_mirror` (Preferences › General › Repeat › Preview in Radial and Mirror Repeat Options) is on.
+fn first_selected_previews(app: &VectorcraftApp, radial_mirror: bool) -> bool {
+    let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
+    let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };
+    match spec.kind {
         RepeatKind::Grid { .. } => true,
         RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => radial_mirror,
         RepeatKind::Repeater(_) => false,
-    })
+    }
 }
 
 /// The parameters the command runs with: the dialog's values and the fixed ones.
@@ -1178,7 +1174,7 @@ mod tests {
                     set(&mut app, "preview", json!(true));
                     set(&mut app, key, next.clone());
                 } else {
-                    assert!(refused.is_err() || !app.command_dialog.open.as_ref().unwrap().previews, "{make}");
+                    assert!(refused.is_err(), "{make}: no Preview checkbox to set");
                     assert_eq!(value(&app), first, "{make}: nothing previews");
                 }
                 answer_ok(&mut app);
@@ -1225,15 +1221,16 @@ mod tests {
             let radial = app.run("object.repeat.radial", json!({"ids": [b]})).unwrap()["id"].clone();
             assert!(grid.as_u64() < radial.as_u64(), "the Grid repeat is the older one");
             app.run("select.set", json!({"ids": [radial, grid]})).unwrap();
-            app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"radius": 40.0}})).unwrap();
-            let previews = app.command_dialog.open.as_ref().unwrap().previews;
-            assert_eq!(previews, on, "Radial first with the preference {on}");
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            let open = app.command_dialog.open.as_ref().unwrap();
+            assert!(open.opening.contains_key("radius") && !open.opening.contains_key("cols"), "the Radial repeat fills the fields");
+            assert_eq!(open.previews, on, "Radial first with the preference {on}");
         }
     }
 
     /// The selected repeat's option `key`, or `None` with no repeat selected.
     fn repeat_value(app: &VectorcraftApp, key: &str) -> Option<Value> {
-        crate::panels::pattern_options::repeat_fields(app).map(|(_, fields)| fields[key].clone())
+        crate::panels::pattern_options::repeat_fields(app).and_then(|(_, fields)| fields.get(key).cloned())
     }
 
     /// Object › Repeat › Radial, Grid and Mirror make the repeat at once. With Preferences › General › Repeat › Open
@@ -1265,6 +1262,17 @@ mod tests {
                 assert!(app.command_dialog.open.is_none());
                 assert!(repeat_value(&app, key).is_none(), "{make}: Cancel takes the repeat back");
                 assert_eq!(app.session.doc().unwrap().doc, before, "{make}: the document is as it was");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "{make}");
+
+                app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+                app.run("select.set", json!({"ids": [id]})).unwrap();
+                crate::menus::invoke(&mut app, make, json!({}));
+                set(&mut app, "preview", json!(true));
+                set(&mut app, key, next.clone());
+                assert_eq!(repeat_value(&app, key), Some(next.clone()), "{make}: the canvas follows the field");
+                answer_cancel(&mut app);
+                assert!(!app.session.in_interaction(), "{make}");
+                assert_eq!(app.session.doc().unwrap().doc, before, "{make}: Cancel takes back the preview and the make");
                 assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "{make}");
 
                 app.run("select.set", json!({"ids": [id]})).unwrap();
@@ -1346,6 +1354,38 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.step(), made);
         assert_eq!(app.ui.status, "Cancel did not undo the repeat because another edit is in progress.");
         app.run("edit.undoGroup.end", json!({})).unwrap();
+    }
+
+    /// A Shape Builder merge still computed on another thread when Cancel runs is applied and kept, and the repeat
+    /// stays.
+    #[test]
+    fn cancel_repeat_options_keeps_a_merge_on_another_thread() {
+        use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let shapes: Vec<Value> =
+            (0..40).map(|k| app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone()).collect();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let steps = app.session.doc().unwrap().history.undo.len();
+        app.run("select.set", json!({"ids": shapes})).unwrap();
+        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+        let view = app.view_info();
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
+        app.session.tool_poll(view, true).unwrap();
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+        assert!(app.session.tool_editing(), "the merge is being computed");
+
+        answer_cancel(&mut app);
+        let history = &app.session.doc().unwrap().history;
+        assert_eq!(history.undo.len(), steps + 1, "the merge is a step after the make");
+        assert_eq!(history.undo.last().unwrap().label, "Shape Builder");
+        assert_eq!(app.ui.status, "Cancel did not undo the repeat because the history changed after it was made.");
     }
 
     #[test]

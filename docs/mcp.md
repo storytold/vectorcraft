@@ -13979,7 +13979,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   inside an open undo group, they join the group's step. Cancel also undoes a standalone make while its document
   is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed
   after a standalone make (another edit or an Undo), or an undo group or interaction is in progress, Cancel leaves the
-  document as it is and the status bar explains why. A make inside an open undo group joins the group's step and stays
+  document as it is and the status bar explains why. After File › Revert, Cancel only closes the dialog. An edit a tool
+  is still computing (a Shape Builder merge) is applied first and counts as a later edit. A make inside an open undo group joins the group's step and stays
   on Cancel. A dialog opened in place of this one keeps the make. Calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
   the repeat only. With no command run between the make and Cancel, Cancel takes the make and its Undo out of the
