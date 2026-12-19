@@ -432,6 +432,18 @@ impl ScreenParams {
         Ok(())
     }
 
+    /// A form belongs to one PDF containing every page in its original order.
+    fn whole_pdf(&self, count: usize) -> Result<bool> {
+        if self.full_document {
+            return Ok(true);
+        }
+        if self.selection.is_some() || self.assets.is_some() || self.layers.is_some() || (count > 1 && self.pdfs.as_deref() != Some("single")) {
+            return Ok(false);
+        }
+        let picked = self.boards.resolve(count).map_err(|e| bad(C, e))?;
+        Ok(picked.is_none_or(|boards| boards.into_iter().eq(0..count)))
+    }
+
     /// `selection`: `None` without it, `Some(false)` for `one` file, `Some(true)` for `each` object.
     fn selection_mode(&self) -> Result<Option<bool>> {
         match self.selection.as_deref() {
@@ -1256,6 +1268,10 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
+    // Remove the document-wide form once, before deriving any individual files or bleed boxes.
+    let form = vectorcraft_pdf::has_form(&original) && rows.iter().any(|row| row.format.id == "pdf");
+    let omit_form = form && !o.whole_pdf(original.artboards.len())?;
+    let original = if omit_form { Arc::new(vectorcraft_pdf::without_form(&original).into_owned()) } else { original };
     // Include Bleed: each artboard grown by the document's bleed.
     let grown = o.include_bleed && original.setup.has_bleed();
     let doc = if grown {
@@ -1322,6 +1338,12 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         })
         .collect::<Result<Vec<_>>>()?;
     let st = s.doc()?;
+    if form && !omit_form {
+        // A later PDF row must not reject the form after an earlier row has written its files.
+        for row in rows.iter().filter(|row| row.format.id == "pdf") {
+            super::pdf::check_form_layout(C, &st.doc, &row.options)?;
+        }
+    }
     let link_paths = (st.path.clone(), st.links_from.clone());
     let export = ScreenExport {
         cmd: C,
@@ -1332,6 +1354,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         unused,
         trim_inner_lobes,
         crop_lobe_fallback,
+        omit_form,
         hidden: None,
         ungrown,
         link_paths,
@@ -1444,6 +1467,8 @@ pub struct ScreenExport {
     trim_inner_lobes: bool,
     /// Whether evaluating art for a crop kept a stroke's inner lobes.
     crop_lobe_fallback: bool,
+    /// The PDF files contain only part of a document that has interactive fields.
+    omit_form: bool,
     /// The export folder and the name the request that prepared the export may see it by, when the
     /// folder came from the `exportPreset` and is outside that request's read roots: the reply and
     /// the errors of [`ScreenExport::write`] name it as [`export_for_screens`] does.
@@ -1583,6 +1608,9 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let mut notes: Vec<Note> = Vec::new();
     for text in unused {
         add_note(&mut notes, Note::setting(text));
+    }
+    if export.omit_form {
+        add_note(&mut notes, Note::loss("PDF form fields were left out. To keep them, export all artboards in order as one PDF."));
     }
     if crop_lobe_fallback {
         add_note(&mut notes, Note::loss(STROKE_OUTLINE_LOBES));

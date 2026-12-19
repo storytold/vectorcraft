@@ -190,16 +190,33 @@ fn precision(cmd: &str, v: &Value) -> Result<u8> {
     Err(bad(cmd, format!("`{key}` must be a whole number between {min} and {max} (got {x})")))
 }
 
+/// The native document can keep a form even when the PDF drawn from its current
+/// artboards cannot. Only a form layout mismatch permits an artwork-only rendition.
+pub(super) fn rendition_warning(doc: &Document, p: &Value) -> Option<&'static str> {
+    if !vectorcraft_pdf::has_form(doc) || !super::super::bool_or(p, "pdfCompatible", true) {
+        return None;
+    }
+    // The embedded PDF uses the default page settings and every artboard in order.
+    match vectorcraft_pdf::check_form_layout(doc, &Default::default()) {
+        Err(vectorcraft_pdf::PdfError::BadSetting(reason)) if vectorcraft_pdf::is_form_loss(&reason) => {
+            Some("The project keeps the form fields. Its embedded PDF omits them because the page layout changed.")
+        }
+        _ => None,
+    }
+}
+
 /// The `.vectorcraft` file of `doc` with the options in `p`.
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Vec<u8>> {
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<super::Encoded> {
     let mut out = Vec::new();
-    encode_to(cmd, f, doc, p, &mut out)?;
-    Ok(out)
+    let warning = encode_to(cmd, f, doc, p, &mut out)?;
+    let mut encoded = super::Encoded::one(out);
+    encoded.warnings.extend(warning.map(str::to_owned));
+    Ok(encoded)
 }
 
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
 /// writer).
-pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<()> {
+pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Option<&'static str>> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art.
     let full = if so.include_linked || so.version < vectorcraft_format::PLACED_SINCE {
@@ -216,11 +233,13 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     if extras.preview {
         so.preview = preview_png(&drawn)?;
     }
+    let warning = rendition_warning(&drawn, p);
     if extras.pdf && !drawn.artboards.is_empty() {
         // Every artboard as PDF pages (no editing data: the file is the native document), dated by
         // the document's File Info, so the same document and dates give the same bytes.
         let at = drawn.metadata.modified.or(drawn.metadata.created);
-        so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), at)?.0);
+        let pages = if warning.is_some() { vectorcraft_pdf::without_form(&drawn) } else { Cow::Borrowed(drawn.as_ref()) };
+        so.pdf = Some(super::pdf::encode_at(cmd, &pages, &json!({ "range": "all", "preserveEditing": false }), at)?.0);
     }
     drop(drawn);
     let native = match full {
@@ -235,7 +254,8 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::with_readable_settings_folder(&native);
     so.pretty = so.pretty_fits(&native);
-    vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))
+    vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(warning)
 }
 
 /// `doc` with its path geometry rounded to `decimals` places, as [`vectorcraft_format::save_to`]

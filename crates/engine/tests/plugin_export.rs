@@ -147,6 +147,33 @@ fn the_exporter_is_given_the_native_file_s_json() {
     assert!(image.get("blob").is_some() && image.get("data").is_none(), "{image}");
 }
 
+/// Artwork exporters receive the editable objects, without the imported PDF's form data.
+#[test]
+fn an_artwork_exporter_receives_no_pdf_form_values() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with_catalog};
+
+    let page = PdfPage { entries: "/Annots [5 0 R]".into(), ..PdfPage::new(120.0, 80.0, "5 5 15 15 re f") };
+    let field = "<< /Subtype /Widget /FT /Tx /T (Flower) /V (Orchid) /Rect [10 30 90 50] >>";
+    let pdf = pdf_with_catalog(&[page], &[field], "/AcroForm << /Fields [5 0 R] >>", None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name":"flowers.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let marker = vectorcraft_format::base64_encode(b"Orchid");
+    let native = exported(&s.execute("document.save", &json!({"pdfCompatible":false})).unwrap());
+    let saved: Value = serde_json::from_slice(vectorcraft_format::json_part(&native)).unwrap();
+    assert!(saved["document"]["unknown"]["pdfAcroForm"].to_string().contains(&marker));
+
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.artwork", r#"["tsart"]"#, "{}"), Echo::Input));
+    let input = exported(&s.execute("document.export", &json!({"format":"plugin.test.artwork"})).unwrap());
+    let art: Value = serde_json::from_slice(&input).unwrap();
+    assert!(art["document"]["unknown"].get("pdfAcroForm").is_none());
+    assert!(!art.to_string().contains(&marker));
+    assert_eq!(art["document"]["layers"], saved["document"]["layers"]);
+
+    let output = exported(&s.execute("document.exportPdf", &json!({})).unwrap());
+    assert!(vectorcraft_pdf::open_pdf(&output, None).unwrap().has_form());
+    assert!(String::from_utf8_lossy(&output).contains("(Orchid)"));
+}
+
 /// What filter plug-ins keep with the document reaches an exporter with the rest of the document:
 /// a plotter's exporter finds the pens a setup filter kept (`document.unknown.pluginData`, by
 /// plug-in id).

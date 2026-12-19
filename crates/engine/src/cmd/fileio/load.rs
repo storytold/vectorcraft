@@ -1000,6 +1000,13 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }),
                 }
             })?;
+            // A form can change in another reader without changing the artwork's page hash.
+            // Both editing copies restore the art alone. Take the fields from the PDF itself.
+            if (read.2 || editing_data)
+                && let Ok(pdf) = &opened
+            {
+                pdf.restore_form(&mut read.0, opts.page_crop(pdf, format.id != "pdf"), &mut read.1);
+            }
             // The File Info of a file read from its pages or its editing copy.
             if !read.2 {
                 file_info = opened.as_ref().ok().map(|o| o.file_info());
@@ -2210,7 +2217,17 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_pdf::is_form_loss(note) || vectorcraft_eps::is_loss(note)
+}
+
+/// Revert keeps the tab, but the PDF on disk may now contain different fields.
+/// A clean reload clears only the guard for this source, never one from a different import.
+pub(super) fn refresh_pdf_losses(st: &mut crate::DocState, path: &str, warnings: &[String]) {
+    let losses: Vec<_> = warnings.iter().filter(|w| is_loss(w)).cloned().collect();
+    if !losses.is_empty() || st.imported_from.as_deref().is_some_and(|source| same_file(source, path)) {
+        st.imported_from = (!losses.is_empty()).then(|| path.to_owned());
+        st.import_losses = losses;
+    }
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

@@ -295,6 +295,17 @@ pub(super) fn check_page_options(cmd: &str, doc: &Document, p: &Value) -> Result
     flattener_options(cmd, &options.settings, p).map(drop)
 }
 
+const FORM_NEEDS_ARTBOARDS: &str = "use the original artboards to keep interactive PDF form fields";
+
+/// Check a complete PDF row before Export for Screens starts writing other files.
+pub(super) fn check_form_layout(cmd: &str, doc: &Document, p: &Value) -> Result<()> {
+    if super::encode::use_artboards(cmd, p)? == Some(false) {
+        return Err(bad(cmd, FORM_NEEDS_ARTBOARDS));
+    }
+    let opts = options_at(cmd, doc, p, None)?;
+    vectorcraft_pdf::check_form_layout(doc, &opts).map_err(|e| pdf_error(cmd, e))
+}
+
 /// Why a PDF of some artboards carries no editing data.
 pub const EDITING_NEEDS_EVERY_ARTBOARD: &str =
     "Preserve editing was left out: it needs a PDF of every artboard, in order (reopened, this one would show the others too)";
@@ -309,6 +320,9 @@ pub const EDITING_NEEDS_THE_ARTBOARDS: &str =
 /// artboards.
 pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
     let Some((art, mut q)) = art_page(cmd, doc, p)? else { return Ok(None) };
+    if vectorcraft_pdf::has_form(doc) {
+        return Err(bad(cmd, FORM_NEEDS_ARTBOARDS));
+    }
     let left_out = settings(cmd, &q)?.preserve_editing;
     if left_out && let Some(o) = q.as_object_mut() {
         o.insert("preserveEditing".into(), json!(false));
@@ -545,8 +559,11 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     let (full, placed) = crate::cmd::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
     let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
-    // The editing data leaves out an Export for Screens folder outside the read roots.
-    let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
+    // Keep the fields only in the PDF. A reader may change them without changing the art.
+    let native = || {
+        let art = vectorcraft_pdf::without_form(doc);
+        Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(&art), false))
+    };
     let private = |art: &Document| {
         let art = art.without_edit_modes();
         if !has_pasteboard_art(&art) {
