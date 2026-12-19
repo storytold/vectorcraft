@@ -895,6 +895,15 @@ impl FontFace {
             }
         }
     }
+    /// The other PostScript names of a font built from several of a file's fonts
+    /// ([`crate::build_merged_file_font`]); none for a font built from one.
+    pub fn merged_postscript_names(&self) -> Vec<String> {
+        let Some(f) = self.skrifa() else { return vec![] };
+        (crate::file_font::MERGED_NAME_ID..)
+            .take(crate::file_font::MAX_MERGED_NAMES)
+            .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
+            .collect()
+    }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {
         use skrifa::raw::TableProvider;
