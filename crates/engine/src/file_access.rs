@@ -626,6 +626,47 @@ fn check_write_guard(path: &Path) -> Result<(), String> {
     WRITE_GUARD.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g(path))
 }
 
+/// Given the path of each file the engine's file writers put in place on this thread
+/// ([`with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type WriteRecord = std::rc::Rc<dyn Fn(&Path)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITE_RECORD: RefCell<Option<WriteRecord>> = const { RefCell::new(None) };
+}
+
+/// Puts the write record it replaced back when dropped (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct RestoreWriteRecord(Option<WriteRecord>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RestoreWriteRecord {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        WRITE_RECORD.with(|r| *r.borrow_mut() = previous);
+    }
+}
+
+/// Runs `f` with `record` given the path of every file that the engine's file writers
+/// (`write_file`, `write_new_file` and the writers built on them) put in place on this thread,
+/// as each write completes. A write that fails, or a path that is only checked, is not given.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreWriteRecord(WRITE_RECORD.with(|r| r.replace(Some(record))));
+    f()
+}
+
+/// Gives `path`, where a file writer has just put a file, to this thread's write record
+/// ([`with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_written(path: &Path) {
+    let record = WRITE_RECORD.with(|r| r.borrow().clone());
+    if let Some(record) = record {
+        record(path);
+    }
+}
+
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {

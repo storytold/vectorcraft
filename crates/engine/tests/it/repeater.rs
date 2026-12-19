@@ -61,6 +61,10 @@ fn style_edits_sources_as_one_step_without_touching_the_boundary() {
     let replaced = s.execute("object.repeater.editSources", &json!({ "action": "replace", "source": block, "symbol": "Dash" })).unwrap();
     assert_eq!(replaced["sources"][0]["id"], block);
     assert_eq!(replaced["sources"][0]["symbol"], "Dash");
+    for unchanged in [json!({ "action": "replace", "source": block, "symbol": "Dash" }), json!({ "action": "move", "source": block, "to": 0 })] {
+        assert_eq!(s.execute("object.repeater.editSources", &unchanged).unwrap(), replaced);
+        assert_eq!(undo_steps(&s), before + 3, "{unchanged} changes nothing");
+    }
     assert!(s.execute("object.repeater.editSources", &json!({ "action": "remove", "source": boundary.0 })).is_err());
     assert_eq!(undo_steps(&s), before + 3);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -547,6 +551,28 @@ fn a_failed_batch_or_script_keeps_the_geometry_copied_before_it() {
 }
 
 #[test]
+fn a_failed_batch_or_script_keeps_the_geometry_presets_saved_before_it() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    let save = |name: &str| json!({"id":id,"name":name,"scope":"preset"});
+    s.execute("object.repeater.geometry.save", &save("Wide")).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let before = s.prefs.repeater_presets.clone();
+    let step = |name: &str| json!({"command":"object.repeater.geometry.save","params":save(name)});
+    // One step replaces a preset and the next adds one.
+    let failing = json!({"commands":[step("Wide"), step("Narrow"), {"command":"no.such.command","params":{}}]});
+    assert!(s.execute("command.batch", &failing).is_err());
+    assert_eq!(s.prefs.repeater_presets, before, "the failed batch");
+    let source = format!("vc.run('object.repeater.geometry.save', {}); throw new Error('stop');", save("Wide"));
+    assert!(s.execute("script.run", &json!({"name":"t.js","source":source})).is_err());
+    assert_eq!(s.prefs.repeater_presets, before, "the failed script");
+    s.execute("command.batch", &json!({"commands":[step("Wide"), step("Narrow")]})).unwrap();
+    assert_ne!(s.prefs.repeater_presets["Wide"], before["Wide"], "a batch that ends keeps what it saved");
+    assert!(s.prefs.repeater_presets.contains_key("Narrow"));
+}
+
+#[test]
 fn style_geometry_apply_records_resolved_style_and_preset() {
     for scope in ["style", "preset"] {
         let mut s = session();
@@ -647,6 +673,58 @@ fn nested_options_are_atomic() {
         let RepeatKind::Repeater(grid) = &spec.kind else { panic!("expected a Repeater grid at {id:?}") };
         assert_eq!(grid.content, 50.0, "{id:?}");
     }
+}
+
+#[test]
+fn style_edits_keep_the_enclosing_repeater_valid() {
+    let enclose = |s: &mut Session, inner: NodeId, options: Value| {
+        let boundary = rect(s, 0.0, 0.0, 200.0, 200.0);
+        let mut params = options;
+        params["ids"] = json!([inner.0, boundary.0]);
+        params["boundary"] = json!(boundary.0);
+        s.execute("object.repeater.make", &params).unwrap();
+    };
+    let refused = |s: &mut Session, command: &str, params: &Value| {
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(s);
+        assert!(s.execute(command, params).is_err(), "{command}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(s), steps);
+    };
+
+    // Unclipped copies at no size leave the enclosing Grid nothing to fit in a cell.
+    let mut s = session();
+    shapes(&mut s);
+    let params = json!({"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true,"content":0});
+    let inner = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    s.execute("object.repeater.options", &json!({"ids":[inner.0],"clipped":false})).unwrap();
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id":inner.0})).unwrap();
+    s.execute("object.repeater.geometry.save", &json!({"id":inner.0,"name":"Unclipped"})).unwrap();
+    s.execute("object.repeater.options", &json!({"ids":[inner.0],"clipped":true})).unwrap();
+    for (command, params) in [
+        ("object.repeater.geometry.paste", json!({"id":inner.0,"data":packet})),
+        ("object.repeater.geometry.apply", json!({"id":inner.0,"name":"Unclipped"})),
+    ] {
+        // The inner Repeater takes the geometry while no other Repeater holds it.
+        assert_eq!(s.execute(command, &params).unwrap()["changed"], true, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    enclose(&mut s, inner, json!({}));
+    refused(&mut s, "object.repeater.geometry.paste", &json!({"id":inner.0,"data":packet}));
+    refused(&mut s, "object.repeater.geometry.apply", &json!({"id":inner.0,"name":"Unclipped"}));
+
+    // Without its large source the inner Repeater is so low that the waves one copy's height apart
+    // pass the enclosing layout's work limit.
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let dash = rect(&mut s, 5.0, 5.0, 1.0, 0.05);
+    let params = json!({"ids":[boundary.0,square.0,dash.0],"boundary":boundary.0,"geometry":"random","scatterOptions":{"count":1},"clipped":false});
+    let inner = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    let remove = json!({"id":inner.0,"action":"remove","source":square.0});
+    s.execute("object.repeater.editSources", &remove).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    enclose(&mut s, inner, json!({"geometry":"waves","pathOptions":{"gap":0,"spacing":10,"amplitude":2000,"frequency":1}}));
+    refused(&mut s, "object.repeater.editSources", &remove);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, 
 
 use super::super::brushsym::{natural_size, place_xf};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, id_param, str_param};
-use super::{repeaters, validate_containing, validate_template_sources};
+use super::{layouts_valid, repeaters, replacing, validate_containing, validate_template_sources};
 
 const LIST: &str = "object.repeater.sources";
 const EDIT: &str = "object.repeater.editSources";
@@ -29,7 +29,7 @@ pub(super) fn specs() -> [CommandSpec; 2] {
             "Edit Repeater Sources",
             [],
             None,
-            "{id?: Repeater, action: add|replace|remove|move, symbol?: name (add or replace), source?: source id (replace, remove or move), to?: zero-based index (move)} edit the source list as one undo step → {id, sources: [{id, name, symbol}]}",
+            "{id?: Repeater, action: add|replace|remove|move, symbol?: name (add or replace), source?: source id (replace, remove or move), to?: zero-based index (move)} edit the source list as one undo step; no undo step when nothing changes → {id, sources: [{id, name, symbol}]}",
             has_doc,
             edit
         ),
@@ -137,14 +137,11 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     if let RepeatKind::Repeater(grid) = &proposal.kind {
         validate_template_sources(&proposal, grid, doc, EDIT)?;
     }
-    if !proposal.repeater_fit_valid_with_doc(doc) {
+    let staged = replacing(doc, id, &proposal);
+    validate_containing(doc, &staged, &[id], EDIT)?;
+    if !layouts_valid(&staged, &[id]) {
         return Err(bad(EDIT, "the source list exceeds the Repeater layout limits"));
     }
-    let mut staged = (**doc).clone();
-    if let Some(node) = staged.node_mut(id) {
-        node.kind = NodeKind::Repeat(proposal.clone());
-    }
-    validate_containing(doc, &staged, &[id], EDIT)?;
     s.edit("Edit Repeater Sources", |doc, _| {
         if let Some(index) = added {
             Arc::make_mut(&mut proposal.source[index]).id = doc.alloc_id();

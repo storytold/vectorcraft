@@ -244,6 +244,36 @@ fn a_selection_click_that_hits_nothing_walks_the_document_once() {
     assert_eq!(objects_at(&d, p, INTERIORS, None), vec![frame]);
 }
 
+/// Asked for in two steps, the hit without and then with unfilled interiors is the one a hit test gives, and both
+/// together test no more leaves than one hit test with them: over nothing, inside an unfilled path and over a stroke.
+#[test]
+fn a_hit_test_in_two_steps_tests_the_leaves_of_one() {
+    let mut d = Document::new(300.0, 300.0);
+    for i in 0..10 {
+        let corner = open_corner(&mut d, f64::from(i));
+        d.insert(Some(d.layers[0].id), 99, corner).unwrap();
+    }
+    let frame = d.alloc_id();
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::path(frame, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), look)).unwrap();
+    for (p, interior) in [(Point::new(250.0, 250.0), false), (Point::new(50.0, 50.0), true), (Point::new(200.0, 150.0), false)] {
+        let (both, at_once) = leaves_tested(|| hit_test(&d, p, INTERIORS));
+        let ((first, rest), in_steps) = leaves_tested(|| {
+            let (hit, passed) = hit_test_noting_unfilled_interiors(&d, p, SELECTING);
+            assert_eq!(passed, interior, "{p:?}");
+            (hit, passed.then(|| hit_test_in_unfilled_interiors(&d, p, SELECTING)).flatten())
+        });
+        assert_eq!(first, hit_test(&d, p, SELECTING), "{p:?}");
+        assert_eq!(first.or(rest), both, "{p:?}");
+        assert_eq!(in_steps, at_once, "{p:?}");
+    }
+    // By path only and in Outline view no hit test looks inside, so there is no second step.
+    for opt in [HitOptions { path_only: true, ..INTERIORS }, HitOptions { outline: true, ..INTERIORS }] {
+        assert_eq!(hit_test_noting_unfilled_interiors(&d, Point::new(50.0, 50.0), opt), (None, false));
+    }
+}
+
 /// A hit test that does not look inside unfilled closed paths measures none of their interiors.
 #[test]
 fn a_hit_test_without_unfilled_interiors_measures_no_interior() {
@@ -1779,6 +1809,130 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
     assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
+}
+
+/// The leading key `id` of a blend, off to the upper left, and the options of the blend: its spine
+/// leaves that key to the right and then runs down through (10, 30) to (10, 230), where its two
+/// other keys sit, each turned a quarter turn by Align to Path.
+fn lead_and_turning_spec(id: NodeId) -> (Arc<Node>, crate::live::BlendSpec) {
+    let lead = Node::path(id, shapes::rectangle(Rect::new(-220.0, -155.0, -180.0, -145.0)), Appearance::default_art());
+    let points = [Point::new(-200.0, -150.0), Point::new(10.0, -150.0), Point::new(10.0, 30.0), Point::new(10.0, 230.0)];
+    let spec = crate::live::BlendSpec {
+        spacing: crate::live::BlendSpacing::Steps(1),
+        spine: Some(craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false))),
+        key_anchors: vec![0, 2, 3],
+        orientation: crate::live::BlendOrientation::AlignToPath,
+        ..Default::default()
+    };
+    (Arc::new(lead), spec)
+}
+
+/// A blend on a replaced spine draws its keys moved onto the spine. Clicks pick a key where it is
+/// drawn, as the key itself (Direct and Group Selection), and not at its stored place, where
+/// nothing is drawn.
+#[test]
+fn keys_on_a_replaced_spine_are_hit_where_they_are_drawn() {
+    // Bars 40 pt wide and 10 pt tall, centered on the ends of the last, vertical stretch of a spine.
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    // After the leading key, the first bar is in a group and the last in a compound path.
+    let (blend, first, last, key, member) = (NodeId(1010), NodeId(1011), NodeId(1012), NodeId(1013), NodeId(1014));
+    let compound = Arc::new(Node::new(last, NodeKind::Compound { children: vec![bar(member, 230.0)], rule: Default::default() }));
+    let (lead, spec) = lead_and_turning_spec(NodeId(1015));
+    let children = vec![lead, Arc::new(Node::group(key, vec![bar(first, 30.0)])), compound];
+    let node = Node::new(blend, NodeKind::Blend { children, spec: Box::new(spec) });
+    // Align to Path turns the first bar a quarter turn about its center: from (-10, 25)-(30, 35)
+    // to (5, 10)-(15, 50). It is drawn after the leading key and a step.
+    let drawn = crate::live::expand_live(&node).get(2).and_then(Node::geometric_bounds).expect("the first bar is drawn");
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(near(drawn.x0, 5.0) && near(drawn.y0, 10.0) && near(drawn.x1, 15.0) && near(drawn.y1, 50.0), "{drawn:?}");
+    let (stored_edge, drawn_edge) = (Point::new(30.0, 30.0), Point::new(10.0, 10.0));
+    let (stored_inside, drawn_inside) = (Point::new(25.0, 30.0), Point::new(10.0, 15.0));
+
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, node.clone()).unwrap();
+    for opt in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
+        let hit = hit_test(&d, drawn_edge, opt).map(|h| (h.leaf, h.ancestry.contains(&blend) && h.ancestry.contains(&key)));
+        assert_eq!(hit, Some((first, true)), "the key's own art, inside the blend");
+        assert_eq!(hit_test(&d, stored_edge, opt), None, "nothing is drawn at the key's stored outline");
+        assert_eq!(objects_at(&d, drawn_edge, opt, None), vec![blend]);
+        assert!(objects_at(&d, stored_edge, opt, None).is_empty());
+        assert_eq!(leaves_at(&d, drawn_edge, opt).first().map(|h| h.leaf), Some(first));
+        assert!(leaves_at(&d, stored_edge, opt).is_empty());
+        // In isolation mode, inside the blend, inside the key, or with the bar alone isolated.
+        for scope in [blend, key, first] {
+            let opt = HitOptions { scope: Some(scope), ..opt };
+            assert_eq!(hit_test(&d, drawn_edge, opt).map(|h| h.leaf), Some(first), "isolating {scope:?}");
+            assert_eq!(hit_test(&d, stored_edge, opt), None, "isolating {scope:?}");
+            assert_eq!(leaves_at(&d, drawn_edge, opt).first().map(|h| h.leaf), Some(first), "isolating {scope:?}");
+            assert!(leaves_at(&d, stored_edge, opt).is_empty(), "isolating {scope:?}");
+        }
+    }
+    // The last key's compound path picks its member where it is drawn, turned to (5, 210)-(15, 250),
+    // and not on its stored right edge.
+    let tol = HitOptions::default().tol;
+    assert_eq!(compound_part_hit(&d, last, Point::new(10.0, 210.0), tol), Some(member));
+    assert_eq!(compound_part_hit(&d, last, Point::new(30.0, 230.0), tol), None);
+    let opt = HitOptions::default();
+    assert_eq!(hit_test(&d, drawn_inside, opt).map(|h| h.leaf), Some(first));
+    assert_ne!(hit_test(&d, stored_inside, opt).map(|h| h.leaf), Some(first));
+    // Locked, the key is listed where it is drawn, not at its stored place, also in isolation.
+    if let Some(key) = d.node_mut(first) {
+        key.locked = true;
+    }
+    for scope in [None, Some(blend), Some(key), Some(first)] {
+        let opt = HitOptions { scope, ..opt };
+        assert_eq!(locked_objects_at(&d, drawn_inside, opt), vec![first], "isolating {scope:?}");
+        assert!(locked_objects_at(&d, stored_inside, opt).is_empty(), "isolating {scope:?}");
+    }
+
+    // In a clip group whose mask covers the first key's stored place and not where it is drawn
+    // above and below that, the selected key is hidden by the mask where it is drawn.
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let mut mask = Node::path(NodeId(1020), shapes::rectangle(Rect::new(-5.0, 20.0, 40.0, 40.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+        *clipping = true;
+    }
+    d.insert(Some(l), 0, Node::new(NodeId(1021), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(node)], clip: true })).unwrap();
+    assert_eq!(selected_hidden_at(&d, drawn_inside, opt, &[first]), Some(first));
+    assert_eq!(selected_hidden_at(&d, Point::new(25.0, 45.0), opt, &[first]), None, "beside the key as it is drawn");
+    // The key's stored left edge, outside the mask, where nothing is drawn.
+    let path_only = HitOptions { path_only: true, ..Default::default() };
+    for selected in [first, key, blend] {
+        assert_eq!(selected_hidden_at(&d, Point::new(-10.0, 30.0), path_only, &[selected]), None);
+        assert_eq!(selected_hidden_at(&d, drawn_edge, path_only, &[selected]), Some(selected));
+    }
+}
+
+/// Hit tests and transform lookups reuse the placement of turned keys until the blend changes.
+#[test]
+fn moving_over_a_blend_with_turned_keys_places_them_once_until_it_changes() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let (blend, first, last, member) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let compound = Arc::new(Node::new(last, NodeKind::Compound { children: vec![bar(member, 230.0)], rule: Default::default() }));
+    let keys = vec![lead, bar(first, 30.0), compound];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    let placed = || crate::blend::PLACED_EVALUATED.with(std::cell::Cell::get);
+    let opt = HitOptions { path_only: true, ..Default::default() };
+    let before = placed();
+    for y in [10.0, 30.0, 50.0] {
+        assert_eq!(hit_test(&d, Point::new(5.0, y), opt).map(|h| h.leaf), Some(first));
+    }
+    assert_eq!(placed(), before + 1);
+    for y in [210.0, 230.0, 250.0] {
+        assert_ne!(drawn_transform(&d, last), craft_geom::Affine::IDENTITY);
+        assert_eq!(compound_part_hit(&d, last, Point::new(10.0, y), opt.tol), Some(member));
+    }
+    assert_eq!(placed(), before + 1);
+    if let Some(NodeKind::Blend { spec, .. }) = d.node_mut(blend).map(|n| &mut n.kind) {
+        spec.spacing = crate::live::BlendSpacing::Steps(2);
+    }
+    assert_eq!(hit_test(&d, Point::new(5.0, 30.0), opt).map(|h| h.leaf), Some(first));
+    assert_eq!(placed(), before + 2);
 }
 
 /// Outline clicks reach the art of a clip group inside an envelope, even past the clipping path.

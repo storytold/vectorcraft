@@ -220,8 +220,9 @@ fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Docum
     Ok(())
 }
 
-/// Check the Repeaters that hold the `edited` ones in `staged`, the document `doc` after the edit:
-/// each still lays out, and a Template Repeater that had a source to place in `doc` still has one.
+/// Check the Template Repeaters that hold the `edited` ones in `staged`, the document `doc` after
+/// the edit: each one that had a source to place in `doc` still has one. [`layouts_valid`] checks
+/// that every Repeater around the edited ones lays out.
 fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
     let mut seen = HashSet::new();
     for id in edited.iter().flat_map(|id| staged.ancestry(*id).unwrap_or_default()) {
@@ -236,9 +237,6 @@ fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd
             && validate_template_sources(was, old, doc, cmd).is_ok()
         {
             return Err(bad(cmd, "the Template Repeater around this one needs a named source with positive width and height"));
-        }
-        if !edited.contains(&id) && !spec.repeater_fit_valid_with_doc(staged) {
-            return Err(bad(cmd, "the Repeater around this one must keep finite copy transforms within the layout work limit"));
         }
     }
     Ok(())
@@ -964,6 +962,31 @@ fn grid_of(s: &Session, id: NodeId) -> Option<RepeaterGrid> {
     }
 }
 
+/// Whether the Repeaters `changed` in `staged`, and each Repeater that holds one of them, produce
+/// finite copy transforms within the layout work limit.
+fn layouts_valid(staged: &Document, changed: &[NodeId]) -> bool {
+    let affected: HashSet<_> = changed.iter().flat_map(|id| std::iter::once(*id).chain(staged.ancestry(*id).unwrap_or_default())).collect();
+    let mut valid = true;
+    staged.walk(|n| {
+        if let NodeKind::Repeat(spec) = &n.kind
+            && matches!(spec.kind, RepeatKind::Repeater(_))
+            && affected.contains(&n.id)
+        {
+            valid &= spec.repeater_fit_valid_with_doc(staged);
+        }
+    });
+    valid
+}
+
+/// `doc` with `spec` in place of Repeater `id`.
+fn replacing(doc: &Document, id: NodeId, spec: &RepeatSpec) -> Document {
+    let mut staged = doc.clone();
+    if let Some(node) = staged.node_mut(id) {
+        node.kind = NodeKind::Repeat(spec.clone());
+    }
+    staged
+}
+
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeater.options";
     let reps = repeaters(s, p, C)?;
@@ -1006,17 +1029,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "changed": 0 }));
     }
     validate_containing(doc, &staged, &reps, C)?;
-    let affected: std::collections::HashSet<_> = reps.iter().copied().collect();
-    let mut valid = true;
-    staged.walk(|n| {
-        if let NodeKind::Repeat(spec) = &n.kind
-            && matches!(spec.kind, RepeatKind::Repeater(_))
-            && affected.contains(&n.id)
-        {
-            valid &= spec.repeater_fit_valid_with_doc(&staged);
-        }
-    });
-    if !valid {
+    if !layouts_valid(&staged, &reps) {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }
     let changed = changes.len();

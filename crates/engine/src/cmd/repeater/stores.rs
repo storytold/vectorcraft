@@ -8,7 +8,7 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param};
 use super::sources::{read, target};
-use super::{boundary_distortion, sample_backdrop, validate_containing, validate_template_sources};
+use super::{boundary_distortion, layouts_valid, replacing, sample_backdrop, validate_containing, validate_template_sources};
 
 const COPY: &str = "object.repeater.geometry.copy";
 const PASTE: &str = "object.repeater.geometry.paste";
@@ -24,7 +24,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Copy Repeater Geometry",
             [],
             None,
-            "{id?: Repeater} copy its geometry into the session clipboard → {format, geometry}",
+            "{id?: Repeater} copy its geometry into the session clipboard; refused from outside a script, or a plug-in that calls commands, while it runs → {format, geometry}",
             has_doc,
             copy
         ),
@@ -33,7 +33,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Paste Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, data?: {format, geometry} (otherwise the session clipboard)} apply copied geometry in one undo step → {changed}",
+            "{id?: Repeater, data?: {format, geometry} (otherwise the session clipboard)} apply copied geometry in one undo step; no undo step when nothing changes → {changed}",
             has_doc,
             paste
         ),
@@ -42,7 +42,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Save Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, name, scope?: style|preset (style by default)} save its geometry as a reusable style in the drawing or a preset in preferences → {name}",
+            "{id?: Repeater, name, scope?: style|preset (style by default)} save its geometry as a reusable style in the drawing or a preset in preferences; a command.batch that fails takes back either one → {name}",
             has_doc,
             save
         ),
@@ -60,7 +60,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Apply Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup)} apply a saved geometry in one undo step → {changed}",
+            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup)} apply a saved geometry in one undo step; no undo step when nothing changes → {changed}",
             has_doc,
             apply
         ),
@@ -193,14 +193,11 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
         return Ok(json!({ "changed": false }));
     }
     spec.kind = kind;
-    if !spec.repeater_fit_valid_with_doc(doc) {
+    let staged = replacing(doc, id, &spec);
+    validate_containing(doc, &staged, &[id], command)?;
+    if !layouts_valid(&staged, &[id]) {
         return Err(bad(command, "the geometry exceeds the Repeater layout limits"));
     }
-    let mut staged = (**doc).clone();
-    if let Some(node) = staged.node_mut(id) {
-        node.kind = NodeKind::Repeat(spec.clone());
-    }
-    validate_containing(doc, &staged, &[id], command)?;
     s.edit("Set Repeater Geometry", |doc, _| {
         let node = doc.node_mut(id).ok_or_else(|| bad(command, "the Repeater no longer exists"))?;
         node.kind = NodeKind::Repeat(spec);
