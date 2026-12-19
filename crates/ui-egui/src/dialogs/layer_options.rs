@@ -24,7 +24,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{FormDialog, ResetFooter, ResetPick};
 use craft::ui::runtime::env::{Label, UnitKind};
-use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::overlay::{Backdrop, CloseReason};
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::{NumberField, TextField};
 use serde_json::{Value, json};
@@ -485,28 +485,34 @@ impl StackDialog for LayerOptionsDialog {
         Some(KEY)
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<LayerOptionsValue>> {
+    fn show(&mut self, ui: &mut egui::Ui, stack: &DialogStack) -> Option<DialogResult<LayerOptionsValue>> {
+        let id = self.id;
         let finish = self.held.is_accepted();
         let refusal = self.held.refusal().map(|(reason, _)| reason.clone());
         let requested = RefCell::new(None);
         let latest = RefCell::new(None);
         let footer = ResetFooter::new(ui, None, true);
-        let shown = FormDialog::new(self.value.heading(), Bind::bound(&mut self.value))
+        let mut form = FormDialog::new(self.value.heading(), Bind::bound(&mut self.value))
             .opened(Bind::bound(&mut self.open))
             .accept_stays_open(true)
-            .ok_enabled(!self.held.is_waiting())
-            .show(ui, |ui, form, v| {
-                // A measuring run closes nothing: the real run of the same pass makes the close.
-                if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
-                    form.request_close_as(CloseReason::Activated);
-                }
-                body(ui, v, &requested);
-                if let Some(reason) = &refusal {
-                    Text::new(reason.clone()).tone(Tone::Bad).show(ui);
-                }
-                *latest.borrow_mut() = Some(v.clone());
-                true
-            });
+            .ok_enabled(!self.held.is_waiting());
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
+        if stack.has_child(id) {
+            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
+        }
+        let shown = form.show(ui, |ui, form, v| {
+            // A measuring run closes nothing: the real run of the same pass makes the close.
+            if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
+                form.request_close_as(CloseReason::Activated);
+            }
+            body(ui, v, &requested);
+            if let Some(reason) = &refusal {
+                Text::new(reason.clone()).tone(Tone::Bad).show(ui);
+            }
+            *latest.borrow_mut() = Some(v.clone());
+            true
+        });
         if let Some(request) = requested.into_inner() {
             self.color_request = Some(request);
         }

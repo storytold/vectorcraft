@@ -28,7 +28,7 @@ use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::measure;
-use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::overlay::{Backdrop, CloseReason};
 use craft::ui::runtime::requests::{ColorRequest, HostAnswer};
 use craft::ui::sections::GroupBox;
 use craft::ui::style::TypeRole;
@@ -272,7 +272,8 @@ impl StackDialog for DimensionDialog {
         self.requests.cancel();
     }
 
-    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<DimensionOptions>> {
+    fn show(&mut self, ui: &mut Ui, stack: &DialogStack) -> Option<DialogResult<DimensionOptions>> {
+        let id = self.id;
         let DimensionDialog { draft, opened, font, filters, requests, held, .. } = self;
         let finish = held.is_accepted();
         let reset = ResetFooter::new(ui, None, true);
@@ -286,6 +287,11 @@ impl StackDialog for DimensionDialog {
             .answers(requests.take_answers());
         if let Some(reason) = invalid {
             dialog = dialog.ok_reason(reason);
+        }
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
+        if stack.has_child(id) {
+            dialog = dialog.shaped(|dialog| dialog.backdrop(Backdrop::None));
         }
         let shown = dialog.show(ui, |ui, form, o| {
             // A measuring run closes nothing: the real run of the pass makes the close.

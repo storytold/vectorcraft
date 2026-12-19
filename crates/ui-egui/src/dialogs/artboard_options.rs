@@ -32,7 +32,7 @@ use craft::ui::patterns::form_dialogs::HostRequests; // PLAN: assumed re-export 
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog, ResetFooter, ResetPick};
 use craft::ui::pickers::{Anchor9, ReferencePoint, ReferencePointLook};
 use craft::ui::runtime::env::{Label, LengthUnits};
-use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::overlay::{Backdrop, CloseReason};
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::{NumberField, TextField};
 use craft_geom::{Point, Rect};
@@ -189,28 +189,33 @@ impl StackDialog for ArtboardOptionsDialog {
         Some(KIND)
     }
 
-    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<ArtboardOptionsValue>> {
+    fn show(&mut self, ui: &mut Ui, stack: &DialogStack) -> Option<DialogResult<ArtboardOptionsValue>> {
+        let id = self.id;
         let finish = self.held.is_accepted();
         let footer = ResetFooter::new(ui, None, true);
         let refusal = self.held.refusal().map(|(reason, at)| (reason.as_str().to_string(), at.clone()));
         let setup = &self.setup;
         let latest = Cell::new(None);
-        let shown = FormDialog::new(tl!("Artboard Options"), Bind::bound(&mut self.value))
-            .accept_stays_open(true)
-            .ok_enabled(!self.held.is_waiting())
-            .show(ui, |ui, cx, v| {
-                // A measuring run closes nothing: the real run of the pass makes the close.
-                if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
-                    cx.request_close_as(CloseReason::Activated);
-                }
-                body(ui, cx, v, setup);
-                if let Some((reason, at)) = refusal.as_ref().filter(|(_, at)| at == v) {
-                    let _ = at;
-                    Text::new(reason.clone()).tone(Tone::Bad).show(ui);
-                }
-                latest.set(Some(v.clone()));
-                true
-            });
+        let mut form =
+            FormDialog::new(tl!("Artboard Options"), Bind::bound(&mut self.value)).accept_stays_open(true).ok_enabled(!self.held.is_waiting());
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
+        if stack.has_child(id) {
+            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
+        }
+        let shown = form.show(ui, |ui, cx, v| {
+            // A measuring run closes nothing: the real run of the pass makes the close.
+            if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
+                cx.request_close_as(CloseReason::Activated);
+            }
+            body(ui, cx, v, setup);
+            if let Some((reason, at)) = refusal.as_ref().filter(|(_, at)| at == v) {
+                let _ = at;
+                Text::new(reason.clone()).tone(Tone::Bad).show(ui);
+            }
+            latest.set(Some(v.clone()));
+            true
+        });
         self.requests.extend(shown.requests);
         if matches!(footer.pick(shown.picked), Some(ResetPick::Accept))
             && let Some(value) = latest.take()
