@@ -2510,6 +2510,27 @@ fn lp_click(t: &mut LivePaintSelectionTool, cx: &ToolContext, down: PointerEvent
     t.pointer(cx, &PointerEvent { kind: PointerKind::Up, ..down })
 }
 
+/// Ordinary edge focus, click selection and Shift toggling target the same eligible part.
+#[test]
+fn live_paint_selection_plain_edge_hover_and_click_agree() {
+    let (d, _group, face, edge) = live_group_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut tool = LivePaintSelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Move, 75.0, 25.0));
+    assert_eq!(tool.cursor(&cx, Point::new(75.0, 25.0), Mods::default()), Cursor::LivePaintSelectFace);
+    assert_eq!(lp_click(&mut tool, &cx, ev(PointerKind::Down, 75.0, 25.0)), vec![Action::Exec("select.set".into(), json!({"ids": [face.0]}))]);
+    tool.pointer(&cx, &ev(PointerKind::Move, 51.0, 25.0));
+    assert_eq!(tool.cursor(&cx, Point::new(51.0, 25.0), Mods::default()), Cursor::LivePaintSelectEdge);
+    let overlays = tool.overlays(&cx);
+    let [Overlay::Path { path, .. }] = overlays.as_slice() else { panic!("the focused edge is highlighted: {overlays:?}") };
+    assert_eq!(*path, d.node(edge).unwrap().path_data().unwrap().to_bezpath());
+    assert_eq!(lp_click(&mut tool, &cx, ev(PointerKind::Down, 51.0, 25.0)), vec![Action::Exec("select.set".into(), json!({"ids": [edge.0]}))]);
+    let shift = Mods { shift: true, ..Default::default() };
+    assert_eq!(lp_click(&mut tool, &cx, ev(PointerKind::Down, 51.0, 25.0).with_mods(shift)), vec![Action::Exec("select.toggle".into(), json!({"id": edge.0}))]);
+}
+
 #[test]
 fn live_paint_selection_selects_faces() {
     let (d, _gid, f2, e) = live_group_doc();
