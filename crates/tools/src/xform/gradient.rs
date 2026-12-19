@@ -51,6 +51,7 @@ use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
+use crate::direct::{shared_to_stored, to_stored};
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -675,7 +676,9 @@ impl GradientTool {
             Grab::Art => {
                 let end = place(g.start, p);
                 g.vector = Some((g.start, end));
-                ("paint.setGradientGeom", Self::geom_params(cx, g.start, end))
+                // One vector goes to every selected object, in their stored coordinates.
+                let stored = shared_to_stored(cx, cx.selection.objects.iter().copied());
+                ("paint.setGradientGeom", Self::geom_params(cx, stored * g.start, stored * end))
             }
             Grab::Move { geom, .. } => {
                 // The start handle snaps; Shift constrains the move.
@@ -774,7 +777,9 @@ impl GradientTool {
                 let Some(n) = selected_paint_at(cx, p) else { return vec![] };
                 let row = click_row(cx, &n);
                 let Some(v) = click_vector(cx, &n, row) else { return vec![] };
-                let mut params = Self::geom_params(cx, g.start, g.start + v);
+                // The gradient is stored with the object, which a blend may draw moved and turned.
+                let start = to_stored(cx, n.id) * g.start;
+                let mut params = Self::geom_params(cx, start, start + v);
                 // Without `ids`, the engine refuses the gradient while an object of a dynamic symbol
                 // instance's art is selected.
                 if cx.selection.symbol_part.is_some() {

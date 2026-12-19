@@ -1781,28 +1781,38 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
 }
 
+/// The leading key `id` of a blend, off to the upper left, and the options of the blend: its spine
+/// leaves that key to the right and then runs down through (10, 30) to (10, 230), where its two
+/// other keys sit, each turned a quarter turn by Align to Path.
+fn lead_and_turning_spec(id: NodeId) -> (Arc<Node>, crate::live::BlendSpec) {
+    let lead = Node::path(id, shapes::rectangle(Rect::new(-220.0, -155.0, -180.0, -145.0)), Appearance::default_art());
+    let points = [Point::new(-200.0, -150.0), Point::new(10.0, -150.0), Point::new(10.0, 30.0), Point::new(10.0, 230.0)];
+    let spec = crate::live::BlendSpec {
+        spacing: crate::live::BlendSpacing::Steps(1),
+        spine: Some(craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false))),
+        key_anchors: vec![0, 2, 3],
+        orientation: crate::live::BlendOrientation::AlignToPath,
+        ..Default::default()
+    };
+    (Arc::new(lead), spec)
+}
+
 /// A blend on a replaced spine draws its keys moved onto the spine. Clicks pick a key where it is
 /// drawn, as the key itself (Direct and Group Selection), and not at its stored place, where
 /// nothing is drawn.
 #[test]
 fn keys_on_a_replaced_spine_are_hit_where_they_are_drawn() {
-    // Bars 40 pt wide and 10 pt tall, centered on the ends of a vertical spine.
+    // Bars 40 pt wide and 10 pt tall, centered on the ends of the last, vertical stretch of a spine.
     let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
-    // The first key is a group that holds its bar, the last a compound path of its bar.
+    // After the leading key, the first bar is in a group and the last in a compound path.
     let (blend, first, last, key, member) = (NodeId(1010), NodeId(1011), NodeId(1012), NodeId(1013), NodeId(1014));
     let compound = Arc::new(Node::new(last, NodeKind::Compound { children: vec![bar(member, 230.0)], rule: Default::default() }));
-    let spine = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(10.0, 30.0), Point::new(10.0, 230.0)], false));
-    let spec = crate::live::BlendSpec {
-        spacing: crate::live::BlendSpacing::Steps(1),
-        spine: Some(spine),
-        orientation: crate::live::BlendOrientation::AlignToPath,
-        ..Default::default()
-    };
-    let node =
-        Node::new(blend, NodeKind::Blend { children: vec![Arc::new(Node::group(key, vec![bar(first, 30.0)])), compound], spec: Box::new(spec) });
-    // Align to Path turns the first key a quarter turn about its center: from (-10, 25)-(30, 35)
-    // to (5, 10)-(15, 50).
-    let drawn = crate::live::expand_live(&node).first().and_then(Node::geometric_bounds).expect("the first key is drawn");
+    let (lead, spec) = lead_and_turning_spec(NodeId(1015));
+    let children = vec![lead, Arc::new(Node::group(key, vec![bar(first, 30.0)])), compound];
+    let node = Node::new(blend, NodeKind::Blend { children, spec: Box::new(spec) });
+    // Align to Path turns the first bar a quarter turn about its center: from (-10, 25)-(30, 35)
+    // to (5, 10)-(15, 50). It is drawn after the leading key and a step.
+    let drawn = crate::live::expand_live(&node).get(2).and_then(Node::geometric_bounds).expect("the first bar is drawn");
     let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
     assert!(near(drawn.x0, 5.0) && near(drawn.y0, 10.0) && near(drawn.x1, 15.0) && near(drawn.y1, 50.0), "{drawn:?}");
     let (stored_edge, drawn_edge) = (Point::new(30.0, 30.0), Point::new(10.0, 10.0));
@@ -1871,16 +1881,10 @@ fn moving_over_a_blend_with_turned_keys_places_them_once_until_it_changes() {
     let mut d = Document::new(300.0, 300.0);
     let l = d.layers[0].id;
     let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
-    let spine = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(10.0, 30.0), Point::new(10.0, 230.0)], false));
-    let spec = crate::live::BlendSpec {
-        spacing: crate::live::BlendSpacing::Steps(1),
-        spine: Some(spine),
-        orientation: crate::live::BlendOrientation::AlignToPath,
-        ..Default::default()
-    };
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
     let (blend, first, last, member) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
     let compound = Arc::new(Node::new(last, NodeKind::Compound { children: vec![bar(member, 230.0)], rule: Default::default() }));
-    let keys = vec![bar(first, 30.0), compound];
+    let keys = vec![lead, bar(first, 30.0), compound];
     d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
     let placed = || crate::blend::PLACED_EVALUATED.with(std::cell::Cell::get);
     let opt = HitOptions { path_only: true, ..Default::default() };
