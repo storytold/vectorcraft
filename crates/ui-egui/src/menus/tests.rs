@@ -2875,30 +2875,7 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
     let shift_hold = egui::Modifiers { shift: true, ..hold };
     let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
-    let canvas_pointer = app.canvas_view().expect("the canvas is drawn").rect.center();
-    frame(&mut app, hold, vec![egui::Event::PointerMoved(canvas_pointer)]);
-    let prior_motion = app.canvas.view_moved.expect("the canvas records its initial view");
-    app.view_mut().expect("the active view").center.x += 10.0;
-    frame(&mut app, hold, vec![]);
-    let motion = app.canvas.view_moved.expect("the canvas records the pan");
-    assert_ne!(motion.0, prior_motion.0, "the view motion starts the hover cache wait");
-
-    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
-    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
-    frame(&mut app, hold, vec![]);
-    assert_eq!(app.canvas.view_moved, Some(motion), "the shortcut leaves the same view-motion wait active");
-    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(&ctx) - motion.1)));
-    let held = crate::canvas::held_mods(&ctx);
-    assert_eq!(held, vectorcraft_tools::Mods { ctrl: hold.ctrl, ..cmd }, "the drawing modifier remains held");
-    assert_eq!(app.session.hover_tool_id(&held), "selection", "hover reports the borrowed tool while hit-testing is throttled");
-    let cursor = app.canvas.hover_cursor.map(|(_, _, cursor)| cursor);
-    assert_eq!(cursor, Some(vectorcraft_tools::Cursor::Arrow), "the visible cursor follows the same borrowed tool during the wait");
-    let button = |pressed| egui::Event::PointerButton { pos: canvas_pointer, button: egui::PointerButton::Primary, pressed, modifiers: hold };
-    frame(&mut app, hold, vec![button(true)]);
-    assert_eq!(app.session.tool_id(), "selection", "a canvas press uses the same borrowed tool as hover");
-    frame(&mut app, hold, vec![button(false)]);
-    assert_eq!(app.session.tool_id(), "pen", "releasing the canvas press returns to Pen");
-    assert!(app.session.tool_ends_on_escape(app.view_info()), "the temporary selection click leaves the Pen path open");
+    check_borrowed_selection_during_pan(&mut app, &ctx, hold, cmd, os, &frame, &key);
     frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
     frame(
         &mut app,
@@ -2923,6 +2900,42 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     frame(&mut app, egui::Modifiers::NONE, vec![]);
     frame(&mut app, hold, vec![]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
+}
+
+fn check_borrowed_selection_during_pan(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    hold: egui::Modifiers,
+    cmd: vectorcraft_tools::Mods,
+    os: egui::os::OperatingSystem,
+    frame: &impl Fn(&mut VectorcraftApp, egui::Modifiers, Vec<egui::Event>),
+    key: &impl Fn(bool) -> egui::Event,
+) {
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let canvas_pointer = app.canvas_view().expect("the canvas is drawn").rect.center();
+    frame(app, hold, vec![egui::Event::PointerMoved(canvas_pointer)]);
+    let prior_motion = app.canvas.view_moved.expect("the canvas records its initial view");
+    app.view_mut().expect("the active view").center.x += 10.0;
+    frame(app, hold, vec![]);
+    let motion = app.canvas.view_moved.expect("the canvas records the pan");
+    assert_ne!(motion.0, prior_motion.0, "the view motion starts the hover cache wait");
+
+    frame(app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(app, hold, vec![]);
+    assert_eq!(app.canvas.view_moved, Some(motion), "the shortcut leaves the same view-motion wait active");
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(ctx) - motion.1)));
+    let held = crate::canvas::held_mods(ctx);
+    assert_eq!(held, vectorcraft_tools::Mods { ctrl: hold.ctrl, ..cmd }, "the drawing modifier remains held");
+    assert_eq!(app.session.hover_tool_id(&held), "selection", "hover reports the borrowed tool while hit-testing is throttled");
+    let cursor = app.canvas.hover_cursor.map(|(_, _, cursor)| cursor);
+    assert_eq!(cursor, Some(vectorcraft_tools::Cursor::Arrow), "the visible cursor follows the same borrowed tool during the wait");
+    let button = |pressed| egui::Event::PointerButton { pos: canvas_pointer, button: egui::PointerButton::Primary, pressed, modifiers: hold };
+    frame(app, hold, vec![button(true)]);
+    assert_eq!(app.session.tool_id(), "selection", "a canvas press uses the same borrowed tool as hover");
+    frame(app, hold, vec![button(false)]);
+    assert_eq!(app.session.tool_id(), "pen", "releasing the canvas press returns to Pen");
+    assert!(app.session.tool_ends_on_escape(app.view_info()), "the temporary selection click leaves the Pen path open");
 }
 
 #[test]
