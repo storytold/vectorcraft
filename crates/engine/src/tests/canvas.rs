@@ -85,6 +85,46 @@ fn file_new_takes_the_canvas_and_refuses_other_values() {
     }
 }
 
+/// Artboards side by side may reach past the standard limit on an infinite canvas.
+#[test]
+fn artboards_past_the_standard_limit_together_fit_an_infinite_canvas() {
+    let boards = |canvas: &str| json!({"width": 0.6 * MAX_COORD, "height": 100, "artboards": 2, "artboardLayout": {"columns": 2}, "canvas": canvas});
+    let e = Session::new().execute("file.new", &boards("standard")).unwrap_err().to_string();
+    assert!(e.contains("the artboards don't fit on the canvas"), "{e}");
+    let mut s = Session::new();
+    s.execute("file.new", &boards("infinite")).unwrap();
+    let last = s.doc().unwrap().doc.artboards.last().unwrap().rect;
+    assert!(last.x1 > MAX_COORD, "{last:?}");
+}
+
+#[test]
+fn a_far_guide_keeps_an_infinite_canvas() {
+    let mut s = new_doc("infinite");
+    s.execute("guide.add", &json!({"vertical": true, "pos": 2.0 * MAX_COORD})).unwrap();
+    let e = s.execute("document.setup", &json!({"canvas": "standard"})).unwrap_err().to_string();
+    assert!(e.contains("guides: 1") && !e.contains("artboards"), "{e}");
+    assert_eq!(canvas(&s), CanvasKind::Infinite);
+}
+
+#[test]
+fn a_far_artboard_keeps_an_infinite_canvas() {
+    let mut s = new_doc("infinite");
+    s.edit("test", |d, _| {
+        let mut board = d.artboards[0].clone();
+        board.id += 1;
+        board.rect = board.rect + craft_geom::Vec2::new(2.0 * MAX_COORD, 0.0);
+        d.artboards.push(board);
+        Ok(())
+    })
+    .unwrap();
+    let e = s.execute("document.setup", &json!({"canvas": "standard"})).unwrap_err().to_string();
+    assert!(e.contains("artboards: 1") && !e.contains("guides"), "{e}");
+    assert_eq!(canvas(&s), CanvasKind::Infinite);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    assert_eq!(canvas(&s), CanvasKind::Standard);
+}
+
 #[test]
 fn an_infinite_canvas_moves_art_past_the_standard_limit() {
     let far = 3.0 * MAX_COORD;

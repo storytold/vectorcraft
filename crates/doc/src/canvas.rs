@@ -38,18 +38,22 @@ pub fn coord_limit() -> f64 {
 /// Sets [`coord_limit`] on this thread while it lives, and puts the limit before it back when
 /// dropped, on an early return or a panic as well.
 #[must_use = "the limit applies only while the guard lives"]
-pub struct CoordLimit(f64);
+pub struct CoordLimit {
+    before: f64,
+    /// Keeps the guard on its thread: dropped on another, it would change that thread's limit.
+    _thread: std::marker::PhantomData<*const ()>,
+}
 
 impl CoordLimit {
     /// [`coord_limit`] is `limit` until the guard is dropped.
     pub fn set(limit: f64) -> Self {
-        Self(COORD_LIMIT.with(|c| c.replace(limit)))
+        Self { before: COORD_LIMIT.with(|c| c.replace(limit)), _thread: std::marker::PhantomData }
     }
 }
 
 impl Drop for CoordLimit {
     fn drop(&mut self) {
-        COORD_LIMIT.with(|c| c.set(self.0));
+        COORD_LIMIT.with(|c| c.set(self.before));
     }
 }
 
