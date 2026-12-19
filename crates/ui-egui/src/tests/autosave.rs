@@ -347,6 +347,195 @@ fn a_file_another_app_changed_is_asked_about_and_cancel_leaves_it() {
     assert!(dirty(&app), "the document keeps its changes");
 }
 
+/// `bytes` with their last byte flipped, as another app's edit of the file.
+fn edited(mut bytes: Vec<u8>) -> Vec<u8> {
+    if let Some(last) = bytes.last_mut() {
+        *last ^= 0xff;
+    }
+    bytes
+}
+
+/// Whether the timer's round at `now` opens a question, which is then canceled. With `compared`,
+/// a save's comparison reads the file on the comparison thread (a file of the same length).
+fn round_asks_and_cancel(app: &mut VectorcraftApp, now: f64, compared: bool) -> bool {
+    app.saves.held_from_thread = compared;
+    tick(app, now);
+    let open = super::picks::open_dialogs(app);
+    for top in open.iter().rev() {
+        super::picks::cancel_dialog(app, top.id);
+    }
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(app, &ctx);
+    background::wait_all(app);
+    app.saves.held_from_thread = false;
+    !open.is_empty()
+}
+
+#[test]
+fn a_canceled_changed_on_disk_question_is_not_asked_again_until_the_file_changes_again() {
+    let d = dir("changed-canceled");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let other = edited(std::fs::read(&path).unwrap());
+    put_back(&path, &other);
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    let first = round_asks_and_cancel(&mut app, 60.0, true);
+    // The same version of the file: the next rounds leave the document alone.
+    let second = round_asks_and_cancel(&mut app, 120.0, true);
+    rect(&mut app);
+    let third = round_asks_and_cancel(&mut app, 180.0, true);
+    let kept = std::fs::read(&path).unwrap() == other;
+    // Another app changes the file again (flipping the last byte back would restore the saved bytes):
+    // that newer version is asked about.
+    let mut newer = other.clone();
+    newer.push(b'\n');
+    put_back(&path, &newer);
+    let after_newer = round_asks_and_cancel(&mut app, 240.0, false);
+    let newer_kept = std::fs::read(&path).unwrap() == newer;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first, "the changed-on-disk question opens");
+    assert!(!second, "a canceled question isn't asked again for the same version of the file");
+    assert!(!third, "nor after further changes to the document");
+    assert!(kept, "the other app's file is left as it is");
+    assert!(after_newer, "a newer version of the file is asked about");
+    assert!(newer_kept, "Cancel leaves the newer file as it is");
+    assert!(dirty(&app), "the document keeps its changes");
+}
+
+#[test]
+fn a_question_canceled_on_file_save_is_not_asked_again_by_the_timer() {
+    let d = dir("changed-canceled-save");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let other = edited(std::fs::read(&path).unwrap());
+    put_back(&path, &other);
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    // File › Save asks about the changed file, and is canceled.
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = true;
+    let r = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    let users = super::picks::open_dialogs(&app);
+    for top in users.iter().rev() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    app.saves.held_from_thread = false;
+    let again = round_asks_and_cancel(&mut app, 60.0, true);
+    let kept = std::fs::read(&path).unwrap() == other;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(r.is_ok(), "File › Save starts: {r:?}");
+    assert!(!users.is_empty(), "File › Save asks about the changed file");
+    assert!(!again, "the timer doesn't ask again about the version File › Save's question was canceled for");
+    assert!(kept, "the other app's file is left as it is");
+    assert!(dirty(&app), "the document keeps its changes");
+}
+
+/// File › Save As picks the document's own file, which another app changed to `other`, and the
+/// question is canceled → whether the question opened, and whether the timer asks again. With
+/// `compared`, the pick starts a comparison that reads the file (a file of the same length).
+fn save_as_over_its_own_file_then_round(tag: &str, other: impl Fn(Vec<u8>) -> Vec<u8>, compared: bool) -> (bool, bool) {
+    let d = dir(tag);
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    let picker = super::picks::scripted(&mut app);
+    super::picks::asks(&mut app, "file.saveAs");
+    // Another app changes the file while the save panel is open.
+    let other = other(std::fs::read(&path).unwrap());
+    put_back(&path, &other);
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = compared;
+    picker.answer_saved(&path, None);
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    super::picks::poll(&mut app, &ctx);
+    io::save::wait_for_checks(&mut app);
+    let asked = super::picks::open_dialogs(&app);
+    for top in asked.iter().rev() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    app.saves.held_from_thread = false;
+    let again = round_asks_and_cancel(&mut app, 60.0, compared);
+    let kept = std::fs::read(&path).unwrap() == other;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(kept, "the other app's file is left as it is");
+    (!asked.is_empty(), again)
+}
+
+#[test]
+fn a_question_canceled_after_save_as_picks_the_documents_own_file_is_not_asked_again() {
+    let same_length = save_as_over_its_own_file_then_round("changed-picked", edited, true);
+    let longer = |mut bytes: Vec<u8>| {
+        bytes.push(b'\n');
+        bytes
+    };
+    let other_length = save_as_over_its_own_file_then_round("changed-picked-longer", longer, false);
+    assert_eq!(same_length, (true, false), "asked once about a file of the same length, and not again by the timer");
+    assert_eq!(other_length, (true, false), "asked once about a file of another length, and not again by the timer");
+}
+
+#[test]
+fn a_file_changed_during_the_comparison_is_asked_about_again_after_cancel() {
+    let d = dir("changed-while-compared");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let other = edited(std::fs::read(&path).unwrap());
+    put_back(&path, &other);
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    // The round's comparison has started when another app changes the file again.
+    app.saves.hold_answers = true;
+    autosave::frame(&mut app, 60.0);
+    let mut newer = other.clone();
+    newer.push(b'\n');
+    put_back(&path, &newer);
+    io::save::wait_for_checks(&mut app);
+    let asked = super::picks::open_dialogs(&app);
+    for top in asked.iter().rev() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    // The version the question opened on may not be the one compared: it is not remembered.
+    let again = round_asks_and_cancel(&mut app, 120.0, false);
+    let kept = std::fs::read(&path).unwrap() == newer;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(!asked.is_empty(), "the changed-on-disk question opens");
+    assert!(again, "the next round asks about the file again");
+    assert!(kept, "the other app's file is left as it is");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_permissions_change_keeps_a_canceled_question_from_coming_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = dir("changed-canceled-mode");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let other = edited(std::fs::read(&path).unwrap());
+    put_back(&path, &other);
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    let first = round_asks_and_cancel(&mut app, 60.0, true);
+    // Only the file's change time moves: its bytes and modification time stay.
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode ^ 0o004)).unwrap();
+    let again = round_asks_and_cancel(&mut app, 120.0, true);
+    let kept = std::fs::read(&path).unwrap() == other;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first, "the changed-on-disk question opens");
+    assert!(!again, "a permissions change alone doesn't bring the question back");
+    assert!(kept, "the other app's file is left as it is");
+}
+
 #[test]
 fn a_refused_write_is_reported_once_and_the_document_is_skipped_until_file_save() {
     let d = dir("refused");
