@@ -10,7 +10,7 @@ use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, S
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
-use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
+use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
@@ -1250,6 +1250,27 @@ pub(super) fn mesh_move_point(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.mesh.slidePoint";
+    let index = index_param(p, "index", C)?;
+    let target = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let along_row = match str_param(p, "line") {
+        Some("row") => true,
+        Some("column") => false,
+        _ => return Err(bad(C, "line must be row or column")),
+    };
+    check_numbers(p, &["tolerance"], C)?;
+    let tolerance = f64_or(p, "tolerance", 0.1);
+    if !(0.001..=1.0).contains(&tolerance) {
+        return Err(bad(C, "tolerance must be between 0.001 and 1 point"));
+    }
+    with_mesh(s, p, C, "Slide Mesh Point", false, |m| {
+        m.slide_point(index, along_row, target, tolerance)
+            .ok_or_else(|| bad(C, "the point cannot slide on this line within the tolerance and work limit"))
+    })?;
+    ok()
+}
+
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
@@ -1483,9 +1504,7 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
     if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
         g.knockout = vectorcraft_doc::Knockout::Off;
     }
-    g.appearance.effects = n.appearance.effects.clone();
-    g.extras = n.extras.clone();
-    g.bbox_angle = n.bbox_angle;
+    keep_own_look(n, &mut g);
     fix_ids(d, &mut g);
     Ok(g)
 }

@@ -8534,6 +8534,7 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "tempfile",
+ "toml",
  "vectorcraft-affinity",
  "vectorcraft-doc",
  "vectorcraft-engine",

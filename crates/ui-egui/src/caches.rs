@@ -256,8 +256,7 @@ pub struct CanvasCache {
     pub(crate) value_keys: Vec<canvas::value_box::ValueKey>,
     /// The arrivals and command IDs of pastes already typed by the box.
     pub(crate) value_pastes: Vec<(f64, String)>,
-    /// The clipboard text reads still waiting for the open value box.
-    #[cfg(any(windows, test))]
+    /// The pastes into the value box that wait for the clipboard's text.
     pub(crate) value_reads: canvas::value_box::ValueReads,
     /// What a screen reader was last told of the value box.
     pub(crate) value_said: Option<canvas::value_box::Said>,
@@ -391,6 +390,8 @@ pub(crate) struct ContentBoundsSource {
     pub fonts: u64,
     pub revision: u64,
     pub rect: Option<craft_geom::Rect>,
+    /// The boxes of the art's objects, for the next version of the drawing.
+    pub kept: vectorcraft_doc::KeptArtBounds,
 }
 
 /// [`CanvasCache::placed_keys`]: a document's [`CacheKey::placed`] and the placed-document bitmap

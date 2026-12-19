@@ -198,6 +198,11 @@ pub fn set_type_ink(f: TypeInk, inputs: crate::hit::LiveInputs) {
     let _ = TYPE_INK.set((f, inputs));
 }
 
+/// The number registered with [`set_type_ink`] now, `None` while nothing is registered.
+pub(crate) fn type_ink_inputs() -> Option<u64> {
+    TYPE_INK.get().map(|(_, inputs)| inputs())
+}
+
 /// How many entries each table of [`TypeInks`] holds before it is emptied.
 const TYPE_INK_KEPT: usize = 1024;
 
