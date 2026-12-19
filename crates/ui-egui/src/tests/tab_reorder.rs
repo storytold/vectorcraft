@@ -254,7 +254,7 @@ fn shift_tab_close_prompts_for_modified_documents_and_cancel_keeps_them_open() {
     assert_eq!(order(&app), NAMES);
     assert!(app.closing.is_some());
     assert_eq!(current(&app), "Bravo");
-    app.run("ui.dialog.cancel", json!({})).unwrap();
+    crate::tests_synthetic::control(&mut app, &ctx, "ui.dialog.cancel", json!({}));
     crate::unsaved::pump(&mut app, &ctx);
     assert!(app.closing.is_none());
     assert_eq!(order(&app), NAMES);
