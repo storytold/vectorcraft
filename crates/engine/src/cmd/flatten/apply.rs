@@ -1105,7 +1105,7 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
 /// Pixels per point of an image of `rect` at `ppi`: lower when the image would be larger than
 /// [`MAX_PIXELS`], or have a side longer than the renderer draws (the image grows by a pixel on
 /// each side and is rounded up to whole pixels).
-fn raster_scale(rect: Rect, ppi: f64) -> f64 {
+pub(crate) fn raster_scale(rect: Rect, ppi: f64) -> f64 {
     let scale = (ppi / 72.0).min((MAX_PIXELS / (rect.width() * rect.height()).max(1.0)).sqrt());
     scale.min((f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 4.0) / rect.width().max(rect.height()).max(1.0))
 }
