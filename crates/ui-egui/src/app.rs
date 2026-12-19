@@ -4,7 +4,7 @@ use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::variant::Tone;
+use craft::theme::{ContrastChoice, variant::Tone};
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
@@ -116,7 +116,8 @@ impl VectorcraftApp {
                     },
                 ))
             }
-        };
+        }
+        .limits(crate::sysclip::CLIPBOARD_LIMITS);
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {
@@ -285,6 +286,7 @@ impl VectorcraftApp {
             retype_runs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
             prefs: None,
@@ -758,6 +760,9 @@ impl VectorcraftApp {
             // The timer and heartbeat run in an idle window too.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
+        if let Some(wait) = crate::autosave::frame(self, now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
         crate::keymap::note_os(ctx);
         prefs_dialog::apply_runtime(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1078,7 +1083,8 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
-    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
+    let contrast = if prefs.ui_contrast == "high" { ContrastChoice::High } else { ContrastChoice::Standard };
+    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
@@ -1117,9 +1123,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(CaptionInk::Normal);
     // Menu rows, open menu bar titles and the command palette's active row show production's hover highlight.
     root.values.set(CommandHighlight::Hover);
-    // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
+    // Check boxes, radio buttons and switches that are on take the accent fill with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
-    root.values.set(ChoiceLook::Strong);
+    root.values.set(ChoiceLook::Fill);
     // Color swatches and the Fill and Stroke wells keep square corners, so a small sample shows its whole color.
     root.values.set(SwatchCorners::Square);
     // Floating panel groups and tool palettes are square palettes with a small shadow.

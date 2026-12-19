@@ -344,6 +344,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     // User Interface
     ("uiBrightness", "How light or dark the interface is."),
     ("uiColorScheme", "The set of colors the interface is drawn in."),
+    ("uiContrast", "Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls."),
     ("uiAccent", "The color of controls that are on, chosen or focused; the menu is dimmed while the Color Scheme has an accent of its own."),
     (
         "canvasColor",
@@ -433,6 +434,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "recoveryFolder",
         "On the desktop, the folder recovery copies are kept in; leave it blank for VectorCraft's own folder. The web version keeps them in the browser.",
     ),
+    (
+        "saveToFileAutomatically",
+        "On the desktop, every few minutes saves the document in front to its own .vectorcraft file when it has unsaved changes; documents never saved, in another format, converted from an older version (marked [Converted]) or recovered still need File › Save.",
+    ),
+    ("saveToFileInterval", "How many minutes pass between automatic saves while Save Changes to File Automatically is on."),
     ("recoveryOffForComplex", "No timed recovery copies are made of documents with more than 20,000 objects."),
     (
         "recentFilesCount",

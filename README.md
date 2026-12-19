@@ -332,6 +332,12 @@ registration, so register the portable copy only when the installer's copy is no
 | Arch Linux | `vectorcraft-<ver>-linux-x86_64.pkg.tar.zst` | `vectorcraft-<ver>-linux-aarch64.pkg.tar.zst` | |
 | Tarball | `vectorcraft-<ver>-linux-x86_64.tar.gz` | `vectorcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
 
+The AppImage also holds the command-line tool. Start it with a leading `--cli`, for example
+`./vectorcraft-<ver>-linux-x86_64.AppImage --cli --help`. For an MCP client, register the AppImage's
+absolute path followed by `--cli` and the `mcp` arguments from
+[Use it from Claude Code and other agents](#use-it-from-claude-code-and-other-agents). A symlink to the
+AppImage named `vectorcraft-cli` starts the command-line tool too.
+
 RISC-V (riscv64) packages are `vectorcraft-<ver>-linux-riscv64.deb`,
 `vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`.
 

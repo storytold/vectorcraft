@@ -388,6 +388,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("dark", "Dark"), ("mediumDark", "Medium Dark"), ("mediumLight", "Medium Light"), ("light", "Light")])
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
+    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -448,6 +449,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
     p!("recoveryOffForComplex", "File Handling", "Data Recovery", "Turn Off Data Recovery for Complex Documents", bool),
+    p!("saveToFileAutomatically", "File Handling", "Files", "Save Changes to File Automatically", bool),
+    p!("saveToFileInterval", "File Handling", "Files", "Save to File Every", int(1, 60)),
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use Fonts Embedded in Imported PDFs", bool),

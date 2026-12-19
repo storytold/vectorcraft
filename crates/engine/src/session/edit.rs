@@ -1882,6 +1882,12 @@ impl Session {
             ("Copy", false) if preview.0 == "object.transform" => it.label = "Move".into(),
             _ => {}
         }
+        // The same for a drag of a width point's center with the Width tool.
+        match (it.label.as_str(), preview.0.as_str()) {
+            ("Width Point", "stroke.widthPoint.copy") => it.label = "Copy Width Point".into(),
+            ("Copy Width Point", "stroke.widthPoint.set") => it.label = "Width Point".into(),
+            _ => {}
+        }
         // A preview that left the document as it was records no Transform Again either (as
         // `keep_interaction` records no undo step): the last real transformation stands.
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
