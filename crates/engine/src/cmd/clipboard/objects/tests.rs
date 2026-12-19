@@ -652,6 +652,36 @@ fn objects_in_perspective_with_effects_copy_as_drawn_on_their_plane() {
     }
 }
 
+/// Type on a perspective plane that clips a group clips to its flat outlines, as the canvas draws
+/// the clip.
+#[test]
+fn type_in_perspective_that_clips_copies_flat() {
+    let (s, _, text) = in_perspective();
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    let mut mask = clip.nodes[0].clone();
+    mask.set_clipping_path(true);
+    let flat_box = {
+        let mut flat = mask.clone();
+        flat.extras_mut().perspective = None;
+        crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap()
+    };
+    assert!(mask.geometric_bounds().unwrap() != flat_box);
+    let art = path(9001, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    let mut group = Node::group(NodeId(9002), vec![Arc::new(mask), Arc::new(art)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    let (back, _) = round_trip(&Clipboard { nodes: vec![group], ..clip });
+    let mut masks = vec![];
+    back.nodes[0].walk(&mut |c| {
+        if let NodeKind::Group { children, clip: true } = &c.kind {
+            masks.push(children[0].geometric_bounds().unwrap());
+        }
+    });
+    assert_eq!(masks.len(), 1, "{:?}", back.nodes[0].kind);
+    assert_bounds_near(masks[0], flat_box, 1e-6);
+}
+
 /// Written with the format's core kinds only, as the members of a fallback are, type on a
 /// perspective plane is its outlines drawn on the plane.
 #[test]
