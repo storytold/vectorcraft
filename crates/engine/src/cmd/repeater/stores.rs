@@ -8,7 +8,7 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param};
 use super::sources::{read, target};
-use super::{boundary_distortion, sample_backdrop, validate_template_sources};
+use super::{boundary_distortion, replacement_valid, sample_backdrop, validate_template_sources};
 
 const COPY: &str = "object.repeater.geometry.copy";
 const PASTE: &str = "object.repeater.geometry.paste";
@@ -192,7 +192,7 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
         return Ok(json!({ "changed": false }));
     }
     spec.kind = kind;
-    if !spec.repeater_fit_valid_with_doc(doc) {
+    if !replacement_valid(doc, id, &spec) {
         return Err(bad(command, "the geometry exceeds the Repeater layout limits"));
     }
     s.edit("Set Repeater Geometry", |doc, _| {

@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, 
 
 use super::super::brushsym::{natural_size, place_xf};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, id_param, str_param};
-use super::{repeaters, validate_template_sources};
+use super::{repeaters, replacement_valid, validate_template_sources};
 
 const LIST: &str = "object.repeater.sources";
 const EDIT: &str = "object.repeater.editSources";
@@ -137,7 +137,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     if let RepeatKind::Repeater(grid) = &proposal.kind {
         validate_template_sources(&proposal, grid, doc, EDIT)?;
     }
-    if !proposal.repeater_fit_valid_with_doc(doc) {
+    if !replacement_valid(doc, id, &proposal) {
         return Err(bad(EDIT, "the source list exceeds the Repeater layout limits"));
     }
     s.edit("Edit Repeater Sources", |doc, _| {

@@ -940,6 +940,30 @@ fn grid_of(s: &Session, id: NodeId) -> Option<RepeaterGrid> {
     }
 }
 
+/// Whether the Repeaters `changed` in `staged`, and each Repeater that holds one of them, produce
+/// finite copy transforms within the layout work limit.
+fn layouts_valid(staged: &Document, changed: &[NodeId]) -> bool {
+    let affected: HashSet<_> = changed.iter().flat_map(|id| std::iter::once(*id).chain(staged.ancestry(*id).unwrap_or_default())).collect();
+    let mut valid = true;
+    staged.walk(|n| {
+        if let NodeKind::Repeat(spec) = &n.kind
+            && matches!(spec.kind, RepeatKind::Repeater(_))
+            && affected.contains(&n.id)
+        {
+            valid &= spec.repeater_fit_valid_with_doc(staged);
+        }
+    });
+    valid
+}
+
+/// [`layouts_valid`] for Repeater `id` of `doc` with `spec` in its place.
+fn replacement_valid(doc: &Document, id: NodeId, spec: &RepeatSpec) -> bool {
+    let mut staged = doc.clone();
+    let Some(node) = staged.node_mut(id) else { return false };
+    node.kind = NodeKind::Repeat(spec.clone());
+    layouts_valid(&staged, &[id])
+}
+
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeater.options";
     let reps = repeaters(s, p, C)?;
@@ -981,18 +1005,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     if changes.is_empty() {
         return Ok(json!({ "changed": 0 }));
     }
-    let affected: std::collections::HashSet<_> =
-        reps.iter().flat_map(|id| std::iter::once(*id).chain(staged.ancestry(*id).unwrap_or_default())).collect();
-    let mut valid = true;
-    staged.walk(|n| {
-        if let NodeKind::Repeat(spec) = &n.kind
-            && matches!(spec.kind, RepeatKind::Repeater(_))
-            && affected.contains(&n.id)
-        {
-            valid &= spec.repeater_fit_valid_with_doc(&staged);
-        }
-    });
-    if !valid {
+    if !layouts_valid(&staged, &reps) {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }
     let changed = changes.len();
