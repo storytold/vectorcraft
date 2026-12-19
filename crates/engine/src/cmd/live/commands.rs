@@ -8,7 +8,7 @@ use super::envelope::{
     env_edit_contents, env_expand, env_info, env_make_mesh, env_make_top, env_make_warp, env_options, env_release, env_reset_mesh, env_reset_warp,
     env_set_mesh_point,
 };
-use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color};
+use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color, mesh_slide_point};
 use super::{CommandSpec, always, cmd, has_doc, has_multi, has_selection};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -276,6 +276,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up} move a point of a gradient mesh or a mesh or warp envelope (its handles follow; a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or with `handle` place that handle end at (x, y)",
             has_doc,
             mesh_move_point
+        ),
+        cmd!(
+            "object.mesh.slidePoint",
+            "Slide Mesh Point",
+            [],
+            None,
+            "{id, index, x, y, line: row|column, tolerance?: pt (0.1; 0.001..1)} slide one interior point of a gradient mesh along its existing mesh line towards (x,y), refitting the adjacent curves without adding grid points; the line stays within tolerance in both directions, otherwise the edit is refused atomically; endpoints and envelopes are refused",
+            has_doc,
+            mesh_slide_point
         ),
         cmd!(
             "object.mesh.movePoints",

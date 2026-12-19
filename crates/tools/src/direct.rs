@@ -70,9 +70,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use craft_geom::{Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::{Affine, Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
+use vectorcraft_doc::hit::{
+    Hit, HitKind, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view,
+};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
 
 use crate::bbox::move_delta;
@@ -144,12 +146,14 @@ enum State {
     /// Dragging the selected anchors, which move alike: `grab` is where the anchor pressed on (or
     /// the point of a straight segment nearest the pointer pressed on it, `segment`) was, the
     /// point that snaps. With Snap to Grid or Snap to Pixel, a segment's drag snaps its anchors
-    /// instead (#3835).
+    /// instead (#3835). `stored` takes canvas points to the pressed path's stored coordinates
+    /// ([`to_stored`]): the anchors move by the drag's offset there.
     MoveAnchors {
         start: Point,
         grab: Point,
         began: bool,
         segment: bool,
+        stored: Affine,
     },
     /// Moving (Alt: copying) the selected objects; `grab`: the anchor an Alt-press picked the
     /// path by, which snaps as a dragged anchor does; else `hold`, where the press took hold of
@@ -165,7 +169,8 @@ enum State {
         /// Group Selection: Shift-click on a selected object toggles it off on release.
         deselect: Option<NodeId>,
     },
-    /// Dragging a curved segment: it follows the pointer (`path.reshapeSegment`).
+    /// Dragging a curved segment: it follows the pointer (`path.reshapeSegment`). `stored` takes
+    /// canvas points to the path's stored coordinates as of the press ([`to_stored`]).
     Segment {
         id: NodeId,
         si: usize,
@@ -173,6 +178,7 @@ enum State {
         t: f64,
         start: Point,
         began: bool,
+        stored: Affine,
     },
     Handle {
         id: NodeId,
@@ -219,8 +225,11 @@ enum State {
         anchor: usize,
         out: bool,
     },
-    /// Dragging a mesh point or handle ([`MeshEdit`]).
-    Mesh,
+    /// Dragging a mesh point or handle ([`MeshEdit`]), in the coordinates `stored` takes canvas
+    /// points to ([`to_stored`]).
+    Mesh {
+        stored: Affine,
+    },
     /// Dragging anchors of area type's frames (a corner, the two ends of an edge, or the selected
     /// frame anchors), or an anchor of type on a path's path: each object with its anchors.
     TypeArea {
@@ -762,7 +771,7 @@ pub(crate) fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bo
 }
 
 fn anchor_in_fill(cx: &ToolContext, id: NodeId, p: Point, tol: f64, fill: &Hit) -> bool {
-    id == fill.leaf || fill.ancestry.contains(&id) || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
+    id == fill.leaf || fill.ancestry.contains(&id) || compound_part_hit(cx.doc, fill.leaf, p, tol) == Some(id)
 }
 
 /// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
@@ -1083,11 +1092,11 @@ impl SegmentEdit {
             return None;
         }
         let tol = cx.pick_tol();
-        let id = cx.doc.node(h.leaf).and_then(|node| compound_part_at(node, p, tol)).unwrap_or(h.leaf);
+        let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
         if !cx.doc.is_editable(id) || !matches!(cx.doc.node(id)?.kind, NodeKind::Path { .. }) {
             return None;
         }
-        let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], p, tol)?;
+        let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], to_stored(cx, id) * p, tol)?;
         // Straight edges keep the existing Shift+Alt selection gesture.
         let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
         if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
@@ -1117,6 +1126,8 @@ impl SegmentEdit {
         let mut path = BezPath::new();
         path.move_to(a.p);
         path.curve_to(a.h_out, b.h_in, b.p);
+        // Where the segment is drawn, under the pointer.
+        path.apply_affine(drawn_transform(cx.doc, self.id));
         Some(Overlay::Path { path, color: cx.doc.layer_color(self.id), width: 2.5, dashed: false })
     }
 }
@@ -1184,10 +1195,51 @@ fn has_multiple_selected_anchors(cx: &ToolContext) -> bool {
     false
 }
 
+/// The transform from canvas points to the stored coordinates of object `id`, the inverse of
+/// [`drawn_transform`]: the identity unless a blend moves the key that holds the object.
+pub(crate) fn to_stored(cx: &ToolContext, id: NodeId) -> Affine {
+    let m = drawn_transform(cx.doc, id);
+    if m == Affine::IDENTITY { m } else { m.inverse() }
+}
+
+/// The transform [`to_stored`] gives every object of `ids`, for one point or offset sent for them
+/// all: the identity when they do not share it.
+pub(crate) fn shared_to_stored(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>) -> Affine {
+    let mut each = ids.into_iter().map(|id| to_stored(cx, id));
+    let Some(first) = each.next() else { return Affine::IDENTITY };
+    if each.all(|m| m == first) { first } else { Affine::IDENTITY }
+}
+
+/// The canvas offset from `a` to `b` in the coordinates `stored` takes canvas points to.
+pub(crate) fn stored_offset(stored: Affine, a: Point, b: Point) -> Vec2 {
+    if stored == Affine::IDENTITY { b - a } else { stored * b - stored * a }
+}
+
+/// The box round the selected anchors and the objects selected whole where they are drawn, when
+/// `stored` takes canvas points to the stored coordinates of them all ([`shared_to_stored`]).
+fn drawn_anchor_bounds(cx: &ToolContext, stored: Affine) -> Option<Rect> {
+    use vectorcraft_effects::preview::{anchor_bounds_with, bounds_in_with};
+    if stored == Affine::IDENTITY {
+        return anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure());
+    }
+    let drawn = stored.inverse();
+    let symbols = cx.doc.symbol_boxes();
+    let whole = cx.selection.whole();
+    let objects = whole.iter().filter_map(|id| bounds_in_with(&symbols, cx.doc.node(*id)?, drawn, cx.bounds_measure()));
+    let anchors = cx.selection.anchors.iter().flat_map(|(id, set)| {
+        let path = cx.doc.node(*id).and_then(Node::path_data);
+        set.iter().filter_map(move |&(si, ai)| {
+            let q = drawn * path?.subpaths.get(si)?.anchors.get(ai)?.p;
+            Some(Rect::from_points(q, q))
+        })
+    });
+    objects.chain(anchors).reduce(|a, b| a.union(b))
+}
+
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke.
 fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
     let pd = cx.doc.node(id)?.path_data()?;
-    let (si, seg, t, ..) = pd.nearest(p)?;
+    let (si, seg, t, ..) = pd.nearest(to_stored(cx, id) * p)?;
     let sp = pd.subpaths.get(si)?;
     let n = sp.anchors.len();
     let (i0, i1) = (seg.checked_rem(n)?, (seg + 1).checked_rem(n)?);
@@ -1212,11 +1264,17 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
         return None;
     }
     let h = hit_test(cx.doc, p, cx.selection_hit_options()).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline))?;
-    let id = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).unwrap_or(h.leaf);
-    if !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
+    let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
+    if !cx.doc.is_editable(id) || !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
         return None;
     }
-    let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], p, tol)?;
+    let stored = to_stored(cx, id);
+    let at = stored * p;
+    // An anchor of a key its blend moves comes first where it is drawn, too.
+    if stored != Affine::IDENTITY && cx.doc.node(id)?.path_data().is_some_and(|pd| nearest_anchor(pd, at, point, None).is_some()) {
+        return None;
+    }
+    let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], at, tol)?;
     Some(Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "selectAnchor": true})))
 }
 
@@ -1233,6 +1291,9 @@ impl Tool for DirectSelectionTool {
     }
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle) || self.guide.busy()
+    }
+    fn dragged_meshes(&self) -> Vec<NodeId> {
+        self.mesh.dragged_meshes()
     }
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })
@@ -1438,7 +1499,7 @@ impl Tool for DirectSelectionTool {
                 let more = std::mem::take(&mut self.spine_more);
                 self.snapped = false;
                 if let Some(g) = self.mesh.hit(cx, &cx.selection.objects, p) {
-                    self.state = State::Mesh;
+                    self.state = State::Mesh { stored: Affine::IDENTITY };
                     return self.mesh.press(cx, &cx.selection.objects, g, p, ev.mods.shift);
                 }
                 // Shift keeps the picked mesh points: it adds to the selection.
@@ -1503,19 +1564,19 @@ impl Tool for DirectSelectionTool {
                 vec![]
             }
             (_, State::SegmentEdit { press, target }) => self.continue_segment_edit(cx, ev, press, target),
-            (PointerKind::Drag, State::MoveAnchors { start, grab, began, segment }) => {
-                self.drag_move_anchors(cx, ev, p, (start, grab, began, segment))
+            (PointerKind::Drag, State::MoveAnchors { start, grab, began, segment, stored }) => {
+                self.drag_move_anchors(cx, ev, p, (start, grab, began, segment, stored))
             }
-            (PointerKind::Drag, State::Segment { id, si, seg, t, start, began }) => {
+            (PointerKind::Drag, State::Segment { id, si, seg, t, start, began, stored }) => {
                 let mut out = vec![];
                 if !began {
                     if p.distance(start) < cx.tol(3.0) {
                         return out;
                     }
                     out.push(Action::Begin("Reshape".into()));
-                    self.state = State::Segment { id, si, seg, t, start, began: true };
+                    self.state = State::Segment { id, si, seg, t, start, began: true, stored };
                 }
-                let d = p - start;
+                let d = stored_offset(stored, start, p);
                 out.push(Action::Preview(
                     "path.reshapeSegment".into(),
                     json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift}),
@@ -1593,8 +1654,8 @@ impl Tool for DirectSelectionTool {
                 out
             }
             (PointerKind::Drag, State::SpineHandle { id, anchor, out }) => drag_spine_handle(cx, ev, (id, anchor, out), p, self.mirrors(ev)),
-            (PointerKind::Drag, State::Mesh) => self.mesh.drag_to(p).unwrap_or_default(),
-            (PointerKind::Up, State::Mesh) => {
+            (PointerKind::Drag, State::Mesh { stored }) => self.mesh.drag_to(stored * p).unwrap_or_default(),
+            (PointerKind::Up, State::Mesh { .. }) => {
                 self.state = State::Idle;
                 self.mesh.release(cx).unwrap_or_default()
             }
@@ -1800,7 +1861,7 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     if lone_anchor_near(cx, p, tol, hit) {
         return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }
-    hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at)
+    hit.and_then(|h| compound_part_hit(cx.doc, h.leaf, p, tol).or(Some(h.leaf))).and_then(at)
 }
 
 fn anchor_occluding_fill(cx: &ToolContext, hit: &Hit) -> bool {
@@ -1905,7 +1966,7 @@ impl DirectSelectionTool {
             let id = hit?.leaf;
             let NodeKind::Mesh(m) = &cx.doc.node(id)?.kind else { return None };
             let (tol, point) = (cx.pick_tol(), cx.point_tol());
-            let q = m.points.get(m.point_near(p, point)?)?.p;
+            let q = drawn_transform(cx.doc, id) * m.points.get(m.point_near(to_stored(cx, id) * p, point)?)?.p;
             if self.press_comes_before_mesh_point(cx, p, mods) || hit_handle(cx, p, point).is_some() || hit_spine_point(cx, p, point).is_some() {
                 return None;
             }
@@ -2102,7 +2163,7 @@ impl DirectSelectionTool {
             return vec![];
         };
         // A compound path's paths are picked one at a time, below the compound path (#2441).
-        if let Some(part) = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)) {
+        if let Some(part) = compound_part_hit(cx.doc, h.leaf, p, tol) {
             h.ancestry.push(part);
             h.leaf = part;
         }
@@ -2196,7 +2257,7 @@ impl DirectSelectionTool {
         self.state = if already && cx.selection.anchors.is_empty() {
             State::MoveObject { start: p, grab: Some(grab), hold: grab, edge: false, began: false, deselect: None }
         } else {
-            State::MoveAnchors { start: p, grab, began: false, segment: false }
+            State::MoveAnchors { start: p, grab, began: false, segment: false, stored: Affine::IDENTITY }
         };
         if ev.mods.shift {
             return vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[si, ai]], "mode": "toggle"}))];
@@ -2234,7 +2295,7 @@ impl DirectSelectionTool {
         vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))]
     }
     fn press_object(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64, mut h: vectorcraft_doc::hit::Hit) -> Vec<Action> {
-        if let Some(part) = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)) {
+        if let Some(part) = compound_part_hit(cx.doc, h.leaf, p, tol) {
             h.ancestry.push(part);
             h.leaf = part;
         }
@@ -2245,7 +2306,7 @@ impl DirectSelectionTool {
             && let Some(n) = cx.doc.node(h.leaf)
             && let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && let Some(sym) = cx.doc.symbols.iter().find(|s| s.name == *symbol && s.dynamic)
-            && let Some(path) = symbol_part_at(cx.doc, n, p, cx.selection_hit_options())
+            && let Some(path) = symbol_part_at(cx.doc, n, to_stored(cx, h.leaf) * p, cx.selection_hit_options())
         {
             self.frame.clear();
             // The engine refuses any other object with a status message, and the selection stays,
@@ -2263,7 +2324,8 @@ impl DirectSelectionTool {
         // picked points.
         if !ev.mods.alt
             && let Some(NodeKind::Mesh(m)) = cx.doc.node(h.leaf).map(|n| &n.kind)
-            && let Some(points) = crate::meshedit::part_points(m, p, cx.point_tol(), tol)
+            && let stored = to_stored(cx, h.leaf)
+            && let Some(points) = crate::meshedit::part_points(m, stored * p, cx.point_tol(), tol)
         {
             let id = h.leaf;
             let mut out = match (ev.mods.shift, cx.selection.contains(id)) {
@@ -2272,8 +2334,12 @@ impl DirectSelectionTool {
                 _ => vec![],
             };
             self.frame.clear();
-            self.state = State::Mesh;
-            out.extend(self.mesh.press_points(cx, &cx.selection.objects, id, &points, p, ev.mods.shift));
+            let at = stored * p;
+            out.extend(self.mesh.press_points(cx, &cx.selection.objects, id, &points, at, ev.mods.shift));
+            // One offset moves every picked point: the canvas offset when a blend moves the picked
+            // meshes differently.
+            let shared = shared_to_stored(cx, self.mesh.selection().iter().map(|(id, _)| *id)) == stored;
+            self.state = State::Mesh { stored: if shared { stored } else { Affine::translate(at - p) } };
             return out;
         }
         // A segment pick keeps its endpoints available for movement without selecting
@@ -2289,11 +2355,14 @@ impl DirectSelectionTool {
             } else {
                 let selected = cx.selection.segments.get(&h.leaf).is_some_and(|sel| sel.contains(&(s.si, s.seg)));
                 self.state = if s.curved && !ev.mods.shift {
-                    State::Segment { id: h.leaf, si: s.si, seg: s.seg, t: s.t, start: p, began: false }
+                    State::Segment { id: h.leaf, si: s.si, seg: s.seg, t: s.t, start: p, began: false, stored: to_stored(cx, h.leaf) }
                 } else {
+                    // One offset moves everything selected.
+                    let others = if selected || ev.mods.shift { &cx.selection.objects[..] } else { &[] };
+                    let stored = shared_to_stored(cx, std::iter::once(h.leaf).chain(others.iter().copied()));
                     // Held by the segment itself, so the segment is what lands on a
                     // ruler guide or lines up, not the pressed spot beside it (#3701).
-                    State::MoveAnchors { start: p, grab: hold_point(cx, &h, p), began: false, segment: true }
+                    State::MoveAnchors { start: p, grab: hold_point(cx, &h, p), began: false, segment: true, stored }
                 };
                 if ev.mods.shift {
                     return vec![Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}))];
@@ -2520,7 +2589,7 @@ impl DirectSelectionTool {
         cx: &ToolContext,
         ev: &PointerEvent,
         p: Point,
-        (start, grab, began, segment): (Point, Point, bool, bool),
+        (start, grab, began, segment, stored): (Point, Point, bool, bool, Affine),
     ) -> Vec<Action> {
         let mut out = vec![];
         if !began {
@@ -2528,14 +2597,13 @@ impl DirectSelectionTool {
                 return out;
             }
             out.push(Action::Begin("Move".into()));
-            self.state = State::MoveAnchors { start, grab, began: true, segment };
+            self.state = State::MoveAnchors { start, grab, began: true, segment, stored };
             self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.doc, cx.selection)));
             self.line_end = line_end_leave(cx, grab);
             // A segment held by a point along it lands its anchors on the grid (the box round
             // them, an edge on a gridline on each axis), not that point (#3835).
             let grid = segment && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid =
-                grid.then(|| MoveSnap::grid_only(vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())));
+            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx, stored)));
         }
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
@@ -2556,6 +2624,7 @@ impl DirectSelectionTool {
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
         self.moved = Some(d);
+        let d = stored_offset(stored, start, start + d);
         out.push(Action::Preview("path.moveAnchors".into(), json!({"dx": d.x, "dy": d.y})));
         out
     }

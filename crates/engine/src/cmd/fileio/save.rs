@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -271,6 +272,7 @@ fn checked(cmd: &str, f: &str) -> Result<&'static Format> {
 pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
     let st = s.doc()?;
+    let source = save_source(st);
     let path = str_param(p, "path").map(str::to_string);
     let format = match (mode, str_param(p, "format"), path.as_deref().and_then(format_for_name)) {
         // `.ait` when the format or else the path's extension names it; else a native template.
@@ -318,7 +320,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     };
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
-    let mut options = if from_memory { remembered_save_options(st) } else { given };
+    let mut options = if from_memory { remembered_save_options_for(st, source) } else { given };
     if is_svg(format)
         && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
         && use_remembered
@@ -334,7 +336,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     if is_svg(format)
         && (st.svg_open_physical
             || (st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
-                && st.doc.units.svg_unit().is_none()
+                && source.units.svg_unit().is_none()
                 && !(st.svg_open_restored && options.get("preserveEditing").and_then(Value::as_bool) == Some(true))))
         && !options.contains_key("units")
         && options.get("responsive").and_then(Value::as_bool) != Some(true)
@@ -353,7 +355,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // Save writes the document's own file; the other modes only where they are told to.
     let path =
         path.or_else(|| (mode == SaveMode::Save && !st.converted && !st.recovered && format.id == st.format).then(|| st.path.clone()).flatten());
-    let stem = file_stem(st.path.as_deref().unwrap_or(&st.doc.title));
+    let stem = file_stem(st.path.as_deref().unwrap_or(&source.title));
     let ext = format.extensions[0];
     let name = match mode {
         SaveMode::Copy => format!("{stem} copy.{ext}"),
@@ -387,7 +389,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // again.
     let mut kept = Map::new();
     if format.id == "ai" && format.id == st.format {
-        let last = remembered_save_options(st);
+        let last = remembered_save_options_for(st, source);
         for o in format.options.iter().filter(|o| !file_reads(format, legacy, o.name)) {
             let value = if from_memory {
                 options.remove(o.name)
@@ -482,8 +484,13 @@ fn native_preference(s: &Session, st: Option<&DocState>, key: &str) -> Option<bo
 /// used is left, the pick is left out, and a save without options writes the artboards it writes
 /// when none is named. `range` `"all"` stays as it is. Artboards given to a save are still checked.
 pub fn remembered_save_options(st: &DocState) -> Map<String, Value> {
+    remembered_save_options_for(st, &st.doc)
+}
+
+/// Resolve remembered artboard IDs in the drawing the caller will use.
+fn remembered_save_options_for(st: &DocState, source: &Document) -> Map<String, Value> {
     let mut options = st.save_options.clone();
-    let ids: Vec<u32> = st.doc.artboards.iter().map(|a| a.id).collect();
+    let ids: Vec<u32> = source.artboards.iter().map(|a| a.id).collect();
     // The encoders refuse a document without artboards themselves.
     if ids.is_empty() {
         return options;
@@ -618,16 +625,16 @@ fn is_svg(f: &Format) -> bool {
 /// The document as written: native files carry the view to reopen at and the Layers panel's open
 /// rows and transparency grid visibility; a `.ai` file names the view's active artboard
 /// ([`DocState::active_artboard`]) as its active one.
-fn doc_to_save(st: &DocState, f: &Format) -> Arc<Document> {
+fn doc_to_save(st: &DocState, source: &Arc<Document>, f: &Format) -> Arc<Document> {
     if !is_native(f) {
-        return st.doc.clone();
+        return source.clone();
     }
-    let open = st.layers_open.saved(&st.doc);
-    let active = moved_active_artboard(st, &st.doc, f);
-    if st.doc.last_view == st.view && st.doc.layers_open == open && st.doc.transparency_grid == st.transparency_grid && active.is_none() {
-        return st.doc.clone();
+    let open = st.layers_open.saved(source);
+    let active = moved_active_artboard(st, source, f);
+    if source.last_view == st.view && source.layers_open == open && source.transparency_grid == st.transparency_grid && active.is_none() {
+        return source.clone();
     }
-    let mut d = (*st.doc).clone();
+    let mut d = (**source).clone();
     if active.is_some() {
         d.opened_artboard = active;
     }
@@ -700,6 +707,36 @@ impl<W: std::io::Write> std::io::Write for Counted<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A file a save command of the engine wrote as a document's own ([`Session::take_saved_files`]).
+#[derive(Clone, Debug)]
+pub struct SavedFile {
+    /// The document's uid.
+    pub uid: u64,
+    pub path: String,
+    /// The metadata of the file written, never that of a file another app put there since.
+    pub metadata: std::fs::Metadata,
+    /// The SHA-256 of the bytes written.
+    pub digest: [u8; 32],
+}
+
+/// A writer that hashes the bytes its inner writer takes.
+struct Hashed<'a> {
+    inner: &'a mut dyn std::io::Write,
+    hash: &'a mut Sha256,
+}
+
+impl std::io::Write for Hashed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(buf.get(..n).unwrap_or(buf));
         Ok(n)
     }
 
@@ -970,26 +1007,32 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     Ok(enc)
 }
 
-/// Snapshot the active document for `plan` (stamping File Info's dates on the snapshot when the
-/// file becomes the document's own; the live document gets them in [`SaveJob::finish`]). Bad
-/// options fail here, before anything is encoded.
+/// The confirmed document a save writes. A dialog preview can stay on show while it is saved.
+fn save_source(st: &DocState) -> &Arc<Document> {
+    st.interaction.as_ref().filter(|it| it.dialog_preview).map_or(&st.doc, |it| &it.doc)
+}
+
+/// Snapshot the active document's confirmed drawing for `plan` (stamping File Info's dates on the
+/// snapshot when the file becomes the document's own; the live document gets them in [`SaveJob::finish`]).
+/// Bad options fail here, before anything is encoded.
 pub fn save_job(s: &mut Session, plan: SavePlan) -> Result<SaveJob> {
     // A Shape Builder merge still being computed for a click is saved with the document.
     s.finish_tool_edit_later()?;
     // The web build, without a clock, leaves the dates unless given one.
     let at = if plan.path.is_some() && plan.retargets() { clock_date(s, "modified", plan.modified) } else { None };
-    job_for_stamped(s, s.doc()?, plan, at)
+    let st = s.doc()?;
+    job_for_stamped(s, st, save_source(st), plan, at)
 }
 
 /// Snapshot `st` (any open document of `s`) for `plan`, without stamping dates (Data Recovery
 /// snapshots documents that aren't active).
 pub(crate) fn job_for(s: &Session, st: &DocState, plan: SavePlan) -> Result<SaveJob> {
-    job_for_stamped(s, st, plan, None)
+    job_for_stamped(s, st, &st.doc, plan, None)
 }
 
-fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
+fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
     let cmd = plan.mode.command();
-    let mut own = doc_to_save(st, plan.format);
+    let mut own = doc_to_save(st, source, plan.format);
     let mut params = plan.options.clone();
     if is_svg(plan.format) {
         // A save keeps hidden layers (not displayed) unless told otherwise; exports leave them out.
@@ -1007,7 +1050,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     if let Some(d) = super::titled_for_export(&own, file, plan.format.id) {
         own = Arc::new(d);
     }
-    let mut snapshot = st.doc.clone();
+    let mut snapshot = source.clone();
     let trim_inner_lobes = trims_inner_lobes();
     if let Some(at) = stamped {
         stamp_doc_dates(Arc::make_mut(&mut own), at);
@@ -1059,8 +1102,10 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     } else if matches!(plan.format.id, "ai" | "ait") {
         check_ai_save_options(cmd, plan.format, &doc, &checked)?;
     }
-    super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
-    super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
+    super::access::check_scripts_of(cmd, source, st.path.as_deref(), || {
+        super::access::names_linked_scripts(cmd, plan.format.id, &checked, source.artboards.len())
+    })?;
+    super::access::check_native_images(cmd, plan.format.id, source, base, &checked)?;
     let redact_paths = !plan.path_given;
     let link_paths = (st.path.clone(), st.links_from.clone());
     Ok(SaveJob {
@@ -1070,7 +1115,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         recording_options,
         snapshot,
         trim_inner_lobes,
-        source: st.doc.clone(),
+        source: source.clone(),
         link_paths,
         stamped,
         boards,
@@ -1090,8 +1135,10 @@ fn check_single_save_file(cmd: &str, count: usize) -> Result<()> {
 
 impl SavePlan {
     /// Check that a save job can be prepared before a frontend applies pending document edits.
+    /// During a dialog preview, check the confirmed document.
     pub fn validate(&self, s: &Session) -> Result<()> {
-        job_for(s, s.doc()?, self.clone()).map(drop)
+        let st = s.doc()?;
+        job_for_stamped(s, st, save_source(st), self.clone(), None).map(drop)
     }
 }
 
@@ -1353,12 +1400,15 @@ impl SaveJob {
     /// Once written: Save and Save As (except to a template) make the file `st`'s own: path,
     /// title, format, options, and the snapshot as the saved state (edits made since the job was
     /// made keep the document modified; changes that are not edits to save don't,
-    /// [`DocState::same_content`]). Saved outside a command a script runs, from the document's
+    /// [`DocState::same_content`]). A dialog preview on the saved snapshot goes on from
+    /// the stamped baseline. A dialog preview started after a newer edit also keeps the dates
+    /// on its baseline when canceled. Saved outside a command a script runs, from the document's
     /// content as it is now, the document is as the person left it ([`DocState::by_script`]).
     pub fn finish(self, st: &mut DocState) {
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {
-            if !crate::file_access::in_script_command() && st.same_content(&self.source) {
+            let from_preview_base = Self::stamp_preview_base(st, &self.source, &self.snapshot, self.stamped);
+            if !crate::file_access::in_script_command() && (from_preview_base || st.same_content(&self.source)) {
                 st.by_script = None;
             }
             st.path = Some(path);
@@ -1379,7 +1429,10 @@ impl SaveJob {
             st.opened_from_pdf_content = false;
             if let Some(at) = self.stamped {
                 if Arc::ptr_eq(&st.doc, &self.source) {
-                    st.stamp_dates(|doc| doc.clone_from(&self.snapshot));
+                    // The saved state and any unchanged preview share this allocation.
+                    st.stamp_dates(|doc| *doc = self.snapshot.clone());
+                } else if from_preview_base {
+                    stamp_save_dates(st, at);
                 } else if st.same_content(&self.source) {
                     // Changed while the save ran only by changes that are not edits to save
                     // (Puppet Warp pins dropped, Edit Text ended, type laid out again after a font
@@ -1396,6 +1449,22 @@ impl SaveJob {
             }
             st.mark_saved_as(&self.snapshot);
         }
+    }
+
+    /// Stamp a dialog's baseline separately when it differs from the document on show.
+    /// Return whether the baseline holds the saved snapshot.
+    fn stamp_preview_base(st: &mut DocState, source: &Arc<Document>, snapshot: &Arc<Document>, stamped: Option<i64>) -> bool {
+        let Some(it) = st.interaction.as_mut().filter(|it| it.dialog_preview) else { return false };
+        if Arc::ptr_eq(&it.doc, source) {
+            it.doc = snapshot.clone();
+            return true;
+        }
+        if let Some(at) = stamped
+            && !Arc::ptr_eq(&it.doc, &st.doc)
+        {
+            stamp_doc_dates(Arc::make_mut(&mut it.doc), at);
+        }
+        false
     }
 
     /// [`SaveJob::finish`] for document `uid` of `s`, if it is still open; a file that became
@@ -1451,12 +1520,27 @@ pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> 
     let given = job.plan.path_given;
     let job = if given { job } else { job.naming_refusals() };
     let uid = s.doc()?.uid;
+    let target = job.plan.path.clone();
+    let mut wrote = None;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
-        super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })
+        let mut hash = Sha256::new();
+        let mut hashed = |w: &mut dyn std::io::Write| {
+            hash = Sha256::new();
+            fill(&mut Hashed { inner: w, hash: &mut hash })
+        };
+        let metadata =
+            super::access::write_save_file_noted(path, &mut hashed).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })?;
+        if target.as_deref() == Some(path) {
+            wrote = metadata.map(|metadata| (metadata, hash.finalize().into()));
+        }
+        Ok(())
     };
     let mut out = job.write_streamed(&mut write)?;
     job.complete(s, uid);
+    if let (Some(path), Some((metadata, digest))) = (target, wrote) {
+        s.note_saved_file(SavedFile { uid, path, metadata, digest });
+    }
     leave_out_unreadable_save_paths(&mut out, str_param(p, "path"));
     Ok(out)
 }
