@@ -87,12 +87,12 @@ fn ignore_locked_layers_picks_the_unlocked_source_for_hover_and_click() {
             let (mut s, below, target, _) = fixture();
             let front = locked_reference(&mut s, target, nested);
             s.select_tool("eyedropper", ViewInfo::default()).unwrap();
-            assert_eq!(s.hover_object(at, mods, ViewInfo::default()), Some(front));
+            assert_eq!(s.hover_object(at, mods, ViewInfo::default()).map(|target| target.id), Some(front));
             assert_sample(&mut s, front, target, mods);
             s.execute("edit.undo", &json!({})).unwrap();
 
             s.execute("eyedropper.setOptions", &json!({"ignoreLockedLayers": true})).unwrap();
-            assert_eq!(s.hover_object(at, mods, ViewInfo::default()), Some(below));
+            assert_eq!(s.hover_object(at, mods, ViewInfo::default()).map(|target| target.id), Some(below));
             assert_sample(&mut s, below, target, mods);
         }
     }
