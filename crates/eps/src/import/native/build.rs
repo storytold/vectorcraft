@@ -8,8 +8,8 @@ use super::slots::{
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, shows_instance_type, symbol_frames, symbol_type_made, symbols_hold_type, take_symbol_type,
-    without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
+    take_symbol_type, without_instance_type,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -237,16 +237,12 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
         return false;
     }
-    let frames = text.frames(data);
-    for info in &mut infos {
-        info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(|p| PathData::from_bezpath(&(structure.to_doc * p.clone())));
-    }
-    let symbol_frames = symbol_frames(&structure.doc, frames);
+    place_frames(&mut infos, &structure.slot_frames, text.frames(data), structure.to_doc);
     let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too: the page isn't there to draw it.
-    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &symbol_frames, template) else { return false };
+    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
     // Each slot needs its story, and the layers and symbols share the text limit.
     if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
         return false;
@@ -254,6 +250,21 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let stories = read.stories(&infos);
     stories.iter().all(Option::is_some)
         && make_slots(&infos, &stories, template, structure.to_doc, &mut vec![], |_| false).iter().all(Option::is_some)
+}
+
+/// Gives each of `infos` the frame or path of its text object, which `to_doc` takes to the document:
+/// the object's own, by its slot's id ([`Structure::slot_frames`]), or without one, the first that
+/// `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file can share both.
+fn place_frames(
+    infos: &mut [SlotInfo],
+    own: &std::collections::HashMap<NodeId, kurbo::BezPath>,
+    scanned: &std::collections::HashMap<(u32, usize), kurbo::BezPath>,
+    to_doc: Affine,
+) {
+    for info in infos {
+        let path = own.get(&info.id).or_else(|| scanned.get(&(info.story?, info.frame)));
+        info.art_path = path.map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
+    }
 }
 
 /// The scale at which the artboards of `structure` are the pages `pages` (each its width and height
@@ -421,6 +432,7 @@ pub(super) fn build_weighing(
         unread,
         unread_elsewhere,
         slot_names,
+        slot_frames,
         type_clips,
         restyled,
         placeholders,
@@ -569,13 +581,8 @@ pub(super) fn build_weighing(
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
-    // Each text object's own frame or path, by its story and frame.
-    let frames = text.frames(data);
-    for info in &mut infos {
-        info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
-    }
+    place_frames(&mut infos, &slot_frames, text.frames(data), to_doc);
     let in_symbols = symbols_hold_type(&doc);
-    let symbol_frames = symbol_frames(&doc, frames);
     // Type asked for as outlines is the page's: the text objects that show, and the symbols' type,
     // can't be filled.
     if outlined && (in_symbols || infos.iter().any(|i| i.shown)) {
@@ -590,10 +597,10 @@ pub(super) fn build_weighing(
     let mut read = StoryReads::of(texts);
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let (symbol_text, instances, symbol_shown) = take_symbol_type(
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made } = take_symbol_type(
         &mut doc,
         &mut read,
-        (&symbol_frames, center),
+        (&slot_frames, center),
         &slot_names,
         [(&mut shown, none_shown), (&mut hidden, infos.is_empty())],
         &mut page_fonts,
@@ -774,14 +781,16 @@ pub(super) fn build_weighing(
         // The text objects made from the text document that the document still holds, with the
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
         // paragraph style.
-        let story_of: std::collections::HashMap<u32, &Story> =
-            infos.iter().zip(&stories).filter_map(|(i, s)| Some((i.story?, s.as_deref()?))).collect();
         let kept = made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
-            Some((story_of.get(story)?.own_scale(*frame)?, &**t))
+            Some((read.own_scale(*story, *frame)?, &**t))
         });
-        let own_scales = crate::import::ate::linked_own_scales(kept);
-        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
+        // The symbols' type is made without the art's scale, which the styles are defined at.
+        let scale = crate::import::ate::art_scale(to_doc);
+        let in_symbols = symbol_text_objects(&doc);
+        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, *in_symbols.get(id)?)));
+        let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols));
+        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank

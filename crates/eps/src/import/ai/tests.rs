@@ -6923,6 +6923,21 @@ fn type_in_a_symbols_art_is_kept_as_its_storys_slot() {
     let r = read(own.as_bytes()).unwrap();
     assert_eq!(r.doc.symbols.len(), 1);
     assert!(r.unread.is_empty());
+    // So it does when the file gives the scale after the definitions, with the symbols that show the
+    // one left out.
+    let shows = symbol("Outer", &instance("Typed", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), 5);
+    let defs = symbols(&(symbol("Typed", &(dot() + &typed(story)), 5) + &symbol("Dot", &dot(), 5) + &shows));
+    let shown = layer(&["Typed", "Dot"].map(|s| instance(s, [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])).concat());
+    let scale = "%AI24_LargeCanvasScale: 10\n";
+    let late = stream(&format!("{template}{defs}{scale}{shown}"));
+    let r = read(late.as_bytes()).unwrap();
+    assert_eq!(r.doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot"]);
+    assert_unread(&r, "symbols");
+    let r = read(late.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1).as_bytes()).unwrap();
+    assert_eq!(r.doc.symbols.len(), 3);
+    // After a layer, instances of the symbol are already made: the layers aren't read.
+    let e = read(stream(&format!("{template}{defs}{shown}{scale}")).as_bytes()).err().unwrap_or_default();
+    assert!(e.contains("large canvas scale"), "{e}");
     // Another operator the reader doesn't know in the frame leaves the symbols unread.
     let unknown_frame = body(story, template).replace("1 An", "1 Zq");
     let e = read(stream(&unknown_frame).as_bytes()).err().unwrap_or_default();

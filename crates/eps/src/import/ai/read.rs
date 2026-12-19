@@ -214,6 +214,10 @@ pub struct Structure {
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
     /// The names of text objects, by their slot's id.
     pub slot_names: HashMap<NodeId, String>,
+    /// The frames of area type and the paths of type on a path that text objects carry
+    /// ([`super::frames::object_path`]), by their slot's id: in art space (y up), and in the symbol's
+    /// space (y down) for a text object of a symbol's art.
+    pub slot_frames: HashMap<NodeId, BezPath>,
     /// The clipping groups whose type clips them, by the group's id: the text slot of that type,
     /// the group's last object ([`Reader::end_container`]). Once the slot holds its type, the type
     /// clips the group ([`clip_by_type`]).
@@ -723,6 +727,8 @@ struct Reader<'a> {
     obj_hidden: bool,
     /// The names of text objects, by their slot's id.
     slot_names: HashMap<NodeId, String>,
+    /// [`Structure::slot_frames`].
+    slot_frames: HashMap<NodeId, BezPath>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
     /// [`Structure::xml_ids`].
@@ -968,6 +974,7 @@ impl<'a> Reader<'a> {
             done: false,
             obj_hidden: false,
             slot_names: HashMap::new(),
+            slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,

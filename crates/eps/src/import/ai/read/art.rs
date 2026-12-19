@@ -1,3 +1,4 @@
+use super::super::frames::object_path;
 use super::containers::close;
 use super::document::TEXT_SLOT;
 use super::raster::{self, Limits, Shape};
@@ -86,8 +87,9 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
-    /// A text object (`/AI11Text`): an empty group standing for it, named after its story.
-    pub(super) fn text_slot(&mut self, o: &Obj) -> Result<(), String> {
+    /// A text object (`/AI11Text`, what it holds from `start` in the data): an empty group standing
+    /// for it, named after its story.
+    pub(super) fn text_slot(&mut self, o: &Obj, start: usize) -> Result<(), String> {
         if self.pattern.is_some() {
             self.unreadable("type in a pattern", false);
         }
@@ -120,6 +122,11 @@ impl<'a> Reader<'a> {
         n.knockout_shape = gs.knockout_shape;
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
+        if story.is_some()
+            && let Some(path) = object_path(self.lex.slice(start, self.lex.offset()))
+        {
+            self.slot_frames.insert(n.id, path);
+        }
         // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
         // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
         // frame's slot is the story's. A story written twice, plainly and on `%_` lines, keeps

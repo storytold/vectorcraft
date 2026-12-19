@@ -201,6 +201,8 @@ pub(super) struct Frame {
     pub(super) pending_unread_stroke: bool,
     /// The operand stack's height when it opened.
     pub(super) base: usize,
+    /// Where what it holds starts in the data.
+    pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.

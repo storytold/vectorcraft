@@ -309,6 +309,14 @@ const MAX_KERN_RUNS: usize = 1 << 16;
 pub(crate) const MAX_FRAMES: usize = 4096;
 pub(crate) const MAX_SEGMENTS: usize = 1 << 16;
 
+/// The kind of a frame by what it carries: [`POINT_FRAME`], 1 for area type, 2 for type on a path.
+fn frame_kind(carries: &Val) -> i64 {
+    carries.get("0").and_then(Val::num).unwrap_or(0.0) as i64
+}
+
+/// [`frame_kind`] of point type, which has no path.
+const POINT_FRAME: i64 = 0;
+
 /// Where a frame puts its story's text.
 #[derive(Debug, Clone, PartialEq)]
 enum FrameKind {
@@ -1003,8 +1011,8 @@ impl Texts {
             let (chunks, rest) = n.as_chunks::<8>();
             (rest.is_empty() && !chunks.is_empty() && chunks.len() <= MAX_SEGMENTS).then(|| chunks.iter().map(|s| on_canvas(&matrix, s)).collect())
         };
-        match carries.get("0").and_then(Val::num).unwrap_or(0.0) as i64 {
-            0 => Some(FrameKind::Point(matrix)),
+        match frame_kind(carries) {
+            POINT_FRAME => Some(FrameKind::Point(matrix)),
             1 => Some(FrameKind::Area(segments()?, AreaFrame::read(carries), matrix)),
             2 => {
                 let range = carries.get("6").and_then(Val::nums).unwrap_or_default();
@@ -1035,16 +1043,18 @@ impl Texts {
     }
 
     /// How many frames story `i` flows through, and its size: its bytes of text and the path segments
-    /// of those frames, a frame named again counted again. They are counted without decoding the
-    /// story, so that its size can be held to a limit first. `None` for a story [`Self::story`]
-    /// doesn't read for want of text or frames, or for too much text.
+    /// of those frames that are area type or type on a path, a frame named again counted again. Path
+    /// data in a point type frame isn't read ([`Self::frame`]) and doesn't count. They are counted
+    /// without decoding the story, so that its size can be held to a limit first. `None` for a story
+    /// [`Self::story`] doesn't read for want of text or frames, or for too much text.
     pub(super) fn story_size(&self, i: usize) -> Option<(usize, usize)> {
         let s = self.stories.get(i)?;
         let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?;
         let view = s.get("1")?.get("0")?.list();
         let segments = |f: &Val| {
-            let frame = f.get("0").and_then(Val::num).and_then(|n| self.frames.get(n as usize));
-            frame.and_then(|f| f.get("0")?.get("1")?.get("0")).map_or(0, |n| n.list().len() / 8)
+            let frame = f.get("0").and_then(Val::num).and_then(|n| self.frames.get(n as usize)?.get("0"));
+            let frame = frame.filter(|f| f.get("2").is_some_and(|carries| frame_kind(carries) != POINT_FRAME));
+            frame.and_then(|f| f.get("1")?.get("0")).map_or(0, |n| n.list().len() / 8)
         };
         let frames = view.len().min(MAX_FRAMES);
         (frames > 0).then(|| (frames, view.iter().take(MAX_FRAMES).map(segments).fold(text.len(), usize::saturating_add)))

@@ -2236,6 +2236,56 @@ fn type_past_the_limits_is_turned_down_before_its_stories_are_decoded() {
     }
 }
 
+/// Point type has no path, so path data its frame carries doesn't count towards the text limit, in a
+/// symbol's art or on a layer.
+#[test]
+fn path_data_in_a_point_type_frame_does_not_count_towards_the_limit() {
+    let path = "0 0 0 0 9 9 9 9 ".repeat(1 << 14);
+    let point = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {path}] >> /2 << /0 0 /2 [ 1 0 0 1 5 12 ] >> >> >>");
+    let doc = document_of(&[point], &[story("Hi\\r", &[0], "/0 0", "/1 8.0")]);
+    let objects = text_object(0).repeat(1025);
+    let symbol = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", &objects, 5));
+    for (what, art) in [("a symbol", symbol), ("a layer", layer("Spare", false, &objects))] {
+        let art = art + &layer("Back", true, &square(10, 10));
+        let r = import(&eps(&page_square(10, 10), &native_with_text(&art, &doc))).unwrap();
+        assert!(!r.warnings.iter().any(|w| w.contains("too much text")), "{what}: {:?}", r.warnings);
+        let mut texts = vec![];
+        r.document.symbols.iter().map(|s| &s.art).chain(&r.document.layers).for_each(|n| symbol_texts(n, &mut texts));
+        assert_eq!(texts.len(), 1025, "{what}: {:?}", r.warnings);
+        assert!(texts.iter().all(|t| matches!(t.kind, vectorcraft_doc::TextKind::Point)), "{what}");
+    }
+}
+
+/// Area type of one story in two symbols and on a layer keeps the frame of each text object. The
+/// frame of a copy on `%_` lines, left out for the plain copy, goes to none of them.
+#[test]
+fn text_objects_that_share_a_story_keep_their_own_frames() {
+    let (one, two, on_layer) = ((10.0, 20.0, 50.0, 40.0), (100.0, 60.0, 180.0, 90.0), (30.0, 20.0, 90.0, 50.0));
+    let copy: String = symbol_area_object(1, (1.0, 2.0, 73.0, 74.0)).lines().map(|l| format!("%_{l}\n")).collect();
+    let defs = symbol_def("One", &(copy + &symbol_area_object(1, one)), 5) + &symbol_def("Two", &symbol_area_object(1, two), 5);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &symbol_area_object(1, on_layer));
+    let art = native_with_text(&format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{layers}"), &symbol_text_document(false));
+    let file = eps(&page_square(10, 10), &art);
+    crate::import::ate::STORIES_DECODED.set(0);
+    let r = import(&file).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(crate::import::ate::STORIES_DECODED.get(), 1);
+    let frames = |n: &Node| -> Vec<craft_geom::Rect> {
+        let mut texts = vec![];
+        symbol_texts(n, &mut texts);
+        let frame = |t: &vectorcraft_doc::TextObject| {
+            let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+            t.xf.transform_rect_bbox(frame.bounds().unwrap()).round()
+        };
+        texts.iter().map(frame).collect()
+    };
+    let rect = |(x0, y0, x1, y1)| craft_geom::Rect::new(x0, y0, x1, y1);
+    assert_eq!(frames(&r.document.symbols[0].art), [rect(one)], "{:?}", r.warnings);
+    assert_eq!(frames(&r.document.symbols[1].art), [rect(two)]);
+    // The layer's art has y up on a page 100 high.
+    assert_eq!(frames(&r.document.layers[1]), [rect((30.0, 50.0, 90.0, 80.0))]);
+}
+
 /// A story that the type of several symbols and of a layer names is decoded once.
 #[test]
 fn a_story_of_several_symbols_and_a_layer_is_decoded_once() {
@@ -4087,11 +4137,10 @@ fn editing_data_resolves_direct_paragraph_sheet_references() {
     assert_eq!(text[1].para.left_indent, 0.0);
 }
 
-/// The file of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one point type
-/// story per `(scale, text)` in `stories`, each story's frame matrix scaled by its scale and its
-/// paragraph linked to Heading (left indent 8, space before 3) with no local attributes. The
-/// document's catalog and the text objects it keeps, in order.
-fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::TextStyleDef>, Vec<vectorcraft_doc::TextObject>) {
+/// The text document of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one
+/// point type story per `(scale, text)` in `stories`, each story's frame matrix scaled by its scale
+/// and its paragraph linked to Heading (left indent 8, space before 3) with no local attributes.
+fn heading_document(stories: &[(f64, &str)]) -> String {
     let scales: Vec<f64> = stories.iter().map(|(s, _)| *s).collect();
     let stories: Vec<Story<'_>> =
         stories.iter().enumerate().map(|(i, (_, text))| (*text, 0, (8200.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
@@ -4112,11 +4161,45 @@ fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::Text
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
         doc.push('\n');
     }
-    let objects: String = (0..scales.len()).map(|i| text_object(i as u32)).collect();
+    doc
+}
+
+/// The file with a text object on a layer for each of `stories` ([`heading_document`]). The
+/// document's catalog and the text objects it keeps, in order.
+fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::TextStyleDef>, Vec<vectorcraft_doc::TextObject>) {
+    let doc = heading_document(stories);
+    let objects: String = (0..stories.len()).map(|i| text_object(i as u32)).collect();
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let result = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&result.document.layers[1]).into_iter().cloned().collect();
     (result.document.para_styles.iter().cloned().collect(), texts)
+}
+
+/// A paragraph style that only type in a symbol's art links is defined at the scale that type has in
+/// the symbol, so the linked paragraph has no overrides. In a large canvas file VectorCraft wrote,
+/// whose symbols are at their own size, the canvas's scale isn't part of it.
+#[test]
+fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", &text_object(0), 5));
+    let layers = layer("Back", true, &square(10, 10))
+        + &layer("Spare", false, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let check = |d: &Document, space: (f64, f64), what: &str| {
+        let mut texts = vec![];
+        symbol_texts(&d.symbols[0].art, &mut texts);
+        assert_eq!(texts.len(), 1, "{what}");
+        let para = &texts[0].para;
+        assert_eq!((para.left_indent, para.space_before), space, "{what}");
+        let heading = d.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+        assert_eq!(heading.attrs, para.style_attrs(), "{what}");
+    };
+    let art = native_with_text(&format!("{defs}{layers}"), &heading_document(&[(2.0, "Styled\r")]));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    check(&r.document, (16.0, 6.0), "a frame at twice its size");
+    let head = format!("%%Creator: {}\n%AI24_LargeCanvasScale: 10\n%%BoundingBox", crate::ai_editing::CREATOR_TEXT);
+    let large = art.replacen("%%BoundingBox", &head, 1);
+    let (d, notes) = crate::ai_alone(&private(&large)).unwrap();
+    assert!(d.artboards[0].rect.width() > 900.0, "the art is at the large canvas scale: {notes:?}");
+    check(&d, (16.0, 6.0), "a large canvas file");
 }
 
 /// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and

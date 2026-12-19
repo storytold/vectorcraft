@@ -43,6 +43,12 @@ impl<'a> StoryReads<'a> {
         };
         infos.iter().map(story).collect()
     }
+
+    /// The own scale ([`Story::own_scale`]) of the text object made from frame `frame` of story
+    /// `story`, once [`Self::stories`] has read it.
+    pub(super) fn own_scale(&self, story: u32, frame: usize) -> Option<f64> {
+        self.read.get(&story)?.as_ref()?.own_scale(frame)
+    }
 }
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
@@ -795,7 +801,7 @@ mod tests {
         t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
         t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
         let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };

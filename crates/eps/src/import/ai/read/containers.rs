@@ -32,6 +32,7 @@ impl<'a> Reader<'a> {
             pending_unread_fill: self.pending_unread_fill,
             pending_unread_stroke: self.pending_unread_stroke,
             base,
+            start: self.lex.offset(),
             clips: Vec::new(),
             compound_members: false,
             unread: Vec::new(),
@@ -589,7 +590,7 @@ impl<'a> Reader<'a> {
         while let Some(p) = self.envelopes.pop_if(|p| p.depth > depth) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        let Frame { kind, children, base, hidden, gs, pending_unread_fill, pending_unread_stroke, after, mesh_ended, state, .. } = f;
+        let Frame { kind, children, base, start, hidden, gs, pending_unread_fill, pending_unread_stroke, after, mesh_ended, state, .. } = f;
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
@@ -641,7 +642,7 @@ impl<'a> Reader<'a> {
                 }
             }
             "Document" => self.document(&o),
-            "AI11Text" => self.text_slot(&o)?,
+            "AI11Text" => self.text_slot(&o, start)?,
             "SymbolInstance" => self.symbol_instance(&o)?,
             "ForeignObject" => self.foreign_art(&o)?,
             _ => {}
@@ -823,6 +824,7 @@ impl<'a> Reader<'a> {
         if std::mem::replace(&mut self.symbols_checked, true) {
             return;
         }
+        self.leave_out_scaled_type();
         // The symbols are all read now: the heads of those defined after the styles.
         self.read_arrowheads();
         // Each symbol's name in the file (none for one named as an earlier one), and the names its

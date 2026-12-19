@@ -702,7 +702,7 @@ impl<'a> Reader<'a> {
         let read_art = art;
         let mut art = self.doc.reid(&read_art);
         self.reid_masks(&mut art, 0);
-        self.remap_symbol_slot_names_and_styles(&read_art, &art, &mut sub);
+        self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
@@ -722,14 +722,41 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Keeps a symbol's text slot names and graphic style links under their ids in the document.
-    fn remap_symbol_slot_names_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
-        if sub.style_links.is_empty() && sub.slot_names.is_empty() {
+    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled
+    /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
+    /// boxes are kept, as of the other symbols left out.
+    pub(super) fn leave_out_scaled_type(&mut self) {
+        if !self.scales_symbol_type() {
+            return;
+        }
+        let boxes = self.doc.symbol_boxes();
+        let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter().filter(|s| holds_text_slot(&s.art, 0)))
+            .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
+            .collect();
+        drop(boxes);
+        self.doc.symbols.retain(|s| !left.contains_key(&s.name));
+        for named in left.keys() {
+            self.doc.set_symbol_registration(named, SymbolRegistration::CENTER);
+        }
+        let gone = self.symbol_names.extract_if(|_, named| left.contains_key(named));
+        self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));
+    }
+
+    /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
+    pub(super) fn scales_symbol_type(&self) -> bool {
+        self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
+    }
+
+    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
+    /// document.
+    fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
+        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
             return;
         }
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
+        self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         let room = MAX_NODES.saturating_sub(self.style_links.len());
         self.style_links.extend(sub.style_links.drain(..).filter_map(|(id, style)| Some((*ids.get(&id)?, style))).take(room));
     }
