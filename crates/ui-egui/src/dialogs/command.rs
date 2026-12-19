@@ -366,8 +366,13 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         app.status(e);
         return;
     }
-    // When both commands can be removed from the journal, also discard the redo entry for the make.
-    // The history check above identifies the make. Undo gives it a fresh serial, so look for a new redo tip.
+    // A recording that started after the make keeps both commands in the journal and records Cancel's Undo as it
+    // records Edit > Undo: taking the make out would number the recording's steps down past its start.
+    if crate::panels::actions::recording_start(app).is_some_and(|start| start > journal.start) {
+        return;
+    }
+    // Remove both commands and the redo entry. The history check above identifies the make. Undo gives it a fresh
+    // serial, so look for a new redo tip.
     if app.session.journal.len() == undo_at + 1
         && undo_at == journal.end
         && !journal.is_empty()
@@ -1843,6 +1848,28 @@ mod tests {
         assert!(canceled.iter().all(|(id, _)| !matches!(id.as_str(), "object.repeat.grid" | "edit.undo")));
         let commands: Vec<_> = confirmed.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(commands, ["object.repeat.grid", "object.repeat.options"]);
+    }
+
+    #[test]
+    fn repeat_make_cancel_keeps_steps_in_a_recording_started_after_the_make() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+
+        let recording = app.run(START_RECORDING, json!({})).unwrap();
+        answer_cancel(&mut app);
+        app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run(STOP_RECORDING, json!({})).unwrap();
+
+        let name = recording["name"].as_str().unwrap();
+        let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
+        let commands: Vec<&str> = action.steps.iter().map(|step| step.command.as_str()).collect();
+        assert_eq!(commands, ["edit.undo", "shape.rectangle"], "the Action records Cancel's Undo as it records Edit > Undo");
     }
 
     /// Object › Repeat › Options… on a Repeater shows the Repeater panel. With Preferences › General › Repeat ›

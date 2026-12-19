@@ -108,7 +108,7 @@ pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
 }
 
 /// The journal entry the recording in progress records from.
-pub(super) fn recording_start(app: &VectorcraftApp) -> Option<usize> {
+pub(crate) fn recording_start(app: &VectorcraftApp) -> Option<usize> {
     let (_, _, start) = app.ui.recording.as_ref()?;
     // A canceled undo group numbers the steps down when it drops entries made before them.
     Some(app.session.journal.held().unwrap_or(*start))
