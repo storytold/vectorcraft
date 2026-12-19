@@ -261,6 +261,7 @@ mod three_point_arc;
 mod tileedge;
 mod tints;
 mod toolsettings;
+mod transform_again_history;
 mod transformfx;
 mod transparencygrid;
 mod trap;

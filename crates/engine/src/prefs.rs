@@ -132,6 +132,11 @@ pub struct Prefs {
     /// in Outline Stroke and in exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
     /// With trimming off, plain, solid, centered strokes paint up to half their width along the curve's normals.
     pub trim_inner_stroke_lobes: bool,
+    /// General › Transform Again Follows Undo History: on, Undo and Redo also put back the
+    /// transformation Object › Transform › Transform Again repeats as it was on the side of the
+    /// step they go to, so Transform Again repeats the transformation the history now ends on.
+    /// Off (the default), Undo and Redo leave it as the last transformation made.
+    pub transform_again_follows_history: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -735,6 +740,7 @@ impl Default for Prefs {
             scale_corners: false,
             scale_strokes: false,
             trim_inner_stroke_lobes: false,
+            transform_again_follows_history: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,

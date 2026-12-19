@@ -61,6 +61,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "scaleCorners",
                     "scaleStrokes",
                     "trimInnerStrokeLobes",
+                    "transformAgainFollowsHistory",
                     "doubleClickToIsolate",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
