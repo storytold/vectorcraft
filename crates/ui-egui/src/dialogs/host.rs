@@ -275,6 +275,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::para_style_options::pump,
         super::new_text_style::pump,
         super::justification::pump,
+        super::warichu::pump,
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
         super::bullets_numbering::pump,
