@@ -2712,7 +2712,7 @@ are compared with the first page only. An artboard, or the page of an EPS's edit
 a point of its page's is compared on an area of the page's size. A file whose editing data is for a page of another
 size opens the same way, and its warning gives both sizes in points, with the scale of the editing data's page to the
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
-Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
+Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character that needs a glyph, other than whitespace, and for the capitals that All Caps and Small Caps type is drawn in. A threaded story uses one only when a single kept subset covers all of the story's text in that font. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 
@@ -13860,8 +13860,8 @@ by default) also needs the desktop app: on, with View › Show Bounding Box, the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
 box. The canvas preference `radialRepeatCenterHandle` (General › Repeat › Show a Center Handle on Radial Repeats,
-off by default) applies on the app's canvas. When enabled, a selected radial repeat whose radius is above 0 shows
-a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
+off by default) applies on the app's canvas. When enabled, a radial repeat that is the only selected object
+and has a radius above 0 shows a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
 selection edges and the bounding box are visible (View › Show Edges, View › Show Bounding Box). A drag that moves the center takes one undo step (`object.repeat.options` with
 `center`), and the instance count and the radius stay the same. At a radius of 0, the center handle is hidden and
 the radius handle at the center takes the press. Where a shown center point (Attributes › Show Center)
@@ -14219,6 +14219,10 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   leaves the object on its anchor. Reset Panel keeps the text in place when it sets the alignment; the other
   formatting it takes off, such as the direction, indents, a list marker or tab stops, moves the text as it does with
   the preference off.
+- `warichuPreview` (off by default): Preferences › Type › Preview Warichu Settings as Values Change. On, Warichu
+  Settings (`ui.warichuSettings`) opens with its Preview box on. The dialog writes its Preview box back to this
+  preference when it closes, by OK or Cancel. The row is dimmed while `showEastAsianOptions` is off. It is
+  VectorCraft's own option.
 - `typeSelectionByPathOnly` (off by default): on, the Selection tools (`pointer_gesture` with `selection`, and the
   mouse) pick type on its type path only — the baseline of each of its lines (a vertical column's centre line), area
   type's frame, type on a path's path — within `selectionTolerance`; a click among the glyphs, between the lines or
@@ -19137,7 +19141,13 @@ icons for the alignments it shares; the dialog opens with none pressed when the 
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
 was. OK with a field that is not a number returns `Lines must be a number`,
-`Line Gap must be a number` or `Scale must be a number` and keeps the dialog open.
+`Line Gap must be a number` or `Scale must be a number` and keeps the dialog open. The dialog's `preview` field is its
+Preview box, which starts as the `warichuPreview` preference sets it (off by default). With Preview on, the text the
+dialog opened on shows the changed values as they are edited, and OK keeps them as one undo step; turning Preview off
+or Cancel puts the text back. The dialog writes its Preview box back to `warichuPreview` when it closes or is opened
+again. When the characters of the story a Type tool range is in change while the dialog is open (typing, or an earlier
+threaded frame resized), or a frame is threaded onto a selected object's story or the story the Type tool selects all
+of, the preview goes back and OK with changed values returns `The text changed. Reopen this dialog to continue.`
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":2,"end":8,"warichu":true,"warichuLines":2,"warichuScale":50,"warichuAlign":"auto"}}}
@@ -23443,7 +23453,7 @@ warnings.
 | `open` | The cut lines enclose no area. |
 | `looseEnd` | An end of a cut line meets no other fold line within `tolerance`, and no gap is closed at it. `at` is the end. |
 | `gap` | An end of a cut line lies within `tolerance` of another cut line without touching it; the panels are built with the gap closed. `at` is the end. |
-| `tooComplex` | The lines have more than 65,536 segments, or a blank has more than 256 panels. |
+| `tooComplex` | The lines have more than 65,536 segments, a blank has more than 256 panels, or so many open cut lines lie close together that the search for gaps at their ends passes its work limit. |
 | `cutOverCrease` | A cut line and a crease, partial cut or perforation lie on top of each other. |
 | `duplicate` | Two cut lines, two crease, partial cut or perforation lines (of the same role or not), or two subpaths of one line, lie on top of each other. |
 | `danglingCrease` | A crease ends inside a panel. |

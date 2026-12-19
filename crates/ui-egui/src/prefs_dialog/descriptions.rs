@@ -24,7 +24,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
     ("showContourGradient", "Offers a gradient type that follows the outline of the painted shape."),
-    ("radialRepeatCenterHandle", "Shows a handle at the center of a selected radial repeat; drag it to move the circle the instances sit on."),
+    (
+        "radialRepeatCenterHandle",
+        "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
+    ),
     (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
@@ -131,6 +134,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "showEastAsianOptions",
         "Shows the options for Japanese and other East Asian type in the Character, Paragraph, OpenType and Glyphs panels, and Type › Composite Fonts.",
+    ),
+    (
+        "warichuPreview",
+        "Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.",
     ),
     (
         "showIndicOptions",
