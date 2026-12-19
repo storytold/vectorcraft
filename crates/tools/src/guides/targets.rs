@@ -350,6 +350,14 @@ impl Targets {
         Self { last_location: cx.snap_to_last_location && !cx.snaps_to_pixel(crate::PixelOp::Moving), ..Self::default() }.styled(cx)
     }
 
+    /// Capture spacing targets before a new shape produces any previews. Existing selected art
+    /// is eligible because it stays in place during the drawing gesture.
+    pub(crate) fn for_drawing_spacing(cx: &ToolContext) -> Self {
+        let mut boxes = object_boxes(cx.doc, &[]);
+        boxes.retain(|r| r.is_finite() && r.width().is_finite() && r.height().is_finite());
+        Self { boxes, ..Self::default() }.styled(cx)
+    }
+
     /// Targets for scaling the selection: the other art, styled as `cx` asks, and with Smart Guides ›
     /// Spacing Guides the neighbours whose gaps the moving edge should match ([`Self::snap_scale`]).
     pub fn for_scale(cx: &ToolContext) -> Self {
@@ -924,43 +932,45 @@ impl Targets {
     /// a segment, a construction guide or a target's line), whether or not its guides show. A
     /// point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
-        self.snap_result(p, from, tol, true)
+        let (q, guides, held) = self.snap_result(p, from, tol, true);
+        (q, guides, held.contains(&true))
     }
 
-    /// The same snap, counting a construction line alone as direction rather than a target.
-    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
+    /// The same snap, with the axes it holds. Point and path hits hold both axes, while
+    /// independent alignment holds only the axes it reached.
+    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, [bool; 2]) {
         self.snap_result(p, from, tol, false)
     }
 
-    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, construction_target: bool) -> (Point, Vec<Overlay>, bool) {
+    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, construction_target: bool) -> (Point, Vec<Overlay>, [bool; 2]) {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
             return match self.slide(f.at, q - f.at, q, tol, true) {
-                Some((q, target)) => (q, self.lined_up(q, target), true),
-                None => (q, vec![], false),
+                Some((q, target)) => (q, self.lined_up(q, target), [true; 2]),
+                None => (q, vec![], [false; 2]),
             };
         }
         if let Some((q, k)) = self.nearest_point(p, tol) {
-            return (q, self.label(q, k.label()).into_iter().collect(), true);
+            return (q, self.label(q, k.label()).into_iter().collect(), [true; 2]);
         }
         if let Some(q) = self.crossing(p, tol) {
-            return (q, self.label(q, "intersect").into_iter().collect(), true);
+            return (q, self.label(q, "intersect").into_iter().collect(), [true; 2]);
         }
         if let Some(f) = from.filter(|f| f.contact)
             && let Some((q, perpendicular, dir)) = self.touching(f.at, p, tol)
         {
-            return (q, self.touch_guides(f.at, q, perpendicular, dir, tol), true);
+            return (q, self.touch_guides(f.at, q, perpendicular, dir, tol), [true; 2]);
         }
         if let Some(q) = self.on_segment(p, tol) {
-            return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), true);
+            return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2]);
         }
         if let Some(q) = self.on_ruler_line(p, tol) {
             let (out, ov, held) = self.snap_line_up(p, tol, &[], &[]);
             if held.contains(&true) {
-                return (out, ov, true);
+                return (out, ov, [true; 2]);
             }
-            return (q, self.label(q, Kind::Guide.label()).into_iter().collect(), true);
+            return (q, self.label(q, Kind::Guide.label()).into_iter().collect(), [true; 2]);
         }
         // A construction guide through the point it leaves, else a dragged segment's extension:
         // it lands on the guide, sliding into line with a target crossing it nearby.
@@ -971,12 +981,11 @@ impl Targets {
         {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
             return match self.slide(at, dir, q, tol, false) {
-                Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target)).collect(), true),
-                None => (q, vec![construction(q)], construction_target || !own_construction),
+                Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target)).collect(), [true; 2]),
+                None => (q, vec![construction(q)], [construction_target || !own_construction; 2]),
             };
         }
-        let (out, ov, held) = self.snap_line_up(p, tol, &self.xs, &self.ys);
-        (out, ov, held.contains(&true))
+        self.snap_line_up(p, tol, &self.xs, &self.ys)
     }
 
     /// `p` lined up with the nearest of the lines `xs` (upright) and `ys` (level) and the
@@ -1534,6 +1543,18 @@ impl Targets {
     /// [`Self::even_spacing`] for the nearest shift along that axis that `accept` takes (any shift
     /// when `None`).
     fn even_spacing_by(&self, r: Rect, x: bool, tol: f64, accept: Option<&dyn Fn(f64) -> bool>) -> Option<(f64, Vec<[f64; 3]>)> {
+        self.spacing_shift(r, x, tol, None, accept)
+    }
+
+    /// Equal gaps for a translation, or for moving only the given minimum or maximum edge.
+    fn spacing_shift(
+        &self,
+        r: Rect,
+        x: bool,
+        tol: f64,
+        moving_min: Option<bool>,
+        accept: Option<&dyn Fn(f64) -> bool>,
+    ) -> Option<(f64, Vec<[f64; 3]>)> {
         let (r0, r1) = span(&r, x);
         let len = r1 - r0;
         let (c0, c1) = span(&r, !x);
@@ -1559,19 +1580,33 @@ impl Targets {
             .collect();
         let before = row.iter().filter(|(_, _, a1)| *a1 <= r0 + tol).max_by(|a, b| a.2.total_cmp(&b.2));
         let after = row.iter().filter(|(_, a0, _)| *a0 >= r1 - tol).min_by(|a, b| a.1.total_cmp(&b.1));
-        // Where it could start, and the gap it repeats (None: halfway between its neighbours).
+        // The candidate position of the moving edge (the minimum edge for translation)
+        // and the gap it repeats (None: equal gaps to both neighbours).
+        let edge = if moving_min == Some(false) { r1 } else { r0 };
         let mut starts: Vec<(f64, Option<f64>)> = vec![];
         if let (Some(a), Some(b)) = (before, after)
             && b.1 - a.2 > len
         {
-            starts.push(((a.2 + b.1 - len) / 2.0, None));
+            let centered = match moving_min {
+                Some(true) => a.2 + (b.1 - r1),
+                Some(false) => b.1 - (r0 - a.2),
+                None => (a.2 + b.1 - len) / 2.0,
+            };
+            if moving_min.is_none() || (a.2 < r0 && r1 < b.1) {
+                starts.push((centered, None));
+            }
         }
         for (g, _) in &pairs {
-            starts.extend(before.map(|a| (a.2 + g, Some(*g))));
-            starts.extend(after.map(|b| (b.1 - g - len, Some(*g))));
+            if moving_min != Some(false) {
+                starts.extend(before.map(|a| (a.2 + g, Some(*g))));
+            }
+            if moving_min != Some(true) {
+                let width = if moving_min.is_none() { len } else { 0.0 };
+                starts.extend(after.map(|b| (b.1 - g - width, Some(*g))));
+            }
         }
-        starts.retain(|(t, _)| (t - r0).abs() <= tol);
-        let nearer = |a: &(f64, Option<f64>), b: &(f64, Option<f64>)| (a.0 - r0).abs().total_cmp(&(b.0 - r0).abs());
+        starts.retain(|(t, _)| (t - edge).abs() <= tol);
+        let nearer = |a: &(f64, Option<f64>), b: &(f64, Option<f64>)| (a.0 - edge).abs().total_cmp(&(b.0 - edge).abs());
         let (start, repeats) = match accept {
             // The nearest start, the first proposed among equally near ones.
             None => starts.into_iter().min_by(nearer)?,
@@ -1584,7 +1619,7 @@ impl Targets {
                 let mut refused: Vec<f64> = vec![];
                 let mut at = f64::NAN;
                 starts.into_iter().find(|(t, _)| {
-                    let shift = t - r0;
+                    let shift = t - edge;
                     if shift.abs() != at {
                         at = shift.abs();
                         refused.clear();
@@ -1600,22 +1635,68 @@ impl Targets {
                 })?
             }
         };
-        let at = r + if x { Vec2::new(start - r0, 0.0) } else { Vec2::new(0.0, start - r0) };
-        let (end, mut gaps) = (start + len, vec![]);
+        let shift = start - edge;
+        let (start, end) = match moving_min {
+            Some(true) => (start, r1),
+            Some(false) => (r0, start),
+            None => (start, start + len),
+        };
+        let mut gaps = vec![];
         if let Some((a, _, a1)) = before
             && repeats.is_none_or(|g| (start - a1 - g).abs() <= 1e-9)
         {
-            gaps.push([*a1, start, mid(a, &at)]);
+            gaps.push([*a1, start, mid(a, &r)]);
         }
         if let Some((b, b0, _)) = after
             && repeats.is_none_or(|g| (b0 - end - g).abs() <= 1e-9)
         {
-            gaps.push([end, *b0, mid(b, &at)]);
+            gaps.push([end, *b0, mid(b, &r)]);
         }
         if let Some(g) = repeats {
             gaps.extend(pairs.iter().filter(|(pg, _)| (pg - g).abs() <= 1e-9).map(|(_, gap)| *gap));
         }
-        Some((start - r0, gaps))
+        Some((shift, gaps))
+    }
+
+    /// Space a new, axis-aligned box by moving its dragged corner. The press and any axis
+    /// already held by the drawing snap stay fixed.
+    pub(crate) fn snap_spacing_corner(&self, start: Point, corner: Point, held: [bool; 2], tol: f64) -> (Point, Vec<Overlay>) {
+        let r = Rect::from_points(start, corner);
+        if self.boxes.is_empty() || held == [true; 2] || !r.is_finite() || !tol.is_finite() || tol <= 0.0 {
+            return (corner, vec![]);
+        }
+        if ![r.width(), r.height()].into_iter().all(|len| len.is_finite() && len > 0.0) {
+            return (corner, vec![]);
+        }
+        let solve = |at: Point, x: bool| {
+            let (fixed, moving) = if x { (start.x, at.x) } else { (start.y, at.y) };
+            let min = moving < fixed;
+            let fits = |shift: f64| {
+                let edge = moving + shift;
+                edge.is_finite() && (edge - fixed).is_finite() && if min { edge < fixed } else { edge > fixed }
+            };
+            self.spacing_shift(Rect::from_points(start, at), x, tol, Some(min), Some(&fits))
+        };
+        let mut x = (!held[0]).then(|| solve(corner, true)).flatten();
+        let mut out = Point::new(corner.x + x.as_ref().map_or(0.0, |(shift, _)| *shift), corner.y);
+        let mut y = (!held[1]).then(|| solve(out, false)).flatten();
+        if let Some((shift, _)) = &y {
+            out.y += shift;
+            // The second snap can change which boxes still overlap the first axis's row.
+            if x.is_some() && *shift != 0.0 {
+                if let Some(hit) = solve(out, true).filter(|(shift, _)| shift.abs() <= 1e-9) {
+                    x = Some(hit);
+                } else {
+                    out.y = corner.y;
+                    y = None;
+                }
+            }
+        }
+        let guides = [(true, x), (false, y)]
+            .into_iter()
+            .flat_map(|(x, hit)| hit.into_iter().flat_map(move |(_, gaps)| gaps.into_iter().flat_map(move |g| self.gap_marks(g, x, tol))))
+            .collect();
+        (out, guides)
     }
 
     /// A Spacing Guides mark: a line across the gap (start, end, where across) along the x axis

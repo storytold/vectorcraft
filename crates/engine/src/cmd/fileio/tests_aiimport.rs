@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_testkit::ai;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
@@ -1915,22 +1915,203 @@ fn a_page_whose_content_was_skipped_is_not_taken_for_an_empty_one() {
 /// anchored at the canvas centre (the template box's centre), as the editing data's text document
 /// gives it; compressed.
 fn typed_data() -> Vec<u8> {
+    compressed(typed_document("Helvetica").as_bytes())
+}
+
+/// The editing data of [`typed_data`], not compressed, with the story set in the font of
+/// PostScript name `font`.
+fn typed_document(font: &str) -> String {
+    typed_document_in_frame(font, "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >>")
+}
+
+/// Editing data for the story in [`typed_document`] with the supplied text frame record.
+fn typed_document_in_frame(font: &str, frame: &str) -> String {
     let story = "<< /0 << /0 (Hi\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >> /1 3 >> ] >> \
                  /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 3 >> ] >> >> \
                  /1 << /0 [ << /0 0 >> ] /2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ 8191.5 8191.5 ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
                  << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 3 >> >> ] >> ] >> ] >> ] >> ] >> ] >> >>";
-    let document = format!(
-        "/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> /8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >> ] >> >>\n/1 << /1 [ {story} ] /2 << /1 12.0 >> >>\n"
-    );
+    let document =
+        format!("/0 << /1 << /0 [ << /0 << /0 << /0 ({font}) >> >> >> ] >> /8 << /0 [ {frame} ] >> >>\n/1 << /1 [ {story} ] /2 << /1 12.0 >> >>\n");
     let lines: Vec<String> = ascii85(document.as_bytes()).as_bytes().chunks(60).map(|c| format!("%{}", String::from_utf8_lossy(c))).collect();
     let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n2 /TextAntialiasing ,\n;\n";
-    let data = format!(
+    format!(
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%HiResBoundingBox: 0 0 100 100\n%AI3_Cropmarks: 0 0 100 100\n%AI3_TemplateBox: 50 50 50 50\n\
          %AI5_NumLayers: 1\n{}%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n%%Trailer\n",
         ai::layer("Art", text),
         lines.join("\n")
+    )
+}
+
+const CARRIED_FONT_TEXT: &str = "BT /F1 14 Tf 50 50 Td (Hi) Tj ET";
+
+/// A `.ai` with PDF page `content` and art box `art`. The page has an embedded font resource
+/// (`Zyxwvu-Serif`, with the bundled Source Serif 4's program) that the editing data sets type in.
+fn carried_font_ai(content: &str, art: Option<[f64; 4]>) -> Vec<u8> {
+    let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
+    let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let widths: Vec<String> =
+        (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();
+    carried_font_pdf(content, art, &typed_document("Zyxwvu-Serif"), &data, &widths.join(" "))
+}
+
+/// Wrap the editing copy in a PDF with the supplied embedded font as resource `/F1`.
+fn carried_font_pdf(content: &str, art: Option<[f64; 4]>, private: &str, data: &[u8], widths: &str) -> Vec<u8> {
+    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+    let n = first_extra(1);
+    let page = PdfPage {
+        resources: format!("/Font << /F1 {} 0 R >>", n + 1),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {n} 0 R /NumBlock 1 >> >> >>"),
+        art,
+        ..PdfPage::new(100.0, 100.0, content)
+    };
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Zyxwvu-Serif /FirstChar 32 /LastChar 126 /Widths [{widths}] /Encoding /WinAnsiEncoding /FontDescriptor {} 0 R >>",
+        n + 2
     );
-    compressed(data.as_bytes())
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Zyxwvu-Serif /Flags 34 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 900 /Descent -300 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >>",
+        n + 3
+    );
+    let file = format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}>\nendstream", hex.len() + 1);
+    pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{private}\nendstream", private.len()), &font, &descriptor, &file], None)
+}
+
+/// Type a `.ai` reads from its editing data in a font that isn't available is drawn in the font
+/// its PDF part carries, as the PDF part's type is: read from the editing data without the PDF part
+/// (by default), checked against the PDF part (`cropTo: media`, the layers used all the same), and
+/// for a PDF part of type alone; with the PDF part's fonts off, each path uses the fallback.
+#[test]
+fn ai_type_from_the_editing_data_is_drawn_in_the_font_the_pdf_part_carries() {
+    let file = carried_font_ai(&format!("0.5 g 10 10 20 20 re f {CARRIED_FONT_TEXT}"), None);
+    let type_alone = carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]));
+    let db = vectorcraft_text::FontDb::global();
+    let carried = |doc: &Document| {
+        let (mut texts, mut glyphs, mut from_file) = (0, 0, 0);
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                texts += 1;
+                for g in vectorcraft_text::layout(db, t).glyphs {
+                    glyphs += 1;
+                    from_file += usize::from(db.is_file_font(g.font_id));
+                }
+            }
+        });
+        (texts, glyphs, from_file)
+    };
+    let mut s = Session::new();
+    for (file, mut params) in
+        [(&file, json!({})), (&file, json!({"cropTo": "media", "editingData": "always"})), (&type_alone, json!({"cropTo": "media"}))]
+    {
+        let r = open(&mut s, "carried.ai", file, params.clone()).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{params}: the editing data's layers: {r}");
+        assert_eq!(carried(&s.doc().unwrap().doc), (1, 2, 2), "{params}: both glyphs from the file's font: {r}");
+        params["embeddedFonts"] = json!(false);
+        let r = open(&mut s, "carried.ai", file, params.clone()).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{params}: the editing data's layers: {r}");
+        assert_eq!(carried(&s.doc().unwrap().doc), (1, 2, 0), "{params}: both glyphs from the fallback: {r}");
+    }
+    // Read the PDF part first and use the editing copy alone for its text-only page.
+    for embedded_fonts in [true, false] {
+        let opts = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, embedded_fonts, ..Default::default() };
+        let loaded = load_with("carried.ai", &type_alone, &opts).unwrap();
+        assert!(loaded.editing_data);
+        assert_eq!(names(&loaded.doc.layers), ["Art"]);
+        assert_eq!(carried(&loaded.doc), (1, 2, if embedded_fonts { 2 } else { 0 }));
+    }
+}
+
+#[test]
+fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
+    let file = carried_font_ai("0.5 g 10 10 20 20 re f", None);
+    let opts = LoadOptions::default();
+    let first = load_with("unused.ai", &file, &LoadOptions { embedded_fonts: false, ..opts.clone() }).unwrap();
+    assert!(first.editing_data);
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
+    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+
+    let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("the unused font must not trigger a second read"));
+
+    assert!(refitted.is_none());
+}
+
+fn built_carried_font_ai(content: &str, art: Option<[f64; 4]>, private: &str, chars: &[char]) -> Vec<u8> {
+    let info = vectorcraft_text::FileFontInfo {
+        family: "Zyxwvu Serif".into(),
+        style: "Regular".into(),
+        postscript: "Zyxwvu-Serif".into(),
+        ascent: 280.0,
+        descent: -100.0,
+        fs_type: None,
+    };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 250.0), 0.1);
+    let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 400.0 }).collect();
+    let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
+    carried_font_pdf(content, art, private, &bytes, &"400 ".repeat(95))
+}
+
+#[test]
+fn a_kept_subset_missing_a_glyph_leaves_the_first_editing_read_as_it_is() {
+    let file = built_carried_font_ai("BT /F1 14 Tf 50 50 Td (H) Tj ET", Some([0.0, 0.0, 100.0, 100.0]), &typed_document("Zyxwvu-Serif"), &['H']);
+    let opts = LoadOptions::default();
+    let first = load_with("partial.ai", &file, &LoadOptions { embedded_fonts: false, ..opts.clone() }).unwrap();
+    assert!(first.editing_data);
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
+    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let mut kept = false;
+    page.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            kept |= t.plain_text() == "H" && !t.file_fonts_in_use().is_empty();
+        }
+    });
+    assert!(kept, "the PDF import must keep the subset for H");
+
+    let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("a subset missing i must not trigger a second read"));
+
+    assert!(refitted.is_none());
+
+    let default_open = load_with("partial.ai", &file, &opts).unwrap();
+    assert!(default_open.editing_data);
+    assert_eq!(default_open.doc, first.doc);
+}
+
+/// An editing-data area frame keeps its original height when the PDF font fits its text.
+#[test]
+fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
+    // Place the source line at the top of the 40 by 8 pt frame so it cannot set a positive fixed baseline.
+    let corners = [(8191.5, 8191.5), (8191.5, 8199.5), (8231.5, 8199.5), (8231.5, 8191.5), (8191.5, 8191.5)];
+    let segments = corners
+        .windows(2)
+        .map(|w| {
+            let [(x0, y0), (x1, y1)] = w else { panic!("a window of two corners") };
+            format!("{x0} {y0} {x0} {y0} {x1} {y1} {x1} {y1}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segments} ] >> /2 << /0 1 >> >> >>");
+    let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
+    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &['H', 'i']);
+    let height = |options: LoadOptions| {
+        let opened = load_with("short.ai", &file, &options).unwrap();
+        assert!(opened.editing_data);
+        let mut height = None;
+        opened.doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("expected area type") };
+                let db = vectorcraft_text::FontDb::global();
+                let layout = vectorcraft_text::layout(db, t);
+                assert_eq!(layout.glyphs.len(), 2);
+                assert!(layout.glyphs.iter().all(|g| db.is_file_font(g.font_id) == options.embedded_fonts));
+                height = Some(frame.bounds().unwrap().height());
+            }
+        });
+        height.unwrap()
+    };
+    assert!(height(LoadOptions { embedded_fonts: false, ..Default::default() }) > 8.0, "the substitute needs a taller frame");
+    assert!((height(LoadOptions::default()) - 8.0).abs() < 1e-6, "the embedded font fits the original frame");
+    let media = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, ..Default::default() };
+    assert!((height(media) - 8.0).abs() < 1e-6, "the embedded font fits when the editing copy opens after PDF import");
 }
 
 /// How many text objects and how many paths the open document holds.
@@ -2044,6 +2225,40 @@ fn outlined_type_of_the_editing_data_keeps_its_transparency_and_effects() {
     assert_eq!(o.appearance.effects, [shadow]);
     assert!(o.locked && o.visible);
     assert_eq!(o.name.as_deref(), Some("Title"));
+}
+
+/// Type of the editing data on a perspective plane, outlined: clipping type keeps the region it
+/// clips to on the canvas, and other type keeps its place on the plane.
+#[test]
+fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() {
+    use craft_geom::Shape;
+    use vectorcraft_render::effects;
+
+    let (mut s, rect) = crate::tests_persp_select::persp_session();
+    let mut text = |y: f64| {
+        let id = s.execute("text.create", &json!({"x": 430, "y": y, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+        s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+        id
+    };
+    let (clip, drawn) = (text(400.0), text(300.0));
+    let mask = s.execute("object.clippingMask.make", &json!({"ids": [rect.0, clip]})).unwrap()["id"].as_u64().unwrap();
+    let doc = s.doc().unwrap().doc.as_ref().clone();
+    let region = |d: &vectorcraft_doc::Document| effects::clip_outline(d.node(NodeId(mask)).unwrap()).unwrap().0.bounding_box();
+    let want = region(&doc);
+    let place = effects::bake_document(&doc).unwrap().node(NodeId(drawn)).unwrap().geometric_bounds().unwrap();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let (doc, _) = load::outlined_if_asked(doc, vec![], &opts);
+    let mut on_plane = vec![];
+    doc.walk(|n| {
+        assert!(!matches!(n.kind, NodeKind::Text(_)), "outlined");
+        if n.geometric_bounds().is_some_and(|b| (b.x0 - place.x0).abs() < 1e-6 && (b.y1 - place.y1).abs() < 1e-6) {
+            on_plane.push(n.id);
+        }
+    });
+    assert!(!on_plane.is_empty(), "the outlines at {place:?}");
+    let got = region(&doc);
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
 }
 
 /// Threaded type of the editing data, its story all in its first frame as the editing data gives
@@ -2692,4 +2907,672 @@ fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
     assert_eq!(versions(&loaded.doc), ["1.1"], "{:?}", loaded.warnings);
     let private = vectorcraft_pdf::illustrator_data(&bytes, None).unwrap();
     assert_eq!(versions(&vectorcraft_eps::ai_alone(&private).unwrap().0), ["1.1"]);
+}
+
+/// Two threaded frames whose story is set in a wide font the file carries for the first frame.
+fn thread_with_carried_font(story: &str) -> (Document, NodeId, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let (a, b) = (NodeId(a), NodeId(b));
+    // Glyphs twice as wide as most fonts draw them.
+    let mut chars: Vec<char> = story.chars().collect();
+    chars.sort_unstable();
+    chars.dedup();
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = chars
+        .iter()
+        .map(|&ch| vectorcraft_text::FileGlyph {
+            ch,
+            outline: kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 950.0, 700.0), 0.1),
+            advance: 1000.0,
+        })
+        .collect();
+    let (family, style) = ("Zyxwvu Carried", "Regular");
+    let info = vectorcraft_text::FileFontInfo {
+        family: family.into(),
+        style: style.into(),
+        postscript: "ZyxwvuCarried-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let blob = vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    doc.images.insert("carried".into(), blob);
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    for id in [a, b] {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+        for r in &mut t.runs {
+            (r.style.font_family, r.style.font_style) = (family.into(), style.into());
+        }
+        if id == a {
+            let font = vectorcraft_doc::FileFont { family: family.into(), style: style.into(), key: "carried".into() };
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+            assert!(db.bind_file_fonts(t, |k| images.get(k)));
+        }
+    }
+
+    (doc, a, b)
+}
+
+fn imported_frame(doc: &Document, id: NodeId) -> &vectorcraft_doc::TextObject {
+    match &doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t,
+        _ => panic!("not text"),
+    }
+}
+
+/// Runs in a frame without a binding fit as they would with the same font bound on every frame.
+#[test]
+fn a_threaded_story_in_a_font_the_file_carries_flows_and_stays_in_it() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    for (id, part) in [(a, &story[..5]), (b, &story[5..])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let style = t.runs[0].style.clone();
+        t.runs = vec![vectorcraft_doc::TextRun::new(part, style)];
+        if id == a {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], part)));
+            assert!(db.bind_file_fonts(t, |k| images.get(k)));
+        }
+    }
+    let mut fully_bound = doc.clone();
+    let NodeKind::Text(t) = &mut fully_bound.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+    load::initialize_file_threads(&mut fully_bound, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let (first, second) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert_eq!(first.plain_text(), imported_frame(&fully_bound, a).plain_text(), "the same face fits both versions of the story");
+    assert_eq!(format!("{}{}", first.plain_text(), second.plain_text()), story);
+    for t in [first, second] {
+        assert!(!t.plain_text().is_empty());
+        assert!(!t.file_fonts_in_use().is_empty(), "each frame is drawn in the carried font: {:?}", t.plain_text());
+        assert!(t.runs.iter().all(|r| r.style.file_font_id.is_none()));
+        let laid = vectorcraft_text::layout(db, t);
+        // The caches are measured in the faces the frame is drawn in.
+        assert_eq!(t.cached_baselines, laid.baselines(), "{:?}", t.plain_text());
+        assert_eq!(t.cached_ink.map(|(b, _)| b), Some(laid.bounds), "{:?}", t.plain_text());
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{:?}", t.plain_text());
+    }
+    // The first frame holds what fits it in the carried font, measured in that font.
+    assert!(!vectorcraft_text::layout(db, first).overflow, "{:?}", first.plain_text());
+}
+
+/// A native save of an imported thread keeps its frame breaks and carried font on reopen.
+#[test]
+fn an_imported_thread_reopens_in_its_carried_font_after_a_native_save() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    load::initialize_file_threads(&mut doc, false, true);
+    let parts = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+
+    let mut without_carrying = doc.clone();
+    crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut without_carrying);
+    assert_ne!(imported_frame(&without_carrying, a).plain_text(), parts[0], "reflow alone changes the first frame break");
+
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let saved = s.execute("document.serialize", &json!({"format": "vectorcraft", "preview": false})).unwrap();
+    s.execute("document.open", &json!({"name": "carried.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    let db = vectorcraft_text::FontDb::global();
+    for (id, part) in [a, b].into_iter().zip(parts) {
+        let t = imported_frame(doc, id);
+        assert_eq!(t.plain_text(), part);
+        assert_eq!(t.file_fonts_in_use(), std::slice::from_ref(&font), "{part:?}");
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(!laid.glyphs.is_empty(), "{part:?}");
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{part:?}");
+    }
+}
+
+/// Text Wrap shapes rebuilt after the type is measured reflow an imported thread in its carried font.
+#[test]
+fn an_imported_thread_keeps_its_carried_font_when_wrap_shapes_change_after_measuring() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (doc, a, b) = thread_with_carried_font(&story);
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 70, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    // The wrap edit reflowed the story: bind the carried font to the first frame's new text, as
+    // an import does.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    let font = vectorcraft_doc::FileFont { family: "Zyxwvu Carried".into(), style: "Regular".into(), key: "carried".into() };
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |k| images.get(k)));
+    // The story flows first as if the file saved no wrap shapes for the first frame.
+    assert!(!t.wrap.is_empty(), "the rectangle wraps the first frame");
+    t.wrap.clear();
+    load::initialize_file_threads(&mut doc, false, true);
+    let unwrapped = imported_frame(&doc, a).plain_text();
+    assert!(!imported_frame(&doc, a).file_fonts_in_use().is_empty());
+
+    assert!(crate::cmd::textwrap::refresh_after_measurement(&mut doc).is_none());
+
+    assert!(!imported_frame(&doc, a).wrap.is_empty(), "the wrap shapes were rebuilt");
+    let wrapped = imported_frame(&doc, a).plain_text();
+    assert!(wrapped.len() < unwrapped.len(), "the wrap takes room from the first frame: {wrapped:?} {unwrapped:?}");
+    let db = vectorcraft_text::FontDb::global();
+    for id in [a, b] {
+        let t = imported_frame(&doc, id);
+        if t.plain_text().is_empty() {
+            continue;
+        }
+        assert!(!t.file_fonts_in_use().is_empty(), "{:?}", t.plain_text());
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{:?}", t.plain_text());
+    }
+    assert_eq!(format!("{}{}", imported_frame(&doc, a).plain_text(), imported_frame(&doc, b).plain_text()), story);
+}
+
+/// A thread in a carried font whose frames did not change is left as it is by a reflow.
+#[test]
+fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    load::initialize_file_threads(&mut doc, false, true);
+    let before = doc.clone();
+
+    crate::cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut doc);
+
+    for id in [a, b] {
+        assert!(std::ptr::eq(before.node(id).unwrap(), doc.node(id).unwrap()), "frame {id:?} was rebuilt");
+    }
+    assert_eq!(doc.text_threads, before.text_threads);
+}
+
+/// A frame keeps only the thread's fonts that its final runs use.
+#[test]
+fn threaded_frames_keep_only_the_carried_fonts_they_use() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs = vec![vectorcraft_doc::TextRun::new(story, t.runs[0].style.clone())];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], &t.plain_text())));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+    let mut other = font.clone();
+    other.family = "Zyxwvu Other Carried".into();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    let mut style = t.runs[0].style.clone();
+    style.font_family = other.family.clone();
+    t.runs = vec![vectorcraft_doc::TextRun::new("wide", style)];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![other.clone()], "wide")));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+
+    let mut short = doc.clone();
+    let NodeKind::Text(t) = &mut short.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs = vec![vectorcraft_doc::TextRun::new("wide ", t.runs[0].style.clone())];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], &t.plain_text())));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+    load::initialize_file_threads(&mut doc, false, true);
+    load::initialize_file_threads(&mut short, false, true);
+
+    let first = imported_frame(&doc, a);
+    let last = imported_frame(&doc, b);
+    assert!(first.runs.iter().all(|r| r.style.font_family == font.family));
+    assert_eq!(first.file_fonts_in_use(), [font]);
+    assert!(last.plain_text().ends_with("wide"));
+    assert!(last.file_fonts_in_use().contains(&other));
+    let empty = imported_frame(&short, b);
+    assert!(empty.plain_text().is_empty());
+    assert!(empty.file_fonts.is_none());
+}
+
+/// Create a two-frame story with independently embedded subsets of the same font.
+fn thread_with_two_subsets(first_part: &str, second_part: &str, advance: f64) -> (Document, NodeId, NodeId) {
+    let (mut doc, a, b) = thread_with_carried_font(first_part);
+    let first = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let second = vectorcraft_doc::FileFont { key: "second-subset".into(), ..first.clone() };
+    let glyphs: Vec<_> = "H i"
+        .chars()
+        .map(|ch| vectorcraft_text::FileGlyph {
+            ch,
+            outline: kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, advance - 50.0, 700.0), 0.1),
+            advance,
+        })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: first.family.clone(),
+        style: first.style.clone(),
+        postscript: "ZyxwvuCarried-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
+    doc.images.insert(second.key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    for (id, text, font) in [(a, first_part, first), (b, second_part, second)] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, t.runs[0].style.clone())];
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], text)));
+        assert!(db.bind_file_fonts(t, |key| images.get(key)));
+    }
+    (doc, a, b)
+}
+
+#[test]
+fn a_native_thread_reopens_with_each_frames_saved_subset() {
+    assert_native_thread_keeps_saved_subsets("X\n", "iiii", 1000.0);
+}
+
+#[test]
+fn a_native_thread_keeps_different_saved_subsets_that_both_cover_the_story() {
+    assert_native_thread_keeps_saved_subsets("Hi\n", "iiii", 400.0);
+}
+
+fn assert_native_thread_keeps_saved_subsets(first_part: &str, second_part: &str, advance: f64) {
+    let (mut doc, a, b) = thread_with_two_subsets(first_part, second_part, advance);
+    let subsets = [a, b].map(|id| imported_frame(&doc, id).file_fonts_in_use()[0].clone());
+    // Put the first baseline inside the frame and the second line beyond its bottom.
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+        t.area.first_baseline_min = 20.0;
+        t.runs[0].style.leading = Some(100.0);
+    }
+
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let saved = s.execute("document.serialize", &json!({"format": "vectorcraft", "preview": false})).unwrap();
+    s.execute("document.open", &json!({"name": "subsets.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    let db = vectorcraft_text::FontDb::global();
+    for ((id, part), subset) in [(a, first_part), (b, second_part)].into_iter().zip(subsets) {
+        let t = imported_frame(doc, id);
+        assert_eq!(t.plain_text(), part);
+        assert_eq!(t.file_fonts_in_use(), std::slice::from_ref(&subset), "{part:?} keeps its saved subset");
+        let bytes = &doc.images[&subset.key].bytes;
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(!laid.glyphs.is_empty(), "{part:?}");
+        for g in laid.glyphs {
+            assert!(db.is_file_font(g.font_id), "{part:?}");
+            assert_eq!(db.face_by_id(g.font_id).unwrap().file_data(), bytes.as_slice(), "{part:?}");
+        }
+    }
+}
+
+#[test]
+fn a_native_thread_keeps_a_partial_subset_when_reflow_leaves_a_frames_text_unchanged() {
+    let (mut doc, a, b) = thread_with_two_subsets("HiX", "", 400.0);
+    let complete = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let partial = vectorcraft_doc::FileFont { family: "Zyxwvu Partial Carried".into(), style: "Italic".into(), key: "second-subset".into() };
+    let NodeKind::Text(last) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    last.file_fonts = None;
+
+    let images = doc.images.clone();
+    let NodeKind::Text(first) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    let base = first.runs[0].style.clone();
+    let mut alternate = base.clone();
+    alternate.font_family = partial.family.clone();
+    alternate.font_style = partial.style.clone();
+    // The partial subset has i but lacks X.
+    first.runs = vec![vectorcraft_doc::TextRun::new("H", base), vectorcraft_doc::TextRun::new("iX", alternate)];
+    first.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![complete.clone(), partial.clone()], &first.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(first, |key| images.get(key)));
+    assert!(first.file_fonts_in_use().contains(&partial));
+
+    let before = doc.clone();
+    // The second frame changes, so the story flows again; all of it still fits the first frame.
+    let _ = doc.node_mut(b);
+    assert!(crate::cmd::threads::frames_changed(&before, &doc, &[b]));
+    crate::cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut doc);
+
+    let first = imported_frame(&doc, a);
+    assert_eq!(first.plain_text(), "HiX");
+    assert!(first.file_fonts_in_use().contains(&complete));
+    assert!(first.file_fonts_in_use().contains(&partial));
+}
+
+#[test]
+fn a_native_thread_drops_a_stale_reference_when_rebinding_a_covering_subset() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 400.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut stale = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    stale.family = "Zyxwvu Stale Carried".into();
+
+    // The second line's own leading puts it past the bottom of the first frame.
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+    let mut style = t.runs[0].style.clone();
+    style.font_family = stale.family.clone();
+    t.runs.push(vectorcraft_doc::TextRun::new("X", style.clone()));
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![chosen.clone()], &t.plain_text())));
+
+    // The saved subset covers this frame's i until reflow brings in X in the same family.
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs[0].style = style;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![stale.clone()], &t.plain_text())));
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    assert_eq!(imported_frame(&doc, a).plain_text(), "H\n");
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "HXi");
+    assert!(last.runs.iter().any(|r| r.style.font_family == stale.family && r.text.contains('X')));
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the changed frame keeps only its measuring subset");
+}
+
+#[test]
+fn a_native_thread_drops_a_locally_covering_subset_when_the_frames_text_changes() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 1000.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut partial = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    partial.family = "Zyxwvu Locally Covered".into();
+
+    // Only the first line fits here. The partial subset covers i on the second line but lacks X on the first.
+    let NodeKind::Text(first) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    first.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    first.area.first_baseline_min = 20.0;
+    let mut base = first.runs[0].style.clone();
+    base.leading = Some(100.0);
+    let mut alternate = base.clone();
+    alternate.font_family = partial.family.clone();
+    first.runs = vec![
+        vectorcraft_doc::TextRun::new("H", base.clone()),
+        vectorcraft_doc::TextRun::new("X", alternate.clone()),
+        vectorcraft_doc::TextRun::new("\nH", base),
+        vectorcraft_doc::TextRun::new("i", alternate.clone()),
+    ];
+    first.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![chosen.clone()], &first.plain_text())));
+
+    let NodeKind::Text(last) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    last.runs[0].style = alternate;
+    last.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![partial.clone()], &last.plain_text())));
+    assert_eq!(last.file_fonts_in_use(), std::slice::from_ref(&partial));
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    assert_eq!(imported_frame(&doc, a).plain_text(), "HX\n");
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hii");
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the changed frame drops the subset that only covers its own slice");
+}
+
+#[test]
+fn an_inactive_saved_subset_does_not_veto_a_native_threads_covering_subset() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 400.0);
+    let chosen = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    let inactive = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    assert_ne!(inactive.key, chosen.key);
+    assert_eq!((&inactive.family, &inactive.style), (&chosen.family, &chosen.style));
+
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![inactive], "HH")));
+    assert!(t.file_fonts_in_use().is_empty());
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    let first = imported_frame(&doc, a);
+    assert_eq!(first.plain_text(), "H\n");
+    assert_eq!(first.file_fonts_in_use(), std::slice::from_ref(&chosen));
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hi");
+    assert_eq!(last.file_fonts_in_use(), std::slice::from_ref(&chosen));
+    let db = vectorcraft_text::FontDb::global();
+    let laid = vectorcraft_text::layout(db, first);
+    assert!(!laid.glyphs.is_empty());
+    for glyph in laid.glyphs {
+        assert_eq!(db.face_by_id(glyph.font_id).unwrap().file_data(), doc.images[&chosen.key].bytes.as_slice());
+    }
+}
+
+#[test]
+fn a_native_thread_does_not_reactivate_a_saved_reference_with_a_stale_hash() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 400.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut inactive = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    inactive.family = "Zyxwvu Inactive Carried".into();
+
+    // Move the second line into the frame with the inactive reference.
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+
+    // The saved face covers i, but the frame no longer has the saved text.
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs[0].style.font_family = inactive.family.clone();
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![inactive], "ii")));
+    assert!(t.file_fonts_in_use().is_empty());
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hi");
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the saved reference with a stale hash stays inactive");
+}
+
+/// With no subset covering the whole story, the substitute determines its flow and draws every frame.
+#[test]
+fn a_thread_no_subset_covers_stays_in_the_substitute() {
+    let first_part = format!("X {}", "H ".repeat(120));
+    let second_part = "iiii";
+    let (mut doc, a, b) = thread_with_two_subsets(&first_part, second_part, 1000.0);
+    let mut unbound = doc.clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut unbound.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+
+    load::initialize_file_threads(&mut unbound, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let (first, second) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert_eq!(first.plain_text(), imported_frame(&unbound, a).plain_text(), "the substitute determines where the first frame breaks");
+    assert_eq!(format!("{}{}", first.plain_text(), second.plain_text()), format!("{first_part}{second_part}"));
+    let db = vectorcraft_text::FontDb::global();
+    for t in [first, second] {
+        assert!(t.file_fonts_in_use().is_empty());
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(!laid.glyphs.is_empty());
+        assert!(laid.glyphs.iter().all(|g| !db.is_file_font(g.font_id)));
+    }
+}
+
+/// A subset covering the whole story determines its flow and draws frames that use it.
+#[test]
+fn a_thread_measures_and_draws_in_the_subset_covering_the_story() {
+    let first_part = "H ".repeat(120);
+    let (mut doc, a, b) = thread_with_two_subsets(&first_part, "iiii", 1400.0);
+    let second = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    let mut unbound = doc.clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut unbound.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+    crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut unbound);
+
+    let mut only_complete = doc.clone();
+    let NodeKind::Text(t) = &mut only_complete.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.file_fonts = None;
+    load::initialize_file_threads(&mut only_complete, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let first = imported_frame(&doc, a);
+    let flowed = first.plain_text();
+    assert!(!flowed.is_empty() && flowed.chars().all(|ch| ch == 'H' || ch == ' '), "{flowed:?}");
+    let substitute = imported_frame(&unbound, a).plain_text();
+    assert!(flowed.len() < substitute.len(), "the wider subset fits less text in the first frame: {flowed:?} vs. {substitute:?}");
+    assert_eq!(flowed, imported_frame(&only_complete, a).plain_text(), "the complete subset determines where the first frame breaks");
+    assert_eq!(first.file_fonts_in_use(), [second], "the first frame draws in the same subset used to measure it");
+}
+
+/// Two threaded frames: the first sets a narrow letter in each of `families` fonts the file carries
+/// for it, the second a story in one more, which flows back into the first. Returns the frames and
+/// the second frame's font.
+fn thread_in_many_fonts(families: usize) -> (Document, NodeId, NodeId, vectorcraft_doc::FileFont) {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let last = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let style = imported_frame(&doc, a).runs[0].style.clone();
+    let mut fonts = vec![];
+    let mut runs = vec![];
+    for i in 0..families {
+        let family = format!("Zyxwvu Narrow {i}");
+        let info = vectorcraft_text::FileFontInfo {
+            family: family.clone(),
+            style: last.style.clone(),
+            postscript: format!("ZyxwvuNarrow{i}-Regular"),
+            ascent: 800.0,
+            descent: -200.0,
+            fs_type: None,
+        };
+        let outline = kurbo::Shape::to_path(&kurbo::Rect::new(5.0, 0.0, 45.0, 700.0), 0.1);
+        let bytes = vectorcraft_text::build_file_font(&info, &[vectorcraft_text::FileGlyph { ch: 'n', outline, advance: 50.0 }]).unwrap();
+        let key = format!("narrow-{i}");
+        doc.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+        fonts.push(vectorcraft_doc::FileFont { family: family.clone(), style: last.style.clone(), key });
+        runs.push(vectorcraft_doc::TextRun::new("n", vectorcraft_doc::CharStyle { font_family: family, ..style.clone() }));
+    }
+    let images = doc.images.clone();
+    for (id, runs, fonts) in [(a, runs, fonts), (b, vec![vectorcraft_doc::TextRun::new(format!(" {story}"), style)], vec![last.clone()])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = runs;
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+        assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    }
+    (doc, a, b, last)
+}
+
+/// A frame draws in at most [`vectorcraft_doc::text::MAX_FILE_FONTS`] carried fonts, so a story that
+/// puts type in one more there is fitted with that type in the substitute it is drawn in.
+#[test]
+fn a_frame_with_more_fonts_than_it_draws_in_is_fitted_as_it_is_drawn() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    let mut without_last = doc.clone();
+    let NodeKind::Text(t) = &mut without_last.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.file_fonts = None;
+    load::initialize_file_threads(&mut without_last, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let first = imported_frame(&doc, a);
+    assert!(first.plain_text().len() > most + 1, "the story flows into the first frame: {:?}", first.plain_text());
+    assert_eq!(first.plain_text(), imported_frame(&without_last, a).plain_text(), "the last font's type is fitted in the substitute");
+    assert_eq!(first.file_fonts_in_use().len(), most);
+    assert!(!imported_frame(&doc, b).file_fonts_in_use().contains(&last));
+
+    // With one font fewer the first frame draws in all it needs, the wide one included.
+    let (mut doc, a, b, last) = thread_in_many_fonts(most - 1);
+    load::initialize_file_threads(&mut doc, false, true);
+    assert!(imported_frame(&doc, a).plain_text().len() < first_len(&without_last, a), "the wide font fits less text");
+    assert!([a, b].iter().all(|id| imported_frame(&doc, *id).file_fonts_in_use().contains(&last)));
+}
+
+fn first_len(doc: &Document, id: NodeId) -> usize {
+    imported_frame(doc, id).plain_text().len()
+}
+
+/// A story in more carried fonts than one frame draws in keeps them all while no frame needs more.
+#[test]
+fn a_story_in_many_fonts_keeps_them_when_each_frame_draws_in_few() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    // Line breaks in the first frame's last font fill it, so the second frame's story stays there.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs.last_mut().unwrap().text.push_str(&"\n".repeat(12));
+    let fonts = t.file_fonts.take().unwrap().fonts;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    // The same fonts in another thread, whose first frame needs one more than it draws in.
+    let (other, c, d, _) = thread_in_many_fonts(most);
+    let full = [c, d].map(|id| {
+        let text = NodeKind::Text(Box::new(imported_frame(&other, id).clone()));
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, text)).unwrap();
+        id
+    });
+    doc.text_threads.push(full.to_vec());
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(imported_frame(&doc, a).file_fonts_in_use().len(), most);
+    let second = imported_frame(&doc, b);
+    assert!(second.plain_text().contains("wide letters"));
+    assert!(second.file_fonts_in_use().contains(&last), "{:?}", second.file_fonts_in_use());
+    assert!(full.iter().all(|id| !imported_frame(&doc, *id).file_fonts_in_use().contains(&last)), "the other thread has no room for it");
+}
+
+#[test]
+fn point_type_listed_in_a_thread_keeps_its_own_font_and_stays_out_of_the_story() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\n", "HH", 400.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let (point_doc, source, _) = thread_with_carried_font("X");
+    let mut point = imported_frame(&point_doc, source).clone();
+    point.kind = vectorcraft_doc::TextKind::Point;
+    let mut own_font = point.file_fonts_in_use()[0].clone();
+    own_font.key = "point-type-font".into();
+    doc.images.insert(own_font.key.clone(), point_doc.images["carried"].clone());
+    point.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![own_font.clone()], "X")));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(&mut point, |key| doc.images.get(key)));
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, NodeKind::Text(Box::new(point)))).unwrap();
+    doc.text_threads = vec![vec![a, id, b]];
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(doc.text_threads, [vec![a, b]]);
+    let first = imported_frame(&doc, a);
+    assert_eq!(format!("{}{}", first.plain_text(), imported_frame(&doc, b).plain_text()), "H\nHH");
+    assert_eq!(first.file_fonts_in_use(), [chosen]);
+    let point = imported_frame(&doc, id);
+    assert_eq!(point.plain_text(), "X");
+    assert_eq!(point.file_fonts_in_use(), [own_font]);
+}
+
+#[test]
+fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let first = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut later = first.clone();
+    later.key = "later-thread-font".into();
+    let blob = doc.images[&first.key].clone();
+    doc.images.insert(later.key.clone(), blob);
+
+    let mut text = imported_frame(&doc, a).clone();
+    text.runs = vec![vectorcraft_doc::TextRun::new("wide", text.runs[0].style.clone())];
+    text.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![later.clone()], "wide")));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(&mut text, |key| doc.images.get(key)));
+    let c = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, Node::new(c, NodeKind::Text(Box::new(text)))).unwrap();
+    doc.text_threads = vec![vec![a, b, b], vec![c, b]];
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(doc.text_threads, [vec![a, b]]);
+    let (first_frame, repeated_frame) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert!(!repeated_frame.plain_text().is_empty());
+    assert_eq!(format!("{}{}", first_frame.plain_text(), repeated_frame.plain_text()), story);
+    assert_eq!(repeated_frame.file_fonts_in_use(), [first]);
+    assert_eq!(imported_frame(&doc, c).file_fonts_in_use(), [later]);
 }

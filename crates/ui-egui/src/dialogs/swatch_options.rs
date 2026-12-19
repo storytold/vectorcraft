@@ -378,6 +378,10 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         }
         open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
+        // A canvas gesture that took the preview off finishes before the swatch changes.
+        if app.session.dialog_preview_suspended() {
+            return Err(tl!("Finish the current edit before changing this swatch").into());
+        }
         // The edit replaces the preview, so the preview is dropped first.
         if owns_preview(app) {
             let _ = app.session.cancel_interaction();
@@ -428,7 +432,8 @@ fn owns_preview(app: &VectorcraftApp) -> bool {
         open.last.is_some()
             && open.preview_reset == app.session.tool_resets()
             && app.session.active().is_some_and(|st| {
-                (st.uid, st.reverts) == open.document && st.interaction.as_ref().is_some_and(|interaction| interaction.label == PREVIEW_LABEL)
+                (st.uid, st.reverts) == open.document
+                    && st.interaction.as_ref().is_some_and(|interaction| interaction.dialog_preview && interaction.label == PREVIEW_LABEL)
             })
     })
 }
@@ -457,6 +462,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some((previewing, fields)) = with_dialog(app, id, |d| (d.is_previewing(), d.fields().clone())) else { return };
     let want = previewing.then(|| edit_params(&swatch, &fields));
     if let Some(params) = &want {
+        if app.session.dialog_preview_suspended() {
+            return;
+        }
         // A canceled interaction must restart even when the draft is unchanged.
         if want == last && owns_preview && same_base {
             return;
@@ -477,6 +485,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         // Commands outside this preview keep their own undo step and survive a later cancellation.
         if begun && let Some(interaction) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             interaction.dialog = true;
+            interaction.dialog_preview = true;
         }
     } else if owns_preview {
         // The Preview box went off: the document shows its own colour again. Nothing to report if none was open.
@@ -1041,6 +1050,36 @@ mod tests {
         crate::dialogs::host::pump(&mut app, &ctx);
         assert!(app.session.active().unwrap().doc.swatch("Renamed").is_some());
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    }
+
+    /// OK waits while a Knife press that took the swatch preview off is still held, and applies after the release.
+    #[test]
+    fn swatch_options_ok_waits_until_a_knife_gesture_finishes() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Editable", "color": "#123456"})).unwrap();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 30})).unwrap();
+        let confirmed = swatch(&app, "Editable").0;
+        let v = vectorcraft_engine::ViewInfo { smart_guides: false, ..Default::default() };
+        app.session.select_tool("knife", v).unwrap();
+        open(&mut app, "Editable").unwrap();
+        set(&app, &ctx, &[("color", json!(Color::rgb8(0x33, 0x66, 0x99))), ("preview", json!(true))]);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(owns_preview(&app));
+
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, 50.0, 5.0), v).unwrap();
+        assert!(app.session.dialog_preview_suspended());
+        let dialogs = app.dialogs().unwrap();
+        let id = dialog_id(KIND);
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Editable").0, confirmed, "OK waited for the gesture");
+
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, 50.0, 95.0), v).unwrap();
+        app.session.finish_tool_edit().unwrap();
+        assert!(!app.session.dialog_preview_suspended());
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Editable").0, Some(Color::rgb8(0x33, 0x66, 0x99)));
     }
 
     #[test]
