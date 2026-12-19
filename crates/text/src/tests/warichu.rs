@@ -122,6 +122,9 @@ fn warichu_line_breaking_options_keep_characters_on_each_side_of_a_split() {
     // place after "x " leaves too few for the lines after it, so the split is after "xx " and
     // the third space, not between letters.
     assert_eq!(with("xx x x xxxxxxxx", 3, 3, 3), vec![3, 4, 8]);
+    // The only place after a space leaves two characters before it, too few for three: the split is
+    // between letters, so the block keeps its two lines.
+    assert_eq!(with("x xxxx", 2, 3, 3), vec![3, 3]);
 }
 
 /// The Line Breaking Options count characters, so a ligature counts as every character it draws:
@@ -756,6 +759,8 @@ fn warichu_settings_without_the_mark_keep_a_ligature() {
     assert!(plain.glyphs.iter().any(|g| g.len == 2), "the bundled serif joins f and i: {:?}", glyphs(&plain));
     let settings = CharStyle { warichu_lines: 3, warichu_gap: 2.0, warichu_scale: 70.0, warichu_align: WarichuAlign::Center, ..serif(20.0) };
     assert_eq!(glyphs(&fi(settings)), glyphs(&plain));
+    let breaks = CharStyle { warichu_chars_before: 2, warichu_chars_after: 3, ..serif(20.0) };
+    assert_eq!(glyphs(&fi(breaks)), glyphs(&plain));
 }
 
 /// Insert Kashidas leaves a warichu block alone: a justified line lengthens its other Arabic words

@@ -2103,6 +2103,9 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
         ("text.setFormat", json!({"warichuCharsAfter": 11}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
         ("text.setRangeStyle", json!({"id": id, "warichuCharsBefore": 1.5}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
         ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": "2"}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsBefore": -1}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        // 257 is 1 in eight bits.
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": 257}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
     ] {
         let e = s.execute(cmd, &p).unwrap_err();
         assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
