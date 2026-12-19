@@ -172,7 +172,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Perspective Grid", &["openPerspectiveGridOptions"]),
             section(
                 "Transparency Grid",
-                &["transparencyGridOverride", "transparencyGridSize", "transparencyGridColor1", "transparencyGridColor2", "transparencyGridPreview"],
+                &[
+                    "transparencyGridByDefault",
+                    "transparencyGridOverride",
+                    "transparencyGridSize",
+                    "transparencyGridColor1",
+                    "transparencyGridColor2",
+                    "transparencyGridPreview",
+                ],
             ),
         ],
     },
