@@ -2172,7 +2172,10 @@ mod tests {
         picker.answer_saved("rules.fea", None);
         file_asks::poll(&mut app);
         let exported = String::from_utf8(picker.file("rules.fea").unwrap()).unwrap();
-        assert!(exported.contains("pos uni0041 uni0056 -80"), "{exported}");
+        let mut roundtrip = app.ui.font_studio.as_ref().unwrap().feature_file_params();
+        roundtrip["source"] = serde_json::json!(exported);
+        let imported = app.run("document.importFontFeatures", roundtrip).unwrap();
+        assert_eq!(imported["pairs"], "AV -80");
 
         let mut studio = app.ui.font_studio.take().unwrap();
         studio.perform_action(&mut app, "fea-import");
