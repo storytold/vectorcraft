@@ -36,6 +36,7 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::text::NumberField;
 use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
@@ -862,6 +863,18 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(dialogs) = app.dialogs() else { return };
+    // Panel controls report local points, while the dialog host draws in the main window's points.
+    let host = WindowHost::of(&ctx);
+    let source = host.current();
+    let anchor = if let Anchor::Opener(rect) = anchor
+        && source != egui::ViewportId::ROOT
+        && let Some(source) = host.facts(source)
+        && let Some(root) = host.facts(egui::ViewportId::ROOT)
+    {
+        Anchor::Opener(rect.translate(source.inner.min - root.inner.min))
+    } else {
+        anchor
+    };
     if let Paint::Gradient(g) = active_paint(app)
         && !edits_points(app, &g)
         && app.session.selected_stop() != Some(index)
