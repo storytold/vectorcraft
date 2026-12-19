@@ -6111,21 +6111,26 @@ fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {
     let db = vectorcraft_text::FontDb::global();
     let slices = vectorcraft_text::thread::distribute(db, &frames, &runs, &paras);
     let last = slices.len().saturating_sub(1);
-    slices.into_iter().zip(frames).enumerate().map(|(k, (slice, frame))| {
-        let mut text: String = slice.runs.iter().map(|r| r.text.as_str()).collect();
-        if k == last {
-            let mut shown = frame.clone();
-            shown.runs = slice.runs;
-            shown.set_paragraph_styles(slice.paras);
-            shown.first_para_continues = slice.continues;
-            shown.list_count = slice.list_count;
-            shown.list_level_counts = slice.list_level_counts;
-            let fits = vectorcraft_text::thread::shown_bytes(db, &shown);
-            assert!(text.is_char_boundary(fits));
-            text.truncate(fits);
-        }
-        text
-    }).collect()
+    slices
+        .into_iter()
+        .zip(frames)
+        .enumerate()
+        .map(|(k, (slice, frame))| {
+            let mut text: String = slice.runs.iter().map(|r| r.text.as_str()).collect();
+            if k == last {
+                let mut shown = frame.clone();
+                shown.runs = slice.runs;
+                shown.set_paragraph_styles(slice.paras);
+                shown.first_para_continues = slice.continues;
+                shown.list_count = slice.list_count;
+                shown.list_level_counts = slice.list_level_counts;
+                let fits = vectorcraft_text::thread::shown_bytes(db, &shown);
+                assert!(text.is_char_boundary(fits));
+                text.truncate(fits);
+            }
+            text
+        })
+        .collect()
 }
 
 /// A blank story in an area frame, hidden or shown, comes in as a text object that keeps its frame
