@@ -193,10 +193,24 @@ pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
     (vectorcraft_render::decode_failures() > failed).then_some("an image couldn't be decoded and is missing from the picture")
 }
 
-/// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution since `before`.
+/// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
+pub(crate) const RASTERIZE_BAND_FALLBACK: &str =
+    "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it";
+
+/// [`RASTERIZE_BAND_FALLBACK`] when an eligible Rasterize image was drawn at the surrounding
+/// drawing's resolution since `before`.
 pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
-    (vectorcraft_render::rasterize_band_fallbacks() != before)
-        .then_some("a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it")
+    (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
+}
+
+/// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
+/// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
+/// Rasterize image made at the resolution of the drawing around it ([`rasterize_band_warning`]).
+pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+    let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let drawn = draw();
+    (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
 }
 
 /// Pixels per point of raster effects rendered as images (the document's raster effects

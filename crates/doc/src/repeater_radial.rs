@@ -343,12 +343,13 @@ pub fn sunflower_positions(extent: RadialExtent, count: usize, density: f64) -> 
 /// If the requested distribution misses the filled area, sample evenly over the disk
 /// and select accepted points by radial rank to apply the density.
 pub fn sunflower_positions_in(extent: RadialExtent, count: usize, density: f64, mut keep: impl FnMut(Point) -> bool) -> Vec<Point> {
-    sunflower_select(extent, count, density, |point| keep(point).then_some(point))
+    sunflower_select(extent, count, density, |_, point| keep(point).then_some(point))
 }
 
 /// As [`sunflower_positions_in`], but `accept` turns each accepted point into the value the
-/// selection returns, so a caller can keep what it computed while testing a point.
-pub(crate) fn sunflower_select<T>(extent: RadialExtent, count: usize, density: f64, mut accept: impl FnMut(Point) -> Option<T>) -> Vec<T> {
+/// selection returns, so a caller can keep what it computed while testing a point. `accept` also
+/// takes the point's index in its round of candidates, rejected ones counted.
+pub(crate) fn sunflower_select<T>(extent: RadialExtent, count: usize, density: f64, mut accept: impl FnMut(usize, Point) -> Option<T>) -> Vec<T> {
     if !extent.is_valid() || !density.is_finite() {
         return Vec::new();
     }
@@ -366,11 +367,10 @@ pub(crate) fn sunflower_select<T>(extent: RadialExtent, count: usize, density: f
     let mut first = true;
     while remaining > 0 {
         let accepted: Vec<_> = (0..candidate_count)
-            .map(|index| {
+            .filter_map(|index| {
                 let progress = ((index as f64 + 0.5) / candidate_count as f64).powf(exponent);
-                extent.at(extent.inner + (extent.outer - extent.inner) * progress, index as f64 * golden_angle)
+                accept(index, extent.at(extent.inner + (extent.outer - extent.inner) * progress, index as f64 * golden_angle))
             })
-            .filter_map(&mut accept)
             .collect();
         if first && accepted.len() == count {
             return accepted;

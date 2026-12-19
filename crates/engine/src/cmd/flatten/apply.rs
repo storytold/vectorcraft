@@ -378,14 +378,7 @@ impl Kept {
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
                 // clipping Repeat must remain a clipping holder for the outline step.
-                let original = d.node(*repeat).cloned().ok_or(EngineError::NoNode(*repeat))?;
                 expansion.replace(d, *repeat, false)?;
-                // Unlike Object Expand, the opaque-art outline option keeps the object's own
-                // effects and attributes. Only its live copy layout is being replaced.
-                let group = d.node_mut(*repeat).ok_or(EngineError::NoNode(*repeat))?;
-                group.appearance.effects = original.appearance.effects.clone();
-                group.extras = original.extras;
-                group.bbox_angle = original.bbox_angle;
             }
             self = Self::of(d, self.id, o);
         }
@@ -1148,7 +1141,7 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
 /// Pixels per point of an image of `rect` at `ppi`: lower when the image would be larger than
 /// [`MAX_PIXELS`], or have a side longer than the renderer draws (the image grows by a pixel on
 /// each side and is rounded up to whole pixels).
-fn raster_scale(rect: Rect, ppi: f64) -> f64 {
+pub(crate) fn raster_scale(rect: Rect, ppi: f64) -> f64 {
     let scale = (ppi / 72.0).min((MAX_PIXELS / (rect.width() * rect.height()).max(1.0)).sqrt());
     scale.min((f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 4.0) / rect.width().max(rect.height()).max(1.0))
 }
