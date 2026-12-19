@@ -76,7 +76,9 @@ impl Renderer {
     fn draw_cut_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         #[cfg(test)]
         SHAPES_CUT.with(|c| c.set(c.get() + 1));
-        let bands = CutBands { fill: guard::band(f.visible, 0.0), stroke: guard::band(f.visible, stroke_reach(n, f)), tol: cut_tolerance(f) };
+        let fill = guard::band(f.visible, 0.0);
+        let stroke = if f.opts.outline { fill } else { guard::band(f.visible, stroke_reach(n, f)) };
+        let bands = CutBands { fill, stroke, tol: cut_tolerance(f) };
         let paths = ShapePaths::new(bp, Some(bands));
         if f.opts.outline {
             self.outline_paths(ctx, f, &paths, rule);

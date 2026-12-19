@@ -91,6 +91,13 @@ fn flatten_near(bp: &BezPath, band: Rect, tol: f64) -> Vec<(Vec<Point>, bool)> {
 /// Append the points after `c.p0` of cubic `c` to `out`: its chord when its control box is
 /// outside `band` or it is flat to `tol`, else both halves.
 fn cubic_near(c: CubicBez, band: Rect, tol: f64, depth: u32, out: &mut Vec<Point>) {
+    if ![c.p0, c.p1, c.p2, c.p3].iter().all(|p| p.is_finite()) {
+        // Keep a finite endpoint so the fill can continue along the original contour.
+        if c.p3.is_finite() {
+            out.push(c.p3);
+        }
+        return;
+    }
     let cb = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
     let outside = cb.x1 < band.x0 || cb.x0 > band.x1 || cb.y1 < band.y0 || cb.y0 > band.y1;
     // The control points' distance from the chord bounds the curve's.
@@ -263,6 +270,10 @@ impl Runs {
     /// For a crossing piece, subdivide to preserve tangents at interior endpoints. Use the chord
     /// at the depth limit, or for a flat piece with no strictly interior endpoint.
     fn cubic(&mut self, c: CubicBez, depth: u32) {
+        if ![c.p0, c.p1, c.p2, c.p3].iter().all(|p| p.is_finite()) {
+            self.break_run();
+            return;
+        }
         let cb = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
         let b = self.band;
         if cb.x1 < b.x0 || cb.x0 > b.x1 || cb.y1 < b.y0 || cb.y0 > b.y1 {
@@ -388,6 +399,41 @@ mod tests {
 
     fn area(bp: &BezPath) -> f64 {
         bp.area().abs()
+    }
+
+    /// A curve with a handle that isn't a number is not subdivided: the fill goes on from its end
+    /// point and keeps its area.
+    #[test]
+    fn a_fill_keeps_the_chord_of_a_curve_with_a_non_finite_handle() {
+        let band = Rect::new(0.0, 0.0, 30.0, 30.0);
+        let mut bp = BezPath::new();
+        bp.move_to((5.0, 5.0));
+        bp.curve_to((10.0, f64::NAN), (20.0, 5.0), (25.0, 5.0));
+        bp.line_to((25.0, 25.0));
+        bp.line_to((5.0, 25.0));
+        bp.close_path();
+
+        let cut = clip_fill(&bp, band, 1e-3);
+        assert!(cut.elements().len() < 64);
+        assert!(cut.is_finite());
+        assert_ne!(cut.winding(Point::new(15.0, 10.0)), 0);
+    }
+
+    /// A curve with a handle that isn't a number is left out of a stroke's cut, which goes on after
+    /// it as a new run.
+    #[test]
+    fn a_curve_with_a_non_finite_handle_breaks_the_stroke_run() {
+        let band = Rect::new(0.0, 0.0, 30.0, 30.0);
+        let mut bp = BezPath::new();
+        bp.move_to((5.0, 5.0));
+        bp.line_to((10.0, 5.0));
+        bp.curve_to((15.0, f64::NAN), (15.0, 5.0), (20.0, 5.0));
+        bp.line_to((25.0, 5.0));
+
+        let cut = clip_stroke(&bp, band, 1e-3);
+        assert!(cut.elements().len() < 64);
+        assert!(cut.is_finite());
+        assert!(matches!(cut.elements(), [PathEl::MoveTo(_), PathEl::LineTo(_), PathEl::MoveTo(_), PathEl::LineTo(_)]));
     }
 
     /// A huge square seen through a small view: the cut keeps exactly the square's part inside the
