@@ -12454,7 +12454,8 @@ fn variable_font_instances_name_their_design_space() {
 /// Type in a static font whose PostScript name is also an installed variable font's named
 /// instance's names that instance's design vector and the variable font's version: the app that
 /// opens the file takes the name for the instance, and without them sets the variable font's
-/// default instance (#6756). A run that selects the static font's version keeps its static face,
+/// default instance (#6756). VectorCraft's reader takes that record for the variable face, so the
+/// save reports the change. A run that selects the static font's version keeps its static face,
 /// without a design vector or a loss warning.
 #[test]
 fn a_static_font_named_like_a_variable_instance_names_the_instance() {
@@ -12475,7 +12476,7 @@ fn a_static_font_named_like_a_variable_instance_names_the_instance() {
     doc.insert(Some(layer), usize::MAX, n).unwrap();
 
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(!out.warnings.is_empty(), "reopening sets the type in the variable face");
     let td = text_document(&program(&doc));
     // 400 × 65536: the default instance's weight.
     assert!(td.contains("ShadowtestSans-Regular) /2 1 /4 [ 26214400 ] /5 ("), "{td}");
@@ -12483,20 +12484,30 @@ fn a_static_font_named_like_a_variable_instance_names_the_instance() {
     assert!(!td.contains("Version 1.500"), "{td}");
 
     let back = read_back(&doc);
-    let styles: Vec<(String, String)> = back.layers[0]
+    let styles: Vec<(String, String, Option<String>)> = back.layers[0]
         .children()
         .unwrap()
         .iter()
         .filter_map(|n| match &n.kind {
-            NodeKind::Text(t) => Some((t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone())),
+            NodeKind::Text(t) => {
+                let s = &t.runs[0].style;
+                Some((s.font_family.clone(), s.font_style.clone(), s.font_version.clone()))
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(styles, [(SHADOWED_FAMILY.into(), "Regular".into())]);
+    assert_eq!(styles.len(), 1);
+    assert_eq!((styles[0].0.as_str(), styles[0].1.as_str()), (SHADOWED_FAMILY, "Regular"));
+    let reopened = db.face_version(SHADOWED_FAMILY, "Regular", styles[0].2.as_deref()).unwrap();
+    assert_ne!(reopened.id(), regular.id(), "the record reads back as the variable face");
+    assert!(!reopened.axes().is_empty());
 
-    // A run that selects the static font's version keeps its static face on readback, whether the
-    // static face or the variable face was loaded first.
-    let (warnings, back) = fonts_saved(&[("Static", SHADOWED_FAMILY, Some("Version 1.500")), ("Var", SHADOWED_FAMILY, Some("Version 2.000"))]);
+    // A run that selects the static font's version keeps its static face on readback, without a
+    // design vector; one that selects the variable font's keeps that face. Only the static face
+    // is loaded first here.
+    let runs = [("Static", SHADOWED_FAMILY, Some("Version 1.500")), ("Var", SHADOWED_FAMILY, Some("Version 2.000"))];
+    assert_eq!(text_document(&program(&runs_doc(&runs))).matches("ShadowtestSans-Regular) /2 1 /4 [").count(), 1);
+    let (warnings, back) = fonts_saved(&runs);
     assert!(warnings.is_empty(), "{warnings:?}");
     let face = |v: Option<&str>| db.face_version(SHADOWED_FAMILY, "Regular", v).unwrap().id();
     assert_eq!(back.len(), 2);
