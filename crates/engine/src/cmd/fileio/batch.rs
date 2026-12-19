@@ -17,9 +17,14 @@ pub(crate) const KEEP_NEW_ART_PAINTS: &str = "keepNewArtPaints";
 /// new-art paints, the swatch change record, the selected gradient marks and Appearance row, and the art, the
 /// selection, the undo history and open undo group, the current layer, the highlighted rows and variable and the
 /// isolation of the document active when the batch began. The preview's paint does not go into Recent Colors. What the
-/// steps did elsewhere, such as a copy to the clipboard or a saved file, stays, and so does the Caps Lock override the
-/// host set. Only a replay reads it.
+/// steps did elsewhere, such as a copy to the clipboard or a saved file, stays unless
+/// [`PREVIEW_OUTPUT_ONLY`] is set. The Caps Lock override the host set stays. Only a replay reads it.
 pub(crate) const DISCARDED_PREVIEW: &str = "discardedPreview";
+/// Journal metadata for a discarded preview replayed before a save solely to write its output files.
+/// The buffered edits still replay when the preview is kept or discarded, so restore their session state.
+pub(crate) const PREVIEW_OUTPUT_ONLY: &str = "previewOutputOnly";
+/// A batch step whose file output an earlier journal entry already wrote. Action recording removes this flag.
+pub(crate) const PREVIEW_OUTPUT_RECORDED: &str = "previewOutputRecorded";
 /// Journal metadata next to [`DISCARDED_PREVIEW`]: the live preview left the art as it was, so the dates a save inside
 /// it stamped stayed on the document. A replay puts the art back and keeps the created and modified dates the steps
 /// left.
@@ -57,7 +62,15 @@ pub(crate) fn skipped_restoration(error: &EngineError) -> Option<Value> {
 }
 
 pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
-    batch_impl(s, p, false, |_| {})
+    if !(s.replaying && p[DISCARDED_PREVIEW] == true && p[PREVIEW_OUTPUT_ONLY] == true) {
+        return batch_impl(s, p, false, |_| {});
+    }
+    let saved = crate::cmd::plugin_call::Saved::of(s);
+    let caps_lock = (s.caps_lock, s.caps_lock_set);
+    let result = batch_impl(s, p, false, |_| {});
+    saved.restore(s);
+    (s.caps_lock, s.caps_lock_set) = caps_lock;
+    result
 }
 
 /// A point in a batch step that `batch_with` reports to its caller.
@@ -662,7 +675,12 @@ fn run_steps(
         )
         .then(Vec::new);
         s.restoring_selection = restored;
-        let step = crate::file_access::confine(no_files.as_ref(), || s.execute_step(&id, &params));
+        let step = crate::file_access::confine(no_files.as_ref(), || {
+            if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
+                return Ok((Value::Null, params.clone()));
+            }
+            s.execute_step(&id, &params)
+        });
         s.restoring_selection = false;
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let (v, noted) = match step {

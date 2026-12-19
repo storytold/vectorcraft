@@ -4014,7 +4014,7 @@ mod tests {
     }
 
     /// Align to Path turns a blend's keys and steps with its spine, past the keys' bounds: a click
-    /// there hits the blend and samples what it draws.
+    /// there hits the turned key inside the blend and samples what the blend draws.
     #[test]
     fn shift_click_samples_blend_art_turned_past_its_bounds() {
         use craft_geom::{PathData, Rect, SubPath};
@@ -4036,13 +4036,14 @@ mod tests {
             key_anchors: vec![0, 2],
             ..Default::default()
         };
-        let id = d.alloc_id();
+        let (id, blue_id) = (d.alloc_id(), blue.id);
         let blend = Node::new(id, NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) });
         d.insert(Some(l), usize::MAX, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
         let at = Point::new(200.0, 240.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(at)));
-        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(id));
+        // The turned key is hit where it is drawn, inside the blend.
+        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| (h.leaf, h.top_object(None))), Some((blue_id, id)));
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
         // Where the turned key leaves the point empty, the click passes the blend by.
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(240.0, 200.0)).map(|c| c.to_hex()), Some("#00ff00".into()));

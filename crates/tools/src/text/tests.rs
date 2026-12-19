@@ -2244,6 +2244,26 @@ fn caret_at(c: &ToolContext, id: NodeId, b: usize) -> Point {
     Point::new(at.x + 0.1, at.y)
 }
 
+/// A click on type that is a blend key, drawn a quarter turn from where it is stored, puts the
+/// caret at the character drawn under the pointer.
+#[test]
+fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let mut tool = TypeTool::new("type");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!((tool.editing, tool.caret), (Some(id), byte));
+    }
+}
+
 /// The question a click asked → its token and fields.
 fn asked(acts: &[Action]) -> (u64, Value) {
     match acts {
