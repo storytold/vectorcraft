@@ -11,9 +11,12 @@
 //! recording, a plug-in run, another save or file comparison of the same document); text being
 //! typed is saved, as by File → Save. A round that finds the app busy tries again a second later.
 //! The one question a save can still ask is the one File → Save asks too: whether to replace a file
-//! another app changed since VectorCraft read or wrote it. A location that refuses the write is
-//! reported once, as any failed save is but without File → Save's Save As offer, and that document
-//! is not saved automatically to that file again until a save the user asks for. A round waits
+//! another app changed since VectorCraft read or wrote it. Once that question is canceled, for an
+//! automatic save or for File → Save, the document is not saved automatically while the file stays
+//! the version it was asked about; a newer change to the file is asked about again. A location
+//! that refuses the write is reported once, as any failed save is but without File → Save's Save As
+//! offer, and that document is not saved automatically to that file again until a save the user or
+//! an agent asks for writes that file, or File → Save or a save panel starts a save of it. A round waits
 //! while an agent's request runs, and says so once on the status bar. While the file of a save
 //! started here is compared, anything that would make the save wait (another document in front, a
 //! Close or Quit, a dialog or file picker, a recording, script, plug-in run or undo group) cancels
@@ -22,6 +25,10 @@
 //! saved automatically meanwhile. Data Recovery's copies are made as
 //! before, whatever this preference says. The web version saves by downloading, so it makes no
 //! automatic saves.
+
+use std::path::{Path, PathBuf};
+
+use craft::platform::watch::FileStamp;
 
 use crate::VectorcraftApp;
 use crate::io;
@@ -38,6 +45,9 @@ pub struct Timer {
     /// The documents and files whose automatic save was refused: reported once, and not saved
     /// automatically again until a save the user asks for.
     refused: Vec<(u64, String)>,
+    /// The documents whose changed-on-disk question was canceled, with the file and its stamp when
+    /// asked: not saved automatically while the file stays that version ([`declined`]).
+    declined: Vec<(u64, PathBuf, FileStamp)>,
     /// A round was put off for an agent's request, and the status bar said so.
     waited_for_agent: bool,
     /// The timer's own save is starting: it is not a save the user asked for ([`hand_over`]).
@@ -87,6 +97,53 @@ pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed:
     false
 }
 
+/// A save of document `uid` wrote the file at `path`: when its automatic save to that file was
+/// refused, the document is saved automatically to it again. Every save that the app's save plan
+/// writes ends here, so this covers the ones that do not start through [`hand_over`]: an agent's
+/// `file.save`, a save to a given path, and the saves of Close, Quit and Package. A copy written to
+/// another file leaves the refusal in place. The engine's `document.save` ends at
+/// [`io::save::engine_saves`].
+pub(crate) fn save_written(app: &mut VectorcraftApp, uid: u64, path: &str) {
+    app.autosave.refused.retain(|(u, f)| *u != uid || !same_file(f, path));
+}
+
+/// Whether `a` and `b` name the same file, also through a relative path, `..` or a link.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_file(a: &str, b: &str) -> bool {
+    io::save::same_file(Path::new(a), Path::new(b))
+}
+
+/// The web version makes no automatic saves, so it refuses none.
+#[cfg(target_arch = "wasm32")]
+fn same_file(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// The changed-on-disk question about document `uid`'s file at `path` was canceled, asked when the
+/// file had `stamp`: the save ended without writing, and the document is not saved automatically
+/// while the file keeps that stamp. A file that could not be stamped is not remembered.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn declined(app: &mut VectorcraftApp, uid: u64, path: &Path, stamp: Option<FileStamp>) {
+    let timer = &mut app.autosave;
+    timer.saving.retain(|u| *u != uid);
+    timer.declined.retain(|(u, ..)| *u != uid);
+    if let Some(stamp) = stamp {
+        timer.declined.push((uid, path.to_path_buf(), stamp));
+    }
+}
+
+/// Whether document `uid`'s file at `path` is still the version whose changed-on-disk question
+/// was canceled ([`declined`]): the same stamp, or one whose change time alone differs, as when
+/// the file's permissions or tags change. A file that keeps its length and modification time
+/// counts as the same version; File → Save still compares its bytes.
+fn still_declined(app: &VectorcraftApp, uid: u64, path: &str) -> bool {
+    let path = Path::new(path);
+    app.autosave
+        .declined
+        .iter()
+        .any(|(u, p, stamp)| *u == uid && p == path && FileStamp::at(path).is_some_and(|now| now == *stamp || stamp.metadata_only_change(now)))
+}
+
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
 /// overtaken since: the preference is off, agents can control the window, another document is in front, or a drag, recording, undo group, plug-in run, script,
 /// dialog, file picker, Close or Quit has begun. The save flow holds such a save ([`io::save`]) and
@@ -119,6 +176,7 @@ const RETRY: f64 = 1.0;
 /// passed and it can be saved without asking → in how many seconds the timer wants the next frame
 /// (none while the preference is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
+    io::save::engine_saves(app);
     let pending = std::mem::take(&mut app.autosave.started);
     for uid in pending {
         if !io::save::checking(app, uid) {
@@ -207,26 +265,43 @@ fn is_mail_temp_copy(_path: &str) -> bool {
 }
 
 /// Whether the document in front has unsaved changes and a file it can be saved to without
-/// asking where or how.
+/// asking where or how. An SVG Source draft that has not been tried yet counts as a change, even
+/// while the panel is hidden ([`save_front`]); a draft whose apply failed does not count, so it
+/// does not start a save each round.
 /// A mail attachment's temporary copy is left for File › Save, which asks where to save it, and
-/// so is a document whose automatic save to the same file was refused.
+/// so is a document whose automatic save to the same file was refused, or whose file is still the
+/// version a canceled changed-on-disk question was about.
 fn saves_quietly(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
-        st.is_dirty()
-            && st.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p) && !app.autosave.refused.iter().any(|(u, f)| *u == st.uid && f == p))
+        (st.is_dirty() || app.ui.svg_source_editor.pending_for(st.uid))
             && st.format == NATIVE
             && !st.converted
             && !st.recovered
+            && st.path.as_deref().is_some_and(|p| {
+                !is_mail_temp_copy(p) && !app.autosave.refused.iter().any(|(u, f)| *u == st.uid && f == p) && !still_declined(app, st.uid, p)
+            })
     })
 }
 
 /// Saves the document in front as File → Save does, when [`saves_quietly`] allows it → whether a
-/// save started. A failure is shown in the status bar; the next round tries again.
+/// save started. A failure is shown in the status bar; the next round tries again. When a pending
+/// SVG Source draft is the document's only unsaved change, it is applied first, as the panel
+/// applies it: when it fails or changes nothing, nothing is compared or written, and the panel
+/// keeps the draft and its error. Otherwise the save applies the draft as File → Save does, once
+/// the file has been compared.
 pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
     if !saves_quietly(app) {
         return false;
     }
     let (uid, title) = app.session.active().map(|st| (st.uid, st.title())).unwrap_or_default();
+    if !app.session.active().is_some_and(|st| st.is_dirty()) {
+        // `saves_quietly` allowed the save for the pending draft alone. Nothing to validate: the
+        // save that follows is File → Save's in-place one, which `saves_quietly` has checked.
+        let _ = crate::panels::svg_source::prepare_for_save(app, |_| Ok(()));
+        if !app.session.active().is_some_and(|st| st.is_dirty()) {
+            return false;
+        }
+    }
     app.autosave.saving.retain(|u| *u != uid);
     app.autosave.saving.push(uid);
     app.autosave.starting = true;

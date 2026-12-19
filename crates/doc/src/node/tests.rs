@@ -22,6 +22,7 @@ fn extras_are_written_flat_in_order() {
         e.perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 1.0)));
         e.live_paint_gaps = Some(Box::default());
         e.colorize_opaque = true;
+        e.colorize_clear_on_screen = true;
         e.compound_shape = true;
         e.shape_mode = crate::ShapeMode::Exclude;
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
@@ -73,6 +74,7 @@ fn extras_are_written_flat_in_order() {
         "perspective",
         "live_paint_gaps",
         "colorize_opaque",
+        "colorize_clear_on_screen",
         "compound_shape",
         "shape_mode",
         "envelope_edit_margin",
@@ -83,6 +85,7 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(keys, order);
     assert_eq!(v["shape_mode"], "exclude");
     assert_eq!(v["colorize_opaque"], true);
+    assert_eq!(v["colorize_clear_on_screen"], true);
     assert_eq!(v["pixel_aligned"], true);
     assert_eq!(v["warp_piece"], true);
     assert_eq!(v["clip_pieces"], true);

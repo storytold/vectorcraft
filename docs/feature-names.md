@@ -64,3 +64,22 @@ unrelated products. [AbsentMotion effect guide](https://absentmotion.com/effects
 The Adobe trademark list contains no exact match for the phrase. An exact-phrase web search
 returned descriptive uses. Direct searches in trademark registers remain open.
 [Adobe Trademark List for General Distribution](https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf).
+
+## Balanced Composer
+
+Middle Eastern & South Asian Balanced Composer and Standard Balanced Composer (Paragraph panel menu, paragraph
+styles, `text.setFormat {composer}`): area type broken over the whole paragraph with the lines of ragged text as
+close to the same length as they can be.
+
+- **Date:** 2026-11-30; owner's list checked 2026-12-18.
+- **Owner's trademark list:** Adobe Trademark List for General Distribution (as of May 21, 2026,
+  <https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf>): no mark
+  contains "Balanced" or "Composer".
+- **Registers:** not searched directly (USPTO, EUIPO, WIPO); a web search for "Balanced Composer" found no product
+  using the name.
+- **Descriptive use by unrelated products:** "Balanced" describes even line lengths in
+  [Android's `LineBreak.Strategy.Balanced`](https://developer.android.com/jetpack/compose/text/style-paragraph) and
+  [CSS `text-wrap: balance`](https://developer.chrome.com/docs/css-ui/css-text-wrap-balance) (Chrome, Firefox,
+  Safari). Adobe InDesign names its feature differently ("Balance Ragged Lines").
+- **Decision:** use the name, following the app's existing composer names. The direct register searches remain
+  open.

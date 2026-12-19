@@ -67,14 +67,15 @@ impl DragShows {
     /// When this panel runs again in this pass: the Layers panel on a new generation of [`GestureRows`], every other
     /// panel on a new generation of [`GestureStyle`]. The Transform and Properties panels also run in every pass in which
     /// [`GestureGeometry`] changed, which a drag that moves the selection does on each move, so their containers measure
-    /// as in a body shown directly.
+    /// as in a body shown directly. Typing changes the geometry once per key, so there they run on its new generation
+    /// and replay in the passes between keys.
     fn live(self, app: &VectorcraftApp, ctx: &egui::Context) -> Live {
         match self {
             DragShows::Style => Live::Drag(GestureStyle::generation(app, ctx).0, 0),
             DragShows::Rows => Live::Drag(0, GestureRows::generation(app, ctx).0),
             DragShows::Geometry => match GestureGeometry::generation(app, ctx) {
-                (_, true) => Live::EveryPass,
-                (geometry, false) => Live::Drag(GestureStyle::generation(app, ctx).0, geometry),
+                (_, true) if !typing(app) => Live::EveryPass,
+                (geometry, _) => Live::Drag(GestureStyle::generation(app, ctx).0, geometry),
             },
         }
     }
@@ -198,11 +199,7 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     }
     // A moving Properties panel must draw live geometry. Avoid recording a body it cannot replay in this pass.
     // Once the geometry stops, its changed generation keys the next recorded body.
-    let properties_moving = memoized
-        && id == "properties"
-        && app.session.interaction_joined_by_tool()
-        && !app.session.tool_waiting()
-        && GestureGeometry::generation(app, ui.ctx()).1;
+    let properties_moving = memoized && id == "properties" && drag_moves_geometry(app, ui.ctx());
     if memoized && !properties_moving && id == "properties" {
         panels::properties::prepare_memo(app);
     }
@@ -226,7 +223,14 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     {
         tests::count_live_properties_capture();
     }
-    let _ = MemoView::new(("panel-body", id), props, body).shown_out_of_view().show(ui);
+    // Typing changes the values in these bodies on each key and keeps their layout: the containers start from what they
+    // measured for the last character, as in a body shown directly.
+    let layout = (DragShows::of(id) == Some(DragShows::Geometry)).then(|| typing_interaction(props.app)).flatten();
+    let view = MemoView::new(("panel-body", id), props, body).shown_out_of_view();
+    let _ = match layout {
+        Some(layout) => view.layout_version(layout).show(ui),
+        None => view.show(ui),
+    };
     // A replayed body does not read the Recently Added fonts again. Draw a pass when the list the body last read may
     // change, which changes the body's key ([`inputs::panel`]). Draw one at once when that instant passed after the
     // reading taken before this pass, or when the body cached a list whose instant has already passed.
@@ -238,6 +242,60 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
             _ => {}
         }
     }
+}
+
+/// Whether panel `id`'s body shows in a `MemoView` keyed on [`BodyInputs`] ([`memoized`]).
+pub(crate) fn is_memoized(id: &str) -> bool {
+    MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id)
+}
+
+/// A version that differs in every pass: what the dock gets for a column that runs in every pass while it stays keyed,
+/// so its contents keep their places and sizes from one pass to the next.
+pub(crate) fn every_pass(ctx: &egui::Context) -> u64 {
+    let mut key = MemoKey::new();
+    key.feed_hash(&("every pass", ctx.cumulative_pass_nr()));
+    version_of(&key)
+}
+
+/// The version the dock gets for what `key` holds.
+pub(crate) fn version_of(key: &MemoKey) -> u64 {
+    let key = key.finish();
+    (key as u64) ^ ((key >> 64) as u64)
+}
+
+/// The version of what panel `id`'s body shows, for a body that [`memoized`] keys on [`BodyInputs`] ([`is_memoized`]):
+/// the key of those inputs, the Character and Paragraph panels' empty state and the display-size button in the panel's
+/// header. In the passes in which the body runs whatever its key (a live preview or drag, moving Properties geometry,
+/// or an Appearance popover that closes when its body stops running) it is [`every_pass`], so the dock runs the column
+/// holding it. Before a Recently Added font list is due to be read again, it asks for a pass at the time it is due.
+pub(crate) fn body_version(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> u64 {
+    if id == "appearance" && (app.ui.appearance_panel.popup_row.is_some() || app.ui.appearance_panel.swatches_for.is_some()) {
+        return every_pass(ctx);
+    }
+    // A replayed body does not read the Recently Added fonts again: draw a pass when the list it last read may change.
+    // The inputs of both panels hold whether that instant passed ([`inputs::panel`]), so the version changes once then.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "character" | "properties")
+        && let Some((at, false)) = crate::font_menu::recently_added_recheck(app)
+    {
+        ctx.request_repaint_after(at.duration_since(std::time::SystemTime::now()).unwrap_or_default());
+    }
+    if id == "properties" && drag_moves_geometry(app, ctx) {
+        return every_pass(ctx);
+    }
+    let inputs = BodyInputs::of(app, ctx, id);
+    if inputs.live == Live::EveryPass {
+        return every_pass(ctx);
+    }
+    let mut key = MemoKey::new();
+    inputs.key(&mut key);
+    key.feed_hash(&(id, empty_state_only(app, ctx, id), crate::panel_docking::size_button(app, id)));
+    // The Quick Actions the body lists come from a cache that [`panels::properties::prepare_memo`] refreshes only
+    // when the body runs.
+    if id == "properties" {
+        key.feed_hash(&panels::properties::quick_actions_version(app));
+    }
+    version_of(&key)
 }
 
 /// What a panel body shows: the app, read through [`BodyInputs`].
@@ -359,7 +417,19 @@ impl BodyInputs {
 /// revision, which the bodies' [`BodyInputs`] hold, and the caret moves the Type tool's options, so a panel without a
 /// [`DragShows`] runs again on each key and replays in the passes between keys.
 fn typing(app: &VectorcraftApp) -> bool {
-    app.session.interaction_joined_by_tool() && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.label == "Typing")
+    typing_interaction(app).is_some()
+}
+
+/// The id of the Type tool's typing interaction ([`typing`]) in the active document.
+fn typing_interaction(app: &VectorcraftApp) -> Option<u64> {
+    let it = app.session.active()?.interaction.as_ref()?;
+    (app.session.interaction_joined_by_tool() && it.label == "Typing").then_some(it.id)
+}
+
+/// Whether a drag of the active tool moved what [`GestureGeometry`] reads in this pass. Typing ([`typing`]) is not a
+/// drag: it changes the geometry once per key and then rests.
+fn drag_moves_geometry(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    app.session.interaction_joined_by_tool() && !app.session.tool_waiting() && !typing(app) && GestureGeometry::generation(app, ctx).1
 }
 
 /// When a panel body runs again besides its other [`BodyInputs`].
@@ -686,7 +756,7 @@ impl ObjectStyle {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
 
     use egui::Ui;
@@ -723,7 +793,8 @@ mod tests {
         LIVE_PROPERTIES_CAPTURES.with(|n| n.set(n.get() + 1));
     }
 
-    fn runs() -> u64 {
+    /// How many panel bodies this thread has run so far.
+    pub(crate) fn runs() -> u64 {
         BODY_RUNS.with(Cell::get)
     }
 
@@ -2280,18 +2351,20 @@ mod tests {
         assert!(runs_in(&mut panel, 1) > 0, "a passed Recently Added deadline runs Properties");
     }
 
+    /// Adds type to `app`'s document and selects it, with the Type tool editing it and the caret at its end.
+    fn edit_type(app: &mut VectorcraftApp) {
+        let text = app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+        let text = text["id"].as_u64().expect("text.create answers the new type's id");
+        app.run("select.set", json!({"ids": [text]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    }
+
     /// Panel `id` over a document with type in it selected, the Type tool editing the type with the caret at its end,
     /// after its first frames.
     fn typing_panel(id: &'static str) -> Panel {
         let mut panel = panel(id);
-        {
-            let mut app = panel.app();
-            let text = app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
-            let text = text["id"].as_u64().expect("text.create answers the new type's id");
-            app.run("select.set", json!({"ids": [text]})).unwrap();
-            app.select_tool("type");
-            app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
-        }
+        edit_type(&mut panel.app());
         runs_in(&mut panel, 12);
         if id == "glyphs" {
             finish_requested_frames(&mut panel, id);
@@ -2317,6 +2390,109 @@ mod tests {
         panel.frame();
         DIRECT.with(|d| d.set(false));
         shown(panel)
+    }
+
+    /// Each typed character runs the Properties and Transform panels once, in the frame that shows it, and the frame
+    /// after replays them: typing changes the type once per key, where a drag moves it in every frame.
+    #[test]
+    fn a_typed_character_runs_the_geometry_panels_once() {
+        for id in ["properties", "transform"] {
+            let mut panel = typing_panel(id);
+            let (mut on_keys, mut after_keys) = (0, 0);
+            for _ in 0..20 {
+                type_into_canvas(&mut panel, "x");
+                on_keys += runs_in(&mut panel, 1);
+                after_keys += runs_in(&mut panel, 1);
+            }
+            assert_eq!((on_keys, after_keys), (20, 0), "20 characters run {id} in the frames that show them only");
+        }
+    }
+
+    /// The components that ran in the last pass of the frame that shows the last of three typed characters, measuring
+    /// runs included, with panel `id`'s body shown in its `MemoView` or, with `direct`, directly.
+    fn typed_component_runs(id: &'static str, direct: bool) -> u32 {
+        let mut panel = typing_panel(id);
+        DIRECT.with(|d| d.set(direct));
+        for _ in 0..3 {
+            runs_in(&mut panel, 1);
+            type_into_canvas(&mut panel, "x");
+            runs_in(&mut panel, 1);
+        }
+        let runs = craft::ui::runtime::measure::last_pass_runs(panel.ctx()).iter().map(|(_, n)| n).sum();
+        DIRECT.with(|d| d.set(false));
+        runs
+    }
+
+    /// The frame that shows a typed character runs no more components with the body kept for the frame after it than
+    /// with the body shown directly.
+    #[test]
+    fn a_typed_character_measures_the_geometry_panels_as_direct_ones() {
+        for id in ["properties", "transform"] {
+            let (memoized, direct) = (typed_component_runs(id, false), typed_component_runs(id, true));
+            assert!(direct > 0, "a typed character runs the {id} panel's components");
+            assert!(memoized <= direct, "a typed character runs {memoized} components of the {id} panel in its view, {direct} directly");
+        }
+    }
+
+    /// The version of the column holding the Properties panel changes with each typed character and holds in the frame
+    /// after it, so the dock replays the column there.
+    #[test]
+    fn the_properties_column_keeps_its_version_between_characters() {
+        let mut app = properties_app();
+        edit_type(&mut app);
+        let versions = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let seen = versions.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            let version = super::body_version(app, ui.ctx(), "properties");
+            seen.borrow_mut().push(version);
+            super::panel_body(app, ui, "properties");
+        });
+        runs_in(&mut panel, 12);
+        versions.borrow_mut().clear();
+        for _ in 0..5 {
+            type_into_canvas(&mut panel, "x");
+            runs_in(&mut panel, 2);
+        }
+        let mut versions = std::mem::take(&mut *versions.borrow_mut());
+        assert_eq!(versions.len(), 10);
+        versions.dedup();
+        assert_eq!(versions.len(), 5, "one version for each character");
+    }
+
+    /// After each typed character, when the typing stops and when it ends, the Properties and Transform panels show what
+    /// their bodies run directly show: the width of the type grows with its text.
+    #[test]
+    fn the_geometry_panels_show_the_typed_text_between_characters() {
+        for id in ["properties", "transform"] {
+            let mut panel = typing_panel(id);
+            let same_as_direct = |panel: &mut Panel, when: &str| {
+                let values = |panel: &Panel| {
+                    let mut values = panel.values();
+                    values.sort();
+                    values
+                };
+                let (texts, replayed) = (panel.texts(), values(panel));
+                shown_by_a_direct_run(panel);
+                assert_eq!(texts, panel.texts(), "the {id} texts and their places {when}");
+                assert_eq!(replayed, values(panel), "the {id} values {when}");
+                runs_in(panel, 2);
+            };
+            for (k, text) in ["W", "i", "\n", "W", "wide words"].into_iter().enumerate() {
+                let width = panel.value("Width");
+                type_into_canvas(&mut panel, text);
+                runs_in(&mut panel, 1);
+                if k == 0 {
+                    assert_ne!(panel.value("Width"), width, "the frame that shows a character shows the {id} width with it");
+                }
+                same_as_direct(&mut panel, &format!("after {text:?}"));
+                type_into_canvas(&mut panel, text);
+                runs_in(&mut panel, 2);
+                same_as_direct(&mut panel, &format!("a frame after {text:?}"));
+            }
+            panel.app().session.commit_interaction().unwrap();
+            runs_in(&mut panel, 1);
+            same_as_direct(&mut panel, "after the typing ended");
+        }
     }
 
     /// The memoized panels that follow no reading of a drag of the active tool ([`super::DragShows`]).

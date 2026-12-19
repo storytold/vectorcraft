@@ -714,8 +714,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
-        st.last_transform = Some(crate::LastTransform::Each(params));
-        st.last_perspective = None;
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }

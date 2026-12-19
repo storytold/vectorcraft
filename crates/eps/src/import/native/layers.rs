@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use vectorcraft_doc::cancel;
 
+use crate::PageFonts;
+
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, reid_page_art, scale_symbol_art,
 };
@@ -137,8 +139,10 @@ fn layer_tree(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// The `.ai` `visible` (read as its PDF part), or a PDF saved with the editing data, read through
 /// its editing copy (`private`, the joined `AIPrivateData` or `AIPDFPrivateData` streams) instead,
 /// as [`layered`] reads an EPS: with the layers and objects of the file, its artboards (with the
-/// PDF part's bleed), and the art that lies outside them, which its PDF part doesn't have.
-/// `warnings` are the notes of reading the PDF part; the notes returned are those, then the layers'
+/// PDF part's bleed), and the art that lies outside them, which its PDF part doesn't have. Type
+/// set in an unavailable font uses the PDF part's subset ([`crate::PageFonts`]) when PDF import
+/// kept it for editable text and it covers the needed characters. `warnings` are the notes of
+/// reading the PDF part; the notes returned are those, then the layers'
 /// notes, or a note saying why the layers weren't read when the editing data can't be decompressed
 /// or its layers can't be read. The flag returned is `true` when the document is the one read from
 /// the layers; else the document is `visible`, its pages moved by `place_pages` when the editing
@@ -281,7 +285,7 @@ pub fn layered_ai_from(
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(*structure, &data, Some(visible_page), page, outlined, trust, unit, &mut free, &mut text)
+        build_weighing(*structure, &data, Some(visible_page), None, page, outlined, trust, unit, &mut free, &mut text)
     });
     cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would
@@ -299,7 +303,8 @@ pub fn layered_ai_from(
             if let Some(free) = free.as_deref().filter(|free| !free.is_empty()) {
                 structure.warped_type.open_alone(free, count);
             }
-            build_without_page(structure, &data, &pages, unit, &mut text).ok()?.ok()
+            let fonts = PageFonts::of(&visible);
+            build_without_page(structure, &data, &pages, unit, &mut text, Some(&fonts)).ok()?.ok()
         });
         cancel::check().map_err(|e| e.to_string())?;
         if let Some((mut done, notes)) = retried {
@@ -435,6 +440,19 @@ pub fn ai_layers_alone_decoded(
     names: ai::NameEncoding,
     page_widths: vectorcraft_pdf::PageWidths,
 ) -> Result<(Document, Vec<String>), AiLayers> {
+    ai_layers_alone_decoded_with_fonts(decoded, pages, unit, names, page_widths, None)
+}
+
+/// [`ai_layers_alone_decoded`], with type in fonts that aren't available set, and its frames
+/// fitted, in the fonts `fonts` keeps for them (those the file's PDF part carries).
+pub fn ai_layers_alone_decoded_with_fonts(
+    decoded: Result<Vec<u8>, String>,
+    pages: &[(f64, f64)],
+    unit: f64,
+    names: ai::NameEncoding,
+    page_widths: vectorcraft_pdf::PageWidths,
+    fonts: Option<&PageFonts>,
+) -> Result<(Document, Vec<String>), AiLayers> {
     let data = match decoded {
         Ok(data) => data,
         Err(why) => {
@@ -492,7 +510,7 @@ pub fn ai_layers_alone_decoded(
             pdf_trim: None,
         });
     }
-    match build_without_page(structure, &data, pages, unit, &mut text) {
+    match build_without_page(structure, &data, pages, unit, &mut text, fonts) {
         Ok(Ok((doc, notes))) => Ok((doc, notes)),
         Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, page_frame: AiPageFrame::Artboard, pdf_trim: None }),
         Err(structure) => Err(AiLayers {
@@ -986,9 +1004,20 @@ pub fn ai_alone_with(private: &[u8], names: ai::NameEncoding, page_widths: vecto
 
 /// [`ai_alone_with`] of an editing copy already decoded (`data`, as [`decode_ai_private`] gives it).
 pub fn ai_alone_decoded(data: &[u8], names: ai::NameEncoding, page_widths: vectorcraft_pdf::PageWidths) -> Result<(Document, Vec<String>), String> {
+    ai_alone_decoded_with_fonts(data, names, page_widths, None)
+}
+
+/// [`ai_alone_decoded`], with type in fonts that aren't available set, and its frames fitted, in
+/// the fonts `fonts` keeps for them (those the file's PDF part carries).
+pub fn ai_alone_decoded_with_fonts(
+    data: &[u8],
+    names: ai::NameEncoding,
+    page_widths: vectorcraft_pdf::PageWidths,
+    fonts: Option<&PageFonts>,
+) -> Result<(Document, Vec<String>), String> {
     let mut structure = ai::read_in(data, true, names)?;
     structure.page_widths = page_widths;
-    build_from(structure, data, None, Page::Artboard, false, false, 1.0)
+    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default())
 }
 
 /// [`ai_alone`] for a `.ai` whose PDF part can't be read, its first page `page` (width and height)
