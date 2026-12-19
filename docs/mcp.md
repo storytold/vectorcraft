@@ -2872,7 +2872,12 @@ would open from its PDF content) or with Preserve Editing, an open with `linkPag
 only. `document.open` and `file.place` tell a PDF by its
 content, not its name. In the app, a PDF the user opens or places, and `file.place` run as a command, send the
 `pdfTextAs` preference as `textAsDefault` when no `textAs` is given; `document.open` run as a command does not read
-the preference. The Import PDF and Place PDF dialogs' Text choice (Editable or Outlines) sends `textAs`. It starts
+the preference. The Import PDF and Place PDF dialogs' Text choice (Editable or Outlines) sends `textAs`. They also
+offer Convert missing embedded fonts to outlines. `outlineMissingFonts: true` on `document.open` or `file.place`
+converts only unavailable fonts whose glyph program is embedded in the PDF. In the effective Editable text mode,
+other text stays editable; the effective Outlines mode outlines all text. A font with no embedded glyph program still
+uses substitution. The option requires importing the page, so it cannot be
+combined with linked pages. The Text choice starts
 from the `textAs` a place gives; else a `.ai` or `.ait` file and a PDF saved with an editor's copy of its art or with
 Preserve Editing start from Editable (an encrypted one once it is unlocked), and another PDF starts from the
 `textAsDefault` a place gives, else from `pdfTextAs`. OK keeps a PDF's choice in

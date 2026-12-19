@@ -298,7 +298,7 @@ fn through_editing_data(
 /// editor's own copy of its art alone: `None` when the file has none (or the pages picked don't
 /// name every page, or layers or the editing data are off), an error when it can't be read.
 fn from_editing_data_alone(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<Result<(Document, Vec<String>)>> {
-    if !every_page(opened.page_count(), opts) || !opts.layers || !opts.editing_data {
+    if !every_page(opened.page_count(), opts) || !opts.layers || !opts.editing_data || opts.outline_missing_fonts {
         return None;
     }
     // A placeholder page's fonts aren't the art's.
@@ -331,7 +331,7 @@ fn decoded_copy(opened: &vectorcraft_pdf::Opened) -> Option<std::result::Result<
 /// Does a file opened with `opts` read the editor's own copy of its art: no pages picked, and
 /// layers and the editing data on?
 fn reads_editing_copy(opts: &LoadOptions) -> bool {
-    opts.pages.is_none() && opts.layers && opts.editing_data
+    opts.pages.is_none() && opts.layers && opts.editing_data && !opts.outline_missing_fonts
 }
 
 /// May a file opened with `opts` open from the editor's own copy of its art without its PDF part
@@ -342,6 +342,7 @@ fn reads_layers_alone(opts: &LoadOptions) -> bool {
         && !opts.explicit_crop_box
         && opts.crop == vectorcraft_pdf::CropTo::Crop
         && opts.text_as != vectorcraft_pdf::TextAs::Outlines
+        && !opts.outline_missing_fonts
 }
 
 /// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
@@ -367,7 +368,7 @@ pub(super) fn refit_ai_layers(
 /// editing data that can't be read. Its type is outlines when `opts` asks.
 pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
     vectorcraft_doc::cancel::check()?;
-    if opts.pages.is_some() || !opts.layers || !opts.editing_data || matches!(e, EngineError::Cancelled) {
+    if opts.pages.is_some() || !opts.layers || !opts.editing_data || opts.outline_missing_fonts || matches!(e, EngineError::Cancelled) {
         return Err(e);
     }
     let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
@@ -748,7 +749,7 @@ pub(crate) fn page_or_editing_data(
     vectorcraft_doc::cancel::check()?;
     match read {
         Ok((doc, notes)) => {
-            if let Some(editing) = opened.and_then(editing_only_attachment) {
+            if let Some(editing) = opened.filter(|_| !opts.outline_missing_fonts).and_then(editing_only_attachment) {
                 let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
                 notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
                 initialize_file_threads(&mut doc, true, true);
@@ -767,7 +768,16 @@ pub(crate) fn page_or_editing_data(
         }
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
-            let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
+            let l = load_with(
+                name,
+                bytes,
+                &LoadOptions {
+                    password: opts.password.clone(),
+                    legacy_names: opts.legacy_names,
+                    outline_missing_fonts: opts.outline_missing_fonts,
+                    ..Default::default()
+                },
+            )?;
             Ok((l.doc, l.warnings, true))
         }
         Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
@@ -867,7 +877,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             };
             text_as = opts.text_as;
             // Restore the preserved document when opening all pages at their original size.
-            let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box;
+            let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box && !opts.outline_missing_fonts;
             let native = restore_native.then(|| opened.as_ref().ok().and_then(|o| o.editing())).flatten();
             let fallback_to_pages =
                 format.id == "pdf" && restore_native && (native.is_some() || opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::has_editing_file));

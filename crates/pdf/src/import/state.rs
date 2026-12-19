@@ -129,6 +129,8 @@ pub(super) struct Builder<'p> {
     /// anything else drawn ([`Builder::flush_text`]).
     pub(super) lost: Option<crate::import_text::LostFills>,
     pub(super) text_as: TextAs,
+    /// Embedded fonts without an installed matching face are kept as glyph paths on import.
+    pub(super) outline_missing_fonts: bool,
     /// Fonts the file embeds are kept (ImportOptions::embedded_fonts).
     pub(super) embedded_fonts: bool,
     pub(super) actual: super::actual_text::ActualText,
