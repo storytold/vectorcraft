@@ -7,10 +7,20 @@ use crate::frame::{MovedKey, MovedSliceKey, StrokeKey};
 use crate::{guard, paint};
 use std::cell::OnceCell;
 
+/// The fill or stroke to paint, with positive opacity normalized for a coverage draw.
+pub(crate) fn coverage_item<'a>(f: &Frame, item: &'a AppearanceItem) -> std::borrow::Cow<'a, AppearanceItem> {
+    let mut item = std::borrow::Cow::Borrowed(item);
+    if f.opts.coverage_opacity && item.opacity() > 0.0 {
+        vectorcraft_doc::coverage::normalize_item(item.to_mut());
+    }
+    item
+}
+
 impl Renderer {
-    /// The object opacity `n` is drawn with (full while it is drawn as its knockout shape).
-    pub(crate) fn opacity_of(&self, n: &Node) -> f32 {
-        if self.is_shape(n) { 1.0 } else { n.opacity }
+    /// The object's opacity and blend as drawn, including coverage and knockout shape draws.
+    pub(crate) fn object_composite(&self, f: &Frame, n: &Node) -> (f32, vectorcraft_color::BlendMode) {
+        let opacity = if self.is_shape(n) { 1.0 } else { n.opacity };
+        if f.opts.coverage_opacity { vectorcraft_doc::coverage::composite(opacity, n.blend) } else { (opacity, n.blend) }
     }
 
     pub(crate) fn hairline(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rgba: [u8; 4]) {
@@ -99,7 +109,7 @@ impl Renderer {
         let bp = p.whole;
         let bounds = if needs_bounds { bp.bounding_box() } else { Rect::ZERO };
         for item in &n.appearance.items {
-            match item {
+            match coverage_item(f, item).as_ref() {
                 AppearanceItem::Fill(fl) => {
                     if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;

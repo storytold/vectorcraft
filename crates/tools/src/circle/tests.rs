@@ -162,7 +162,7 @@ fn the_options_show_or_hide_the_center_radii_and_diameter_in_their_color() {
     assert_eq!(
         t.options(),
         json!({"center": true, "radii": true, "diameter": false, "color": "red", "standardAnchors": true, "dragThird": true, "fromCenter": false,
-            "centerSize": "radius", "roundSizes": false})
+            "centerSize": "radius", "roundSizes": false, "tangentToStartPath": false})
     );
     // A value an option does not take leaves it as it was.
     for (key, value) in [("color", json!("orange")), ("center", json!("no")), ("radii", json!(0))] {
@@ -919,4 +919,57 @@ fn the_circle_tool_has_a_group_of_its_own_after_the_ellipse_tool() {
     let group = crate::catalog::group_of(ID).unwrap();
     assert_eq!(crate::TOOL_GROUPS[group][0].id, ID);
     assert_eq!(crate::catalog::group_of("ellipse").map(|g| g + 1), Some(group));
+}
+
+/// A start on a straight path constrains the diameter to its normal. Off, or away from the
+/// path, the same drag remains unconstrained.
+#[test]
+fn tangent_to_start_path_constrains_only_a_path_start() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 100 L250 100").unwrap());
+    d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    assert_eq!(t.options()["tangentToStartPath"], json!(false));
+    assert_eq!(drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default()), circle(&[(100.0, 100.0), (130.0, 180.0)]));
+    t.set_option("tangentToStartPath", &json!(true));
+    let acts = drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default());
+    let [Action::Exec(command, params)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(command, "shape.circleThroughPoints");
+    for (point, expected) in params["points"].as_array().unwrap().iter().zip([Point::new(100.0, 100.0), Point::new(100.0, 180.0)]) {
+        let actual = Point::new(point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        assert!(actual.distance(expected) < 1e-9, "{actual:?} != {expected:?}");
+    }
+    assert_eq!(params["points"].as_array().unwrap().len(), 2);
+    assert_eq!(drag(&mut t, &cx, (100.0, 300.0), &[(130.0, 380.0)], Mods::default()), circle(&[(100.0, 300.0), (130.0, 380.0)]));
+    t.set_option("fromCenter", &json!(true));
+    let centered = drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default());
+    assert_eq!(centered, vec![Action::Exec("shape.circleThroughPoints".into(), json!({"center": [100.0, 100.0], "points": [[130.0, 180.0]]}))]);
+}
+
+/// A curved path uses its local tangent, and a click followed by a second click uses the same
+/// constrained diameter as a drag.
+#[test]
+fn tangent_to_start_path_uses_the_curve_at_the_pressed_point() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M100 200 C100 100 300 100 300 200").unwrap());
+    d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    t.set_option("tangentToStartPath", &json!(true));
+    click(&mut t, &cx, (200.0, 125.0));
+    let acts = click(&mut t, &cx, (230.0, 185.0));
+    let [Action::Exec(_, v)] = acts.as_slice() else { panic!("{acts:?}") };
+    let points = v["points"].as_array().unwrap();
+    for (p, want) in points.iter().zip([[200.0, 125.0], [200.0, 185.0]]) {
+        assert!((p[0].as_f64().unwrap() - want[0]).abs() < 1e-6 && (p[1].as_f64().unwrap() - want[1]).abs() < 1e-6, "{v}");
+    }
 }

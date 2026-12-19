@@ -39,6 +39,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
+        "alignOutsideEdges",
+        "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
+    ),
+    (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
@@ -369,6 +373,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    (
+        "toolStripsInRow",
+        "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",
@@ -437,6 +445,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+    ),
+    (
+        "exportSelectionPerObject",
+        "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
     ),
     (
         "autosaveRecovery",

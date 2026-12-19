@@ -1353,3 +1353,93 @@ fn flattened_clipping_paint_keeps_the_rendered_gradient_colors() {
         }
     }
 }
+
+#[test]
+fn a_distorted_repeater_with_effects_of_its_own_keeps_its_boundary_effects() {
+    let _settings = settings_lock();
+    for own in [("distort.transform", json!({"moveV": 90})), ("stylize.dropShadow", json!({}))] {
+        for clipped in [false, true] {
+            let what = format!("{}, clipped {clipped}", own.0);
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            // The same effect on the group Expand makes of the Repeater, which carries the boundary's.
+            run(&mut s, "object.repeat.expand", json!({"ids": [id]}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            let expanded = picture(&s);
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            assert!(matches!(node(&s, id).kind, NodeKind::Repeat(_)), "{what}: the Repeater is live again");
+            let live = picture(&s);
+            assert!(changed(&live, &expanded) < 0.005, "{what}: the canvas leaves out the boundary's effect ({})", changed(&live, &expanded));
+            let past_boundary =
+                (0..200u32).flat_map(|y| (120..200u32).map(move |x| (x, y))).filter(|&(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the boundary's effect moves the copies on the canvas");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let baked = Renderer::new().render_region(&baked, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert!(changed(&live, &baked) < 0.005, "{what}: the baked copies moved ({})", changed(&live, &baked));
+        }
+    }
+}
+
+#[test]
+fn a_distorted_repeater_flattens_and_exports_where_its_boundary_effects_draw_the_copies() {
+    let _settings = settings_lock();
+    let render = |d: &vectorcraft_doc::Document| Renderer::new().render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    for transform in [json!({"moveH": 80}), json!({"moveH": 80, "scaleH": 50, "scaleV": 50})] {
+        for clipped in [false, true] {
+            let what = format!("{transform}, clipped {clipped}");
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            s.edit("Move Boundary Appearance", |doc, _| {
+                doc.node_mut(NodeId(boundary)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "distort.transform".into(),
+                    params: transform.clone(),
+                    visible: true,
+                });
+                Ok(())
+            })
+            .unwrap();
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+            run(&mut s, "attributes.set", json!({"ids": [id], "url": "https://example.com/r"}));
+            s.edit("Knockout Group", |doc, _| {
+                doc.node_mut(NodeId(id)).unwrap().knockout = vectorcraft_doc::Knockout::On;
+                Ok(())
+            })
+            .unwrap();
+            let before = picture(&s);
+            let past_boundary =
+                (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).filter(|&(x, y)| before.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the moved copies draw past the boundary");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let copies = baked.node(NodeId(id)).unwrap();
+            assert!(!matches!(copies.kind, NodeKind::Repeat(_)), "{what}: baking expands the Repeater");
+            assert_eq!(copies.knockout, vectorcraft_doc::Knockout::Off, "{what}: the copies do not knock each other out");
+            // The Repeater draws the distortion it stored, also once the boundary has no effects.
+            let mut stored = vectorcraft_doc::Document::clone(&doc);
+            stored.node_mut(NodeId(boundary)).unwrap().appearance.effects.clear();
+            let baked = vectorcraft_render::effects::bake_document(&stored).unwrap();
+            assert!(changed(&before, &render(&baked)) < 0.005, "{what}: the stored distortion is baked");
+            let svg = vectorcraft_svg::export(&doc, &Default::default());
+            assert!(svg.contains("xlink:href=\"https://example.com/r\""), "{what}: the SVG keeps the Repeater's link");
+            let pdf = vectorcraft_pdf::export(&doc, &Default::default()).unwrap();
+            for (format, out) in [("SVG", vectorcraft_svg::import(&svg).unwrap()), ("PDF", vectorcraft_pdf::import(&pdf).unwrap())] {
+                let exported = render(&out);
+                assert!(changed(&before, &exported) < 0.01, "{what}, {format}: the exported copies moved ({})", changed(&before, &exported));
+            }
+            let (_, _, rasterized) = flatten(&mut s, json!({"ids": [id]}));
+            assert_eq!(rasterized, 0, "{what}: the moved copies flatten to vector regions");
+            let after = picture(&s);
+            assert!(changed(&before, &after) < 0.005, "{what}: the flattened copies moved ({})", changed(&before, &after));
+        }
+    }
+}

@@ -136,14 +136,25 @@ pub enum CustomShape {
 }
 
 impl CustomShape {
-    /// Regenerate the path for this customizable shape.
+    /// Regenerate the path for this customizable shape in the document. Rectangle corners follow
+    /// the live rectangle's rounding, with arc cuts made in the rectangle's own space.
     pub fn to_path(&self) -> PathData {
         match self {
             CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, pie, arc_mode } => {
-                let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
-                let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
-                let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
-                let rect_path = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds);
+                let live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+                if *arc_mode == EllipseMode::Whole {
+                    return live.to_path();
+                }
+                // A sheared rectangle's corners are cut in the document; the arc is still cut in
+                // the rectangle's own space, so the pie angles keep their meaning.
+                let rect_path = if live.sheared_rectangle_outline().is_some() {
+                    live.to_path().transformed(xf.inverse())
+                } else {
+                    let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+                    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
+                    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
+                    shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds)
+                };
                 let cut = shapes::apply_shape_arc(rect_path, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode);
                 cut.transformed(*xf)
             }
@@ -817,6 +828,58 @@ impl Tool for Box3dTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn customizing_a_sheared_live_rectangle_keeps_its_document_corners() {
+        let live = LiveShape::Rectangle {
+            w: 100.0,
+            h: 80.0,
+            radii: [10.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::new([2.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+        };
+        let custom = CustomShape::from_live_shape(&live, None).unwrap();
+        assert_eq!(custom.to_path(), live.to_path());
+    }
+
+    #[test]
+    fn slicing_a_sheared_rounded_rectangle_keeps_circular_corners() {
+        use craft_geom::ParamCurve;
+
+        let rectangle = CustomShape::Rectangle {
+            w: 100.0,
+            h: 80.0,
+            radii: [10.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::new([2.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+            pie: (0.0, 180.0),
+            arc_mode: EllipseMode::Slice,
+        };
+        let path = rectangle.to_path();
+        let mut arcs = 0;
+        for sp in &path.subpaths {
+            for i in (0..sp.segment_count()).filter(|i| !sp.segment_is_line(*i)) {
+                let seg = sp.segment(i);
+                let (a, b, c) = (seg.eval(0.0), seg.eval(0.5), seg.eval(1.0));
+                let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+                let (a2, b2, c2) = (a.to_vec2().hypot2(), b.to_vec2().hypot2(), c.to_vec2().hypot2());
+                let center = Point::new(
+                    (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d,
+                    (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d,
+                );
+                // 10 pt times the mean scale of the transform.
+                let radius = 10.0 * 2f64.sqrt();
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let distance = seg.eval(t).distance(center);
+                    assert!((distance - radius).abs() < 0.01 * radius, "segment {i} at {t}: {distance} vs {radius}");
+                }
+                arcs += 1;
+            }
+        }
+        assert!(arcs > 0, "the slice retains rounded corners");
+    }
 
     fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {
         let shape = CustomShape::Polygon {
