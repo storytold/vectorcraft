@@ -6,37 +6,46 @@ fn text(session: &mut Session, id: u64) -> String {
     session.execute("text.getRange", &json!({"id": id})).unwrap()["text"].as_str().unwrap().to_owned()
 }
 
+fn missing_font_story(family: &str) -> (Session, [u64; 3], String) {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
+    let a = session
+        .execute(
+            "text.create",
+            &json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12,
+        "area": {"width": 150, "height": 60}}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let b = session.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    let c = session.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 380]})).unwrap()["id"].as_u64().unwrap();
+    session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    session.select_tool("type", Default::default()).unwrap();
+    (session, [a, b, c], story)
+}
+
+fn refresh(session: &mut Session, family: &str) {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let font = named_copy(true, (family, "Regular", "Version 1.000", &postscript)).unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    session.execute("text.rescanFonts", &json!({})).unwrap();
+}
+
 /// A missing font is supplied after the Type tool selected one word of a threaded story.
 /// Changing only the available font must preserve the same characters and direction of selection.
 #[test]
 fn refreshing_fonts_keeps_the_selected_word_of_a_reflowed_story() {
     for (family, next_frame) in [("Refresh Selection Offset Sans", false), ("Refresh Selection Flow Sans", true)] {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-        let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
-        let a = session
-            .execute(
-                "text.create",
-                &json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12,
-            "area": {"width": 150, "height": 60}}),
-            )
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let b = session.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
-        let c = session.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 380]})).unwrap()["id"].as_u64().unwrap();
+        let (mut session, [a, b, c], story) = missing_font_story(family);
         let middle = text(&mut session, b);
         let word = if next_frame { middle.split_whitespace().last() } else { middle.split_whitespace().next() }.unwrap();
         let before = middle.find(word).unwrap();
-        session.execute("select.set", &json!({"ids": [b]})).unwrap();
-        session.select_tool("type", Default::default()).unwrap();
         let (anchor, caret) = if next_frame { (before + word.len(), before) } else { (before, before + word.len()) };
         session.set_tool_option("textSelection", &json!({"editing": b, "anchor": anchor, "caret": caret}));
 
-        let postscript = format!("{}-Regular", family.replace(' ', ""));
-        let font = named_copy(true, (family, "Regular", "Version 1.000", &postscript)).unwrap();
-        assert_eq!(FontDb::global().add_font(font), 1);
-        session.execute("text.rescanFonts", &json!({})).unwrap();
+        refresh(&mut session, family);
 
         let (first, middle, last) = (text(&mut session, a), text(&mut session, b), text(&mut session, c));
         assert_eq!(first + &middle + &last, story, "refresh only changes layout");
@@ -51,4 +60,40 @@ fn refreshing_fonts_keeps_the_selected_word_of_a_reflowed_story() {
         assert_eq!(selected["text"], word);
         assert!(session.execute("document.inspect", &json!({})).unwrap()["selection"].as_array().unwrap().contains(&json!(expected_frame)));
     }
+}
+
+/// A selection that spans two frames after reflow, or moves into locked text, cannot be edited
+/// as one range by the Type tool. The old range must not be left pointing to unrelated text.
+#[test]
+fn refreshing_fonts_does_not_leave_a_wrong_selection_when_the_range_cannot_be_edited() {
+    for (family, locked) in [("Refresh Selection Locked Sans", true), ("Refresh Selection Split Sans", false)] {
+        let (mut session, [a, b, c], story) = missing_font_story(family);
+        let middle = text(&mut session, b);
+        let last = middle.split_whitespace().last().unwrap();
+        let end = middle.find(last).unwrap() + last.len();
+        let start = if locked { end - last.len() } else { 0 };
+        if locked {
+            session.execute("object.lock", &json!({"ids": [c]})).unwrap();
+            session.execute("select.set", &json!({"ids": [b]})).unwrap();
+        }
+        session.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": end}));
+        refresh(&mut session, family);
+        let (first, middle, final_frame) = (text(&mut session, a), text(&mut session, b), text(&mut session, c));
+        assert!(final_frame.contains(last), "the last selected word moved out of the middle frame");
+        assert_eq!(first + &middle + &final_frame, story);
+        assert!(session.tool_options()["editing"].is_null(), "an unrepresentable type selection ends editing");
+        assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([]));
+    }
+}
+
+#[test]
+fn refreshing_fonts_keeps_the_whole_story_selected_after_select_all() {
+    let family = "Refresh Selection Whole Story Sans";
+    let (mut session, frames, story) = missing_font_story(family);
+    session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": 0, "caret": 0}));
+    session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(session.tool_options()["story"], json!(frames));
+    refresh(&mut session, family);
+    assert_eq!(session.tool_options()["story"], json!(frames));
+    assert_eq!(frames.iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
 }
