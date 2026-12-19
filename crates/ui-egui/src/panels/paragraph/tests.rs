@@ -1639,10 +1639,10 @@ fn an_unfinished_paragraph_value_does_not_reach_text_that_takes_a_canceled_previ
     assert_eq!(para_values(&p.app(), second, |s| s.left_indent), [1.0], "the new text takes 1, not 3+1");
 }
 
-/// With Real-time Drawing off, a caret in a paragraph that typing not applied yet starts is in
-/// another paragraph than the applied text before it.
+/// A caret in a paragraph that the typing in progress starts is in another paragraph than the text
+/// before it, with Real-time Drawing off too.
 #[test]
-fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing() {
+fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_new_typing() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
@@ -1656,7 +1656,7 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing(
     app.session.tool_text("\nCd", view).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
     let before = |s: &ParaStyle| s.space_before;
-    assert_eq!(para_values(&app, id, before), [0.0], "the typing is not applied yet");
+    assert_eq!(para_values(&app, id, before), [0.0, 0.0]);
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
     let mut p = Panel::new(app, show);
     type_unfinished(&mut p, "Add space before paragraph");
@@ -1665,10 +1665,10 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing(
     assert_eq!(para_values(&p.app(), id, before), [0.0, 1.0], "the new paragraph takes 1, not 3+1");
 }
 
-/// In a frame of threaded text, moving the caret during unapplied typing drops the value, though
-/// the caret stays in the same paragraph of the stored text.
+/// In a frame of threaded text, moving the caret into a paragraph of the typing in progress drops
+/// the value.
 #[test]
-fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing_in_threaded_text() {
+fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_new_typing_in_threaded_text() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
@@ -1683,7 +1683,7 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing_
     app.session.tool_text("\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
     let before = |s: &ParaStyle| s.space_before;
-    assert_eq!(para_values(&app, id, before), [0.0], "the typing is not applied yet");
+    assert_eq!(para_values(&app, id, before), [0.0, 0.0]);
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
     let mut p = Panel::new(app, show);
     type_unfinished(&mut p, "Add space before paragraph");
@@ -1692,9 +1692,15 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing_
     assert_eq!(para_values(&p.app(), id, before), [0.0, 1.0], "the new paragraph takes 1, not 3+1");
 }
 
-/// In a frame of threaded text, applying the typing can reflow it to other frames, so during
-/// unapplied typing the Type tool's offsets are part of the paragraph target: moving the caret
-/// within a paragraph of the typing changes the target.
+/// Takes the typing in progress back out of the document, as before its edit is applied.
+fn unapply_typing(app: &mut VectorcraftApp) {
+    let st = app.session.doc_mut().unwrap();
+    st.doc = st.interaction.as_ref().unwrap().doc.clone();
+}
+
+/// In a frame of threaded text, applying the typing can reflow it to other frames, so while the
+/// typing isn't in the document the Type tool's offsets are part of the paragraph target: moving
+/// the caret within a paragraph of the typing changes the target.
 #[test]
 fn a_paragraph_target_follows_the_caret_during_unapplied_typing_in_threaded_text() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -1710,8 +1716,7 @@ fn a_paragraph_target_follows_the_caret_during_unapplied_typing_in_threaded_text
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
     app.session.tool_text("\nB\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
-    let before = |s: &ParaStyle| s.space_before;
-    assert_eq!(para_values(&app, id, before), [0.0], "the typing is not applied yet");
+    unapply_typing(&mut app);
     app.session.set_tool_option("select", &json!({"start": 5, "end": 5}));
     let target = super::super::character::paragraph_target(&app);
     app.session.set_tool_option("select", &json!({"start": 6, "end": 6}));
@@ -1733,6 +1738,7 @@ fn a_paragraph_target_follows_the_caret_when_the_typing_preview_cannot_be_read()
     app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
     app.session.tool_text("\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
+    unapply_typing(&mut app);
     let unreadable = json!({"id": id, "start": 0, "end": 99, "runs": []});
     app.session.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("text.editRange".into(), unreadable));
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));

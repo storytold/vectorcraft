@@ -5440,8 +5440,7 @@ fn the_document_context_is_capped_and_its_rows_cost_instructions() {
 
 /// A filter that writes type, run while typing is in progress: the plug-in is given the typed
 /// text, so an echo keeps it, with Real-time Drawing on and off. An output that is refused leaves
-/// the document and the history as they were; with Real-time Drawing on the typing stays in
-/// progress, and off it is kept as its own step before the plug-in is given its input.
+/// the document and the history as they were, and the typing in progress.
 #[test]
 fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
     use vectorcraft_doc::NodeKind;
@@ -5471,7 +5470,7 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
             s.pointer(&PointerEvent::new(k, b.x1 - 1.0, b.center().y), v).unwrap();
         }
         s.tool_text("B", v).unwrap();
-        assert_eq!(plain(&s, t), if real_time { "AB" } else { "A" }, "real time {real_time}");
+        assert_eq!(plain(&s, t), "AB", "real time {real_time}");
         (s, t)
     };
     let bang = "test.engine.writes.typing.bang";
@@ -5496,12 +5495,8 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         let e = s.execute("plugin.run", &json!({"id": bad, "ids": [t.0]})).unwrap_err().to_string();
         assert!(e.contains("transform: flattens the object to a line or a point"), "{e}");
         assert_eq!(plain(&s, t), "AB", "real time {real_time}");
-        if real_time {
-            assert_eq!(labels(&s), undo, "the refused output leaves the history as it was");
-            assert!(s.in_interaction(), "and the typing in progress");
-        } else {
-            assert_eq!(labels(&s)[undo.len()..], ["Typing"], "only the typing is kept");
-        }
+        assert_eq!(labels(&s), undo, "real time {real_time}: the refused output leaves the history as it was");
+        assert!(s.in_interaction(), "real time {real_time}: and the typing in progress");
     }
 }
 

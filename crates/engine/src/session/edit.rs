@@ -1571,8 +1571,8 @@ impl Session {
         r.map(|()| settled)
     }
 
-    /// Keep typing in progress as one undo step, applying the preview Real-time Drawing off left
-    /// unapplied, and end the Type tool's typing session → the applied preview's warnings. Nothing
+    /// Keep typing in progress as one undo step, applying its edit first when the document does not
+    /// hold it yet, and end the Type tool's typing session → the applied edit's warnings. Nothing
     /// changes when no typing is in progress.
     pub fn keep_typing(&mut self) -> Result<Vec<String>> {
         let (r, settled) = self.collect_settled_warnings(|s| if cmd::typing_in_progress(s) { cmd::settle_interaction(s) } else { Ok(()) });

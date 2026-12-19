@@ -234,11 +234,10 @@ fn a_heavy_filter_s_result_needs_the_document_as_it_was() {
     assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
 }
 
-/// A heavy filter that writes type, run while typing is in progress with Real-time Drawing off:
-/// the typing is kept before the run starts, so the plug-in is given the typed text and its result
-/// applies once it is done. A run that can't start keeps no typing. Typing started with Real-time
-/// Drawing off while it runs isn't in what it was given: nothing changes, and the status bar says
-/// to run it again.
+/// A heavy filter that writes type, run while typing is in progress with Real-time Drawing off: the
+/// plug-in is given the typed text and its result applies once it is done. A run that can't start
+/// leaves the typing in progress. Typing started while it runs isn't in what it was given: nothing
+/// changes, and the status bar says to run it again.
 #[test]
 fn a_heavy_filter_is_given_the_typing_in_progress() {
     use vectorcraft_doc::{NodeId, NodeKind};
@@ -275,20 +274,19 @@ fn a_heavy_filter_is_given_the_typing_in_progress() {
     let data = vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap());
     app.run("plugin.install", json!({"dataBase64": data, "allowHeavy": true, "grant": ["doc.read", "doc.write"]})).unwrap();
     type_into(&mut app, t, "B");
-    assert_eq!(plain(&app, t), "A", "Real-time Drawing off leaves the typing out of the document");
-    // A run that can't start leaves the typing in progress, out of the document.
+    assert_eq!(plain(&app, t), "AB");
+    // A run that can't start leaves the typing in progress.
     let undo = app.session.doc().unwrap().history.undo.len();
     assert!(plugin_runs::start(&mut app, json!({"id": "test.ui.heavy.missing", "ids": [t.0]})).is_err());
-    assert_eq!(plain(&app, t), "A", "a run that can't start keeps no typing");
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(plain(&app, t), "AB");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "a run that can't start keeps no typing");
     assert!(app.session.in_interaction(), "the typing is still in progress");
     let p = json!({"id": id, "ids": [t.0]});
     assert_eq!(plugin_runs::start(&mut app, p.clone()).unwrap()["background"], true);
-    assert_eq!(plain(&app, t), "AB", "the typing is kept before the run starts");
     finish_runs(&mut app);
     assert_eq!(plain(&app, t), "AB!", "{}", app.ui.status);
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
-    // Typing started while it runs, Real-time Drawing off.
+    // Typing started while it runs.
     plugin_runs::start(&mut app, p).unwrap();
     type_into(&mut app, t, "C");
     let doc = app.session.doc().unwrap().doc.clone();
@@ -658,10 +656,10 @@ fn answer_open(app: &mut VectorcraftApp, ok: bool) {
     }
 }
 
-/// On the web a filter without a progress report runs in a worker too: nothing runs on the page,
-/// and the result applies as one undo step once the worker posts it.
+/// On the web, typing started while a filter runs in a worker isn't in what it was given: its output is
+/// discarded and the typing goes on, with Real-time Drawing off too.
 #[test]
-fn on_the_web_deferred_typing_discards_worker_output() {
+fn on_the_web_typing_discards_worker_output() {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_engine::ViewInfo;
     use vectorcraft_engine::tools::{PointerEvent, PointerKind};
@@ -684,14 +682,12 @@ fn on_the_web_deferred_typing_discards_worker_output() {
     plugin_runs::start(&mut app, json!({"id": id, "ids": [text.0]})).unwrap();
     fake.ready(0);
     plugin_runs::poll(&mut app);
-    let revision = app.session.doc().unwrap().revision;
     app.session.tool_text("B", view).unwrap();
-    assert_eq!(app.session.doc().unwrap().revision, revision, "deferred typing preserves the worker's document revision");
     let before = app.session.doc().unwrap().doc.clone();
     let undo = app.session.doc().unwrap().history.undo.len();
     assert!(plugin_runs::in_workers(&app));
     assert!(app.session.in_interaction());
-    assert!(matches!(&before.node(text).unwrap().kind, NodeKind::Text(value) if value.plain_text() == "A"));
+    assert!(matches!(&before.node(text).unwrap().kind, NodeKind::Text(value) if value.plain_text() == "AB"));
 
     fake.serve(0);
     plugin_runs::poll(&mut app);

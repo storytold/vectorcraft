@@ -2335,8 +2335,12 @@ impl Session {
                     // Performance › Real-time Drawing and Editing (#394): off, remember the latest
                     // params and apply them once on Commit instead of every move. A ruler guide
                     // being dragged still shows: the guide is all there is to see (#4646). So does a
-                    // symbol's 9-slice guide being dragged.
-                    if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
+                    // symbol's 9-slice guide being dragged, and so does typing, which is no drag: the
+                    // text edited changes with each character (#12824).
+                    if !self.prefs.real_time_drawing
+                        && !matches!(cmd.as_str(), "guide.add" | "guide.move" | "text.editRange")
+                        && !nine_slice_guide_preview(&cmd, &p)
+                    {
                         self.clear_deferred_overlay_cache();
                         self.journal_dropped_preview_commands();
                         let menu = self.menu.clone();
