@@ -1893,8 +1893,9 @@ fn split_into_grid_keeps_small_cells() {
         (-0.45, 500, 0.0, "total", 1e-9),
         (3e6, 2, 12.0, "size", 1e-6),
         (-3e6, 2, 12.0, "size", 1e-6),
-        // A size given for each cell is kept however small it is beside the gutters.
+        // Cells far smaller than their gutter, by their size and by the total it makes.
         (-2e6, 2, 4e6, "size", 1e-9),
+        (-2e6, 2, 4e6, "total", 4000000.000000002),
     ] {
         for (s, _, params, result) in grid_each_way(origin, n, gutter, key, value) {
             let cells = ids(&result.unwrap_or_else(|e| panic!("{origin}: {params}: {e}")));

@@ -2471,9 +2471,9 @@ fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -
         Some(size) => (n * size + gutters, size > 0.0),
         None => {
             let total = len_param(p, total).unwrap_or(extent);
-            // The total and the gutters are rounded too (3 * 0.3 is below 0.9), so room within a
-            // few roundings of the total is none.
-            (total, total - gutters > 4.0 * f64::EPSILON * total)
+            // The total, the gutter and their product are rounded too (3 * 0.3 is below 0.9), each
+            // by at most about half of `EPSILON * total`, so room within that error is none.
+            (total, total - gutters > 2.0 * f64::EPSILON * total)
         }
     };
     (total.is_finite() && has_room).then_some((gutter, total))
