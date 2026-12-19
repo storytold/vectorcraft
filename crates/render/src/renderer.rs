@@ -22,7 +22,7 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
@@ -124,6 +124,7 @@ impl Renderer {
             fx_placement: None,
             stamp: 0,
             alpha: 1.0,
+            band: None,
             contexts: Vec::new(),
             resources: Resources::new(),
             stats: FrameStats::default(),

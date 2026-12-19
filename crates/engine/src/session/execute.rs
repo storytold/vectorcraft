@@ -2,6 +2,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
     cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
 /// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
@@ -229,8 +230,10 @@ impl Session {
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
-        // journaled (`Session::journal_query`), so it is one too.
-        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        // journaled (`Session::journal_query`), so it is one too, and so is a font export that
+        // writes a file at `path`.
+        let writes_file = journaled_file_query(id, params);
+        let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let execute = |s: &mut Session| s.execute_spec(spec, id, params, run_spec, preview);
@@ -594,6 +597,26 @@ impl Session {
     /// Transform panel after a new shape asks this.
     pub fn take_shape_drawn(&mut self) -> bool {
         std::mem::take(&mut self.shape_drawn)
+    }
+
+    /// The files the engine's own save commands (on their own or as steps of a batch, an action or a
+    /// script) wrote since the last call as their documents' own, the last one for each document. A
+    /// frontend that watches its documents' files asks this. A save the frontend writes itself
+    /// ([`cmd::fileio::SaveJob`]) is not listed.
+    pub fn take_saved_files(&mut self) -> Vec<cmd::fileio::SavedFile> {
+        std::mem::take(&mut self.saved_files)
+    }
+
+    /// Keeps `saved` for [`Session::take_saved_files`], under the document's own path, when it is its
+    /// document's own file (also reached through `..` or a link). A copy written to another file
+    /// leaves what is kept as it is.
+    pub(crate) fn note_saved_file(&mut self, mut saved: cmd::fileio::SavedFile) {
+        let docs = &self.docs;
+        let own = docs.iter().find(|d| d.uid == saved.uid).and_then(|d| d.path.as_ref());
+        let Some(own) = own.filter(|own| **own == saved.path || cmd::fileio::same_file(own, &saved.path)) else { return };
+        saved.path.clone_from(own);
+        self.saved_files.retain(|f| f.uid != saved.uid && docs.iter().any(|d| d.uid == f.uid));
+        self.saved_files.push(saved);
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only

@@ -903,8 +903,10 @@ impl TypeTool {
         cx.doc.node(id)?.projection()
     }
 
-    /// Invert the projection applied to point type before converting a canvas point to layout space.
+    /// Invert the placement of a blend key and the projection applied to point type before
+    /// converting a canvas point to layout space.
     fn layout_point(cx: &ToolContext, id: NodeId, t: &TextObject, p: Point) -> Option<Point> {
+        let p = crate::direct::to_stored(cx, id) * p;
         let p = match Self::point_type_projection(cx, id, t) {
             Some(h) => h.inverse()?.apply(p)?,
             None => p,
