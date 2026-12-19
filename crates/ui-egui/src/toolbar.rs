@@ -18,7 +18,7 @@ use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLoo
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
-use craft::ui::docking::{DockGrid, GroupAt};
+use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
@@ -400,16 +400,27 @@ pub(crate) fn is_floating(app: &VectorcraftApp, toolbar: Option<&str>, key: &str
 }
 
 /// Float the group `first` of `owner` as a strip at `at`. Without `at` the strip opens at the canvas's corner, or,
-/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's.
+/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's. A strip that was not
+/// open lays its tools out in one row under User Interface › Torn-Off Tool Groups in a Row, else in one column; an
+/// open strip keeps its layout.
 fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<Pos2>) -> Result<(), String> {
     let id = strip_id(owner, first);
+    let opening = !crate::panel_docking::layout_of(&app.ui).contains(&id);
     let at = at
         .or_else(|| app.canvas_view().map(|v| v.rect.min))
         .or_else(|| crate::panel_docking::float_origin_beside(app, &id, &owner.panel()))
         .or_else(|| crate::panel_docking::float_origin_beside(app, &id, TOOLS))
         .unwrap_or(Pos2::ZERO);
     // A width of 0 leaves the window's width to the panel's grid.
-    crate::panel_docking::place_floating(app, &id, at, 0.0)
+    crate::panel_docking::place_floating(app, &id, at, 0.0)?;
+    let tools = strip_tools(app, owner, first).len();
+    if opening && app.session.prefs.tool_strips_in_row && tools > 1 {
+        // A column with a step for each tool lays them out side by side; the dock fits the window to that row.
+        let steps = u16::try_from(tools).unwrap_or(u16::MAX);
+        let ctx = app.ui_ctx.clone();
+        crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::set_column_steps(id, steps)])?;
+    }
+    Ok(())
 }
 
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
@@ -688,7 +699,13 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         });
     };
     let rect = match at {
-        GroupAt::Measure(width) => return with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y,
+        GroupAt::Measure(width) => {
+            let height = with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y;
+            // The dock lays a group out at least a tab strip and its least body tall, while a strip's window is as tall
+            // as the measured rail: a strip of one row measures that tall too, so its window holds the whole group.
+            let sizes = DockSizes::of_scope(ui);
+            return if own_bar { height } else { height.max(sizes.strip + sizes.least) };
+        }
         GroupAt::Show(rect) => rect,
     };
     let mut out = with_rail_glyph(ui, |ui| rail.show_rail(ui, footer));

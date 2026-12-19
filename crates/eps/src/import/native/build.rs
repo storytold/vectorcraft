@@ -1,8 +1,8 @@
 use super::compare::{
-    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
+    FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, pixels_compared,
 };
-use super::plan::{made_only, make_slots, plan, readable_all};
+use super::plan::{FlowedPathMatches, made_only, make_slots, plan, readable_all};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
@@ -602,7 +602,7 @@ pub(super) fn build_weighing(
     let mut derived = None;
     let fonts = SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived);
     let (mut page_fonts, made) = SlotFonts::make(&mut doc, fonts, &infos, &stories, (template, to_doc), &mut notes);
-    let (content, reflow) = slot_content(&infos, &stories, (template, to_doc), own.as_deref(), [&shown, &hidden], &mut notes, made)?;
+    let (content, reflow, flowed_paths) = slot_content(&infos, &stories, (template, to_doc), own.as_deref(), [&shown, &hidden], &mut notes, made)?;
     // The glyphs left out with the rest of the page's art, and how many text objects take type of
     // the page right next to them (not counted past `MAX_PAIRS` comparisons).
     let compared = lone.len().saturating_mul(shown.iter().chain(&hidden).map(Vec::len).sum());
@@ -638,8 +638,10 @@ pub(super) fn build_weighing(
     }
     // The frames still threaded: a blank story's frame an unread object left alone isn't.
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
+    let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
     resolve_text_wrap(&mut doc)?;
+    flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
     // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
@@ -680,7 +682,7 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
-            let mut view = PageView::new(&frame);
+            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -1156,8 +1158,10 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
         if let NodeKind::Image(im) = &node.kind {
             images.insert(im.key.clone());
         }
-        for item in &node.appearance.items {
-            match item.paint() {
+        // A colorized image's color is a paint as a fill's is: a spot ink's swatch comes with it.
+        let colorize = node.extras().colorize.as_deref();
+        for paint in node.appearance.items.iter().map(|i| i.paint()).chain(colorize) {
+            match paint {
                 vectorcraft_color::Paint::Solid { swatch: Some(name), .. } => {
                     swatches.insert(name.clone());
                 }
@@ -1665,11 +1669,11 @@ fn slot_content(
     pages: [&[Vec<Arc<Node>>]; 2],
     notes: &mut Vec<String>,
     made: Vec<Option<super::plan::Made>>,
-) -> Result<(Vec<Content>, bool), String> {
+) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
     if let Some(own) = own.filter(|_| readable_all(infos, &made)) {
-        let mut content = made_only(infos, stories, made, [own, pages[1]], notes);
+        let (mut content, flowed) = made_only(infos, stories, made, [own, pages[1]], notes);
         settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-        return Ok((content, true));
+        return Ok((content, true, flowed));
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
@@ -1682,7 +1686,7 @@ fn slot_content(
     }
     let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
     settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-    Ok((content, false))
+    Ok((content, false, vec![]))
 }
 
 /// The threads of the text objects `made` (story, frame and id of each, sorted): each story in

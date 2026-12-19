@@ -763,18 +763,27 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     });
 }
 
-/// Do the regions of made type in the slots that `keep` takes cover most of `object`?
-pub(super) fn covered(object: &[Arc<Node>], content: &[Content], keep: impl Fn(usize) -> bool) -> bool {
+/// Do the regions of made type in the slots that `keep` takes cover most of `object`? A slot's
+/// region is its box in `held` (none: it holds nothing), its region past the end of `held`.
+pub(super) fn covered(object: &[Arc<Node>], content: &[Content], held: &[Option<Rect>], keep: impl Fn(usize) -> bool) -> bool {
     let Some(r) = extent(object) else { return false };
     let inside: f64 = content
         .iter()
         .enumerate()
         .filter_map(|(k, c)| match c {
-            Content::Made(_, Some(region), ..) => Some(region.intersect(r).area()).filter(|a| *a > 0.0 && keep(k)),
+            Content::Made(_, Some(region), ..) => {
+                held.get(k).copied().unwrap_or(Some(*region)).map(|h| h.intersect(r).area()).filter(|a| *a > 0.0 && keep(k))
+            }
             _ => None,
         })
         .sum();
     inside >= 0.5 * r.area().max(1e-9)
+}
+
+/// Where the made type in slot `k` that draws in `region` holds the page's type: the slot's two
+/// boxes in `boxes` (see [`matched_box`]) when `region` is the box round them, else `region` twice.
+pub(super) fn region_boxes(boxes: &[Option<[Rect; 2]>], k: usize, region: Rect) -> [Rect; 2] {
+    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b) == region).unwrap_or([region, region])
 }
 
 /// The box round `parts`.
@@ -793,7 +802,8 @@ pub(super) fn extent(parts: &[Arc<Node>]) -> Option<Rect> {
 /// which can be wider than the type is. The node keeps no layout: the document's type is measured
 /// when it opens. Any other object's box is its visual box.
 ///
-/// `made_only` matches made type with the page's type by this box; `plan` doesn't match by it yet.
+/// `made_only` matches made type with the page's type by this box ([`matched_box`] lays type on a
+/// path out too); `plan` doesn't match by it yet.
 /// The page comparison's type areas use it for every file's layers, those `plan` fills included.
 pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
     if let NodeKind::Text(t) = &node.kind
@@ -807,6 +817,39 @@ pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
         return laid.visual_bounds();
     }
     node.visual_bounds()
+}
+
+/// The boxes made type is matched with the page's type by in `made_only`: [`drawn_box`] twice, but
+/// for type on a path, its visual box (its path's) and the box of its glyphs laid out in the fonts
+/// the import has (grown by their strokes). The glyphs stand off the path by their size: outside
+/// the path's box round the outside of a circle, under it where they hang from a path, above a
+/// shallow arc. The path's box stays in (`made_content` puts the region where the story lies in its
+/// place for a level or upright straight path, whose box has no area), so where the layout spaces
+/// the glyphs tighter than the page does, the page's type it held is still held. The page's type is
+/// held by either box, not by the box round both: that also holds space neither draws in, beside
+/// the glyphs above a path that runs on past them and then bends. The node keeps no layout. The page comparison's type areas keep
+/// [`drawn_box`].
+pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
+    if let NodeKind::Text(t) = &node.kind
+        && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+    {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyphs = path_glyph_box(node, t, &laid);
+        return match (node.visual_bounds(), glyphs) {
+            (Some(path), Some(glyphs)) => Some([path, glyphs]),
+            (one, other) => one.or(other).map(|b| [b, b]),
+        };
+    }
+    drawn_box(node).map(|b| [b, b])
+}
+
+/// The visible glyphs of an already laid-out path frame, including the text and its strokes.
+pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, laid: &vectorcraft_text::TextLayout) -> Option<Rect> {
+    let o = node.appearance.outset().max(text.char_stroke_outset());
+    Some(laid.bounds)
+        .filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite())
+        .map(|b| text.xf.transform_rect_bbox(b).inflate(o, o))
+        .filter(|b| !b.is_zero_area() && b.is_finite())
 }
 
 #[cfg(test)]

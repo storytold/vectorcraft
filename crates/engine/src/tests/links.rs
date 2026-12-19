@@ -2333,6 +2333,66 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     assert!((im.width, im.height) == (600, 300) && !s.doc().unwrap().doc.images[&im.key].is_proxy(), "{im:?}");
 }
 
+/// An imported pattern containing a linked raster with no saved preview, plus any additional art.
+/// Synthetic legacy Illustrator layer and pattern records.
+fn pattern_with_linked_placeholder(dir: &Folder, name: &str, link: &str, extra: &str) -> String {
+    let path = dir.file(name);
+    let source = format!(
+        "%!PS-Adobe-3.0\n%%Creator: Synthetic fixture\n%AI5_FileFormat 14.0\n%AI3_Cropmarks: 0 0 200 100\n\
+         %AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n\
+         %AI3_BeginPattern: (Raster Tile)\n(Raster Tile) 0 0 20 40\n%_0 A\n%_0 Xw\n%_Ae\n%_u\n%_%AI5_File:\n%_%AI5_BeginRaster\n\
+         %_({link}) 0 XG\n%_[ 10 0 0 10 0 40 ] 0 0 2 2 2 2 8 3 0 0 0 0 XF\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n\
+         %AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(Art) Ln\n0 A\n0 Xw\n\
+         (Raster Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n20 10 m\n20 90 L\n100 90 L\n100 10 L\n20 10 L\nf\n\
+         {extra}LB\n%AI5_EndLayer--\n%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n"
+    );
+    write(&path, source.as_bytes());
+    path
+}
+
+/// A no-preview linked image only needs a relink notice when it still shows that placeholder.
+/// A separate missing picture with a saved preview keeps its own notice.
+#[test]
+fn imported_link_placeholder_notice_follows_the_art_that_remains() {
+    let dir = Folder::new("imported-placeholder-notice");
+    let rgb =
+        craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, RED.repeat(4)).unwrap();
+    let tiff = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    write(&dir.file("found.tif"), &tiff);
+    write(&dir.file("corrupt.tif"), b"not a TIFF");
+    let found = pattern_with_linked_placeholder(&dir, "found.ai", "found.tif", "");
+    let missing = pattern_with_linked_placeholder(&dir, "missing.ai", "missing.tif", "");
+    let corrupt = pattern_with_linked_placeholder(&dir, "corrupt.ai", "corrupt.tif", "");
+    let preview = "%AI5_BeginPlace\n[0.1 0 0 -0.1 120 80] 0 0 600 300 4 4 0\n(missing-preview.png)`\n\
+                   %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let mixed = pattern_with_linked_placeholder(&dir, "mixed.ai", "found.tif", preview);
+    let has_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("linked pictures with no preview"));
+    let mut s = session();
+    for (path, want_placeholder, want_missing) in [(&found, false, 0), (&missing, true, 1), (&corrupt, true, 1), (&mixed, false, 1)] {
+        let reply = open(&mut s, path);
+        assert_eq!(reply["missingLinks"].as_array().unwrap().len(), want_missing, "{reply}");
+        assert_eq!(has_notice(&reply), want_placeholder, "{path}: {reply}");
+        let doc = &s.doc().unwrap().doc;
+        let mut linked_pattern = vec![];
+        doc.visit_images(|_, im| {
+            if im.link.as_ref().is_some_and(|link| link.path.ends_with(".tif")) {
+                linked_pattern.push(doc.images[&im.key].is_proxy());
+            }
+        });
+        assert_eq!(linked_pattern, [want_placeholder], "{path}");
+        if path == &mixed {
+            assert!(
+                reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview")),
+                "{reply}"
+            );
+        }
+    }
+    let reply = s.execute("file.newFromTemplate", &json!({"path": found})).unwrap();
+    assert_eq!(reply["missingLinks"], json!([]), "{reply}");
+    assert!(!has_notice(&reply), "{reply}");
+}
+
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)
 /// under a path that no longer exists → its path.
 fn imported_with_placed_file(dir: &Folder) -> String {

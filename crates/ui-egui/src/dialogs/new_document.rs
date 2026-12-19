@@ -145,8 +145,12 @@ impl VcNewDocument {
             read(&json!({ "orientation": o }))?;
         }
         let mut settings = read(&sizes)?;
-        settings.name = value.get("basedOn").and_then(Value::as_str).unwrap_or(CUSTOM).to_owned();
-        let title = value.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let text = |field: &str, default: &str| match value.get(field) {
+            None => Ok(default.to_owned()),
+            Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| format!("{field}: expected a string")),
+        };
+        settings.name = text("basedOn", CUSTOM)?;
+        let title = text("name", "")?;
         let entry_units = match value.get("basedOnUnits") {
             None | Some(Value::Null) => None,
             Some(u) => Some(u.as_str().and_then(Unit::named).ok_or_else(|| format!("basedOnUnits: unknown units `{u}`"))?),
@@ -1250,6 +1254,38 @@ mod tests {
             let id = h.get::<Hosted>().unwrap().id();
             h.set_json_field(&ctx, id, field, value)
         })
+    }
+
+    fn assert_invalid_text_field_is_atomic(field: &str) {
+        let mut app = app();
+        open(&mut app);
+        let original = fields(&app);
+        for value in [Value::Null, json!(17), json!(false), json!([]), json!({"text": "Poster"})] {
+            let result = set(&app, field, value.clone());
+            assert!(result.is_err(), "a supplied non-string {field} is refused, not silently replaced: {value}");
+            assert_eq!(fields(&app), original, "refusing {field} preserves every field");
+        }
+        set(&app, field, json!("Poster")).unwrap();
+        assert_eq!(fields(&app)[field], json!("Poster"), "a valid string still reaches the field");
+    }
+
+    #[test]
+    fn new_document_refuses_a_non_string_name_without_changing_the_dialog() {
+        assert_invalid_text_field_is_atomic("name");
+    }
+
+    #[test]
+    fn new_document_refuses_a_non_string_based_on_without_changing_the_dialog() {
+        assert_invalid_text_field_is_atomic("basedOn");
+    }
+
+    #[test]
+    fn new_document_optional_text_fields_keep_defaults_and_valid_strings() {
+        let defaults = VcNewDocument::from_value(&json!({})).unwrap();
+        assert_eq!((defaults.title.as_str(), defaults.settings.name.as_str()), ("", CUSTOM));
+        let named = VcNewDocument::from_value(&json!({"name": "Poster", "basedOn": "A4"})).unwrap();
+        let decoded = VcNewDocument::from_value(&named.value()).unwrap();
+        assert_eq!((decoded.title.as_str(), decoded.settings.name.as_str()), ("Poster", "A4"));
     }
 
     /// The dialog reads rows as `file.new` does: a whole number from 1 to the artboard limit,

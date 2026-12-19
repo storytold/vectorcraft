@@ -701,7 +701,7 @@ fn run_steps(
         if let Some(kept) = &mut s.batch_input_notes
             && kept.depth == s.depth
         {
-            super::action_batch::keep_step_note(kept, c.get("params"), &noted)?;
+            super::action_batch::keep_step_note(kept, c.get("params"), &noted).map_err(|e| step_error(&e.to_string()))?;
         }
         hook(Step::Completed(&v));
         if keep_paints {
