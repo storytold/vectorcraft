@@ -276,12 +276,12 @@ impl Scratch {
             return self.plain_in(&group, output);
         }
         let made = match &n.kind {
-            NodeKind::Text(_) => outlined_text(n),
+            NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
             NodeKind::SymbolInstance { .. } => {
                 if self.symbol_nodes_left == 0 {
                     return n.clone();
                 }
-                instance_group(&self.doc, n).filter(|art| {
+                instance_group_as_drawn(&self.doc, n).filter(|art| {
                     let count = art.count_with_masks() as u64;
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
@@ -535,9 +535,39 @@ pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(n, g))
 }
 
+/// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
+/// ([`drawn_in_perspective`]).
+pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    if n.projection().is_none() {
+        return instance_group(d, n);
+    }
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    art.and_then(|a| drawn_in_perspective(d, n, Some(&a)))
+}
+
+/// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
+/// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
+/// its transparency, opacity mask and raster effects.
+fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
+    effects::reshape(Some(d), n, symbol_art).map(|mut g| {
+        g.set_clipping_path(n.is_clipping_path());
+        g
+    })
+}
+
 /// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency.
 pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
     effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
+}
+
+/// [`outlined_text`], except that type on a perspective plane becomes the art drawn for it, with
+/// the swatches and symbols of `doc` ([`drawn_in_perspective`]).
+pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
+    if n.projection().is_some() {
+        return drawn_in_perspective(doc, n, None);
+    }
+    outlined_text(n)
 }
 
 /// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
@@ -1328,6 +1358,44 @@ mod tests {
             }
         }
         assert_eq!(sc.prepared_placements.len(), 1);
+    }
+
+    /// Plain art of type and symbol instances on a perspective plane is the art drawn there.
+    #[test]
+    fn plain_art_keeps_type_and_instances_on_their_perspective_plane() {
+        use serde_json::json;
+
+        let (mut s, rect) = crate::tests_persp_select::persp_session();
+        s.execute("perspective.release", &json!({"ids": [rect.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        // The selection is the instance that replaced the square.
+        s.execute("edit.clear", &json!({})).unwrap();
+        let mut ids = vec![];
+        for (cmd, p) in
+            [("symbol.place", json!({"name": "Box", "x": 470, "y": 380})), ("text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))]
+        {
+            let id = s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap();
+            s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+            ids.push(NodeId(id));
+        }
+        let doc: Document = (*s.doc().unwrap().doc).clone();
+        let baked = effects::bake_document(&doc).unwrap();
+        let mut sc = Scratch::new(doc.clone(), Default::default());
+        // The square's 1 pt stroke becomes a fill, which reaches past its geometric bounds.
+        for (id, tol) in ids.into_iter().zip([3.0, 1e-6]) {
+            let n = doc.node(id).unwrap();
+            assert!(n.projection().is_some());
+            let drawn = baked.node(id).unwrap().geometric_bounds().unwrap();
+            let plain = sc.plain(n);
+            assert!(!holds_instance(&plain) && !matches!(plain.kind, NodeKind::Text(_)));
+            let got = plain.geometric_bounds().unwrap();
+            let near = (got.x0 - drawn.x0).abs() < tol
+                && (got.y0 - drawn.y0).abs() < tol
+                && (got.x1 - drawn.x1).abs() < tol
+                && (got.y1 - drawn.y1).abs() < tol;
+            assert!(near, "{id:?}: {got:?} drawn {drawn:?}");
+        }
     }
 
     #[test]

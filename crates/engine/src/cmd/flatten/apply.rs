@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::analysis::{
-    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -1055,7 +1055,7 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
     // Live parents keep control of when their strokes and effects are evaluated.
     let group = match &n.kind {
         NodeKind::Text(_) => {
-            if let Some(outline) = outlined_text(n) {
+            if let Some(outline) = outlined_text_as_drawn(doc, n) {
                 *n = outline;
             }
             return;
@@ -1646,7 +1646,7 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step
-            && let Some(out) = d.node(id).and_then(outlined_text)
+            && let Some(out) = d.node(id).and_then(|n| outlined_text_as_drawn(d, n))
         {
             let out = d.reid(&out);
             if leaf && o.strokes_to_outlines {
@@ -2296,7 +2296,7 @@ mod tests {
                     }
                 });
                 for t in texts {
-                    let Some(out) = outlined_text(&t) else { continue };
+                    let Some(out) = outlined_text_as_drawn(d, &t) else { continue };
                     let out = d.reid(&out);
                     if t.id == root {
                         id = out.id;

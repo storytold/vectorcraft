@@ -10286,7 +10286,9 @@ the group holds only the art inside the clipping layer, drawn over the fill and 
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. An image that would be larger than 64 million pixels or longer than
+override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
+art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
+the projection. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
 that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,

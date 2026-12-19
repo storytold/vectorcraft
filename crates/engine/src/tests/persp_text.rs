@@ -281,6 +281,27 @@ fn type_in_perspective_in_a_group_with_a_geometry_effect_exports_projected() {
     assert!((bb.x0 - b.x0).abs() < 1e-6 && (bb.y1 - b.y1).abs() < 1e-6, "{bb:?} {b:?}");
 }
 
+/// Convert All Text to Outlines outlines type on a perspective plane as it is drawn there, not flat.
+#[test]
+fn flattening_type_in_perspective_to_outlines_keeps_it_on_its_plane() {
+    let (mut s, rect) = persp_session();
+    s.execute("edit.clear", &json!({"ids": [rect.0]})).unwrap();
+    let id = persp_text(&mut s);
+    let baked = vectorcraft_render::effects::bake_document(&s.doc().unwrap().doc).unwrap();
+    let drawn = baked.node(id).unwrap().geometric_bounds().unwrap();
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{r}");
+    let out = node(&s, NodeId(ids[0].as_u64().unwrap()));
+    let mut text = false;
+    out.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    assert!(!text, "outlined");
+    let got = out.geometric_bounds().unwrap();
+    let near =
+        (got.x0 - drawn.x0).abs() < 1e-6 && (got.y0 - drawn.y0).abs() < 1e-6 && (got.x1 - drawn.x1).abs() < 1e-6 && (got.y1 - drawn.y1).abs() < 1e-6;
+    assert!(near, "{got:?} drawn {drawn:?}");
+}
+
 #[test]
 fn moving_type_in_perspective_moves_its_projection() {
     let (mut s, rect) = persp_session();
