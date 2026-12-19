@@ -697,6 +697,26 @@ fn the_current_bookmark_stays_listed_during_a_preview() {
     assert_eq!(listed(&mut s), [(1, "Before".to_owned(), String::new())]);
 }
 
+/// Undo during a preview keeps the preview as a step and takes it back; the bookmark stays on the
+/// state the preview started from, now current again, and not on the redo row.
+#[test]
+fn undo_during_a_preview_keeps_the_bookmark_on_the_restored_state() {
+    let mut s = session_with_steps(1);
+    let id = add(&mut s, json!({"name": "Before"}));
+    let before = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let st = s.doc().unwrap();
+    assert!(st.interaction.is_none());
+    assert!(std::sync::Arc::ptr_eq(&st.doc, &before), "Undo brought back the state before the preview");
+    assert_eq!(st.history.redo.len(), 1, "the preview is the redo step");
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], r["current"]);
+}
+
 #[test]
 fn a_save_stamp_keeps_the_current_bookmark_during_and_after_a_preview() {
     let mut s = session_with_steps(1);

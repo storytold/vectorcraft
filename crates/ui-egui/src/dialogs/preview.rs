@@ -572,7 +572,8 @@ mod tests {
         app.session.prefs.background_save = true;
         app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-        let add_bookmark = |session: &mut Session, name: &str| session.execute("history.addBookmark", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+        let add_bookmark =
+            |session: &mut Session, name: &str| session.execute("history.addBookmark", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
         let mut bookmarks = vec![add_bookmark(&mut app.session, "Drawn")];
         // The History panel's rows for the bookmarks, read without running a command during the preview.
         let bookmarked = |session: &Session, bookmarks: &[u64]| {

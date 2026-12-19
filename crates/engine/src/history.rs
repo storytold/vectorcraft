@@ -630,10 +630,13 @@ impl History {
     }
 
     /// Records a new undo entry. Its document is the state before the edit, including changes
-    /// made without a step since the last call to [`History::follow_current`].
+    /// made without a step since the last call to [`History::follow_current`]. The document after
+    /// the edit is not tracked until [`History::remember_current`], so an Undo that takes this
+    /// step straight back does not move the bookmark of the state it restores.
     pub(crate) fn push_undo(&mut self, entry: HistoryEntry) {
         self.rebind_seen_current(&entry.doc);
         self.undo.push(entry);
+        self.seen_now = None;
     }
 
     /// Records the state Undo left, including changes made without a step.
