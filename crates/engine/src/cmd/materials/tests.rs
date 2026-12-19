@@ -244,3 +244,17 @@ fn standalone_materialx_reopens_with_editable_texture_factors() {
     let (image, _) = vectorcraft_doc::decode::decode_within(&ao.bytes, 1 << 20).unwrap().unwrap();
     assert_eq!(image.to_luma16().get_pixel(0, 0).0[0], 32768);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_uncreated_material_library_is_empty_but_an_invalid_library_path_reports_an_error() {
+    let directory = vectorcraft_testkit::TempDir::new("material-library-path");
+    let path = directory.join("materials");
+    let mut s = set_up();
+    s.material_library_dir = Some(path.to_string_lossy().into_owned());
+    let empty = command(&mut s, "material.library.list", json!({}));
+    assert_eq!(empty["available"], true);
+    assert!(empty["materials"].as_array().unwrap().is_empty());
+    std::fs::write(path, b"not a folder").unwrap();
+    assert!(s.execute("material.library.list", &json!({})).is_err());
+}
