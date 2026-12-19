@@ -53,9 +53,12 @@ impl Harness {
         }
     }
 
-    /// Draw one application frame and retain its accessibility output and shapes for assertions.
+    /// Draw one application frame and retain its accessibility output and shapes for assertions. The app catches a
+    /// panic in its UI and shows it in the status bar, so a frame that panicked (the replay audit's report of a
+    /// difference among them) fails the test here.
     fn run(&mut self, input: egui::RawInput) {
         let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        assert!(!self.app.ui.status.starts_with("Internal error:"), "{}", self.app.ui.status);
         let update = out.platform_output.accesskit_update;
         self.focus = update.as_ref().map(|update| update.focus);
         self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
