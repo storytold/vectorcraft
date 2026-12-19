@@ -293,6 +293,22 @@ impl Node {
             _ => None,
         }
     }
+
+    /// Whether a stroke this path or compound path paints with has its end arrowhead on a subpath
+    /// before the last ([`crate::StrokeLayer::end_arrow_subpath`]).
+    pub fn has_end_arrow_before_last(&self) -> bool {
+        let mut named = self.appearance.painted_strokes().filter(|s| s.end_arrow.is_some()).filter_map(|s| s.end_arrow_subpath).peekable();
+        if named.peek().is_none() {
+            return false;
+        }
+        let lines = |p: &PathData| p.subpaths.iter().filter(|sp| crate::arrow::has_line(sp)).count();
+        let count: usize = match &self.kind {
+            NodeKind::Path { path, .. } => lines(path),
+            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).map(lines).sum(),
+            _ => 0,
+        };
+        named.any(|i| i < count.saturating_sub(1))
+    }
 }
 
 /// Build one [`craft_geom::BezPath`] from `paths`, pre-allocating its element buffer up front.

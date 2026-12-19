@@ -46,6 +46,7 @@ pub(super) mod needs {
     pub const DASH_CORNERS: &str = "vectorcraft_dash_corners";
     pub const ARROWHEAD_SHAPE: &str = "vectorcraft_arrowhead_shape";
     pub const ARROWHEAD_TIP: &str = "vectorcraft_arrowhead_tip";
+    pub const ARROWHEAD_SUBPATH: &str = "vectorcraft_arrowhead_subpath";
     pub const LIVE_OBJECT: &str = "vectorcraft_live_object";
     pub const TEXT: &str = "vectorcraft_text";
     pub const VERTICAL_TEXT: &str = "vectorcraft_vertical_text";
@@ -184,6 +185,9 @@ impl<'a> Writer<'a> {
         }
         if n.appearance.effects.iter().any(|e| e.visible) {
             own.push(needs::EFFECTS);
+        }
+        if n.has_end_arrow_before_last() {
+            own.push(needs::ARROWHEAD_SUBPATH);
         }
         own.sort_unstable();
         own.dedup();

@@ -982,7 +982,7 @@ fn give_appearance(a: &Appearance, b: &Appearance, m: &Appearance, n: &mut Share
 
 /// Give the member's fill or stroke `n` the settings of the model's that changed from `a` to `b`,
 /// with the values of `m` (`b` placed on the member). A stroke's pen pressure, tilt, bearing,
-/// rotation and wheel stay its own.
+/// rotation and wheel, and the subpath its end arrowhead is on, stay its own.
 fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut AppearanceItem) {
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
@@ -1009,6 +1009,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         dash,
         start_arrow,
         end_arrow,
+        end_arrow_subpath: _,
         arrow_scale,
         profile,
         profile_start,
