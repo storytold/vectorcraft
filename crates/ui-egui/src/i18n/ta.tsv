@@ -6,6 +6,7 @@
 # running app (2026-11-15), and the rows added on 2026-11-22 the same day.
 # The 167 rows added on 2026-12-08 for strings the European catalogs gained were reviewed by a native
 # speaker the same day, and so were the 13 rows main's translation tests asked for.
+# The 31 Language Packs rows (25 added on 2026-12-08, 6 on 2026-12-19) were reviewed by a native speaker.
 # Product names, file extensions, keyboard keys, units, placeholders, command ids and parameter names stay unchanged.
 # Tamil integer plurals: 1 uses one, everything else other (craft-i18n's plural rule for `ta`).
 # @plural and @msgplural translations have two forms separated by |.
@@ -2654,6 +2655,7 @@ arrowhead	Feather	இறகு
 	Inspect Object	பொருளை ஆய்வு செய்
 	Inspect Plug-in	செருகுநிரலை ஆய்வு செய்
 	Install	நிறுவு
+	Install Language Pack	மொழித் தொகுப்பை நிறுவு
 	Install “{name}”, which asks for a heavy budget?	அதிக வள ஒதுக்கீட்டைக் கோரும் “{name}” ஐ நிறுவவா?
 	Install Plug-in	செருகுநிரலை நிறுவு
 	Install Plug-in…	செருகுநிரலை நிறுவு…
@@ -4264,6 +4266,7 @@ arrowhead	Feather	இறகு
 	Remove Guide	வழிகாட்டியை அகற்று
 	Remove Item	உருப்படியை அகற்று
 	Remove JavaScript File	JavaScript கோப்பை அகற்று
+	Remove Language Pack	மொழித் தொகுப்பை நீக்கு
 	Remove Line Breaks	வரி முறிவுகளை அகற்று
 	Remove Paragraph Breaks	பத்தி முறிவுகளை அகற்று
 	Remove Plug-in	செருகுநிரலை அகற்று
@@ -5371,6 +5374,7 @@ arrowhead	Feather	இறகு
 	Speech Bubble	பேச்சுக் குமிழி
 	Spelling	எழுத்துக்கூட்டல்
 	Spelling and hyphenation	எழுத்துக்கூட்டலும் சொல் பிரிப்பும்
+	spelling dictionary hyphenation language download install remove	எழுத்துக்கூட்டல் அகராதி சொல் பிரிப்பு மொழி பதிவிறக்கு நிறுவு நீக்கு
 	Spike	காகிதக் குத்தி
 	Spin	சுழற்சி
 	Spiral	சுருள்
@@ -7266,6 +7270,7 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`with` moves points, not a handle	`with` புள்ளிகளை நகர்த்தும், கைப்பிடியை அல்ல
 @msg	`link` and `independent` cannot both be true	`link`, `independent` இரண்டும் true ஆக இருக்க முடியாது
 @msg	`link` places a handle: give `handle`	`link` ஒரு கைப்பிடியை வைக்கும்: `handle` ஐக் கொடுக்கவும்
+@msg	`locale` (a language tag like nl) is required	`locale` (nl போன்ற ஒரு மொழிக் குறிச்சொல்) தேவை
 @msg	`with` must be a list of at most 10000 spine point indexes	`with` அதிகபட்சம் 10000 முதுகெலும்புப் புள்ளிச் சுட்டெண்களின் பட்டியலாக இருக்க வேண்டும்
 @msg	`writes` lists `{shown}` twice	`writes` `{shown}`-ஐ இருமுறை பட்டியலிடுகிறது
 @msg	`writes` lists `{shown}`, which `inputs` doesn't list	`writes` `{shown}`-ஐப் பட்டியலிடுகிறது, ஆனால் `inputs` அதைப் பட்டியலிடவில்லை
@@ -11029,6 +11034,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	the {_1} plate lies outside the file	{_1} தகடு கோப்புக்கு வெளியே உள்ளது
 	The {language} Language pack is installed.	{language} மொழித் தொகுப்பு நிறுவப்பட்டது.
 	The {language} Language pack is removed.	{language} மொழித் தொகுப்பு நீக்கப்பட்டது.
+@msg	the {locale} pack is still installing	{locale} தொகுப்பு இன்னும் நிறுவப்படுகிறது
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	இது பைனரி DXF கோப்பு, இதைப் படிக்க முடியாது: CAD செயலியிலிருந்து ASCII DXF ஆகச் சேமித்து அதைத் திறக்கவும்
 @msg	this warp's points can't be edited: use Reset with Mesh first	இந்தச் சிதைவின் புள்ளிகளைத் திருத்த முடியாது: முதலில் வலையுடன் மீட்டமை என்பதைப் பயன்படுத்தவும்
 @msg	toExponential() digits must be between 0 and 20	toExponential() இலக்கங்கள் 0 முதல் 20 வரை இருக்க வேண்டும்
@@ -11060,6 +11066,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	xpath needs the expression as a string	xpath க்குக் கோவை ஓர் உரைச்சரமாகத் தேவை
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, மேலும் அதன் அமைப்புகளையும் தற்காலிகச் சேமிப்பையும் {_1} இலிருந்து {_2} க்குத் திரும்ப நகர்த்த முடியவில்லை: {e}
 @msg	{_1} is not a folder: {e}	{_1} ஒரு கோப்புறை அல்ல: {e}
+@msg	{_1} is not a language tag like nl or pt-br	{_1} என்பது nl அல்லது pt-br போன்ற மொழிக் குறிச்சொல் அல்ல
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2}, {_3} ஆகியவை தடையாக உள்ளன
 @msg	{at} gives two options the same label	{at} இரண்டு விருப்பங்களுக்கு ஒரே பெயரைக் கொடுக்கிறது
 @msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} `de` அல்லது `pt-BR` போன்ற மொழிக் குறியீடு அல்ல, அல்லது முன்பே கொடுக்கப்பட்ட ஒன்றை மீண்டும் தருகிறது
