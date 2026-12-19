@@ -181,3 +181,18 @@ fn material_asset_export_keeps_textures_and_mapping() {
     command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":"obj"}));
     assert!(s.execute("assets.export3D", &json!({"assets":assets})).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_material_reference_cannot_follow_a_link_outside_its_source_folder() {
+    let directory = vectorcraft_testkit::TempDir::new("material-external-reference");
+    let folder = directory.join("material");
+    std::fs::create_dir(&folder).unwrap();
+    let outside = directory.join("outside.png");
+    std::fs::write(&outside, png()).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("linked.png")).unwrap();
+    std::fs::write(folder.join("inside.png"), png()).unwrap();
+    assert_eq!(super::relative(&folder, "inside.png").unwrap(), png());
+    assert!(super::relative(&folder, "linked.png").is_err());
+    assert!(super::relative(&folder, "../outside.png").is_err());
+}

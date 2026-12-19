@@ -292,12 +292,18 @@ fn read_bounded(path: &str, max: usize) -> Result<Vec<u8>> {
     fileio::with_read_limit(max, || fileio::read_file(path))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn relative(root: &Path, name: &str) -> formats::ReadResult<Vec<u8>> {
     if name.is_empty() || name.contains(':') || craft_zip::has_traversal_component(name) {
         return Err("Unsafe material texture reference".into());
     }
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let path = root.join(name.replace('\\', "/"));
-    read_bounded(&path.to_string_lossy(), formats::MAX_BYTES).map_err(|e| e.to_string())
+    let real = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    if !real.starts_with(&root) {
+        return Err("Material texture reference leaves its source folder".into());
+    }
+    read_bounded(&real.to_string_lossy(), formats::MAX_BYTES).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,7 +319,7 @@ fn import_path(path: &str) -> Result<formats::Imported> {
         return formats::texture_set(&files, |name| relative(source, name)).map_err(|e| bad(C, e));
     }
     let bytes = read_bounded(path, formats::MAX_BYTES)?;
-    let parent = source.parent().unwrap_or_else(|| Path::new("."));
+    let parent = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     formats::import(path, bytes, |name| relative(parent, name)).map_err(|e| bad(C, e))
 }
 
