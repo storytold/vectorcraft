@@ -1467,6 +1467,22 @@ impl Features {
                 if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
                     return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
                 }
+                // The shaper puts a tone mark with an advance in front of its syllable or dotted circle
+                // and one without after it, so a mark that gains an advance can change place at that weight.
+                let shaped_with = |input: &[char], advance: bool| {
+                    let tone_has_advance = |ch: char| if ch == base { advance } else { letters[&ch].1 > 0 };
+                    mapped_composition(letters, &String::from_iter(input), marks_positioned, Some(&tone_has_advance), Reading::Typed)
+                };
+                if build
+                    && matches!(base, '\u{302e}' | '\u{302f}')
+                    && letters[&base].1 == 0
+                    && letters[&master].1 > 0
+                    && plan.ligatures.keys().any(|input| input.contains(&base) && shaped_with(input, false) != shaped_with(input, true))
+                {
+                    return Err(format!(
+                        "Give the weight masters of a tone mark in a ligature an advance of 0, as the tone mark has.\n{base}={master}"
+                    ));
+                }
                 plan.anchors.check_weight_anchors(base, master, check_horizontal && placed(base) && placed(master))?;
             }
         }
@@ -3384,6 +3400,64 @@ mod tests {
         assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}")?.as_deref(), Some("、◌\u{302e}"));
         assert_eq!(suggested_input(&mut glyphs, &mut features, "、◌\u{302e}")?, None);
         assert!(forms_ligature(&glyphs, "、\u{302e}", 'A')?);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_need_hangul_tone_marks_without_an_advance_at_every_weight() -> Result<(), String> {
+        let metric = GlyphMetrics { advance: 0, left_bearing: 0 };
+        let features = Features {
+            glyph_metrics: BTreeMap::from([('\u{302e}', metric)]),
+            weight_masters: "\u{302e}=B".into(),
+            weight_instances: BTreeMap::from([(900, "Heavy".into())]),
+            ..Default::default()
+        };
+        let forms_at_both_weights = |glyphs: &Letters, text: &str| -> Result<[bool; 2], String> {
+            let bytes = export(glyphs, "Shaping Proof", "", "ttf")?;
+            let gid = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('A').ok_or("Missing ligature glyph")?;
+            let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+            db.add_font(bytes);
+            Ok(["Regular", "Heavy"].map(|font_style| {
+                let style = vectorcraft_doc::CharStyle {
+                    font_family: "Shaping Proof".into(),
+                    font_style: font_style.into(),
+                    size: 100.0,
+                    ..Default::default()
+                };
+                let layout = vectorcraft_text::layout(&db, &vectorcraft_text::TextObject::point(kurbo::Point::ZERO, text, style));
+                layout.glyphs.iter().any(|glyph| glyph.gid == u32::from(gid.0))
+            }))
+        };
+        for input in ["가\u{302e}", "가\u{302e}가"] {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            glyphs.glyphs.extend(['가', '\u{302e}'].map(|ch| (ch, drawing.clone())));
+            let mut features = features.clone();
+            features.apply(&mut glyphs)?;
+            // The heavy tone mark has an advance, so it moves in front of its syllable there.
+            glyphs.plan.ligatures = BTreeMap::from([(input.chars().collect(), 'A')]);
+            assert_eq!(forms_at_both_weights(&glyphs, input)?, [true, false], "{input}");
+            let error = suggested_input(&mut glyphs, &mut features, input).err().ok_or("The ligature was accepted")?;
+            assert!(error.starts_with("Give the weight masters of a tone mark"), "{error}");
+            features.glyph_metrics.insert('B', metric);
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert_eq!(forms_at_both_weights(&glyphs, input)?, [true, true], "{input}");
+        }
+
+        // A mark without a syllable stays in place at every weight when no dotted circle is mapped.
+        let typed = "、\u{302e}";
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['、', '\u{302e}'].map(|ch| (ch, drawing.clone())));
+        let mut features = features;
+        assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?, None);
+        assert_eq!(forms_at_both_weights(&glyphs, typed)?, [true, true]);
+        // The shaper puts a mapped circle in front of the mark at one weight and after it at the other.
+        glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+        glyphs.plan.ligatures = BTreeMap::from([("、\u{25cc}\u{302e}".chars().collect(), 'A')]);
+        assert_eq!(forms_at_both_weights(&glyphs, typed)?, [true, false]);
+        let error = suggested_input(&mut glyphs, &mut features, "、\u{25cc}\u{302e}").err().ok_or("The ligature was accepted")?;
+        assert!(error.starts_with("Give the weight masters of a tone mark"), "{error}");
         Ok(())
     }
 

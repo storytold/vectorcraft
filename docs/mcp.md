@@ -582,7 +582,9 @@ between a vowel and a sign that together look like another vowel, as in
 `U+0905 U+25CC U+093E`. The shaper moves a Hangul tone mark (`U+302E` or `U+302F`)
 that has an advance in front of its syllable, so enter the mark first in a
 ligature: `U+302E U+AC00`. A tone mark with an advance of 0 stays after its
-syllable. A contextual rule keeps its tone marks where you enter them.
+syllable. When a ligature contains such a mark after a syllable or a dotted circle,
+give the weight masters of the mark an advance of 0 too. A contextual rule keeps
+its tone marks where you enter them.
 Map each source and
 replacement character to a separate artboard. You can
 name helper artboards with private-use values such as `U+E000` and enter the
