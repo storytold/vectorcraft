@@ -178,6 +178,15 @@ impl BlendSpec {
 }
 
 impl Node {
+    /// Resolve stored blend matches against the current keys before their IDs are normalized.
+    pub fn resolve_blend_matches(&mut self) {
+        if let crate::NodeKind::Blend { children, spec } = &mut self.kind
+            && !spec.matches.is_empty()
+        {
+            spec.matches = crate::blend::blend_matches(children, spec);
+        }
+    }
+
     /// Update descendant IDs while keeping the blend's stored matches attached to its keys.
     pub fn remap_blend_child_ids(&mut self, update: impl FnOnce(&mut Self)) {
         let old_keys = match &self.kind {
