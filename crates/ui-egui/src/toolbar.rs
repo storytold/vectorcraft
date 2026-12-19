@@ -1024,9 +1024,13 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {
         let mut clicked = Vec::new();
+        let cmyk = crate::panels::color::cmyk_document(app);
+        let last_solid = app.session.last_solid;
         let chips = ColorChips {
-            paints: format!("{:?}\n{:?}", app.session.last_solid, app.session.last_gradient),
-            last_solid: app.session.last_solid,
+            paints: format!("{cmyk}\n{:?}\n{:?}", last_solid, app.session.last_gradient),
+            // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
+            // command still applies the unmodified last solid colour.
+            last_solid: crate::panels::color::indicator_color(app, last_solid),
             last_gradient: app.session.last_gradient.clone(),
             color: crate::panels::color_key(),
             lang,

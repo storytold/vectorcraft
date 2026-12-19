@@ -264,6 +264,17 @@ impl IccProfile {
         Some(dst.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
     }
 
+    /// sRGB → device values with black-point compensation when `bpc` asks for it and the intent is
+    /// not absolute. Uses the same ProPhoto connection and black-point remap as the other ICC paths,
+    /// so an RGB colour separates into an output profile as LittleCMS/Illustrator does.
+    pub fn from_srgb_with_bpc(&self, rgb: [f32; 3], intent: Intent, bpc: bool) -> Option<Vec<f32>> {
+        if !bpc || intent == Intent::AbsoluteColorimetric {
+            return self.from_srgb(rgb, intent);
+        }
+        let source = super::builtin_rgb_cache(super::SRGB)?;
+        source.to_model_of(self, &rgb, intent, true).map(|(values, _)| values)
+    }
+
     /// Device values (RGB / CMYK / Gray, 0..1) → `dest`'s RGB, converted directly with `intent`:
     /// not through sRGB, so colours outside sRGB keep their place in a wider space. With `bpc`
     /// (and an intent other than absolute), this profile's black maps onto the destination's

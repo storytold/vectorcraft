@@ -614,3 +614,13 @@ fn a_cmyk_profile_from_bytes_converts_as_a_loaded_one_without_registering() {
     assert!(matches!(working.with_cmyk_icc(&rgb), Err(CmsError::Unsupported(_))));
     assert!(matches!(working.with_cmyk_icc(b"not a profile"), Err(CmsError::BadProfile(_))));
 }
+
+/// Black-point compensation applies to sRGB → CMYK through a loaded output profile, not only to
+/// CMYK → RGB: the same blue separates with less ink when compensation is on.
+#[test]
+fn black_point_compensation_applies_to_rgb_separation_through_a_loaded_cmyk_profile() {
+    let (on, off) = (icc_cmyk(true), icc_cmyk(false));
+    let separate = |c: &Cms| c.srgb_to_cmyk([0.0, 0.0, 1.0], Intent::RelativeColorimetric);
+    let (with, without) = (separate(&on), separate(&off));
+    assert_ne!(with, without, "BPC changes how sRGB blue separates");
+}

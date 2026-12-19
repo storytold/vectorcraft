@@ -214,6 +214,33 @@ pub(crate) fn gamut_of(inks: std::sync::Arc<cms::Cms>) -> Gamut<'static> {
     })
 }
 
+/// Whether the active document is in CMYK colour mode.
+pub(crate) fn cmyk_document(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+}
+
+/// The nearest CMYK reproduction of `c` as a working-RGB colour for a colour indicator, or `c`
+/// itself when it is in gamut or not an RGB colour. This is display only: the colour stored in the
+/// document keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
+pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
+    if !cmyk_document(app) || !matches!(c, Color::Rgb { .. }) {
+        return c;
+    }
+    let display = srgba(&c);
+    let Some(mapped) = gamut(app).nearest(display) else { return c };
+    let [r, g, b] = cms::active().srgb_to_rgb([mapped.r, mapped.g, mapped.b]);
+    Color::rgb(r, g, b)
+}
+
+/// The paint a Fill/Stroke colour indicator shows in `app`'s document: a solid RGB colour in a
+/// CMYK document shows its nearest CMYK reproduction, while the stored paint stays as it is.
+pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
+    match paint {
+        Paint::Solid { color, .. } => Paint::solid(indicator_color(app, *color)),
+        _ => paint.clone(),
+    }
+}
+
 /// Serde reader for [`crate::UiState::color_panel`]: junk gives the default, so an unknown value
 /// doesn't lose the rest of the preferences.
 pub fn deserialize_panel_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ColorPanelState, D::Error> {
@@ -754,7 +781,8 @@ pub(crate) fn show_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     let tgt = target(app, ui);
     let (fill, stroke) = super::current_paints(app);
-    let (fill_color, stroke_color) = (well_color(&fill), well_color(&stroke));
+    let (fill_shown, stroke_shown) = (indicator_paint(app, &fill), indicator_paint(app, &stroke));
+    let (fill_color, stroke_color) = (well_color(&fill_shown), well_color(&stroke_shown));
     // The same wells as the Tools panel's proxy, so the Stroke well is a ring here too.
     let wells = super::proxy_wells(app, ui.ctx());
     // The shared panel uses fixed slots for both the displayed colors and its edit targets.
