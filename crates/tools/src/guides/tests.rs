@@ -1844,3 +1844,31 @@ fn a_clicked_reference_point_keeps_to_the_snapping_scope() {
     );
     assert_eq!(pick(SnapScope { artboard: None, isolated: Some(rect) }, near_rect), Point::new(100.0, 100.0), "isolated in it: kept");
 }
+
+/// With Smart Guides off, View → Snap to Point keeps to the active artboard too: a dragged or
+/// drawn point near an anchor on another artboard snaps to it only while Snap Only to the Active
+/// Artboard is off.
+#[test]
+fn snap_to_point_keeps_to_the_active_artboard() {
+    let (mut d, _) = doc_with_rect();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    d.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1200.0, 200.0));
+    angle_guide_path(&mut d, &edge, false);
+    let (s, p) = (Selection::default(), paint());
+    // Within Snap to Point's 2 px of the anchor at (1200, 200).
+    let at = Point::new(1201.0, 199.0);
+    let snapped = |artboard: Option<usize>| {
+        let off = ToolContext { smart_guides: false, snap_to_point: true, snap_scope: SnapScope { artboard, isolated: None }, ..cx(&d, &s, &p) };
+        let dragged = Targets::snap_to_point(&off, &[]).unwrap().snap_point(at, 4.0).0;
+        let drawn = DrawSnap::default().hover(&off, at, &[], None);
+        (dragged, drawn)
+    };
+    let anchor = Point::new(1200.0, 200.0);
+    assert_eq!(snapped(None), (anchor, anchor), "off: onto the other artboard's anchor");
+    assert_eq!(snapped(Some(0)), (at, at), "on: left where it is");
+    assert_eq!(snapped(Some(1)), (anchor, anchor), "on, with that artboard active");
+}
