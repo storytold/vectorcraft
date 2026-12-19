@@ -16,6 +16,10 @@ const MAX_WAVE_PARTS: usize = 4096;
 /// sizes by a few units in the last place, far below this.
 pub(crate) const STEP_SLACK: f64 = 1e-9;
 
+/// The rounding allowed in a position, as a part of its distance from the origin or along its guide.
+/// It covers hundreds of thousands of units in the last place and stays far below any distance a drawing uses.
+pub(crate) const POSITION_SLACK: f64 = 1e-10;
+
 /// How far a size of `ratio` steps can miss a whole number of steps and still count as that number.
 fn step_slack(ratio: f64) -> f64 {
     (ratio.abs() * STEP_SLACK).min(1e-3)
@@ -250,10 +254,21 @@ thread_local! {
 fn sample(arc: &[ArcSegment], distance: f64) -> PathPlacement {
     #[cfg(test)]
     SAMPLED_PLACEMENTS.with(|n| n.set(n.get() + 1));
-    let index = arc.partition_point(|segment| segment.end <= distance).min(arc.len() - 1);
+    // A distance that misses a node only by rounding sits on it, at the start of the next segment. The
+    // inverse is far coarser than that.
+    // A quarter of a segment at most, so that a short segment keeps its nodes and its middle.
+    let slack = |segment: &ArcSegment| (distance * POSITION_SLACK).min(segment.length / 4.0);
+    let index = arc.partition_point(|segment| segment.end <= distance + slack(segment)).min(arc.len() - 1);
     let segment = &arc[index];
+    let slack = slack(segment);
     let into = (distance - (segment.end - segment.length)).clamp(0.0, segment.length);
-    let t = segment.curve.inv_arclen(into, ARC_ACCURACY);
+    let t = if into <= slack {
+        0.0
+    } else if segment.length - into <= slack {
+        1.0
+    } else {
+        segment.curve.inv_arclen(into, ARC_ACCURACY)
+    };
     let at = segment.curve.eval(t);
     let direction = match segment.curve {
         PathSeg::Line(line) => line.p1 - line.p0,
@@ -404,7 +419,8 @@ pub fn wave_guide(left: f64, right: f64, midline: f64, amplitude: f64, cycles: f
 
 #[cfg(test)]
 mod tests {
-    use super::{PathSpacing, covering_steps, nearest_steps, offset_guide, path_placements, wave_guide, whole_steps};
+    use super::{ArcSegment, PathSpacing, covering_steps, nearest_steps, offset_guide, path_placements, sample, wave_guide, whole_steps};
+    use craft_geom::kurbo::{Line, PathSeg};
     use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
 
     #[test]
@@ -546,6 +562,34 @@ mod tests {
         assert_eq!(whole.len(), 3);
         for (got, want) in whole.iter().zip(at(0.0)) {
             assert!(got.distance(want) < 1e-6, "{whole:?}");
+        }
+    }
+
+    #[test]
+    fn a_distance_short_of_a_node_by_rounding_is_at_the_node() {
+        let line = |from: (f64, f64), to: (f64, f64), start: f64| {
+            let (from, to) = (Point::from(from), Point::from(to));
+            let length = from.distance(to);
+            ArcSegment { curve: PathSeg::Line(Line::new(from, to)), length, end: start + length }
+        };
+        let corner = [line((0.0, 0.0), (10.0, 0.0), 0.0), line((10.0, 0.0), (10.0, 10.0), 10.0)];
+        for distance in [10.0 - 1e-12, 10.0, 10.0 + 1e-12] {
+            let place = sample(&corner, distance);
+            assert_eq!(place.at, Point::new(10.0, 0.0), "{distance:?}");
+            // A corner takes the direction of the segment it starts.
+            assert_eq!(place.angle, std::f64::consts::FRAC_PI_2, "{distance:?}");
+        }
+        assert_eq!(sample(&corner, 20.0 - 1e-12).at, Point::new(10.0, 10.0));
+        // A segment shorter than the rounding keeps its nodes and its middle.
+        let length = 2.0_f64.powi(-17);
+        let short = [line((0.0, 0.0), (1e6, 0.0), 0.0), line((1e6, 0.0), (1e6, length), 1e6)];
+        for part in [0.0, 0.5, 1.0] {
+            assert_eq!(sample(&short, 1e6 + length * part).at, Point::new(1e6, length * part), "{part}");
+        }
+        // Positions closer together than a small part of a long segment stay apart.
+        let long = [line((0.0, 0.0), (1e8, 0.0), 0.0)];
+        for distance in [0.0, 0.01, 0.02, 0.1] {
+            assert!((sample(&long, distance).at.x - distance).abs() < 1e-6, "{distance}");
         }
     }
 
