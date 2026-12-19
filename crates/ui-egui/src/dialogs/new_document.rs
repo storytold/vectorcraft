@@ -276,12 +276,14 @@ impl DocumentSettings for VcNewDocument {
             .map(|recent| {
                 let s = &recent.settings;
                 // The entry the fields were filled from shows the units chosen in Preset Details, which
-                // the new document will have (#2078); the others keep their own. Two entries of one size
-                // differ in their units, so only the one in the units the fields came from is that entry.
+                // the new document will have (#2078); the others keep their own. Entries of one size
+                // can differ in their original units or canvas kind.
                 let from = cx.values.entry_units.unwrap_or(now.units);
-                let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
+                let chosen = (s.name.as_str(), s.width, s.height, s.units, s.canvas) == (now.name.as_str(), now.width, now.height, from, now.canvas);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
+                let name = card_name(&s.name);
+                let title = if s.canvas.is_infinite() { text(&format!("{} · {name}", tl!("Infinite"))) } else { text(name) };
+                DocumentCard::new(title, card_line(&shown), recent.clone(), CardSource::Recent)
             })
             .collect()
     }
@@ -2036,6 +2038,30 @@ mod tests {
         }
         let panel = opened(Unit::Pixels, Unit::Millimeters);
         assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
+    }
+
+    #[test]
+    fn recent_entries_of_one_size_distinguish_canvas_kinds() {
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let standard = DocSettings { units: Unit::Points, ..newdoc::find(&app.session, "Letter").unwrap() };
+        let infinite = DocSettings { canvas: CanvasKind::Infinite, ..standard.clone() };
+        app.session.prefs.recent_new_docs = vec![infinite, standard.clone()];
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+
+        assert_eq!(panel.painted("Infinite · Letter").len(), 1, "the infinite card names its canvas: {:?}", panel.texts());
+        assert_eq!(panel.painted("Letter").len(), 1, "the standard card shows the preset name: {:?}", panel.texts());
+
+        set(&panel.app(), "units", json!("Inches")).unwrap();
+        panel.frame();
+        let points = card_line(&standard);
+        let inches = card_line(&DocSettings { units: Unit::Inches, ..standard });
+        assert_eq!(panel.painted(&points).len(), 1, "the standard card keeps its units: {:?}", panel.texts());
+        assert_eq!(panel.painted(&inches).len(), 1, "the infinite card shows the chosen units: {:?}", panel.texts());
     }
 
     /// A size line longer than a Recent card shows drops decimals until it fits, so the card draws it whole instead of

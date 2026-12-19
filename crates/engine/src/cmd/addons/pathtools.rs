@@ -1069,7 +1069,9 @@ fn given(p: &Value, key: &str, range: Option<(f64, f64)>, cmd: &str) -> Result<O
 fn set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.setAnchor";
     const LIMIT: Option<(f64, f64)> = Some((-1e7, 1e7));
-    let (x, y) = (given(p, "x", LIMIT, C)?, given(p, "y", LIMIT, C)?);
+    // A position goes as far out as an infinite canvas allows.
+    let reach = crate::coord_limit().max(1e7);
+    let (x, y) = (given(p, "x", Some((-reach, reach)), C)?, given(p, "y", Some((-reach, reach)), C)?);
     let lengths = [given(p, "inLength", Some((0.0, 1e7)), C)?, given(p, "outLength", Some((0.0, 1e7)), C)?];
     let angles = [given(p, "inAngle", LIMIT, C)?, given(p, "outAngle", LIMIT, C)?];
     if [x, y].iter().chain(&lengths).chain(&angles).all(Option::is_none) {

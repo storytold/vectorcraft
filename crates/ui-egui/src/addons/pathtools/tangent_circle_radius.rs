@@ -129,6 +129,9 @@ fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Resul
     let found = match &open.tried {
         Some((tried, found)) if *tried == r => found.clone(),
         _ => {
+            // The circle may lie as far out as the clicked document's canvas allows.
+            let limit = doc(app, open).map_or(vectorcraft_doc::MAX_COORD, Document::coord_limit);
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(limit);
             let found = tangent_circle::radius_circle(&open.click, r);
             open.tried = Some((r, found.clone()));
             found

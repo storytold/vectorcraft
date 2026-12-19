@@ -14,7 +14,7 @@ use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
 use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
-use crate::{EngineError, MAX_COORD, Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// The undo step's name and the command's label.
 const CONVERT: &str = "Convert to Parametric Shape";
@@ -199,7 +199,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             // A shape named by `id` and not selected is not checked after the edit: one the edit
             // takes past the coordinate limit is an error here, and nothing changes.
             if !crate::sanity::objects_in_range(d, &[id]) {
-                return Err(bad(C, format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+                return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
             }
             sel.anchors.remove(&id);
             sel.segments.remove(&id);

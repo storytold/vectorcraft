@@ -26,8 +26,8 @@ pub const OPTIONS: &[FormatOption] = &[
     FormatOption {
         name: "version",
         ty: "integer",
-        default: "5",
-        description: "the format version to write: 5 (current), or 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there)",
+        default: "6",
+        description: "the format version to write: 6 (current), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6)",
     },
     FormatOption {
         name: "preview",

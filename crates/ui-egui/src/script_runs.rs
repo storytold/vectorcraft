@@ -148,7 +148,10 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
             let baseline = crate::state::zoom_baseline(print);
             let size = [f64::from(v.rect.width()) * scaling / baseline, f64::from(v.rect.height()) * scaling / baseline];
             let zoom = crate::state::zoom_display_percent(v.zoom, print) / 100.0;
-            Some(((uid, v.runtime_id), WindowView { center: v.center, zoom, zoom_baseline: baseline, rotation: v.rotation, size, screen_mode: mode, canvas }))
+            Some((
+                (uid, v.runtime_id),
+                WindowView { center: v.center, zoom, zoom_baseline: baseline, rotation: v.rotation, size, screen_mode: mode, canvas },
+            ))
         })
         .collect();
     app.session.window_views.clone_from(&shared);
@@ -162,9 +165,11 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
         if now == *before {
             continue;
         }
+        // The document's canvas after the run, which the script may have changed.
+        let canvas = app.session.documents().iter().find(|st| st.uid == key.0).map_or(before.canvas, |st| st.doc.canvas);
         if let Some(v) = crate::doc_windows::view_by_id_mut(app, *key) {
             if now.zoom != before.zoom {
-                let (min, max) = before.camera_range();
+                let (min, max) = canvas.zoom_range();
                 v.zoom = (now.zoom * now.zoom_baseline).clamp(min, max);
             }
             v.center = now.center;

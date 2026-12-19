@@ -498,8 +498,8 @@ impl craft::behavior::ItemSource<usize> for Boards {
 
 /// The native versions VectorCraft writes, newest first, each with the first release that reads
 /// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8, 5 from the
-/// release after 0.25.2).
-const NATIVE_VERSIONS: [(u32, &str); 5] = [(5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
+/// release after 0.25.2, 6 from the release after 0.25.3).
+const NATIVE_VERSIONS: [(u32, &str); 6] = [(6, "0.25.4"), (5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
 
 /// The native version the dialog will write (the current one unless chosen).
 fn native_version_of(fields: &DialogFields) -> u32 {

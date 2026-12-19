@@ -4,8 +4,8 @@ use super::guides::{GridPrefs, RulerMode};
 use super::limits::{DocError, FORMAT_VERSION, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
-    Arc, BTreeMap, CanvasKind, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places, Point,
-    RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
+    Arc, BTreeMap, CanvasKind, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places,
+    Point, RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
 };
 
 pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
@@ -221,7 +221,7 @@ impl Document {
     }
 
     /// Is `p` finite and within [`Self::coord_limit`] of the origin on both axes?
-    fn within_limit(&self, p: Point) -> bool {
+    pub fn within_limit(&self, p: Point) -> bool {
         let limit = self.coord_limit();
         p.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit
     }

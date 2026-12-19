@@ -1288,7 +1288,7 @@ fn rect_arg(h: &Host, st: &DocState, d: &Data, what: &str) -> Result<craft_geom:
     if rect.width() > super::MAX_SIZE || rect.height() > super::MAX_SIZE {
         return Err(HostError::Range(format!("{what} must be at most 3999856 points wide and tall")));
     }
-    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| v.abs() > crate::MAX_COORD) {
+    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| v.abs() > st.doc.coord_limit()) {
         return Err(HostError::Range(format!("{what} is outside the canvas")));
     }
     Ok(rect)

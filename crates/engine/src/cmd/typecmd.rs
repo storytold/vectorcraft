@@ -1209,7 +1209,8 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Reshape area type's frame with `f` ([`TextObject::transform_area`],
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
-/// `f` fails or the frame would reach past [`crate::MAX_COORD`] (the text flows over its height).
+/// `f` fails or the frame would reach past the active canvas's coordinate limit
+/// ([`crate::coord_limit`]). In the latter case, the text flows over its height.
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
     let before = t.kind.clone();
     let within = |t: &TextObject| match &t.kind {

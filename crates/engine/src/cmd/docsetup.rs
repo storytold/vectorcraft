@@ -1,6 +1,7 @@
 //! File → Document Setup (`document.setup`): units, bleed, the transparency grid and simulated
 //! paper, output options and the document's type options.
 
+use craft_geom::Point;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::setup::{DEFAULT_FLATTENER, GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED};
 use vectorcraft_doc::{Background, CanvasKind, CharPosition, CharStyle, DocSetup, Document, ExportText, GridSize, NodeKind, Quotes, ScriptMetrics};
@@ -52,14 +53,27 @@ pub(crate) fn setup_json(d: &Document) -> Value {
 }
 
 /// Can `d` become a standard canvas? Opening it as one would remove nothing
-/// ([`Document::drop_beyond_canvas`]), and its slices lie within the standard limit.
+/// ([`Document::drop_beyond_canvas`]), and its slices and the artboards' own ruler origins lie
+/// within the standard limit.
 fn to_standard_check(d: &Document) -> Result<()> {
     let mut standard = d.clone();
     standard.canvas = CanvasKind::Standard;
     let far = standard.drop_beyond_canvas();
     let limit = CanvasKind::Standard.coord_limit();
     let slices = d.slices.iter().filter(|sl| ![sl.rect.x0, sl.rect.y0, sl.rect.x1, sl.rect.y1].iter().all(|v| v.abs() <= limit)).count();
-    let parts: Vec<String> = [(far.objects, "objects"), (far.artboards, "artboards"), (far.guides, "guides"), (slices, "slices")]
+    let artboard_origins = d
+        .artboards
+        .iter()
+        .filter(|ab| d.artboard_ruler_origins.get(&ab.id).is_some_and(|o| !standard.within_limit(Point::new(ab.rect.x0, ab.rect.y0) + *o)))
+        .count();
+    let counts = [
+        (far.objects, "objects"),
+        (far.artboards, "artboards"),
+        (far.guides, "guides"),
+        (slices, "slices"),
+        (artboard_origins, "artboard ruler origins"),
+    ];
+    let parts: Vec<String> = counts
         .into_iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{what}: {n}"))

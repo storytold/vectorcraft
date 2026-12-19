@@ -315,8 +315,8 @@ fn saves_down_to_older_versions() {
     assert!(matches!(save_with(&d, &opts(2, true)), Err(FormatError::CompressedTooOld(2))));
 }
 
-/// Versions before [`VERSION`] don't know live stars: a save for them writes the star's outline as
-/// a plain path, which those versions read; the current version keeps the star live.
+/// Versions before [`vectorcraft_format::LIVE_STAR_SINCE`] save and read a star's outline as a
+/// plain path. Versions at or after that cutoff keep the star live.
 #[test]
 fn older_versions_get_a_live_star_as_its_path() {
     let mut d = Document::new(100.0, 100.0);

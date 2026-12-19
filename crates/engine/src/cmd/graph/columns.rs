@@ -349,7 +349,8 @@ pub(super) fn column_art(
         ColumnType::Repeating => {
             // When the value per copy is unusable, too small to draw or makes one copy longer than the canvas, the design
             // is drawn vertically scaled.
-            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::MAX_COORD) else {
+            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::coord_limit())
+            else {
                 parts.push(fit(d, rect, left)?);
                 return group(d, parts, label, None, left);
             };

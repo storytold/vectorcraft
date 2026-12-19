@@ -21,7 +21,6 @@ fn far_doc(x: f64) -> (Document, vectorcraft_doc::NodeId) {
 #[test]
 fn an_infinite_canvas_keeps_far_art_through_a_save_and_a_read() {
     let (d, id) = far_doc(9.0e8);
-    assert!(9.0e8 > MAX_COORD, "the art lies past a standard canvas");
     for compress in [false, true] {
         let bytes = save_with(&d, &SaveOptions { compress, ..SaveOptions::default() }).unwrap();
         let back = load_file(&bytes).unwrap();

@@ -9,8 +9,8 @@ use craft::ui::dialog::DialogId;
 use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
 use craft_geom::Point;
 use serde::{Deserialize, Serialize};
-use vectorcraft_engine::doc::CanvasKind;
 use serde_json::Value;
+use vectorcraft_engine::doc::CanvasKind;
 
 use crate::theme::Brightness;
 
@@ -80,6 +80,9 @@ pub struct View {
     /// document opens in Preview.
     #[serde(default)]
     pub outline: bool,
+    /// The document's canvas kind when this view was last drawn.
+    #[serde(skip)]
+    pub(crate) shown_canvas: Option<CanvasKind>,
     /// The density of the display the view was last shown on ([`crate::Services::screen_ppi`]),
     /// which its zoom percentage counts from with Display Print Size at 100% Zoom; `None` until
     /// the view was first shown ([`crate::VectorcraftApp::settle_screen_ppi`]).
@@ -121,6 +124,7 @@ impl Default for View {
             rotation: 0.0,
             artboard: 0,
             outline: false,
+            shown_canvas: None,
             shown_ppi: None,
             fit_zoom: None,
             fit_unread: false,
@@ -239,9 +243,9 @@ fn zoom_stops(print: Option<f64>) -> ZoomScheme {
 /// The zoom stops of an infinite canvas, lowest first: a standard canvas's stops, with more below
 /// 3.13% down to [`CanvasKind::zoom_range`]'s least zoom and more above 64,000% up to its greatest.
 const INFINITE_RUNGS: [f64; 46] = [
-    0.000001, 0.000002, 0.000005, 0.00001, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.0156, 0.0313, 0.0417,
-    0.0625, 0.0833, 0.125, 0.1667, 0.25, 0.3333, 0.5, 0.6667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0,
-    128.0, 256.0, 640.0, 1280.0, 2560.0, 6400.0, 12800.0, 25600.0, 100000.0,
+    0.000001, 0.000002, 0.000005, 0.00001, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.0156, 0.0313, 0.0417, 0.0625,
+    0.0833, 0.125, 0.1667, 0.25, 0.3333, 0.5, 0.6667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0, 256.0, 640.0,
+    1280.0, 2560.0, 6400.0, 12800.0, 25600.0, 100000.0,
 ];
 
 /// The zoom scheme of `canvas` in scheme units (100% at 1): the reference stops and range for a
@@ -256,9 +260,13 @@ pub fn canvas_zoom_scheme(canvas: CanvasKind) -> ZoomScheme {
     }
 }
 
-/// The zoom stops in the percent the status bar shows, lowest first.
-pub fn zoom_stop_percents() -> impl DoubleEndedIterator<Item = f64> {
-    zoom_stops(None).rungs.iter().map(|rung| rung * 100.0)
+/// The zoom stops of a document on `canvas` in the percent the status bar shows, lowest first.
+pub fn zoom_stop_percents(canvas: CanvasKind) -> impl DoubleEndedIterator<Item = f64> {
+    let rungs: &'static [f64] = match canvas {
+        CanvasKind::Standard => zoom_stops(None).rungs,
+        CanvasKind::Infinite => &INFINITE_RUNGS,
+    };
+    rungs.iter().map(|rung| rung * 100.0)
 }
 
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
@@ -280,9 +288,13 @@ pub fn next_zoom(z: f64, up: bool, print: Option<f64>, canvas: CanvasKind) -> f6
     if up { stop.max(z) } else { stop.min(z) }
 }
 
-/// Format for the tab/zoom field: up to 2 decimals, no trailing zeros.
+/// Format zoom labels for document tab and window titles, the status bar's Zoom Presets menu,
+/// and the Info panel's Zoom readout with up to 2 decimals and no trailing zeros.
+/// A zoom below 1% (an infinite canvas zooms out to 0.0001%) keeps three significant digits, so it never reads 0%.
 pub fn zoom_label(z: f64, print: Option<f64>) -> String {
-    let s = format!("{:.2}", zoom_display_percent(z, print));
+    let pct = zoom_display_percent(z, print);
+    let decimals = if pct > 0.0 && pct < 1.0 { (2 - pct.log10().floor() as i32).clamp(2, 9) as usize } else { 2 };
+    let s = format!("{pct:.decimals$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{s}%")
 }
@@ -1974,6 +1986,9 @@ mod tests {
         assert_eq!(next_zoom(640.0, true, None, CanvasKind::Standard), 640.0, "a standard canvas stops at 64,000%");
         assert_eq!(next_zoom(max, true, None, infinite), max, "the greatest zoom stays");
         assert_eq!(next_zoom(min, false, None, infinite), min, "the least zoom stays");
+        assert_eq!(zoom_label(min, None), "0.0001%", "the least zoom does not read 0%");
+        assert_eq!(zoom_label(0.005, None), "0.5%");
+        assert_eq!(zoom_label(0.0313, None), "3.13%", "a zoom of 1% or more keeps two decimals");
         // Every step stays in the range and moves the way asked.
         let mut z = 1.0;
         for _ in 0..INFINITE_RUNGS.len() {

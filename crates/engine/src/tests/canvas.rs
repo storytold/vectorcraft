@@ -65,12 +65,77 @@ fn an_infinite_canvas_moves_art_past_the_standard_limit() {
 }
 
 #[test]
+fn transform_each_moves_art_across_an_infinite_canvas() {
+    let far = 0.9 * MAX_COORD_INFINITE;
+    let move_each = json!({"moveH": 2.0 * far});
+    let bounds = |s: &Session| {
+        let st = s.doc().unwrap();
+        st.doc.bounds_of(&st.selection.objects, false).unwrap()
+    };
+
+    let mut infinite = new_doc("infinite");
+    infinite.execute("shape.rectangle", &json!({"x": -far, "y": 20, "width": 60, "height": 60})).unwrap();
+    let before = bounds(&infinite);
+    infinite.execute("object.transformEach", &move_each).unwrap();
+    let after = bounds(&infinite);
+    assert_eq!(after, before + craft_geom::Vec2::new(2.0 * far, 0.0));
+
+    let mut standard = new_doc("standard");
+    rect(&mut standard);
+    let before = bounds(&standard);
+    let e = standard.execute("object.transformEach", &move_each).unwrap_err().to_string();
+    assert!(e.contains("out of range"), "{e}");
+    assert_eq!(bounds(&standard), before);
+}
+
+#[test]
 fn a_shape_drawn_far_out_needs_an_infinite_canvas() {
     let at = json!({"x": 2.0 * MAX_COORD, "y": 10, "width": 60, "height": 60});
     assert!(new_doc("standard").execute("shape.rectangle", &at).is_err());
     let mut s = new_doc("infinite");
     s.execute("shape.rectangle", &at).unwrap();
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1);
+}
+
+#[test]
+fn a_standard_document_leaves_out_a_profiles_far_ruler_origins() {
+    let settings = crate::cmd::newdoc::DocSettings::default();
+    let mut profile = settings.document();
+    profile.canvas = CanvasKind::Infinite;
+    let far = craft_geom::Point::new(2.0 * MAX_COORD, 0.0);
+    let near = craft_geom::Point::new(10.0, 20.0);
+    profile.ruler_origin = far;
+    let id = profile.artboards[0].id;
+    profile.artboard_ruler_origins.insert(id, far.to_vec2());
+    let d = settings.document_from_profile(profile.clone());
+    assert_ne!(d.ruler_origin, far);
+    assert!(d.artboard_ruler_origins.is_empty(), "{:?}", d.artboard_ruler_origins);
+    // Origins within the limit are the profile's.
+    profile.ruler_origin = near;
+    profile.artboard_ruler_origins.insert(id, near.to_vec2());
+    let d = settings.document_from_profile(profile.clone());
+    assert_eq!(d.ruler_origin, near);
+    assert_eq!(d.artboard_ruler_origins.get(&id), Some(&near.to_vec2()));
+    // An infinite document keeps far ones.
+    profile.ruler_origin = far;
+    let infinite = crate::cmd::newdoc::DocSettings { canvas: CanvasKind::Infinite, ..settings };
+    assert_eq!(infinite.document_from_profile(profile).ruler_origin, far);
+}
+
+#[test]
+fn a_line_cut_takes_points_past_the_standard_limit_on_an_infinite_canvas() {
+    // 2e7 is past both the standard canvas and the cut commands' own standard bound of 1e7.
+    let far = 2.0e7;
+    let at = json!({"x": far, "y": 0, "width": 60, "height": 60});
+    let cut = json!({"from": [far + 30.0, -10.0], "to": [far + 30.0, 70.0]});
+    let mut s = new_doc("infinite");
+    s.execute("shape.rectangle", &at).unwrap();
+    let r = s.execute("path.lineCut", &cut).unwrap();
+    assert_eq!(r["ids"].as_array().map(Vec::len), Some(2), "{r}");
+    let mut standard = new_doc("standard");
+    rect(&mut standard);
+    let e = standard.execute("path.lineCut", &cut).unwrap_err().to_string();
+    assert!(e.contains("out of range"), "{e}");
 }
 
 #[test]
@@ -129,11 +194,33 @@ fn a_far_ruler_origin_or_slice_keeps_an_infinite_canvas() {
     s.edit("test", |d, _| {
         d.ruler_origin = craft_geom::Point::ZERO;
         let id = d.alloc_id();
-        d.slices.push(vectorcraft_doc::Slice { id, rect: craft_geom::Rect::new(2.0 * MAX_COORD, 0.0, 2.0 * MAX_COORD + 10.0, 10.0), options: Default::default() });
+        d.slices.push(vectorcraft_doc::Slice {
+            id,
+            rect: craft_geom::Rect::new(2.0 * MAX_COORD, 0.0, 2.0 * MAX_COORD + 10.0, 10.0),
+            options: Default::default(),
+        });
         Ok(())
     })
     .unwrap();
     let e = s.execute("document.setup", &json!({"canvas": "standard"})).unwrap_err().to_string();
     assert!(e.contains("slices: 1"), "{e}");
     assert_eq!(canvas(&s), CanvasKind::Infinite);
+    // An artboard's own ruler origin, which artboard rulers measure from, counts too.
+    s.edit("test", |d, _| {
+        d.slices.clear();
+        let id = d.artboards[0].id;
+        d.artboard_ruler_origins.insert(id, craft_geom::Vec2::new(2.0 * MAX_COORD, 0.0));
+        Ok(())
+    })
+    .unwrap();
+    let e = s.execute("document.setup", &json!({"canvas": "standard"})).unwrap_err().to_string();
+    assert!(e.contains("artboard ruler origins: 1"), "{e}");
+    assert_eq!(canvas(&s), CanvasKind::Infinite);
+    s.edit("test", |d, _| {
+        d.artboard_ruler_origins.clear();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    assert_eq!(canvas(&s), CanvasKind::Standard);
 }

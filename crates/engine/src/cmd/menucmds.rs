@@ -557,6 +557,11 @@ fn unselected_art(s: &mut Session, lock: bool) -> Result<Value> {
 
 // ---------- Transform Each ----------
 
+/// The maximum Move displacement in points, allowing a move across the full canvas.
+pub fn transform_each_move_limit(coord_limit: f64) -> f64 {
+    (2.0 * coord_limit).max(1.0e7)
+}
+
 /// Small deterministic PRNG (xorshift64*) for Transform Each → Random.
 struct Rng(u64);
 impl Rng {
@@ -623,8 +628,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     } else {
         (given("scaleH"), given("scaleV"))
     };
-    let mh = f64_or(p, "moveH", 0.0).clamp(-1.0e7, 1.0e7);
-    let mv = f64_or(p, "moveV", 0.0).clamp(-1.0e7, 1.0e7);
+    let reach = transform_each_move_limit(crate::coord_limit());
+    let mh = f64_or(p, "moveH", 0.0).clamp(-reach, reach);
+    let mv = f64_or(p, "moveV", 0.0).clamp(-reach, reach);
     let rot = f64_or(p, "rotate", 0.0);
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;

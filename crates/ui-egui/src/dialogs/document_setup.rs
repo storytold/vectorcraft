@@ -845,7 +845,7 @@ mod tests {
         let mut panel = setup_panel("General");
         assert_eq!(panel_values(&panel)["canvas"], json!("standard"));
         let before = undo_steps(&panel.app());
-        panel.click_role("Canvas:", Role::COMBO_BOX);
+        panel.click_role("Canvas", Role::COMBO_BOX);
         panel.key(Key::End, Modifiers::NONE);
         panel.key(Key::Enter, Modifiers::NONE);
         assert_eq!(panel_values(&panel)["canvas"], json!("infinite"));
