@@ -940,6 +940,7 @@ fn reserve_threaded_matches(
     }
     let allocated = (|| {
         let mut by_word = std::collections::BTreeMap::<&str, Vec<WordDemand<'_>>>::new();
+        let mut ambiguous_words = std::collections::HashSet::<&str>::new();
         for &j in order {
             if result[j] != ThreadReservation::Unchecked {
                 continue;
@@ -949,6 +950,7 @@ fn reserve_threaded_matches(
                 // spend any occurrence on it, but a word absent from all possible holders is a
                 // confirmed omission even without that allocation.
                 for (word, _) in &words[j] {
+                    ambiguous_words.insert(word);
                     let mut possible = false;
                     for &slot in &eligible[j] {
                         let text = spelled.get(slot)?;
@@ -973,11 +975,13 @@ fn reserve_threaded_matches(
                 for (k, demand) in demands.iter().enumerate() {
                     let cost = demand.slots.len().saturating_add(at.look.as_ref().map_or(0, Vec::len)).saturating_add(1);
                     *budget = budget.checked_sub(cost)?;
-                    if demand.slots == eligible[j] && demand.look == at.look.as_ref()
-                        && let Some(bounds) = demand.bounds.and_then(|b| b.including(cell))
-                    {
-                        repaint = Some((k, bounds));
-                        break;
+                    if demand.look == at.look.as_ref() && let Some(bounds) = demand.bounds.and_then(|b| b.including(cell)) {
+                        // A different compatible grouping might alter which copies consume an
+                        // occurrence. Do not claim a shortage from an ambiguous grouping.
+                        ambiguous_words.insert(word);
+                        if demand.slots == eligible[j] && repaint.is_none() {
+                            repaint = Some((k, bounds));
+                        }
                     }
                 }
             }
@@ -1007,10 +1011,16 @@ fn reserve_threaded_matches(
             }
             let mut assigned = vec![None; demands.len()];
             let mut occupants = std::collections::HashMap::new();
-            for group in 0..demands.len() {
+            for (group, demand) in demands.iter().enumerate() {
                 if assign_demand(group, &demands, &capacities, &mut assigned, &mut occupants, budget)? {
-                    for &object in &demands[group].objects {
+                    for &object in &demand.objects {
                         result[object] = ThreadReservation::Matched;
+                    }
+                } else if !ambiguous_words.contains(word) {
+                    // With distinct single-word demands, maximum assignment establishes an
+                    // actual capacity shortage, even when there are several possible holders.
+                    for &object in &demand.objects {
+                        result[object] = ThreadReservation::Unmatched;
                     }
                 }
             }
@@ -1020,7 +1030,7 @@ fn reserve_threaded_matches(
     if allocated.is_none() {
         // Discard partial results if the complete reservation could not be established.
         for item in &mut result {
-            if *item == ThreadReservation::Matched {
+            if matches!(item, ThreadReservation::Matched | ThreadReservation::Unmatched) {
                 *item = ThreadReservation::Unchecked;
             }
         }
@@ -2387,6 +2397,11 @@ mod tests {
         let mut budget = 0;
         let result = reserve_threaded_matches(&words, &eligible, &[0, 1, 2], &spelled, &mut budget);
         assert!(matches!(result.as_slice(), [ThreadReservation::Unchecked, ThreadReservation::Unchecked, ThreadReservation::Unchecked]));
+        let mut budget = 1000;
+        let shortage = [vec![0, 1], vec![0], vec![1]];
+        let result = reserve_threaded_matches(&words, &shortage, &[0, 1, 2], &spelled[..2], &mut budget);
+        assert_eq!(result.iter().filter(|&&r| r == ThreadReservation::Matched).count(), 2);
+        assert_eq!(result.iter().filter(|&&r| r == ThreadReservation::Unmatched).count(), 1);
     }
 
     /// A threaded frame takes a word of the page as many times as it shows it: the page's "TWO" in
