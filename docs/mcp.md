@@ -12271,7 +12271,7 @@ counts in the document's unit.
 
 Circle Tool Options (`tool.options {tool: "circle"}`, or a double-click on the tool, dialog `circleOptions`) sets the
 tool's options, which `tool.setOption {tool: "circle", values}` also sets and the preferences keep. All are on by
-default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"` and `centerSize` is `"radius"`:
+default except `fromCenter`, `roundSizes` and `tangentToStartPath`, which are off, `color` is `"blue"` and `centerSize` is `"radius"`:
 
 - `center`, `radii` and `diameter` (Show Center, Show Radii, Show Diameter) show or hide the cross at the center, the
   lines from the center to the points, and the diameter: its label and the box on the canvas, which then shows only once
@@ -12295,6 +12295,12 @@ default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"`
   Alt rounds the diameter (twice the distance from the center) to the nearest ruler tick. The tool shows one radius, to
   the pointer. A second click on the center places nothing. The setting in force when the first point is placed applies
   to that circle, and `dragThird` does not apply to it: switching `dragThird` keeps a placed center.
+- `tangentToStartPath` (Tangent to Start Path) on places the first point on the nearest editable path within picking
+  tolerance and constrains the diameter to the normal there. The circle touches the path at that point, on either side.
+  A start away from a path uses the usual Circle behavior. From Center retains its usual behavior because its first
+  point is the center. Alt still rounds the diameter. The setting is taken when the first point is placed.
+  A typed diameter keeps its size. The angle chooses the side of the normal; if it points along the path,
+  the pointer chooses the side, with the path's normal as the tie-break.
 - `centerSize` (Size, in the Control bar while From Center is on) is the size the box shows and takes for a circle drawn
   from its center: `"radius"` or `"diameter"`. Changing it while a size is typed empties the size cell and keeps the angle.
 - `roundSizes` (Round Sizes, a checkbox in the Control bar) on steps the diameter to the rulers' ticks at the current
@@ -21589,7 +21595,18 @@ and when a key has no bounds it is the color count alone. When the colors match,
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
+keys without bounds make 1 step. A fill with a color or gradient against a key with no fill keeps its paint at
+every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
+every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
+gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or
+removes it. When the keys' fills and strokes do not line up row by row, only each key's top fill and top stroke follow
+these rules; the steps take their other rows from the back key until halfway through the color transition and from
+the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
+steps. A pattern fill or stroke against no paint switches halfway through the color transition too. When one of two
+path keys is a single point, the point takes the other key's fills and strokes first (see below), whichever key is
+in front. Where both keys paint a stroke, the point keeps its own, and the two strokes blend as those of any other
+pair of keys do (a pattern still switches halfway through the color transition); a point with no painted stroke shows the other key's stroke on every step. A filled point adds no fill to
+steps toward an unfilled path. `starts` gives, per object, the anchor the blend starts from (as the Blend
 tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
 in a group, in order; an index past the last anchor or an interior anchor on an open path is an error.
 A closed subpath starts at the chosen anchor; an open path's last anchor runs it the other way. Steps
@@ -21709,9 +21726,11 @@ after reversal, including when floating-point rounding makes those offsets disag
 lengths that differ by whole dash periods allow turning when their computed offsets agree; dashes fitted to
 corners allow turning too. An explicitly picked end still sets its key's direction.
 A turned key's contours all reverse. A step takes its arrowheads from the first key until
-halfway through the color transition and from the second after it, and lists its contours so that each head stays
+halfway through the color transition and from the second after it, except that a front key's stroke with a color
+or gradient against a stroke with no paint brings its own arrowheads to every step, and lists its contours so that each head stays
 on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
+When both heads belong to a key's only contour, the start head stays on it.
 When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
