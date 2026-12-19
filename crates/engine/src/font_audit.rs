@@ -1,10 +1,13 @@
 //! Lists, glyph by glyph, the artwork problems that stop or change Create Font export.
+//!
+//! A problem is something that makes export fail, leaves artwork out of a glyph or puts it past an artboard's edge.
+//! Each check runs on the outlines export builds, and a problem in one glyph does not hide the problems of another.
 
 use crate::cmd::bad;
 use crate::font_design::Letters;
 use crate::font_export::{
-    Features, GLYPH_ADVANCE_RANGE, KEY, OutlineSource, artboard_to_font, default_baseline, default_margin, glyph_artboards, outline_path,
-    outline_sources, rounded_advance,
+    Features, GLYPH_ADVANCE_RANGE, KEY, OutlineSource, artboard_to_font, audit_outlines, default_baseline, default_margin, glyph_artboards,
+    outline_path, outline_sources, rounded_advance,
 };
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
@@ -13,12 +16,13 @@ use vectorcraft_doc::Document;
 
 const INVALID_SIZE: &str = "The glyph artboard has an invalid size.";
 const AMBIGUOUS: &str = "Overlapping artboards make the mapping ambiguous.";
-const CENTERED_OUTSIDE: &str = "Artwork crosses this artboard but is centered outside it. Export leaves it out.";
+const CENTERED_OUTSIDE: &str = "Artwork crosses this artboard but is centered outside it. Export does not include it in this glyph.";
 const OUTSIDE: &str = "The outline extends outside its artboard.";
 const ZERO_SIZE: &str = "The outline has zero width or height.";
 const NO_OUTLINE: &str = "This glyph artboard has no filled outline.";
 const MASTER_SKIPPED: &str = "Weight masters with their own issues were not compared with this glyph.";
 const COMPONENTS: &str = "The glyph components could not be built.";
+const COMPONENT_FAILED: &str = "This glyph uses a component that could not be built.";
 const METRIC_COMPONENTS: &str = "Weight masters built from components with custom glyph metrics were not compared with this glyph.";
 
 const METRIC_UNCHECKED: &str = "This glyph uses components with custom glyph metrics, so its outline was not checked against TrueType limits.";
@@ -61,7 +65,7 @@ impl Issues {
     fn add_error(&mut self, ch: char, error: &str) {
         let (message, detail) = error.split_once('\n').unwrap_or((error, ""));
         // Export errors name the glyph on their second line; the issue already carries it.
-        let detail = if detail == ch.to_string() { "" } else { detail };
+        let detail = detail.strip_prefix(ch).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map_or(detail, str::trim_start);
         match known_message(message) {
             Some(message) => self.0.insert((ch, message, detail.into())),
             None => self.0.insert((ch, "The outline cannot be exported.", error.replace('\n', " "))),
@@ -119,17 +123,6 @@ fn known_message(message: &str) -> Option<&'static str> {
     KNOWN.iter().find(|known| **known == message).copied()
 }
 
-fn combine(paths: &[(PathData, FillRule)], keep_single: bool) -> Result<BezPath, String> {
-    if keep_single && let [(path, FillRule::NonZero)] = paths {
-        let path = path.to_bezpath();
-        if path.area() != 0. {
-            return Ok(path);
-        }
-    }
-    let refs: Vec<_> = paths.iter().map(|(path, rule)| (path, *rule)).collect();
-    craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty()).map(|fill| fill.to_bezpath()).map_err(|error| format!("{error:?}"))
-}
-
 fn has_extent(rect: Rect) -> bool {
     rect.width() > 0. && rect.height() > 0.
 }
@@ -177,8 +170,9 @@ pub fn outline_audit(
             (readable, Some(error))
         }
     };
-    let (glyphs, fitted_offsets) = build_glyphs(&advances, &shapes, &composed, auto_space, margin, features, &mut issues);
-    let mut letters = Letters { baseline: baseline as i16, glyphs, plan: Default::default(), fitted_offsets };
+    let glyphs = advances.into_iter().map(|(ch, advance)| (ch, (BezPath::new(), advance))).collect();
+    let mut letters = Letters { baseline: baseline as i16, glyphs, plan: Default::default(), fitted_offsets: Default::default() };
+    build_glyphs(&mut letters, shapes, &composed, auto_space, margin, features, &mut issues);
     // Export gives glyphs with custom metrics their advance before it builds components.
     for (&ch, metric) in &features.glyph_metrics {
         let Some(glyph) = letters.glyphs.get_mut(&ch) else { continue };
@@ -213,24 +207,25 @@ pub fn outline_audit(
         components = build_components(&mut letters, features, &composed, &indices, &mut issues);
         component_error = components.error.take();
     }
-    let mut masters = Features {
+    let masters = Features {
         weight_masters: features.weight_masters.clone(),
         intermediate_masters: features.intermediate_masters.clone(),
         ..Default::default()
     };
-    let mut weight_error = masters.apply(&mut letters).err();
-    // A spacing glyph whose weight master has no advance is reported on that glyph, and the other glyphs are still compared.
-    while let Some(error) = &weight_error {
-        let Some(base) = error_glyph(error).filter(|ch| error.starts_with(SPACING_MASTER) && indices.contains_key(ch)) else { break };
-        let remaining = without_rules_for(&masters, base);
-        if remaining.weight_masters == masters.weight_masters && remaining.intermediate_masters == masters.intermediate_masters {
-            break;
+    // This reads the rules alone. The comparison reports a master without an advance on its glyph.
+    let weight_error = masters.validate_draft(&mut letters, auto_space).err();
+    let composed_metrics: Vec<char> = features.glyph_metrics.keys().copied().filter(|ch| composed.contains(ch)).collect();
+    for &ch in &composed_metrics {
+        let error = format!("Set glyph metrics on the first component instead of the composed glyph.\n{ch}");
+        if indices.contains_key(&ch) {
+            issues.add_error(ch, &error);
+        } else {
+            component_error.get_or_insert(error);
         }
-        issues.add_error(base, error);
-        masters = remaining;
-        weight_error = masters.apply(&mut letters).err();
     }
-    if weight_error.is_none()
+    // The other checks of composed glyphs need the weight families.
+    if composed_metrics.is_empty()
+        && weight_error.is_none()
         && component_error.is_none()
         && let Err(error) = features.check_composed_metrics(None)
     {
@@ -239,21 +234,32 @@ pub fn outline_audit(
             None => component_error = Some(error),
         }
     }
+    let mut placeable: BTreeSet<char> = letters
+        .glyphs
+        .iter()
+        .filter(|&(&ch, (outline, _))| !outline.is_empty() && !composed.contains(&ch) && !issues.blocks(ch))
+        .map(|(&ch, _)| ch)
+        .collect();
     if weight_error.is_none() {
         compare_masters(&mut letters, &components, &mut issues);
+    } else {
+        // A base glyph is placed with its weight masters, which rules that cannot be read do not name.
+        for family in features.weight_master_families() {
+            placeable.remove(&family[0]);
+        }
     }
-    // When nothing else stops export, its checks at the custom bearings decide whether the settings export.
-    if let Some(mut unbuilt) = unbuilt
-        && weight_error.is_none()
-        && component_error.is_none()
-        && issues.0.iter().all(|(_, message, _)| NON_BLOCKING.contains(message))
-    {
-        match export_checks.apply(&mut unbuilt) {
-            Ok(()) => place_metric_glyphs(&mut unbuilt, features, &composed, &mut issues),
-            Err(error) => match error_glyph(&error).filter(|ch| indices.contains_key(ch)) {
+    if let Some(mut unbuilt) = unbuilt {
+        let exports = weight_error.is_none() && component_error.is_none() && issues.0.iter().all(|(_, message, _)| NON_BLOCKING.contains(message));
+        // The bearing of a usable glyph is checked whatever the other glyphs report.
+        if !features.glyph_metrics.is_empty() && (weight_error.is_some() || masters.validate_draft(&mut unbuilt, auto_space).is_ok()) {
+            place_metric_glyphs(&mut unbuilt, features, &placeable, &mut issues);
+        }
+        // When nothing else stops export, its checks at the custom bearings decide whether the settings export.
+        if exports && let Err(error) = export_checks.apply(&mut unbuilt) {
+            match error_glyph(&error).filter(|ch| indices.contains_key(ch)) {
                 Some(ch) => issues.add_error(ch, &error),
                 None => component_error = Some(error),
-            },
+            }
         }
     }
 
@@ -292,7 +298,8 @@ fn measure_artboards(
         if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&width) && !metric_glyphs.contains(&ch) {
             issues.add(ch, INVALID_SIZE);
         }
-        advances.insert(ch, width.clamp(0., f64::from(u16::MAX)) as u16);
+        // Auto Space sets the advance from the outline, and export starts each glyph at 1.
+        advances.insert(ch, if auto_space { 1 } else { width.clamp(0., f64::from(u16::MAX)) as u16 });
         boards.push((ch, r, artboard_to_font(r, baseline, scale)));
     }
     (advances, boards)
@@ -369,91 +376,36 @@ fn source_shape(doc: &Document, boards: &Boards, source: &OutlineSource<'_>, iss
     Some((ch, (data, rule)))
 }
 
-/// Builds each glyph's outline as export does and reports outlines export cannot write.
+/// Builds the glyph outlines with export's own code and reports outlines export cannot write. Drawings with problems
+/// and weight masters without a usable drawing are left out, so the other glyphs are built as if those were fixed.
 fn build_glyphs(
-    advances: &BTreeMap<char, u16>,
-    shapes: &Shapes,
+    letters: &mut Letters,
+    mut shapes: Shapes,
     composed: &BTreeSet<char>,
     auto_space: bool,
     margin: u16,
     features: &Features,
     issues: &mut Issues,
-) -> (BTreeMap<char, (BezPath, u16)>, BTreeMap<char, f64>) {
-    // Export keeps the source contour of a glyph with custom metrics, and of its weight family, instead of the combined fill.
-    let preserve: BTreeSet<char> =
-        if features.glyph_metrics.is_empty() { BTreeSet::new() } else { features.metric_contour_glyphs(false).unwrap_or_default() };
-    // Export checks the origin of a glyph outside a weight family on its own; families are placed together.
-    let bases: BTreeSet<char> = if features.glyph_metrics.is_empty() {
-        BTreeSet::new()
-    } else {
-        features.metric_masters().map(|masters| masters.into_keys().collect()).unwrap_or_default()
-    };
-    let point_bearing = features.true_type_bearings != Some(false);
-    let mut glyphs = BTreeMap::new();
-    let mut fitted_offsets = BTreeMap::new();
-    for (&ch, &advance) in advances {
-        let mut glyph = (BezPath::new(), advance);
-        if let Some(paths) = shapes.get(&ch).filter(|_| !issues.blocks(ch)) {
-            let source = match paths.as_slice() {
-                [(path, FillRule::NonZero)] if preserve.contains(&ch) => Some(path.to_bezpath()),
-                _ => None,
-            };
-            let metric = features.glyph_metrics.get(&ch).map(|metric| (!bases.contains(&ch)).then_some((metric.left_bearing, point_bearing)));
-            match spaced_outline(paths, source, advance, auto_space, margin, metric) {
-                Ok((outline, shift)) => {
-                    glyph = outline;
-                    if shift != 0. && shift.is_finite() {
-                        fitted_offsets.insert(ch, shift);
-                    }
-                }
-                Err(error) => issues.add_error(ch, &error),
-            }
-        }
-        if !glyph.0.is_empty()
-            && let Err(error) = crate::font_design::outline(&glyph.0)
+) {
+    shapes.retain(|&ch, _| !issues.blocks(ch));
+    let drawn = |ch: &char| shapes.contains_key(ch) || composed.contains(ch);
+    let mut families = features.weight_master_families();
+    families.retain_mut(|family| {
+        let base = family.first().is_some_and(drawn);
+        family.retain(drawn);
+        base && family.len() > 1
+    });
+    audit_outlines(letters, shapes, families, auto_space, margin, features, |ch, error| issues.add_error(ch, error));
+    for (&ch, (outline, _)) in &letters.glyphs {
+        if !outline.is_empty()
+            && let Err(error) = crate::font_design::outline(outline)
         {
             issues.add_error(ch, &format!("TrueType could not encode this outline.\n{error}"));
         }
-        if !issues.has(ch) && glyph.0.is_empty() && !composed.contains(&ch) {
+        if !issues.has(ch) && outline.is_empty() && !composed.contains(&ch) {
             issues.add(ch, NO_OUTLINE);
         }
-        glyphs.insert(ch, glyph);
     }
-    (glyphs, fitted_offsets)
-}
-
-/// Combines a glyph's paths, or keeps its source contour, and fits the margins when auto spacing is on. Returns the
-/// outline with its advance and how far fitting moved it, which anchors drawn on the artboard follow in export. A glyph
-/// with custom metrics keeps its advance, and fitting moves only its origin. It keeps its source origin when fitting fails,
-/// or when `metric` holds its bearing and TrueType can place only the source outline at that bearing.
-fn spaced_outline(
-    paths: &[(PathData, FillRule)],
-    source: Option<BezPath>,
-    advance: u16,
-    auto_space: bool,
-    margin: u16,
-    metric: Option<Option<(i16, bool)>>,
-) -> Result<((BezPath, u16), f64), String> {
-    let visible = match &source {
-        Some(source) if !auto_space => source.clone(),
-        _ => combine(paths, !auto_space).map_err(|error| format!("The glyph paths could not be combined.\n{error}"))?,
-    };
-    if auto_space && !visible.is_empty() {
-        let drawn = source.as_ref().unwrap_or(&visible);
-        if let Some(bearing) = metric {
-            let fits = |path: &BezPath| bearing.is_none_or(|(bearing, point)| crate::font_export::true_type_bearing_fits(path, bearing, point));
-            let fitted = crate::font_spacing::fit_origin(drawn, &visible, margin)
-                .ok()
-                .filter(|fitted| fits(fitted) || !fits(drawn))
-                .unwrap_or_else(|| drawn.clone());
-            let shift = fitted.control_box().x0 - drawn.control_box().x0;
-            return Ok(((fitted, advance), shift));
-        }
-        let spaced = crate::font_spacing::spacing_from_visible(drawn, &visible, margin)?;
-        let shift = spaced.0.control_box().x0 - drawn.control_box().x0;
-        return Ok((spaced, shift));
-    }
-    Ok(((visible, advance), 0.))
 }
 
 /// Composed glyphs the master comparison leaves out.
@@ -480,23 +432,6 @@ fn error_glyph(error: &str) -> Option<char> {
 
 /// The weight master error export gives a spacing glyph whose master has no advance.
 const SPACING_MASTER: &str = "Use a weight master with an advance for a spacing glyph.";
-
-/// The weight master rules without those of `base`.
-fn without_rules_for(masters: &Features, base: char) -> Features {
-    let keep = |text: &str| {
-        text.split(',').filter(|rule| rule.split_once('=').and_then(|(input, _)| single_char(input)) != Some(base)).collect::<Vec<_>>().join(",")
-    };
-    Features {
-        weight_masters: keep(&masters.weight_masters),
-        intermediate_masters: masters
-            .intermediate_masters
-            .iter()
-            .map(|(&weight, rules)| (weight, keep(rules)))
-            .filter(|(_, rules)| !rules.trim().is_empty())
-            .collect(),
-        ..Default::default()
-    }
-}
 
 /// The recipe targets in `components` that use `source`, including `source` itself when it is a target.
 fn users_of(components: &str, targets: &[char], source: char) -> Vec<char> {
@@ -590,6 +525,14 @@ fn build_components(
             result.error = Some(error);
             return result;
         }
+        let used: BTreeMap<char, BTreeSet<char>> = affected
+            .iter()
+            .map(|&(target, _)| {
+                let mut sources = BTreeSet::from([target]);
+                let read = crate::font_components::include_sources(&mut sources, &text);
+                (target, if read.is_ok() { sources } else { BTreeSet::new() })
+            })
+            .collect();
         for (target, error) in &affected {
             let (first, rest) = error.split_once('\n').unwrap_or((error, ""));
             if PLACED.contains(&first) && uses_metrics(&text, *target, features) {
@@ -598,6 +541,8 @@ fn build_components(
                 if indices.contains_key(target) {
                     issues.add(*target, METRIC_UNCHECKED);
                 }
+            } else if let Some(component) = failed_component(&affected, &used, *target, error).filter(|_| indices.contains_key(target)) {
+                issues.0.insert((*target, COMPONENT_FAILED, component.to_string()));
             } else if indices.contains_key(target) {
                 match known_message(first) {
                     Some(message) => issues.0.insert((*target, message, rest.into())),
@@ -642,6 +587,15 @@ fn build_components(
     result
 }
 
+/// The component whose own recipe fails when `target` fails with the same `error` only because it uses that component.
+/// `used` holds the glyphs each recipe in `affected` uses, itself included.
+fn failed_component(affected: &[(char, String)], used: &BTreeMap<char, BTreeSet<char>>, target: char, error: &str) -> Option<char> {
+    // Two recipes that use each other form a cycle, and both fail on their own.
+    let depends = |ch: char, other: char| ch != other && used[&ch].contains(&other) && !used[&other].contains(&ch);
+    let failed = || affected.iter().filter(|(_, other)| other == error).map(|&(ch, _)| ch);
+    failed().find(|&ch| depends(target, ch) && !failed().any(|other| depends(ch, other)))
+}
+
 /// Component errors whose outcome depends on where custom bearings place the components.
 const PLACED: [&str; 3] = [
     "Use a smaller component offset.",
@@ -675,9 +629,24 @@ fn compare_masters(letters: &mut Letters, components: &Components, issues: &mut 
     let mut errors = Vec::new();
     let bases: Vec<char> = letters.plan.masters.keys().copied().collect();
     for base in bases {
+        // Export rejects a spacing glyph whose weight master has no advance. Its other masters are still compared.
+        // The advance of a recipe that was not built, or of an artboard with an invalid size, is unknown.
+        let advance = |ch: char| {
+            let known = !components.skipped.contains(&ch) && !issues.0.contains(&(ch, INVALID_SIZE, String::new()));
+            letters.glyphs.get(&ch).filter(|_| known).map(|&(_, advance)| advance)
+        };
+        let unspaced: BTreeSet<char> = if advance(base).is_some_and(|advance| advance > 0) {
+            letters.plan.weight_sources(base).filter(|&master| advance(master) == Some(0)).collect()
+        } else {
+            BTreeSet::new()
+        };
+        letters.plan.drop_weight_sources(base, |master| !unspaced.contains(&master));
+        errors.extend(unspaced.iter().map(|master| (base, format!("{SPACING_MASTER}\n{base}={master}"))));
         if components.metric.contains(&base) {
             let rules: Vec<_> = letters.plan.weight_sources(base).map(|master| format!("{base}={master}")).collect();
-            skipped.push((base, METRIC_COMPONENTS, rules.join(" ")));
+            if !rules.is_empty() {
+                skipped.push((base, METRIC_COMPONENTS, rules.join(" ")));
+            }
             continue;
         }
         if !usable(base) {
@@ -706,23 +675,13 @@ fn compare_masters(letters: &mut Letters, components: &Components, issues: &mut 
     }
 }
 
-/// Converts each glyph with custom metrics at its custom bearing, as export does, and reports outlines that move past
-/// TrueType's coordinate limits. Weight masters that are empty or that components build are left out of the conversion.
-fn place_metric_glyphs(letters: &mut Letters, features: &Features, composed: &BTreeSet<char>, issues: &mut Issues) {
-    for &ch in features.glyph_metrics.keys() {
-        if letters.glyphs.get(&ch).is_none_or(|(outline, _)| outline.is_empty()) {
-            continue;
-        }
-        let glyphs = &letters.glyphs;
-        letters
-            .plan
-            .drop_weight_sources(ch, |master| !composed.contains(&master) && glyphs.get(&master).is_some_and(|(outline, _)| !outline.is_empty()));
-        if crate::font_opentype::base_outline(letters, ch).is_err() {
-            // A weight master placed past the limits fails the conversion too; it is reported on its own glyph.
-            letters.plan.drop_weight_sources(ch, |_| false);
-            if let Err(error) = crate::font_opentype::base_outline(letters, ch) {
-                issues.add_error(ch, &error);
-            }
+/// Converts each `usable` glyph with custom metrics at its custom bearing, as export does, together with its usable
+/// weight masters, and reports outlines that move past TrueType's coordinate limits.
+fn place_metric_glyphs(letters: &mut Letters, features: &Features, usable: &BTreeSet<char>, issues: &mut Issues) {
+    for &ch in features.glyph_metrics.keys().filter(|ch| usable.contains(ch)) {
+        letters.plan.drop_weight_sources(ch, |master| usable.contains(&master));
+        if let Err(error) = features.check_bearing(letters, ch) {
+            issues.add_error(ch, &error);
         }
     }
 }
@@ -940,7 +899,18 @@ mod tests {
         let crossing = glyph_doc(&["A", "B"], vec![shapes::rectangle(Rect::new(100., 100., 700., 300.))])?;
         let found = audit(&crossing, false, &Features::default())?;
         assert_eq!(messages(&found, 'A'), [OUTSIDE]);
-        assert!(messages(&found, 'B').contains(&CENTERED_OUTSIDE), "{:?}", found.issues);
+        // Export writes the artwork in A, so the message speaks of B alone.
+        let crossed = "Artwork crosses this artboard but is centered outside it. Export does not include it in this glyph.";
+        assert!(messages(&found, 'B').contains(&crossed), "{:?}", found.issues);
+
+        // Overlapping artboards with no artwork centered in the overlap still export, so they are not an issue.
+        let mut overlapping = glyph_doc(&["A", "B"], vec![shapes::rectangle(Rect::new(100., 100., 300., 300.))])?;
+        overlapping.artboards[1].rect.x0 = 500.;
+        let square = Node::path(overlapping.alloc_id(), shapes::rectangle(Rect::new(800., 100., 900., 300.)), Appearance::default_art());
+        let layer = overlapping.layers[0].id;
+        overlapping.insert(Some(layer), 1, square).map_err(|error| bad("audit", error.to_string()))?;
+        assert_eq!(export_error(&overlapping, false, &Features::default()), None);
+        assert!(audit(&overlapping, false, &Features::default())?.issues.is_empty());
         Ok(())
     }
 
@@ -1254,8 +1224,8 @@ mod tests {
     }
 
     #[test]
-    fn audit_keeps_the_source_contours_of_glyphs_with_custom_metrics() -> crate::Result<()> {
-        // A square drawn twice in one path combines into one contour, but export keeps both for a glyph with metrics.
+    fn audit_uses_the_contours_export_chooses_for_a_weight_family() -> crate::Result<()> {
+        // A square drawn twice in one path combines into one contour, which matches the heavy square.
         let mut overlapping = BezPath::new();
         for _ in 0..2 {
             overlapping.move_to((100., 100.));
@@ -1268,10 +1238,139 @@ mod tests {
         let doc = glyph_doc(&["A", "B"], vec![PathData::from_bezpath(&overlapping), heavy])?;
         let features = Features { weight_masters: "A=B".into(), ..Default::default() };
         assert!(audit(&doc, true, &features)?.issues.is_empty());
+        // Custom metrics do not change the contours of the family: the combined fills match, and export uses those.
         let metrics = crate::font_opentype::GlyphMetrics { advance: 600, left_bearing: 50 };
-        let features = Features { glyph_metrics: [('A', metrics)].into(), ..features };
+        let custom = Features { glyph_metrics: [('A', metrics)].into(), ..features.clone() };
+        for (auto_space, features) in [(true, &custom), (false, &custom), (false, &features)] {
+            let found = audit(&doc, auto_space, features)?;
+            assert_eq!(export_error(&doc, auto_space, features), None);
+            assert!(found.issues.is_empty(), "{:?}", found.issues);
+        }
+        Ok(())
+    }
+
+    /// The error of a TrueType export of the same drawing with the same settings.
+    fn export_error(doc: &Document, auto_space: bool, features: &Features) -> Option<String> {
+        crate::font_export::collect_with_metrics(doc, "", 800, auto_space, 50, features, "ttf")
+            .and_then(|mut letters| {
+                features.apply(&mut letters)?;
+                crate::font_export::export(&letters, "Audit", "", "ttf")
+            })
+            .err()
+    }
+
+    #[test]
+    fn audit_keeps_the_source_origin_of_a_base_glyph_as_export_does() -> crate::Result<()> {
+        // Fitted to the margin the outline rounds to 200 units wide; drawn at its source origin it is 199 units wide.
+        let paths = vec![shapes::rectangle(Rect::new(0.6, 100., 200.2, 300.)), shapes::rectangle(Rect::new(640.6, 100., 840.2, 300.))];
+        let doc = glyph_doc(&["A", "B"], paths)?;
+        let at = |left_bearing| Features {
+            weight_masters: "A=B".into(),
+            glyph_metrics: [('A', crate::font_opentype::GlyphMetrics { advance: 16000, left_bearing })].into(),
+            ..Default::default()
+        };
+        assert_eq!(export_error(&doc, true, &at(15801)), None);
+        let found = audit(&doc, true, &at(15801))?;
+        assert!(found.issues.is_empty(), "{:?}", found.issues);
+        assert!(export_error(&doc, true, &at(15802)).is_some());
+        let found = audit(&doc, true, &at(15802))?;
+        assert_eq!(messages(&found, 'A'), ["Keep outlines within 16,000 units of the origin."], "{:?}", found.issues);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_compares_an_intermediate_master_when_the_heavy_master_has_no_advance() -> crate::Result<()> {
+        let square = |x: f64| polygon(&[(x + 100., 100.), (x + 300., 100.), (x + 300., 300.), (x + 100., 300.)]);
+        let doc = glyph_doc(&["A", "B", "C"], vec![square(0.), square(640.), polygon(&[(1380., 100.), (1580., 100.), (1580., 300.)])])?;
+        let zero = crate::font_opentype::GlyphMetrics { advance: 0, left_bearing: 100 };
+        let features = Features {
+            weight_masters: "A=B".into(),
+            intermediate_masters: [(600, "A=C".to_string())].into(),
+            glyph_metrics: [('B', zero)].into(),
+            ..Default::default()
+        };
+        let found = audit(&doc, false, &features)?;
+        let a: Vec<_> =
+            found.issues.iter().filter(|issue| issue.character == 'A').map(|issue| (issue.message.as_str(), issue.detail.as_str())).collect();
+        assert!(a.contains(&(SPACING_MASTER, "A=B")), "{a:?}");
+        assert!(a.iter().any(|(message, detail)| message.contains("contour counts") && *detail == "A=C"), "{a:?}");
+        assert_eq!(a.len(), 2, "{a:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_starts_auto_spaced_glyphs_with_exports_advance() -> crate::Result<()> {
+        let mut doc = glyph_doc(&["A", "B"], vec![polygon(&[(100., 100.), (300., 100.), (300., 300.), (100., 300.)])])?;
+        // This width rounds to an advance of 0, which export does not read with Auto Space on.
+        doc.artboards[1].rect.x1 = doc.artboards[1].rect.x0 + 0.3;
+        let features = Features { weight_masters: "A=B".into(), ..Default::default() };
         let found = audit(&doc, true, &features)?;
-        assert!(found.issues.iter().any(|issue| issue.character == 'A' && issue.detail == "A=B"), "{:?}", found.issues);
+        assert_eq!(messages(&found, 'B'), [NO_OUTLINE]);
+        assert_eq!(messages(&found, 'A'), [MASTER_SKIPPED], "{:?}", found.issues);
+        // With Auto Space off the artboard is the problem, and the glyph that uses it is not blamed for the advance.
+        let found = audit(&doc, false, &features)?;
+        assert_eq!(messages(&found, 'B'), [INVALID_SIZE]);
+        assert_eq!(messages(&found, 'A'), [MASTER_SKIPPED], "{:?}", found.issues);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_names_the_failed_component_on_the_glyphs_that_use_it() -> crate::Result<()> {
+        // C is drawn and composed, so its recipe fails, and D and E fail only because they use it.
+        let square = |x: f64| polygon(&[(x + 100., 100.), (x + 300., 100.), (x + 300., 300.), (x + 100., 300.)]);
+        let doc = glyph_doc(&["A", "C", "D", "E"], vec![square(0.), square(640.)])?;
+        let issue = |found: &OutlineAudit, ch| {
+            found.issues.iter().filter(|issue| issue.character == ch).map(|issue| (issue.message.clone(), issue.detail.clone())).collect::<Vec<_>>()
+        };
+        let components = |text: &str| Features { components: text.into(), ..Default::default() };
+        let found = audit(&doc, false, &components("C=A,D=C,E=D"))?;
+        assert_eq!(messages(&found, 'C'), ["Remove drawn outlines from the artboard that uses components."]);
+        for ch in ['D', 'E'] {
+            assert_eq!(issue(&found, ch), [(COMPONENT_FAILED.to_string(), "C".to_string())], "{:?}", found.issues);
+        }
+
+        // Each recipe of a cycle fails on its own.
+        let doc = glyph_doc(&["A", "C", "D"], vec![square(0.)])?;
+        let found = audit(&doc, false, &components("C=D,D=C"))?;
+        for ch in ['C', 'D'] {
+            assert_eq!(messages(&found, ch), ["Use at most eight levels of glyph components without cycles."], "{:?}", found.issues);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_reports_metrics_on_a_composed_glyph_with_invalid_weight_rules() -> crate::Result<()> {
+        let metrics = crate::font_opentype::GlyphMetrics { advance: 600, left_bearing: 50 };
+        let features =
+            Features { components: "C=A".into(), weight_masters: "A=Z".into(), glyph_metrics: [('C', metrics)].into(), ..Default::default() };
+        let found = audit(&doc_with_squares()?, false, &features)?;
+        assert!(found.weight_error.is_some());
+        assert_eq!(messages(&found, 'C'), ["Set glyph metrics on the first component instead of the composed glyph."], "{:?}", found.issues);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_checks_a_custom_bearing_whatever_other_glyphs_report() -> crate::Result<()> {
+        let mut open = BezPath::new();
+        open.move_to((1380., 100.));
+        open.line_to((1580., 100.));
+        open.line_to((1580., 300.));
+        let square = |x: f64| polygon(&[(x + 100., 100.), (x + 300., 100.), (x + 300., 300.), (x + 100., 300.)]);
+        let doc = glyph_doc(&["A", "B", "C"], vec![square(0.), square(640.), PathData::from_bezpath(&open)])?;
+        let far = crate::font_opentype::GlyphMetrics { advance: 600, left_bearing: 15900 };
+        let limit = "Keep outlines within 16,000 units of the origin.";
+        // C is a weight master of A as well, so A is placed with its usable master.
+        for (weights, middle) in [("", None), ("A=B", Some((600, "A=C".to_string()))), ("B=Z", None)] {
+            let features = Features {
+                weight_masters: weights.into(),
+                intermediate_masters: middle.into_iter().collect(),
+                glyph_metrics: [('A', far)].into(),
+                ..Default::default()
+            };
+            let found = audit(&doc, false, &features)?;
+            assert!(messages(&found, 'A').contains(&limit), "{weights}: {:?}", found.issues);
+            assert_eq!(messages(&found, 'C'), ["Close all paths on this artboard."], "{weights}");
+        }
         Ok(())
     }
 

@@ -1979,11 +1979,6 @@ impl MetricOutline {
     }
 }
 
-/// Whether TrueType export can place `path` at a custom left bearing within the coordinate limits.
-pub(crate) fn true_type_bearing_fits(path: &BezPath, bearing: i16, point_bearing: bool) -> bool {
-    MetricOutline::TrueType.validate(path, bearing, point_bearing, || crate::font_design::outline(path)).is_ok()
-}
-
 fn family_origins_valid(
     family: &[char],
     paths: &[&BezPath],
@@ -2392,30 +2387,99 @@ fn collect_outlines(
     let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
     features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, sampled, mut families, master_boards } =
+    let ArtboardMapping { mut letters, boards, sampled, families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
     let shapes = collect_glyph_shapes(doc, &boards, required, false)?;
-    let metric_defaults = matches!(use_for, OutlineUse::MetricDefaults(_));
-    let preserve_metric_contours = if features.glyph_metrics.is_empty() || metric_defaults {
+    let preserve_metric_contours = if features.glyph_metrics.is_empty() || only.is_some() {
         BTreeSet::new()
     } else {
         let allow_incomplete = features.true_type_bearings == Some(false) && matches!(use_for, OutlineUse::Kerning(_));
         features.metric_contour_glyphs(allow_incomplete)?
     };
-    let point_bearing = features.true_type_bearings != Some(false);
-    let metric_outline = MetricOutline::for_use(use_for, point_bearing);
-    let preserve_unspaced = !auto_space && (sample.is_none() || !point_bearing || features.kerning_uses_true_type_outlines(&letters));
-    // Kerning without TrueType measurement compares these paths directly, so it keeps the visible fill there.
-    // CFF kerning converts the outlines first and then resolves their fill, as export does.
-    let kerning_ink = matches!(use_for, OutlineUse::Kerning(_)) && point_bearing && !features.kerning_uses_true_type_outlines(&letters);
     // Weight masters export one contour structure for the whole family, whatever the metrics and spacing.
     let weight_families = features.weight_master_families();
     // Drawings that the sample does not need cannot stop the suggestion, so their errors only skip the family.
     let master_shapes = if master_boards.is_empty() { None } else { Some(collect_glyph_shapes(doc, &master_boards, |_| false, false)?) };
-    let family_shapes = master_shapes.as_ref().unwrap_or(&shapes);
+    let build =
+        OutlineBuild { use_for, auto_space, margin, sample, features, required: &required, preserve_metric_contours, weight_families, families };
+    build_outlines(&mut letters, shapes, master_shapes.as_ref(), build, |_, error| Err(error))?;
+    Ok(letters)
+}
+
+/// Builds the outlines a full TrueType export writes and passes each glyph's error to `report` instead of stopping.
+/// `letters` holds each glyph's advance and `shapes` the drawings export can use. `families` lists each base glyph
+/// with the weight masters that can be compared with it.
+pub(crate) fn audit_outlines(
+    letters: &mut Letters,
+    shapes: BTreeMap<char, Vec<(PathData, FillRule)>>,
+    families: Vec<Vec<char>>,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+    mut report: impl FnMut(char, &str),
+) {
+    let custom_metrics = !features.glyph_metrics.is_empty();
+    let build = OutlineBuild {
+        use_for: OutlineUse::Output("ttf"),
+        auto_space,
+        margin,
+        sample: None,
+        features,
+        required: &|_| true,
+        // Rules that cannot be read name no family, so only the glyphs with custom metrics keep their contours.
+        preserve_metric_contours: if custom_metrics {
+            features.metric_contour_glyphs(true).unwrap_or_else(|_| features.glyph_metrics.keys().copied().collect())
+        } else {
+            BTreeSet::new()
+        },
+        families: if custom_metrics { families.clone() } else { Vec::new() },
+        weight_families: families,
+    };
+    let Ok(()) = build_outlines(letters, shapes, None, build, |ch, error| {
+        report(ch, &error);
+        Ok::<_, std::convert::Infallible>(())
+    });
+}
+
+/// How [`build_outlines`] turns drawings into glyph outlines.
+struct OutlineBuild<'a> {
+    use_for: OutlineUse<'a>,
+    auto_space: bool,
+    margin: u16,
+    sample: Option<&'a str>,
+    features: &'a Features,
+    /// Glyphs that report their errors. Another glyph with an error is left out as unfinished.
+    required: &'a dyn Fn(char) -> bool,
+    /// Glyphs that keep their source contours because their weight family has custom metrics.
+    preserve_metric_contours: BTreeSet<char>,
+    /// Each base glyph with its weight masters.
+    weight_families: Vec<Vec<char>>,
+    /// The weight families whose fitted origins are checked together at their custom bearings.
+    families: Vec<Vec<char>>,
+}
+
+/// Fills `letters` with the outlines of `shapes`. `master_shapes` holds the drawings of the weight families when a
+/// sample leaves some of them out of `shapes`. A glyph whose error `report` accepts keeps an empty outline.
+fn build_outlines<E>(
+    letters: &mut Letters,
+    shapes: GlyphShapes,
+    master_shapes: Option<&GlyphShapes>,
+    build: OutlineBuild<'_>,
+    mut report: impl FnMut(char, String) -> Result<(), E>,
+) -> Result<(), E> {
+    let OutlineBuild { use_for, auto_space, margin, sample, features, required, preserve_metric_contours, weight_families, mut families } = build;
+    let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
+    let metric_defaults = only.is_some();
+    let point_bearing = features.true_type_bearings != Some(false);
+    let metric_outline = MetricOutline::for_use(use_for, point_bearing);
+    let preserve_unspaced = !auto_space && (sample.is_none() || !point_bearing || features.kerning_uses_true_type_outlines(letters));
+    // Kerning without TrueType measurement compares these paths directly, so it keeps the visible fill there.
+    // CFF kerning converts the outlines first and then resolves their fill, as export does.
+    let kerning_ink = matches!(use_for, OutlineUse::Kerning(_)) && point_bearing && !features.kerning_uses_true_type_outlines(letters);
+    let family_shapes = master_shapes.unwrap_or(&shapes);
     // The glyph that metric defaults are for gets custom metrics when they are saved, so it uses the contours export then chooses.
     let custom = |ch| only == Some(ch) || features.glyph_metrics.contains_key(&ch);
     let mut master_contours = family_contours(family_shapes, weight_families.clone(), !kerning_ink, auto_space.then_some(margin), custom);
@@ -2452,7 +2516,10 @@ fn collect_outlines(
         let (outline, visible_for_fit) = source(ch, &paths, master_contours.remove(&ch));
         let outline = match outline {
             Ok(outline) => outline,
-            Err(error) if required(ch) => return Err(error),
+            Err(error) if required(ch) => {
+                report(ch, error)?;
+                continue;
+            }
             Err(_) => continue,
         };
         if let Some(Ok(visible)) = &visible_for_fit
@@ -2464,7 +2531,7 @@ fn collect_outlines(
         outlines.insert(ch, (outline, visible_for_fit));
     }
     // A family drawing that the sample leaves out still moves its family to the visible fill, as in a full export.
-    for (ch, paths) in master_shapes.iter().flatten().filter(|(ch, _)| !outlines.contains_key(*ch)) {
+    for (ch, paths) in master_shapes.into_iter().flatten().filter(|(ch, _)| !outlines.contains_key(*ch)) {
         if let (Ok(outline), Some(Ok(visible))) = source(*ch, paths, master_contours.remove(ch))
             && !visible.is_empty()
             && needs_visible_fallback(*ch, &outline, &visible)
@@ -2489,7 +2556,10 @@ fn collect_outlines(
         if visible_fallbacks.contains(&ch) {
             match visible_for_fit.take() {
                 Some(Ok(visible)) => outline = visible,
-                Some(Err(error)) if required(ch) => return Err(error),
+                Some(Err(error)) if required(ch) => {
+                    report(ch, error)?;
+                    continue;
+                }
                 failed => visible_for_fit = failed,
             }
         }
@@ -2498,10 +2568,17 @@ fn collect_outlines(
         }
         let fit = auto_space && in_sample && metric.is_none();
         if fit {
-            let visible = visible_for_fit.transpose()?;
-            let ink = visible.as_ref().unwrap_or(&outline);
-            if !ink.is_empty() {
-                *glyph = crate::font_spacing::spacing_from_visible(&outline, ink, margin).map_err(|e| format!("{e}\n{ch}"))?;
+            let spaced = visible_for_fit.transpose().and_then(|visible| {
+                let ink = visible.as_ref().unwrap_or(&outline);
+                if ink.is_empty() {
+                    return Ok(None);
+                }
+                crate::font_spacing::spacing_from_visible(&outline, ink, margin).map(Some).map_err(|e| format!("{e}\n{ch}"))
+            });
+            match spaced {
+                Ok(Some(spaced)) => *glyph = spaced,
+                Ok(None) => {}
+                Err(error) => report(ch, error)?,
             }
             continue;
         }
@@ -2529,14 +2606,14 @@ fn collect_outlines(
     // A family that kerning needs can still use the geometry of an unsampled
     // helper. An optional family can influence placement only if export can fit it.
     families.retain(|family| needs_shared_outline(family[0], sample) || !family.iter().any(|ch| unexportable_helpers.contains(ch)));
-    apply_fitted_metric_origins(&mut letters, fitted_origins, features, metric_outline, &families, sample);
+    apply_fitted_metric_origins(letters, fitted_origins, features, metric_outline, &families, sample);
     for (ch, origin) in artboard_origins {
         let shift = letters[&ch].0.control_box().x0 - origin;
         if shift != 0. && shift.is_finite() {
             letters.fitted_offsets.insert(ch, shift);
         }
     }
-    Ok(letters)
+    Ok(())
 }
 
 /// Checks the fitted advance of each `checked` glyph with a finished outline, no custom metrics and no component recipe.

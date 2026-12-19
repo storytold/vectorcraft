@@ -834,14 +834,8 @@ impl Features {
             if letters[&ch].0.is_empty() {
                 continue;
             }
-            let reference = self.bearing_reference(letters, ch, plan.weight_sources(ch))?;
-            plan.bearing_placements.insert(
-                ch,
-                BearingPlacement {
-                    offset: i32::from(metric.left_bearing) - i32::from(reference),
-                    point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
-                },
-            );
+            let placement = self.bearing_placement(letters, ch, metric, plan.weight_sources(ch))?;
+            plan.bearing_placements.insert(ch, placement);
         }
         self.apply_advances(letters);
         // Components use their sources as placed in the font, after custom metrics.
@@ -866,6 +860,34 @@ impl Features {
         }
         letters.plan = plan;
         Ok(())
+    }
+
+    fn bearing_placement(
+        &self,
+        letters: &Letters,
+        ch: char,
+        metric: &GlyphMetrics,
+        masters: impl Iterator<Item = char>,
+    ) -> Result<BearingPlacement, String> {
+        let reference = self.bearing_reference(letters, ch, masters)?;
+        Ok(BearingPlacement {
+            offset: i32::from(metric.left_bearing) - i32::from(reference),
+            point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
+        })
+    }
+
+    /// Converts `ch` at its custom bearing as TrueType export does, together with the weight masters in `letters`'
+    /// plan. Masters that do not convert with the glyph are left to the master comparison.
+    pub(crate) fn check_bearing(&self, letters: &mut Letters, ch: char) -> Result<(), String> {
+        let Some(metric) = self.glyph_metrics.get(&ch) else { return Ok(()) };
+        if base_outline(letters, ch).is_err() {
+            letters.plan.drop_weight_sources(ch, |_| false);
+        }
+        let placement = self.bearing_placement(letters, ch, metric, letters.plan.weight_sources(ch))?;
+        letters.plan.bearing_placements.insert(ch, placement);
+        let placed = base_outline(letters, ch).map(drop);
+        letters.plan.bearing_placements.remove(&ch);
+        placed
     }
 
     fn validate_metrics(&self, letters: &Letters) -> Result<(), String> {

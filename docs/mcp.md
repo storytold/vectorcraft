@@ -232,45 +232,53 @@ during font export, including sources that would cause an export error.
 Placement also avoids the painted bounds of visible groups and layers with
 effects that extend their bounds.
 
-Click **Check Outlines** to check every glyph artboard at once. The report
-has one row per glyph with its problems: open paths, artwork that is not a
-filled path, contours with zero width or height, outlines that cross their
+Click **Check Outlines** to check every glyph artboard at once. A problem is
+something that makes TrueType export fail, leaves artwork out of a glyph, or
+crosses an artboard's edge. The checks use the outlines that export builds. The
+report has one row per glyph with its problems: open paths, artwork that is not
+a filled path, contours with zero width or height, outlines that cross their
 artboard's edge, artwork that crosses an artboard it does not belong to,
-overlapping artboards, invalid artboard sizes, outlines that TrueType cannot
-encode, component recipes that cannot be built, and weight masters whose
-contours do not match. A weight master with problems of its own, or built from
-components with problems, is left out of the comparison, the other masters of
-the glyph are still compared, and the report lists the rules it left out. A
-glyph that components build may have an empty artboard, and its masters are
-compared as the components build them. A recipe that cannot be built is
-reported on its glyph, and the other recipes are still built. A component
-list that cannot be read stops every recipe, as it does in export. Components
-use the custom advance of a glyph with custom metrics, and custom metrics on a
-composed glyph are reported on that glyph. A combining mark anchor without a
-matching base anchor is reported on the mark. Composed glyphs whose components
-have custom glyph metrics are listed: their masters are not compared and their
-outlines are not checked against TrueType limits. When the audit finds nothing
-else that stops export, it runs export's checks of component placement at the
-custom bearings, anchors, weight master anchors and glyph metrics, and reports
-their error. With more than 64 recipes, a recipe error that names no glyph
-stops the comparison of every composed glyph, and so do more than 64 failed
-builds. When a check cannot run, the panel shows its error and does not report
-that no issues were found. Click a glyph in the report to open its artboard.
+artwork centered where artboards overlap, invalid artboard sizes, outlines that
+TrueType cannot encode, component recipes that cannot be built, and weight
+masters whose contours do not match. Artboards that overlap without artwork
+centered in the overlap are not reported, because each glyph still exports. A
+weight master with problems of its own, or built from components with problems,
+is left out of the comparison, the other masters of the glyph are still
+compared, and the report lists the rules it left out. A glyph that components
+build may have an empty artboard, and its masters are compared as the
+components build them. A recipe that cannot be built is reported on its glyph,
+the glyphs that use that glyph name it, and the other recipes are still built.
+A component list that cannot be read stops every recipe, as it does in export.
+Components use the custom advance of a glyph with custom metrics, and custom
+metrics on a composed glyph are reported on that glyph. A combining mark anchor
+without a matching base anchor is reported on the mark. Composed glyphs whose
+components have custom glyph metrics are listed: their masters are not compared
+and their outlines are not checked against TrueType limits. When the audit
+finds nothing else that stops export, it runs export's checks of component
+placement at the custom bearings, anchors, weight master anchors and glyph
+metrics, and reports their error. With more than 64 recipes, a recipe error
+that names no glyph stops the comparison of every composed glyph, and so do
+more than 64 failed builds. When a check cannot run, the panel shows its error
+and does not report that no issues were found. Click a glyph in the report to
+open its artboard.
 `document.auditFontOutlines` accepts optional `sequence`, `baseline`,
 `autoSpace`, `margin`, and `features` with `weightMasters`,
 `intermediateMasters`, `glyphMetrics`, `components`, `baseAnchors`,
 `markAnchors` and `trueTypeBearings`, and uses the saved settings for omitted
-options. Glyphs with `glyphMetrics` keep their source contours, as they do in
-export. With `autoSpace` on, they keep their custom advance and only their
-origin is fitted to the margin. Their outlines are checked against TrueType
-limits at their custom bearing. It returns `issues`, each with `character`,
-the zero-based artboard `index`, `message` and `detail`; `weightError`, which
-holds an invalid weight master rule; and `componentError`, which holds a
-component recipe, anchor or glyph metrics error that names no mapped glyph. A
-spacing glyph whose weight master has no advance is reported on that glyph,
-and the other glyphs are still compared. While `weightError` is set, no master
-contours are compared, and the recipes a `componentError` affects are not
-compared. The command does not change the drawing.
+options. A supplied `features` object replaces the saved features: its omitted
+fields use their defaults, so include the saved fields you want to keep, and
+`features: {}` checks without any. With `autoSpace` on, glyphs with
+`glyphMetrics` keep their custom advance and only their origin is fitted to the
+margin. Their outlines are checked against TrueType limits at their custom
+bearing, whatever the other glyphs report. It returns `issues`, each with
+`character`, the zero-based artboard `index`, `message` and `detail`;
+`weightError`, which holds an invalid weight master rule; and `componentError`,
+which holds a component recipe, anchor or glyph metrics error that names no
+mapped glyph. A spacing glyph whose weight master has no advance is reported on
+that glyph, and its other masters and the other glyphs are still compared.
+While `weightError` is set, no master contours are compared and no base glyph
+of a weight master rule is checked at its custom bearing. The recipes a
+`componentError` affects are not compared. The command does not change the drawing.
 
 Choose a **Character set** in **Glyph coverage** to check one of the built-in
 sets or a custom set. The built-in sets are:
