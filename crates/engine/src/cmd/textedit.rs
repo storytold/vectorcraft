@@ -1156,7 +1156,8 @@ impl CharChange {
 
 /// Type › Enable Missing Glyph Protection: after a font change, the characters of `runs` their new
 /// font has no glyph for, but their font `before` the change had, keep that font: its family,
-/// style, version and Variable Font settings. Returns the byte ranges that kept their font, in order.
+/// style, version and Variable Font settings. A letter and its marks, which layout draws in one
+/// font, keep it together. Returns the byte ranges that kept their font, in order.
 pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>) -> Vec<(usize, usize)> {
     fn chars(runs: &[TextRun]) -> impl Iterator<Item = (usize, char, &CharStyle)> {
         runs.iter()
@@ -1169,24 +1170,49 @@ pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>
     }
     let db = vectorcraft_text::FontDb::global();
     let mut faces = std::collections::HashMap::new();
-    let mut covers = |st: &CharStyle, c: char| {
+    let mut covers = |st: &CharStyle, drawn: &[char]| {
         let face = faces
             .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone()))
             .or_insert_with(|| db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()));
-        face.as_ref().map(|f| f.covers(c))
+        face.as_ref().map(|f| drawn.iter().all(|c| f.covers(*c)))
     };
+    let text: Vec<_> = chars(before).zip(chars(runs)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
+    let mut rest = text.as_slice();
     // Byte ranges that keep a font (family, style, version and Variable Font settings).
     let font = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_axes.clone());
     let mut keep: Vec<(usize, usize, &CharStyle)> = vec![];
-    for ((at, c, old), (_, _, new)) in chars(before).zip(chars(runs)) {
-        let changed = (&old.font_family, &old.font_style) != (&new.font_family, &new.font_style);
-        if !changed || c.is_whitespace() || c.is_control() || covers(new, c) != Some(false) || covers(old, c) != Some(true) {
+    for (len, capitals) in vectorcraft_text::drawn_clusters(runs) {
+        let (cluster, after) = rest.split_at(len.min(rest.len()));
+        rest = after;
+        if cluster
+            .iter()
+            .all(|(_, c, old, new)| c.is_whitespace() || c.is_control() || (&old.font_family, &old.font_style) == (&new.font_family, &new.font_style))
+        {
             continue;
         }
-        let end = at + c.len_utf8();
-        match keep.last_mut() {
-            Some((_, e, st)) if *e == at && font(st) == font(old) => *e = end,
-            _ => keep.push((at, end, old)),
+        // Both fonts are checked for the characters drawn after the change: the digit of the
+        // numeral system, and the capitals in All Caps and Small Caps.
+        let drawn = |piece: &[(usize, char, &CharStyle, &CharStyle)]| -> Vec<char> {
+            let typed: String = piece.iter().map(|(_, c, ..)| *c).collect();
+            let digits = piece.first().map(|(.., new)| new.digits).unwrap_or_default();
+            let drawn = vectorcraft_text::drawn_chars(&typed, digits);
+            if capitals { drawn.flat_map(char::to_uppercase).collect() } else { drawn.collect() }
+        };
+        // A cluster keeps its font as a whole when one font had all of it, else character by character.
+        let had_one_font = cluster.windows(2).all(|w| matches!(w, [a, b] if font(a.2) == font(b.2)))
+            && cluster.first().is_some_and(|(_, _, old, _)| covers(old, &drawn(cluster)) == Some(true));
+        for piece in cluster.chunks(if had_one_font { len.max(1) } else { 1 }) {
+            let ([(at, _, old, new), ..], [.., (last_at, last, ..)]) = (piece, piece) else { continue };
+            let blank = piece.iter().all(|(_, c, ..)| c.is_whitespace() || c.is_control());
+            let drawn = drawn(piece);
+            if blank || covers(new, &drawn) != Some(false) || covers(old, &drawn) != Some(true) {
+                continue;
+            }
+            let (at, end) = (*at, last_at + last.len_utf8());
+            match keep.last_mut() {
+                Some((_, e, st)) if *e == at && font(st) == font(old) => *e = end,
+                _ => keep.push((at, end, old)),
+            }
         }
     }
     let kept = keep.iter().map(|(a, b, _)| (*a, *b)).collect();
