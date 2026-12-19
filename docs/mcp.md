@@ -14257,7 +14257,9 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   and are dimmed, and Cmd+Shift+= zooms in, as Cmd+= does. In general, when the command a Shift+= chord is bound to is
   dimmed, the press runs what the same chord without Shift is bound to.
 - `missingGlyphProtection` (on by default): `text.setStyle` and `text.setRangeStyle` changing the font leave the
-  characters the new font has no glyph for in the font that had one. A letter and its marks stay in one font. All Caps
+  characters the new font has no glyph for in the font that had one. A letter and its marks keep the old font together
+  when the old font has all of them and the new font does not. When the old font lacks one of them, or they were in
+  different fonts, each is checked on its own, so the letter and a mark can end up in different fonts. All Caps
   type and the lowercase letters of Small Caps type are checked as the capitals they are drawn in.
 - `keepPointTypeInPlace` (off by default): Preferences › Type › Keep Point Type in Place When Changing Alignment. On,
   the alignment buttons of the Paragraph panel, the Control bar and the Properties panel, the alignment shortcuts
