@@ -297,7 +297,7 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
     if !app.session.active().is_some_and(|st| st.is_dirty()) {
         // `saves_quietly` allowed the save for the pending draft alone. Nothing to validate: the
         // save that follows is File → Save's in-place one, which `saves_quietly` has checked.
-        let _ = crate::panels::svg_source::flush_for_save(app, |_| Ok(()));
+        let _ = crate::panels::svg_source::prepare_for_save(app, |_| Ok(()));
         if !app.session.active().is_some_and(|st| st.is_dirty()) {
             return false;
         }

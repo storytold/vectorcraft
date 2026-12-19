@@ -54,6 +54,96 @@ pub struct HistoryEntry {
     pub(crate) appearance_item_changed: bool,
     /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
     pub(crate) appearance_item_remaps: u64,
+    /// What Transform Again repeated on this step's `doc` side: put back by Undo and Redo while
+    /// General › Transform Again Follows Undo History is on.
+    pub(crate) transform_again: TransformAgain,
+}
+
+/// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
+/// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
+/// share one snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TransformAgain(Option<Arc<RepeatSnapshot>>);
+
+#[derive(Debug, PartialEq)]
+struct RepeatSnapshot {
+    transform: Option<crate::LastTransform>,
+    perspective: Option<serde_json::Value>,
+}
+
+impl TransformAgain {
+    /// What Transform Again repeated at the current undo history state. Use the saved value
+    /// ([`crate::DocState::history_transform_again`]) when present, otherwise use the live value.
+    pub(crate) fn at(st: &mut crate::DocState) -> Self {
+        st.history_transform_again.clone().unwrap_or_else(|| st.live_transform_again())
+    }
+
+    /// Capture the live repeat, reusing the cached allocation while the values match.
+    pub(crate) fn capture(&self, transform: &Option<crate::LastTransform>, perspective: &Option<serde_json::Value>) -> Self {
+        if transform.is_none() && perspective.is_none() {
+            return Self::default();
+        }
+        if self.0.as_ref().is_some_and(|saved| saved.transform == *transform && saved.perspective == *perspective) {
+            return self.clone();
+        }
+        Self(Some(Arc::new(RepeatSnapshot { transform: transform.clone(), perspective: perspective.clone() })))
+    }
+
+    /// Whether `self` and `other` are the same snapshot, not only equal ones.
+    #[cfg(test)]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        matches!((&self.0, &other.0), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    /// Update the live repeat state. A plain transform replaces both values, and a perspective
+    /// transform alone leaves the plain transform intact. When the edit adds or extends a history
+    /// step, that state now repeats the new transform. Otherwise, keep its previous repeat value.
+    pub(crate) fn record(st: &mut crate::DocState, edited: bool, transform: Option<crate::LastTransform>, perspective: Option<serde_json::Value>) {
+        st.history_transform_again = (!edited).then(|| Self::at(st));
+        if transform.is_some() {
+            st.last_transform = transform;
+        }
+        st.last_perspective = perspective;
+    }
+
+    /// `st` goes to a history state at which Transform Again repeated this. With `follow`
+    /// (General › Transform Again Follows Undo History) on, Transform Again repeats it from now on;
+    /// off, Transform Again repeats what it did, and `st` keeps this for the steps it records next.
+    pub(crate) fn go_to(self, st: &mut crate::DocState, follow: bool) {
+        if follow {
+            match &self.0 {
+                Some(saved) => {
+                    if st.last_transform != saved.transform {
+                        st.last_transform.clone_from(&saved.transform);
+                    }
+                    if st.last_perspective != saved.perspective {
+                        st.last_perspective.clone_from(&saved.perspective);
+                    }
+                }
+                None => {
+                    st.last_transform = None;
+                    st.last_perspective = None;
+                }
+            }
+            st.cache_transform_again(self);
+            st.history_transform_again = None;
+        } else {
+            st.history_transform_again = Some(self);
+        }
+    }
+
+    /// Go back to a history state, as a canceled undo group or scope does, where Transform Again
+    /// repeated `live` and the state's own value ([`crate::DocState::history_transform_again`]) was
+    /// `history`. With `follow` on, both are put back as they were. Off, Transform Again repeats what
+    /// it does now, and the state keeps its value for the steps recorded next.
+    pub(crate) fn restore(st: &mut crate::DocState, live: Self, history: Option<Self>, follow: bool) {
+        if follow {
+            live.go_to(st, true);
+            st.history_transform_again = history;
+        } else {
+            history.unwrap_or(live).go_to(st, false);
+        }
+    }
 }
 
 impl Clone for HistoryEntry {
@@ -80,6 +170,7 @@ impl Clone for HistoryEntry {
             appearance_item: self.appearance_item.clone(),
             appearance_item_changed: self.appearance_item_changed,
             appearance_item_remaps: self.appearance_item_remaps,
+            transform_again: self.transform_again.clone(),
         }
     }
 }
@@ -140,6 +231,7 @@ impl HistoryEntry {
             appearance_item: None,
             appearance_item_changed: false,
             appearance_item_remaps: 0,
+            transform_again: TransformAgain::default(),
         }
     }
 
@@ -194,6 +286,7 @@ impl HistoryEntry {
             appearance_item: None,
             appearance_item_changed: false,
             appearance_item_remaps: 0,
+            transform_again: TransformAgain::default(),
         }
     }
 

@@ -2123,11 +2123,19 @@ fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &Ha
     None
 }
 
+/// Validate before discarding a dialog preview or applying a pending draft, then snapshot the save.
+fn prepare_save(app: &mut VectorcraftApp, plan: SavePlan) -> vectorcraft_engine::Result<(fileio::SaveJob, Option<&'static str>)> {
+    let draft_note = crate::panels::svg_source::prepare_for_save(app, |session| plan.validate(session))?;
+    let job = fileio::save_job(&mut app.session, plan)?;
+    Ok((job, draft_note))
+}
+
 /// Write a planned save through the services and report it in the status bar.
 /// With Background Save on, the file is encoded and written from a snapshot off the UI thread
 /// ([`background`]): this returns `{path, background: true, status, format, warnings}` at once
 /// (`warnings`: any omitted SVG Source draft, what the format loses, and notes on the save's params),
 /// and the document takes the file (and counts as saved, as of the snapshot) once it is written.
+/// Validate against the confirmed document before canceling a dialog preview.
 /// A file it writes beside the one at its path that is there already, and that the document's last
 /// save did not write, is asked about before anything is written; `again` (a command and its params)
 /// runs the save again once the question's OK allows it ([`ask_to_replace_files`]).
@@ -2161,12 +2169,7 @@ fn write_plan(
         (Arc::clone(&stamp), stamp)
     };
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
-    // Refuse invalid requests before applying a draft or writing a snapshot.
-    let (job, draft_note) = (|| {
-        let draft_note = crate::panels::svg_source::flush_for_save(app, |session| plan.validate(session))?;
-        fileio::save_job(&mut app.session, plan).map(|job| (job, draft_note))
-    })()
-    .map_err(|e| {
+    let (job, draft_note) = prepare_save(app, plan).map_err(|e| {
         let reason = match &e {
             EngineError::BadParams { msg, .. } => msg.clone(),
             e => e.to_string(),
