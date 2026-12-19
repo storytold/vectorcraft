@@ -592,6 +592,7 @@ impl Session {
         self.stamp_activated(i);
         self.sync_opened_composite_fonts(i);
         self.sync_front_profiles();
+        self.evaluate_plugin_art(i);
         if self.depth == 0
             && let Some(label) = self.explicit_undo_group.clone()
         {
@@ -671,6 +672,7 @@ impl Session {
             self.sync_opened_composite_fonts(index);
             self.sync_front_profiles();
         }
+        self.evaluate_plugin_art(index);
         true
     }
 
@@ -871,7 +873,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             cmd::maskedit::sync(d);
         }
     });
-    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+    let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
@@ -879,8 +881,10 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     changed || sampled_changed
 }
 
-/// Stage sampling and everything it invalidates together, outside edit history.
-fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+/// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
+/// whether the document changed. Stage sampling and everything it invalidates together, outside
+/// edit history.
+pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::RenderInputs) -> Result<bool> {
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
@@ -891,7 +895,7 @@ fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
         &st.doc,
         &HashSet::new(),
         &mut cmd::textwrap::WrapRefreshBudget::new(),
-        true,
+        Some(inputs),
     )?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);

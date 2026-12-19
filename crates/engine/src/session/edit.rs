@@ -75,7 +75,7 @@ pub(super) fn refresh_repeater_dependents(
     before: &Document,
     placed_backdrops: &HashSet<NodeId>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
-    fonts_changed: bool,
+    inputs: Option<cmd::repeater::RenderInputs>,
 ) -> Result<()> {
     let same_symbol_editor = doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
     let mut previous = None;
@@ -85,7 +85,7 @@ pub(super) fn refresh_repeater_dependents(
         let baseline = previous.as_deref().unwrap_or(before);
         // Sampling needs the earlier artwork to detect invalidation. Layout has already
         // caught up and only needs to follow changes made by this pass.
-        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, fonts_changed)? {
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, inputs)? {
             Some(doc) => doc,
             None if previous.is_some() => doc.clone(),
             None => return Ok(()),
@@ -365,7 +365,7 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, false)?;
+    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     Ok((resolved, snapped))
 }
 

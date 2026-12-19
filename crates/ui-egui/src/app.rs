@@ -801,6 +801,9 @@ impl VectorcraftApp {
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
         self.session.poll_fonts();
+        // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
+        // same way. One that installs below is followed in the frame it asks for.
+        self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
