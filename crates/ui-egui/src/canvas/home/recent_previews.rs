@@ -40,7 +40,7 @@ impl RecentPreviews {
     }
 
     fn with_jobs(ctx: &egui::Context, jobs: Arc<dyn Jobs>) -> Self {
-        let thumbnails = Thumbnails::in_context(ctx, "vectorcraft.home.recent-previews", ThumbnailOptions::new().lanes(1));
+        let thumbnails = Thumbnails::in_context(ctx, "vectorcraft.home.recent-previews", ThumbnailOptions::new().lanes(1).jobs(jobs.clone()));
         let ctx = Arc::new(ctx.clone());
         let repaint = Arc::downgrade(&ctx);
         let viewport = ctx.viewport_id();
@@ -163,8 +163,7 @@ impl ThumbSource<ThumbKey> for RecentPreviews {
                 if !allowed() || FileStamp::at(&path) != Some(stamp) {
                     return Ok(LoadedPicture::Blank);
                 }
-                let picture =
-                    vectorcraft_quicklook::read_file(&path, MAX_FILE).and_then(|bytes| vectorcraft_quicklook::thumbnail(&bytes, side, side));
+                let picture = vectorcraft_quicklook::thumbnail_from_file(&path, MAX_FILE, side, side);
                 let Ok(picture) = picture else { return Ok(LoadedPicture::Blank) };
                 if cancel.is_cancelled()
                     || !allowed()
