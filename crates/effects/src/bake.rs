@@ -144,9 +144,9 @@ thread_local! {
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
     /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
-    /// generate ([`bake_distorted_repeater`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
+    /// generate ([`charged_to_repeaters`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// Whether [`bake_distorted_repeater`] is baking a distorted Repeater's copies, whose own
+    /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
     /// distorted Repeaters are charged to that Repeater's allowance.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -176,34 +176,34 @@ fn is_distorted_repeater(n: &Node) -> bool {
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
 /// boundary's effects, followed by the Repeater's own, with its attributes, and the knockout
 /// between the copies off, as the canvas draws them. Writers expand a Repeater without the
-/// boundary's effects. The objects generated for it, the live objects in its copies included, are
-/// charged to [`REPEATER_LEFT`]. `None` for other objects, inside an object the export leaves out
-/// ([`UNWRITTEN`]), and when they do not fit there; the Repeater then stays as it is.
+/// boundary's effects. `None` for other objects and inside an object the export leaves out
+/// ([`UNWRITTEN`]).
 fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
     }
-    let build = |d: &mut Document| {
-        let mut m = crate::expanded_live_group(Some(d), n);
-        m.appearance.effects.extend(n.appearance.effects.iter().cloned());
-        m.extras_mut().attrs = n.extras().attrs.clone();
-        m.knockout = Knockout::Off;
-        bake_node(d, &m).unwrap_or(m)
-    };
-    if IN_REPEATER.with(std::cell::Cell::get) {
-        return Some(build(d));
-    }
+    let mut m = crate::expanded_live_group(Some(d), n);
+    m.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    m.extras_mut().attrs = n.extras().attrs.clone();
+    m.knockout = Knockout::Off;
+    Some(bake_node(d, &m).unwrap_or(m))
+}
+
+/// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
+/// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
+/// then stays as it is.
+fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     IN_REPEATER.with(|c| c.set(true));
     let baked = vectorcraft_doc::live::with_placement_work(&mut left, || {
-        let m = build(d);
-        let used = m.count_with_masks();
+        let m = bake();
+        let used = m.as_ref().map_or(0, Node::count_with_masks);
         (m, used)
     });
     IN_REPEATER.with(|c| c.set(false));
     REPEATER_LEFT.with(|c| c.set(Some(left)));
-    baked.map(|(m, _)| m)
+    baked.and_then(|(m, _)| m)
 }
 
 /// `f` run for an object one level deeper ([`LEVEL`]) than the one being baked.
@@ -424,6 +424,10 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // An object whose own mask's art alone holds placed instances stays as it is here.
     if n.is_ruler_guide() || !(needs_bake(n) || placed_symbol_in(n, false)) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
+    }
+    // A distorted Repeater is charged once, whichever of its effects is baked first below.
+    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
+        return charged_to_repeaters(|| bake_object(d, n));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = n.separate_type_path()
