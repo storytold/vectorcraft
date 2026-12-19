@@ -339,12 +339,13 @@ fn unmoved(s: &Session, ids: &[NodeId], still: impl Fn(&PerspectiveGrid, Plane, 
 }
 
 /// Remember `again` (`perspective.transform` params) for Object › Transform › Transform Again, once
-/// the drag that made it is committed.
-fn record_again(s: &mut Session, again: Value) -> Result<()> {
+/// the drag that made it is committed. `edited`: the move changed the document, so the history
+/// state it made repeats it ([`crate::history::TransformAgain::record`]).
+fn record_again(s: &mut Session, again: Value, edited: bool) -> Result<()> {
     let st = s.doc_mut()?;
     match &mut st.interaction {
         Some(it) => it.perspective_again = Some(again),
-        None => st.last_perspective = Some(again),
+        None => crate::history::TransformAgain::record(st, edited, None, Some(again)),
     }
     Ok(())
 }
@@ -466,7 +467,7 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
             false => g.plane_delta(pl, depth, from, to).map(|dv| json!({"matrix": matrix_json(Affine::translate(snapped(pl, dv))), "copy": copy})),
         };
         if let Some(a) = again {
-            record_again(s, a)?;
+            record_again(s, a, first_still.is_none())?;
         }
     }
     Ok(ids_json(&targets))
@@ -492,12 +493,13 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     // An identity without a copy moves no object that is in perspective already: then the document
     // and its undo history stay as they are, and Transform Again repeats the identity.
     let identity = !copy && m == Affine::IDENTITY && dz == 0.0;
-    let targets = if identity && unmoved(s, &ids, |g, pl, depth| g.transform_map(pl, depth, m, dz).is_some())?.is_some() {
+    let still = identity && unmoved(s, &ids, |g, pl, depth| g.transform_map(pl, depth, m, dz).is_some())?.is_some();
+    let targets = if still {
         ids
     } else {
         persp_edit(s, if copy { "Copy in Perspective" } else { "Transform in Perspective" }, &ids, fallback, copy, &step)?.0
     };
-    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}))?;
+    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}), !still)?;
     Ok(ids_json(&targets))
 }
 

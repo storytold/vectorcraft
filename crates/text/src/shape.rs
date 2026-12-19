@@ -1400,6 +1400,17 @@ pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '
     craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
 }
 
+/// The characters one face needs to draw all of `text` in style `st`: those of [`drawn_chars`],
+/// which the layout picks a face by, and the capitals it then draws in that face for All Caps, and
+/// for the lowercase letters of synthesized Small Caps.
+pub fn cased_chars<'a>(text: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+    let (all_caps, small_caps) = (st.all_caps, st.small_caps.is_some());
+    drawn_chars(text, st.digits).flat_map(move |c| {
+        let capitals = (all_caps || (small_caps && c.is_lowercase())).then(|| c.to_uppercase());
+        std::iter::once(c).chain(capitals.into_iter().flatten())
+    })
+}
+
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
 fn in_face(map: Option<&Charmap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
