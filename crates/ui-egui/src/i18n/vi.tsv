@@ -502,6 +502,7 @@ font-technology	Variable	Biến thiên
 	Changes made since it was last saved will be lost.	Các thay đổi kể từ lần lưu cuối sẽ bị mất.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Thay đổi các cài đặt này sẽ ảnh hưởng đến diện mạo hiệu ứng raster khi xuất, làm phẳng hoặc mở rộng.
 	Channel	Kênh
+	Channels	Kênh
 	Channel 1	Kênh 1
 	Channel 2	Kênh 2
 	Channel 3	Kênh 3

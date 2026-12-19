@@ -206,7 +206,7 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         return m;
     };
     let key = (st.uid, st.revision);
-    // The link watcher's last scan: nothing here reads files.
+    // Missing-link marks use only the link watcher's last scan.
     m.missing = missing_links(st, view);
     if fades && let Some(shown) = app.view() {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
@@ -234,8 +234,25 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         m.arm_color = st.doc.layer_color(id);
     }
     if tiling_gate {
-        // Settings that can't print have no pages to show.
-        let pages = cached(&mut app.canvas.print_tiling, key, || vectorcraft_engine::cmd::printtiling::pages(&st.doc).unwrap_or_default());
+        // External PPD contents can change without a document revision. Keep failures cached,
+        // retrying once a second, while any changed file stamp refreshes immediately.
+        let ppd = st.doc.print_setup.as_ref().and_then(|s| s["ppd"]["path"].as_str()).map(str::trim).filter(|p| !p.is_empty());
+        let stamp = app.canvas.print_ppd_watch.stamp(ppd.unwrap_or_default());
+        let now = crate::print::PpdInstant::now();
+        if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
+            app.canvas.print_tiling = None;
+        }
+        let trim = vectorcraft_render::effects::stroke::trim_key();
+        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
+            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+            app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
+            result.unwrap_or_default()
+        });
+        if ppd.is_some()
+            && let Some(ctx) = &app.ui_ctx
+        {
+            ctx.request_repaint_after(crate::print::PPD_RETRY);
+        }
         m.tiles = tiles_of(&pages, view);
         for page in pages.iter() {
             let boxes = if page.printed { &mut m.tile_boxes } else { &mut m.tile_boxes_dim };
@@ -267,12 +284,18 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
 /// is the active document's ([`super::plugin_overlays`]); kept in [`crate::CanvasCache::plugin_overlays`].
 fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
     let uid = app.session.active().map(|st| st.uid as usize);
-    let frame = app.canvas.shown.as_ref().filter(|_| uid.is_some() && app.canvas.key.as_ref().map(|k| k.doc) == uid);
-    let Some((doc, opts)) = frame else {
+    let key = app.canvas.key.as_ref().filter(|key| Some(key.doc) == uid);
+    let Some(((doc, opts), key)) = app.canvas.shown.as_ref().zip(key) else {
         app.canvas.plugin_overlays = None;
         return Vec::new();
     };
-    let o = super::plugin_overlays::PluginOverlays::of_frame(app.canvas.plugin_overlays.take(), doc, opts, OVERLAY_MAX_ANCHORS);
+    let o = super::plugin_overlays::PluginOverlays::of_frame(
+        app.canvas.plugin_overlays.take(),
+        doc,
+        opts,
+        key.trim_inner_stroke_lobes,
+        OVERLAY_MAX_ANCHORS,
+    );
     let shown = o.overlays().cloned().collect();
     app.canvas.plugin_overlays = Some(o);
     shown
@@ -314,7 +337,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
 }
 
 /// The cached value of `slot` for `key`, made by `make` when the slot holds another key.
-fn cached<T>(slot: &mut Option<((u64, u64), Arc<T>)>, key: (u64, u64), make: impl FnOnce() -> T) -> Arc<T> {
+fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl FnOnce() -> T) -> Arc<T> {
     if let Some((k, v)) = slot
         && *k == key
     {

@@ -12,7 +12,7 @@ workspace = true
 craft-geom = { workspace = true }
 vectorcraft-three-d = { workspace = true }
 vectorcraft-doc = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-plugins = { workspace = true }
 vectorcraft-trace = { workspace = true }
@@ -31,6 +31,7 @@ craft-raster3d = { workspace = true }
 craft-raster3d = { workspace = true, features = ["parallel"] }
 
 [dev-dependencies]
+proptest = { workspace = true }
 vectorcraft-color = { workspace = true }
 # A face built in code from the bundled Source Sans 3 (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }

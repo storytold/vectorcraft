@@ -116,6 +116,7 @@ fn guide_card(app: &mut VectorcraftApp, ui: &mut Ui) {
     let card = Button::new(tl!("Quick skill guide"))
         .icon(IconSpec::svg(IconId::new("graduation-cap")))
         .detail(tl!("Short hands-on tutorials for the essential tools, grouped by skill. Choose a skill to see its tutorials."))
+        .wrap_detail(true)
         .sizing(Sizing::FillWidth)
         .align(HAlign::Start);
     if clicked(&card.show(ui)) {
@@ -308,7 +309,7 @@ impl Glyph for SkillRing {
         if self.done == 0 || self.total == 0 {
             return;
         }
-        let stroke = Stroke::new(width, rgba_color(tokens.color.accent.solid));
+        let stroke = Stroke::new(width, rgba_color(tokens.color.accent.indicator));
         if self.done >= self.total {
             painter.circle_stroke(center, radius, stroke);
             return;
@@ -340,7 +341,7 @@ impl Glyph for TutorialCheck {
             painter.circle_stroke(center, radius, Stroke::new(width, rgba_color(tokens.color.line.border)));
             return;
         }
-        painter.circle_filled(center, radius, rgba_color(tokens.color.accent.solid));
+        painter.circle_filled(center, radius, rgba_color(tokens.color.accent.indicator));
         let tick = vec![center + radius * vec2(-0.5, 0.0), center + radius * vec2(-0.14, 0.36), center + radius * vec2(0.5, -0.36)];
         painter.add(Shape::line(tick, Stroke::new(width, rgba_color(tokens.color.surface.panel))));
     }

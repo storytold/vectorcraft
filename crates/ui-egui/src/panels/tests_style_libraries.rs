@@ -67,7 +67,7 @@ fn clicking_a_library_style_adds_and_applies_it_in_one_step() {
     // Find filters by name; list rows describe the styles; looks are computed once per library.
     let lib = GraphicStyleLibraries::get(&app, "shadows-glows").unwrap().1;
     let rows = GraphicStyleLibraries::rows(&lib, "shadows-glows");
-    let ember = rows.iter().find(|r| r.name == "Ember").and_then(|r| r.item).unwrap();
+    let (ember, _) = rows.iter().find(|r| r.name == "Ember").and_then(|r| r.item).unwrap();
     assert_eq!(GraphicStyleLibraries::describe(ember), "1 fill, Inner Glow, Outer Glow");
     assert!(std::sync::Arc::ptr_eq(&lib, &GraphicStyleLibraries::get(&app, "shadows-glows").unwrap().1));
     assert!(app.run("window.graphicStyleLibrary", json!({"library": "nope"})).is_err());

@@ -6,7 +6,7 @@ use kurbo::ParamCurveArea;
 use crate::contour::Loop;
 use crate::logo::{
     Cubic, Stats, Style, all_within, fit_cubics, fit_open, fit_outline, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_pinned,
-    tangent,
+    tangent, wide_pinned_kernel,
 };
 use crate::subpixel::{self, Crack};
 
@@ -239,6 +239,14 @@ fn collapsed_loop(pts: &[Point], style: &Style) -> Option<Vec<Cubic>> {
     None
 }
 
+fn evenly_spaced_line(pts: &[Point]) -> bool {
+    let [first, .., last] = pts else { return false };
+    let span = *last - *first;
+    let intervals = (pts.len() - 1) as f64;
+    let roundoff_squared = span.hypot2() * (32.0 * f64::EPSILON).powi(2);
+    pts.iter().enumerate().all(|(i, &p)| (p - (*first + span * (i as f64 / intervals))).hypot2() <= roundoff_squared)
+}
+
 /// A piece of a loop between two junctions fitted, from its first point to its last. The same
 /// piece gives the same curve whichever way it runs (it is fitted from its end further left): the
 /// edge two regions share is one curve. `fixed_ends`: its ends are junctions and stay put (a centre
@@ -257,8 +265,13 @@ pub(crate) fn fit_piece(pts: &[Point], style: &Style, fixed_ends: bool) -> Vec<C
     let mut segs = fit_open(&pts, style, &mut Stats::default());
     // Nothing else checks this fit: one that strays from the points it follows (the contour of a
     // smooth area follows them smoothed) gives way to the piece's own points.
-    let followed =
-        resample_open(&pts, 0.5).map_or_else(|| pts.clone(), |(p, step)| if style.contour { smooth_pinned(&p, style.sigma / step) } else { p });
+    let followed = resample_open(&pts, 0.5).map_or_else(
+        || pts.clone(),
+        |(p, step)| {
+            let sigma = style.sigma / step;
+            if style.contour && !(wide_pinned_kernel(p.len(), sigma) && evenly_spaced_line(&p)) { smooth_pinned(&p, sigma) } else { p }
+        },
+    );
     if !all_within(&sample_cubics(&segs, 0.25), &followed, style.max_dev.max(1.5)) {
         let mut keep = vec![false; n];
         rdp(&pts, 0, n - 1, style.tol, &mut keep);

@@ -149,6 +149,12 @@ impl Pick {
     }
 }
 
+/// Whether Set Corners can act on any of the selected anchors with its default filters.
+/// When a whole path is selected, every corner of that path counts.
+pub fn selection_has_corner_target(s: &Session) -> bool {
+    named_corners(s, &Value::Null, "addon.pathtools.cornerSet", Pick::ALL).is_ok()
+}
+
 /// The corners a request names: each path with the corners (anchor indices of its uncut outline)
 /// that `pick` takes.
 fn named_corners(s: &Session, p: &Value, cmd: &str, pick: Pick) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
@@ -212,9 +218,7 @@ fn edit_corners(s: &mut Session, label: &str, corners: Vec<(NodeId, BTreeSet<usi
         s.edit(label, |d, sel| {
             for (id, picked) in corners {
                 let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
-                // A cut changes the anchors, which is all a segment selection goes by.
-                sel.segments.remove(&id);
-                recut(path, live, sel.anchors.get_mut(&id), &picked, Some(radius), kind);
+                recut(path, live, sel, id, &picked, Some(radius), kind);
             }
             Ok(())
         })?;
