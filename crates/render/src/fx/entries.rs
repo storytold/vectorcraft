@@ -38,7 +38,8 @@ pub(crate) struct Kept {
     /// The view and pixel size of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
     pub(super) frame: Option<(Affine, f64)>,
-    pub(super) image: std::cell::RefCell<Option<KeptImage>>,
+    /// The kept pixels in live and opacity-normalized draws, respectively.
+    images: [std::cell::RefCell<Option<KeptImage>>; 2],
     /// Kept for the placements of a path's Rasterize image that the Transform effects after it
     /// copy ([`Renderer::draw_staged`]): it holds only the image on its own grid
     /// ([`KeptImage::Grid`]), and each placement keeps its own raster across frames.
@@ -46,9 +47,31 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    /// Keep an image for the passes that draw the effects after a split.
+    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64)>) -> Self {
+        Self { window, frame, images: Default::default(), shared: false }
+    }
+
+    /// The pixels kept for this opacity mode.
+    pub(super) fn image(&self, coverage_opacity: bool) -> &std::cell::RefCell<Option<KeptImage>> {
+        &self.images[usize::from(coverage_opacity)]
+    }
+
+    /// Share images on their own grids with another placement of the same effect.
+    pub(super) fn copy_grids_from(&self, source: &Self) {
+        for mode in [false, true] {
+            let target = self.image(mode);
+            if target.borrow().is_none()
+                && let Some(grid @ KeptImage::Grid(..)) = source.image(mode).borrow().clone()
+            {
+                *target.borrow_mut() = Some(grid);
+            }
+        }
+    }
+
     /// A [`Kept`] for the placements of one path's Rasterize image (`shared`).
     pub(super) fn for_placements() -> Self {
-        Kept { window: Rect::ZERO, frame: None, image: std::cell::RefCell::new(None), shared: true }
+        Kept { window: Rect::ZERO, frame: None, images: Default::default(), shared: true }
     }
 }
 

@@ -496,6 +496,12 @@ impl StackDialog for GradientStopPopover {
         dialog_id(KIND)
     }
 
+    /// A popover rather than a window: opening it leaves open the popover it was opened from (a Fill or Stroke chip's
+    /// popover, or an Appearance row's Gradient popover).
+    fn modeless(&self) -> bool {
+        true
+    }
+
     fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<PopoverAnswer>> {
         let Self { feed: Some(feed), tab, panel, filed, at, view_size, .. } = self else { return None };
         let mut open = true;
