@@ -242,7 +242,7 @@ artwork centered where artboards overlap, invalid artboard sizes, outlines that
 TrueType cannot encode, component recipes that cannot be built, and weight
 masters whose contours do not match. Artboards that overlap without artwork
 centered in the overlap are not reported, because each glyph still exports. A
-weight master with problems of its own, or built from components with problems,
+weight master without a usable outline, or built from components with problems,
 is left out of the comparison, the other masters of the glyph are still
 compared, and the report lists the rules it left out. A glyph that components
 build may have an empty artboard, and its masters are compared as the

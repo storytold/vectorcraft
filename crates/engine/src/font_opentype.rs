@@ -560,16 +560,24 @@ impl Features {
             Some(ch) => self.character_masters(ch)?.map(|masters| (ch, masters)).into_iter().collect(),
             None => self.metric_masters()?,
         };
-        // Custom bearings measure the drawn weight masters together before components are joined.
-        for (base, masters) in families {
-            let family = || std::iter::once(base).chain(masters.iter().copied());
-            if family().any(|ch| self.glyph_metrics.contains_key(&ch))
-                && let Some(ch) = family().find(|ch| composed.contains(ch))
-            {
-                return Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}"));
-            }
+        let families = families.into_iter().map(|(base, masters)| std::iter::once(base).chain(masters).collect()).collect();
+        match self.composed_metric_masters(&composed, families).first() {
+            Some(ch) => Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}")),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first composed glyph of each weight family whose drawn glyphs have custom metrics. Custom bearings measure
+    /// the drawn weight masters together before components are joined. Metrics on a composed glyph are an error of their own.
+    pub(crate) fn composed_metric_masters(&self, composed: &BTreeSet<char>, families: Vec<Vec<char>>) -> Vec<char> {
+        if self.true_type_bearings == Some(false) {
+            return Vec::new();
+        }
+        families
+            .into_iter()
+            .filter(|family| family.iter().any(|ch| self.glyph_metrics.contains_key(ch) && !composed.contains(ch)))
+            .filter_map(|family| family.into_iter().find(|ch| composed.contains(ch)))
+            .collect()
     }
 
     fn component_plan(
@@ -874,6 +882,14 @@ impl Features {
             offset: i32::from(metric.left_bearing) - i32::from(reference),
             point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
         })
+    }
+
+    /// How far export moves `ch` to its custom bearing, measured with the weight masters in `letters`' plan that
+    /// `usable` accepts. `None` when the glyph has no custom metrics or does not convert.
+    pub(crate) fn custom_offset(&self, letters: &Letters, ch: char, usable: impl Fn(char) -> bool) -> Option<i32> {
+        let metric = self.glyph_metrics.get(&ch)?;
+        let masters = letters.plan.weight_sources(ch).filter(|&master| usable(master));
+        self.bearing_placement(letters, ch, metric, masters).ok().map(|placement| placement.offset)
     }
 
     /// Converts `ch` at its custom bearing as TrueType export does, together with the weight masters in `letters`'

@@ -362,6 +362,14 @@ pub(crate) fn apply(
     Ok(anchors)
 }
 
+/// The combining marks that attach to a base anchor, which export gives an advance of 0. Empty when the anchor rules
+/// cannot be read.
+pub(crate) fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
+    let glyph = |text: &str| glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
+    let anchors = read_anchors(bases, marks, &glyph).unwrap_or_default();
+    anchors.marks.keys().copied().filter(|&ch| anchors.attaches(ch)).collect()
+}
+
 /// Characters whose glyphs a component recipe builds.
 pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<char>, String> {
     Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
