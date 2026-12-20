@@ -1971,6 +1971,8 @@ fn the_task_bar_paint_palette_follows_gradient_and_mixer_choices() {
         rig.click_with("Fill", Modifiers::SHIFT);
         assert!(rig.app().ui.paint_popover.is_some(), "the palette stays open in the mixer");
         assert!(rig.target("Color stop 1 of 2").is_none(), "the mixer replaces the stop editor");
+        let mixer = rig.target("Color Mixer (Shift-click the chip)").expect("the mixer toggle is shown");
+        assert_eq!(rig.fx.tree().toggled_of(mixer.node), Some(craft::behavior::Mixed::Same(true)), "the Color Mixer is selected");
         rig.click("Fill");
         assert!(rig.target("Color stop 1 of 2").is_some(), "a plain click returns to the gradient");
     });
