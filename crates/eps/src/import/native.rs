@@ -118,6 +118,41 @@ mod tests {
         assert!(!differ(&px(dark), &px(red)) && differ_in_colour(&px(dark), &px(red)));
     }
 
+    /// Small made type whose lines the page draws in one text object of its own, several of the
+    /// layers' objects in one (a column of figures, #13055), differs from the page in too few of the
+    /// compared pixels to weigh: it isn't taken out as unseen. Made type the page has no line of
+    /// still is.
+    #[test]
+    fn small_type_the_page_draws_in_one_of_its_text_objects_is_not_taken_for_unseen() {
+        let figures = |at: Point, text: &str| {
+            let mut t = TextObject::point(at, text, CharStyle { size: 6.0, ..CharStyle::default() });
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            }
+            t
+        };
+        let mut page = Document::new(2000.0, 2000.0);
+        let column = figures(Point::new(100.0, 100.0), "12 mm\n34 mm");
+        let (id, layer) = (page.alloc_id(), page.layers[0].id);
+        page.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(column.clone())))).unwrap();
+        let mut layers = Document::new(2000.0, 2000.0);
+        let lines = vectorcraft_text::layout(&vectorcraft_text::FontDb::with_font_dirs(vec![]), &column).lines;
+        let mut made = vec![];
+        for (line, text) in lines.iter().zip(["12 mm", "34 mm"]).chain([(&lines[0], "56 mm")]) {
+            let at = if text == "56 mm" { Point::new(1500.0, 1500.0) } else { Point::new(100.0, 100.0 + line.baseline) };
+            let (id, layer) = (layers.alloc_id(), layers.layers[0].id);
+            let mut n = Node::new(id, NodeKind::Text(Box::new(figures(at, text))));
+            n.name = Some(MADE.into());
+            made.push(n.id);
+            layers.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let rect = page.artboards[0].rect;
+        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let mut view = PageView::new(&frame);
+        assert_eq!(prune_unseen(&frame, &mut view, &mut layers, false), 1, "only the figure the page doesn't draw");
+        assert!(layers.node(made[0]).is_some() && layers.node(made[1]).is_some() && layers.node(made[2]).is_none());
+    }
+
     /// The share of a rectangle's pixels in the areas, however many areas there are: none for one
     /// that only shares their edge, lies off the drawing or isn't a number.
     #[test]

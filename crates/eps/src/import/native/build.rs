@@ -2,7 +2,7 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, pixels_compared,
 };
-use super::plan::{FlowedPathMatches, StoryReads, made_only, make_slots, plan, readable_all};
+use super::plan::{FlowedPathMatches, StoryReads, made_only, make_slots, plan, readable_all, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
@@ -2542,6 +2542,44 @@ fn take_out(nodes: &mut Vec<Arc<Node>>, id: NodeId, hide: bool) -> bool {
     nodes.iter_mut().any(|n| !matches!(n.kind, NodeKind::Compound { .. }) && Arc::make_mut(n).children_mut().is_some_and(|c| take_out(c, id, hide)))
 }
 
+/// The lines of the page's shown type, each spelled ([`spelling`]), with where its text object lies in
+/// the layers' document.
+fn page_lines(frame: &Frame<'_>) -> Vec<(Rect, Vec<String>)> {
+    fn walk(n: &Node, frame: &Frame<'_>, pages: &[Rect], out: &mut Vec<(Rect, Vec<String>)>) {
+        if !n.visible {
+            return;
+        }
+        if let NodeKind::Text(t) = &n.kind
+            && let Some(bounds) = n.visual_bounds()
+            && let Some((_, shift)) = frame.pages.get(page_for(bounds, pages))
+        {
+            let lines: Vec<String> = t.plain_text().lines().map(spelling).filter(|l| !l.is_empty()).collect();
+            if !lines.is_empty() {
+                out.push((shift.transform_rect_bbox(bounds), lines));
+            }
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, frame, pages, out);
+        }
+    }
+    let pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
+    let mut out = vec![];
+    for l in &frame.page.layers {
+        walk(l, frame, &pages, &mut out);
+    }
+    out
+}
+
+/// Whether the page's type where text object `n` lies (`b`) has every line of it ([`page_lines`]):
+/// the page draws it, though the page's type wasn't matched to it (one of the page's text objects
+/// can hold the lines of several of the file's, #13055). Small type differs from the page in too few
+/// of the compared pixels to be weighed.
+fn spelled_by_page(n: &Node, b: Rect, page: &[(Rect, Vec<String>)]) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let lines: Vec<String> = t.plain_text().lines().map(spelling).filter(|l| !l.is_empty()).collect();
+    !lines.is_empty() && lines.iter().all(|line| page.iter().any(|(r, held)| r.intersect(b).area() > 0.0 && held.contains(line)))
+}
+
 /// The text objects made from the file's text document that show and print on a page's area (the
 /// frame's first page or another one, [`Frame::more`]), where the page has no type to match them, and
 /// that the layers look no worse without on every page they lie on, are not drawn by the app that
@@ -2555,6 +2593,7 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
         return 0;
     }
     let pages = view.regions(frame.rect);
+    let page_type = page_lines(frame);
     // Taking a text object out changes only what is drawn in its box. When the art on a page would
     // still differ from it by more than `compare` allows with every candidate gone, pruning doesn't
     // make that page pass: the objects on it aren't drawn again one by one (#758).
@@ -2577,7 +2616,7 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
         let bounds = if removed > 0 { doc.node(id).and_then(|n| n.visual_bounds()) } else { bounds };
         let Some(b) = bounds else { continue };
         let mut lies = pages_touched(b, &pages, 0.0);
-        if lies.is_empty() {
+        if lies.is_empty() || doc.node(id).is_some_and(|n| spelled_by_page(n, b, &page_type)) {
             continue;
         }
         // The pages its strokes and effects can reach past its box are drawn again too.
