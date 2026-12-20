@@ -1757,7 +1757,7 @@ dependencies = [
 [[package]]
 name = "craft-http-url"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
+source = "git+https://github.com/storytold/craft-libs?rev=56fbb719a63999d343ae590214bab7de69543740#56fbb719a63999d343ae590214bab7de69543740"
 
 [[package]]
 name = "craft-i18n"
@@ -1901,7 +1901,7 @@ dependencies = [
 [[package]]
 name = "craft-material-source"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
+source = "git+https://github.com/storytold/craft-libs?rev=56fbb719a63999d343ae590214bab7de69543740#56fbb719a63999d343ae590214bab7de69543740"
 dependencies = [
  "craft-http-url",
  "form_urlencoded",
