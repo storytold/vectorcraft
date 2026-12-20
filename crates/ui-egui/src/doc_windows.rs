@@ -508,7 +508,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         // The save prompt opens in the main window.
         let result = match request {
             crate::chrome::TabClose::Window => close_window(app, win),
-            crate::chrome::TabClose::All => crate::unsaved::close_all(app, "closeAll"),
+            crate::chrome::TabClose::All => app.run("file.closeAll", json!({})),
         };
         if let Err(e) = result {
             app.status(e);
