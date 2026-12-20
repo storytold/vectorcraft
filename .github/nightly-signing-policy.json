@@ -33,17 +33,17 @@
             "applicability": "required"
           },
           {
-            "name": "gate / build (ubuntu-24.04)",
+            "name": "gate / build (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / lint (ubuntu-24.04)",
+            "name": "gate / lint (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / gate (ubuntu-24.04)",
+            "name": "gate / gate (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           }
