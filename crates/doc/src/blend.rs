@@ -3635,13 +3635,14 @@ fn contour_members(n: &Node) -> Vec<NodeId> {
 }
 
 impl Lerp {
-    /// How much this prepared pair holds: the [`weight`] of its keys, or of a group's members and
-    /// its own rows, and the anchors and width samples matched between them, with 64 for the rest
+    /// How much this prepared pair holds: the [`weight`] of its keys, a group's members as they were
+    /// prepared, and the anchors and width samples matched between them, with 64 for the rest
     /// of each pair of objects in it.
     fn held_points(&self) -> usize {
         let (keys, shape) = match &self.shape {
             Shape::Group { children, .. } => {
-                let own = |n: &Node| appearance_weight(&n.appearance).saturating_add(extras_weight(n.extras()));
+                let members = |n: &Node| n.children().into_iter().flatten().map(|c| weight(c)).fold(0, usize::saturating_add);
+                let own = |n: &Node| weight(n).saturating_sub(members(n));
                 ([&self.a, &self.b].map(own), children.iter().map(Self::held_points).fold(0, usize::saturating_add))
             }
             Shape::Path { pair, .. } => ([&self.a, &self.b].map(weight), pair.a.iter().chain(&pair.b).map(|sp| sp.anchors.len()).sum()),
@@ -10694,6 +10695,16 @@ mod tests {
             let keys = [dense[0].clone(), Arc::new(key)];
             assert!(CountedBlend::new(&keys, &turned_spec(2)).pairs.is_empty());
         }
+        // A group's own data counts beside its members', its name included.
+        let kept = |name: usize| {
+            let keys = [&dense[0], &dense[1]].map(|k| {
+                let mut group = Node::group(NodeId(90), vec![k.clone()]);
+                group.name = Some("n".repeat(name));
+                Arc::new(group)
+            });
+            CountedBlend::new(&keys, &turned_spec(2)).pairs.len()
+        };
+        assert_eq!((kept(1), kept(CountedBlend::MAX_POINTS)), (1, 0));
     }
 
     /// A step between keys with other rows keeps the nearer key's lower strokes beside the top one,
