@@ -1831,6 +1831,9 @@ mod tests {
     fn image_mesh_preserves_display_rgb_in_working_space() {
         use vectorcraft_color::cms;
 
+        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         let png = vectorcraft_trace::Raster::from_fn(4, 4, |_, _| [200, 60, 40, 128]).encode_png();
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
@@ -1876,6 +1879,9 @@ mod tests {
         use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
         use vectorcraft_color::cms;
 
+        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_preserves_tagged_working_rgb") {
+            return;
+        }
         let [r, g, b] = TAGGED_INK;
         let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
         let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };

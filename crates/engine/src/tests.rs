@@ -4751,6 +4751,9 @@ pub(crate) fn assert_tagged_ink(color: vectorcraft_color::Color, expected: [f32;
 #[test]
 fn object_mosaic_preserves_tagged_working_rgb() {
     use vectorcraft_color::{Paint, cms};
+    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
+        return;
+    }
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(12, 4, |x, _| {
         if x < 4 {
@@ -4788,11 +4791,17 @@ fn object_mosaic_preserves_tagged_working_rgb() {
 
 #[test]
 fn object_mosaic_preserves_display_rgb_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_rgb_in_working_space") {
+        return;
+    }
     mosaic_preserves_display_samples(false);
 }
 
 #[test]
 fn object_mosaic_preserves_display_gray_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_gray_in_working_space") {
+        return;
+    }
     mosaic_preserves_display_samples(true);
 }
 

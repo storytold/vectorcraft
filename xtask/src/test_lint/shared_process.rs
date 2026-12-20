@@ -1,0 +1,664 @@
+//! Tests that change what another test of the same process reads.
+//!
+//! The pull request gate runs each test in a process of its own. The Windows and FreeBSD runs use
+//! `cargo test`, where the unit tests of a crate are threads of one process and run side by side,
+//! so these tests fail only there:
+//!
+//! - `shared-folder`: two tests of a file that use one folder under `std::env::temp_dir()`, when
+//!   one of them, or the function that makes the folder, removes it. A name that holds the process
+//!   id is the same in both tests. The rule reads `temp_dir().join(…)` in a test, and in a function
+//!   of the file that a test calls with the name; a name it cannot work out is not reported.
+//! - `shared-color`: a unit test that assigns a document color profile, or changes Color Settings,
+//!   in the process it shares. Those settings are the whole process's: `cms::with_active` keeps
+//!   what its own thread reads, and every other test still converts colors through the new profile.
+//!   The test that then fails is another one, so the rule reports the one that makes the change.
+//!
+//! A test that starts itself again in a process of its own (`in_own_process`, or `current_exe` with
+//! the output or status of a `Command`) and returns in the shared one is left out, and so is an
+//! ignored one. Two tests that hold the lock of one mutex from before they name the folder, and two
+//! that never build for the same target, may share a folder. Changed-lines mode
+//! checks every line of the test, and of the function that makes its folder.
+
+use std::collections::BTreeSet;
+
+use super::{
+    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find, in_regions,
+    is_ident, item_at, let_binding, let_pattern_end, matching, norm, skip_ws, split_args, statement_end, unescape, words,
+};
+
+type Span = (usize, usize);
+
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    let mut hits = shared_folders(file, module_cfgs);
+    hits.extend(shared_colors(file));
+    hits
+}
+
+/// The text and the end of the plain string literal at `at`.
+fn literal(file: &File, at: usize) -> Option<(String, usize)> {
+    let close = find(&file.m, b"\"", at + 1).filter(|_| file.m.get(at) == Some(&b'"'))?;
+    Some((unescape(std::str::from_utf8(&file.src[at + 1..close]).ok()?), close + 1))
+}
+
+/// Whether `t` runs only when someone asks for it.
+fn ignored(file: &File, t: &TestFn) -> bool {
+    !words(&file.m, b"ignore", t.attr, t.fn_at).is_empty()
+}
+
+/// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
+/// and returns in the process it shares.
+fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
+    let m = &file.m;
+    let any = |names: &[&str], (from, to): Span| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
+    // A `return` of the block's own, in a block of the test's own, is on every path to `at`.
+    let returns = |from: usize, (open, close): Span| {
+        close < at
+            && enclosing_brace(m, open) == Some(t.open)
+            && words(m, b"return", from, close).into_iter().any(|at| enclosing_brace(m, at) == Some(open))
+    };
+    // `if !in_own_process(…) { … return … }` before `at`, or `if in_own_process(…) { … }` around it.
+    let guarded = |child: usize| {
+        let path = child - m[..child].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
+        // The call is the whole condition.
+        let args = child + m[child..].iter().take_while(|&&c| is_ident(c)).count();
+        let Some(open) = matching(m, args).map(|end| skip_ws(m, end + 1)).filter(|&open| open < at && m[open] == b'{') else { return false };
+        let Some(close) = matching(m, open) else { return false };
+        let condition = m[..path].trim_ascii_end();
+        match condition.strip_suffix(b"!").map(<[u8]>::trim_ascii_end) {
+            Some(head) => head.ends_with(b"if") && returns(open, (open, close)),
+            None => condition.ends_with(b"if") && at < close,
+        }
+    };
+    // The block that starts the test binary again, reads how it went and returns.
+    let starts_child = |exe: usize| {
+        enclosing_brace(m, exe).is_some_and(|open| {
+            let Some(close) = matching(m, open) else { return false };
+            any(&["Command"], (open, close)) && any(&["output", "status"], (open, close)) && returns(exe, (open, close))
+        })
+    };
+    // A `cfg` on the guard alone leaves it out of a build that still reaches `at`.
+    let cfgs = if any(&["cfg", "cfg_attr"], (t.open, at)) { cfg_spans_of(m, file.src, true) } else { vec![] };
+    let built = |guard: &usize| !cfgs.iter().any(|cfg| cfg.span.0 <= *guard && *guard <= cfg.span.1 && cfg.span.1 < at);
+    let mut guards = ["in_own_process", "in_own_process_without_env"].iter().flat_map(|name| words(m, name.as_bytes(), t.open, at));
+    guards.any(|guard| built(&guard) && guarded(guard)) || words(m, b"current_exe", t.open, at).into_iter().filter(built).any(starts_child)
+}
+
+/// The `{` of the innermost block that holds `at`.
+fn enclosing_brace(m: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        at = enclosing_open(m, at)?;
+        if m[at] == b'{' {
+            return Some(at);
+        }
+    }
+}
+
+/// The paths of the `static` mutexes (`GLOBAL`, `tests::TURN`) locked in `t` before `to`, which
+/// names a folder, whose guard has a name and lasts to the last mention of that folder. A mutex in
+/// a local name can be another one in each test.
+fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
+    let from = t.open;
+    let last = bound_to(m, to).and_then(|folder| words(m, folder.as_bytes(), to, t.close).pop()).unwrap_or(to);
+    let name = |at: usize| {
+        bound_to(m, at).filter(|guard| {
+            let dropped = words(m, b"drop", at, last).into_iter().any(|drop| {
+                let open = skip_ws(m, drop + 4);
+                matching(m, open).is_some_and(|close| norm(&m[open + 1..close]) == *guard)
+            });
+            guard != "_" && !dropped && block_close(m, at) >= last
+        })?;
+        let owner = m[from..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
+        let len = owner.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
+        let path = norm(&owner[owner.len() - len..]);
+        let name = path.rsplit("::").next()?;
+        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then_some(path)
+    };
+    words(m, b"lock", from, to).into_iter().filter_map(name).collect()
+}
+
+/// `hit` for a finding that a change of any line of `t` can make.
+fn anywhere_in(file: &File, t: &TestFn, mut hit: Hit) -> Hit {
+    hit.gates.extend(file.lines.of(t.attr)..=file.lines.of(t.close));
+    hit
+}
+
+// ---- shared-folder ----
+
+/// What stands for the process id in a folder's name.
+const PROCESS_ID: &str = "{process id}";
+
+/// A piece of a folder's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    /// The parameter of that index of the function that makes the folder.
+    Param(usize),
+}
+
+/// A folder under the system temporary folder that a function names.
+struct Folder {
+    at: usize,
+    name: Vec<Part>,
+    /// The name it is bound to, when it is.
+    bound: Option<String>,
+}
+
+/// A folder one test uses.
+struct Use<'a> {
+    test: &'a TestFn,
+    at: usize,
+    name: String,
+    removed: bool,
+    locks: BTreeSet<String>,
+    targets: Vec<bool>,
+    /// The function that makes the folder, from its `fn` to its closing brace.
+    made: Span,
+}
+
+fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    let m = &file.m;
+    let sites: Vec<usize> = words(m, b"temp_dir", 0, m.len()).into_iter().filter(|&at| in_regions(&file.regions, at)).collect();
+    if sites.is_empty() {
+        return vec![];
+    }
+    let cfgs = cfg_spans_of(m, file.src, true);
+    let targets: Vec<Target> = CI_TARGETS.iter().copied().chain([WINDOWS_TARGET]).collect();
+    let runs = |at: usize| -> Vec<bool> {
+        let preds: Vec<String> = module_cfgs.iter().cloned().chain(cfgs_at(&cfgs, at).into_iter().map(|(pred, ..)| pred)).collect();
+        targets.iter().map(|t| !preds.iter().any(|p| cfg_value(p, t) == Some(false))).collect()
+    };
+    let functions: Vec<(usize, &[u8], usize, usize)> =
+        words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| item_at(m, f).map(|(name, _, open, close)| (f, name, open, close))).collect();
+    let mut uses: Vec<Use> = vec![];
+    for at in sites {
+        let Some(&(f, name, open, close)) = functions.iter().filter(|&&(_, _, open, close)| open < at && at < close).max_by_key(|f| f.2) else {
+            continue;
+        };
+        let params: Vec<String> = parameters(m, f, open);
+        let Some(folder) = folder(file, at, &params) else { continue };
+        let removed = folder.bound.as_deref().is_some_and(|bound| removes(m, bound, open, close));
+        // Where the path before `temp_dir` starts (`std::env::`).
+        let start = at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
+        if let Some(test) = file.tests.iter().find(|t| t.open == open) {
+            if let Some(name) = spelled(&folder.name, &[]) {
+                uses.push(Use { test, at: folder.at, name, removed, locks: locks(m, test, at), targets: runs(at), made: (f, close) });
+            }
+            continue;
+        }
+        // A folder kept in a `static` is made once for every test, which then names a file in it.
+        if !words(m, b"static", open, close).is_empty() {
+            continue;
+        }
+        let owner = owner(m, f);
+        // The value a call gives is the folder itself, not a file in it.
+        let tail = m[open + 1..close].iter().rposition(|&c| matches!(c, b';' | b'}')).map_or(open + 1, |p| open + 2 + p);
+        let gives_folder = skip_ws(m, tail) == start || folder.bound.as_deref() == Some(norm(&m[tail..close]).as_str());
+        // Two functions of one name cannot be told apart by their calls.
+        if functions.iter().filter(|g| g.1 == name && self::owner(m, g.0) == owner).count() != 1 || params.iter().any(|p| p == "self") {
+            continue;
+        }
+        for test in &file.tests {
+            for call in words(m, name, test.open, test.close) {
+                let paren = skip_ws(m, call + name.len());
+                let Some(end) = matching(m, paren).filter(|_| m.get(paren) == Some(&b'(')) else { continue };
+                if !calls(m, call, owner.as_deref()) {
+                    continue;
+                }
+                let args: Vec<Option<String>> = split_args(m, paren + 1, end)
+                    .into_iter()
+                    .map(|(a, b)| literal(file, skip_ws(m, a)).filter(|&(_, stop)| skip_ws(m, stop) >= b).map(|(text, _)| text))
+                    .collect();
+                let Some(name) = spelled(&folder.name, &args) else { continue };
+                let removed = removed || gives_folder && bound_to(m, call).is_some_and(|bound| removes(m, &bound, test.open, test.close));
+                let locks = locks(m, test, call);
+                let targets = runs(at).iter().zip(runs(call)).map(|(a, b)| *a && b).collect();
+                uses.push(Use { test, at: call, name, removed, locks, targets, made: (f, close) });
+            }
+        }
+    }
+    // Only a name with the process id in it is another one in a process of its own.
+    uses.retain(|u| !ignored(file, u.test) && !(u.name.contains(PROCESS_ID) && isolated(file, u.test, u.at)));
+    uses.iter()
+        .filter_map(|u| {
+            let other = uses.iter().find(|o| {
+                o.test.fn_at != u.test.fn_at
+                    && o.name == u.name
+                    && (o.removed || u.removed)
+                    && o.locks.is_disjoint(&u.locks)
+                    && o.targets.iter().zip(&u.targets).any(|(a, b)| *a && *b)
+            })?;
+            let note = format!("`{}` uses the folder `{}` too, and one of them removes it", other.test.name, u.name);
+            let mut hit = anywhere_in(file, u.test, file.hit(u.at, Rule::SharedFolder, &u.test.name, note));
+            hit.gates.extend(file.lines.of(u.made.0)..=file.lines.of(u.made.1));
+            Some(hit)
+        })
+        .collect()
+}
+
+/// The folder that the `temp_dir` at `at` starts, with each name joined to it.
+fn folder(file: &File, at: usize, params: &[String]) -> Option<Folder> {
+    let m = &file.m;
+    let open = skip_ws(m, at + b"temp_dir".len());
+    // `std::env::temp_dir` takes nothing; a test kit's function of that name takes the folder's.
+    let mut end = matching(m, open).filter(|&close| m.get(open) == Some(&b'(') && skip_ws(m, open + 1) == close)? + 1;
+    let mut name = vec![];
+    loop {
+        let dot = skip_ws(m, end);
+        let join = skip_ws(m, dot + 1);
+        if m.get(dot) != Some(&b'.') || !m[join..].starts_with(b"join") || m.get(join + 4).copied().is_some_and(is_ident) {
+            break;
+        }
+        let open = skip_ws(m, join + 4);
+        end = matching(m, open).filter(|_| m.get(open) == Some(&b'('))? + 1;
+        name.push(Part::Text("/".into()));
+        name.extend(joined(file, (open + 1, end - 1), params)?);
+    }
+    (!name.is_empty()).then(|| Folder { at, name, bound: bound_to(m, at) })
+}
+
+/// The name in the argument of a `join`: a literal, or a `format!` of text, the process id and
+/// the function's parameters.
+fn joined(file: &File, (from, to): Span, params: &[String]) -> Option<Vec<Part>> {
+    let m = &file.m;
+    let mut from = skip_ws(m, from);
+    from = if m.get(from) == Some(&b'&') { skip_ws(m, from + 1) } else { from };
+    if let Some((text, end)) = literal(file, from) {
+        return (skip_ws(m, end) >= to).then(|| vec![Part::Text(text)]);
+    }
+    let text = norm(&m[from..to]);
+    if let Some(i) = params.iter().position(|p| *p == text) {
+        return Some(vec![Part::Param(i)]);
+    }
+    let open = from + text.starts_with("format!(").then_some(()).and_then(|()| m[from..to].iter().position(|&c| c == b'('))?;
+    let args = split_args(m, open + 1, matching(m, open).filter(|&close| skip_ws(m, close + 1) >= to)?);
+    let (template, _) = literal(file, skip_ws(m, args.first()?.0))?;
+    let values: Vec<String> = args[1..].iter().map(|&(a, b)| norm(&m[a..b])).collect();
+    let (mut rest, mut next, mut out) = (template.as_str(), 0, vec![]);
+    while let Some(open) = rest.find(['{', '}']) {
+        out.push(Part::Text(rest[..open].to_owned()));
+        if let Some(after) = rest[open..].strip_prefix("{{").or_else(|| rest[open..].strip_prefix("}}")) {
+            out.push(Part::Text(rest[open..=open].to_owned()));
+            rest = after;
+            continue;
+        }
+        let close = open + rest[open..].find('}')?;
+        let (key, format) = rest[open + 1..close].split_once(':').unwrap_or((&rest[open + 1..close], ""));
+        let key = key.trim();
+        // A width or another base writes the value as other text.
+        if !format.is_empty() {
+            return None;
+        }
+        let value = if key.is_empty() {
+            next += 1;
+            values.get(next - 1)?.clone()
+        } else if let Ok(i) = key.parse::<usize>() {
+            values.get(i)?.clone()
+        } else {
+            values.iter().find_map(|v| v.strip_prefix(key)?.strip_prefix('=').map(str::to_owned)).unwrap_or_else(|| key.to_owned())
+        };
+        out.push(match params.iter().position(|p| *p == value) {
+            Some(i) => Part::Param(i),
+            None => process_id(m, &value, from).then(|| Part::Text(PROCESS_ID.into()))?,
+        });
+        rest = &rest[close + 1..];
+    }
+    out.push(Part::Text(rest.to_owned()));
+    Some(out)
+}
+
+/// Whether `value` is the process id at `at`, directly or through a local name.
+fn process_id(m: &[u8], value: &str, at: usize) -> bool {
+    let direct = |v: &str| matches!(v, "std::process::id()" | "process::id()");
+    direct(value)
+        || (value.bytes().all(is_ident)
+            && let_binding(m, value.as_bytes(), at).is_some_and(|at| {
+                let eq = let_pattern_end(m, at + 3);
+                direct(&norm(&m[(eq + 1).min(m.len())..statement_end(m, eq)]))
+            }))
+}
+
+/// A folder's name with the arguments of a call in place of the parameters.
+fn spelled(name: &[Part], args: &[Option<String>]) -> Option<String> {
+    let mut out = String::new();
+    for part in name {
+        out += match part {
+            Part::Text(text) => text,
+            Part::Param(i) => args.get(*i)?.as_deref()?,
+        };
+    }
+    Some(out.trim_start_matches('/').to_owned())
+}
+
+/// The names of the parameters of the function at `f`.
+fn parameters(m: &[u8], f: usize, open: usize) -> Vec<String> {
+    let Some(list) = (f..open).find(|&p| m[p] == b'(') else { return vec![] };
+    let Some(close) = matching(m, list) else { return vec![] };
+    let name = |(a, b): Span| norm(&m[a..b]).split(':').next().unwrap_or_default().trim_start_matches(['&', '*']).to_owned();
+    split_args(m, list + 1, close).into_iter().map(name).collect()
+}
+
+/// The type whose `impl` block holds the function at `f`.
+fn owner(m: &[u8], f: usize) -> Option<String> {
+    let open = enclosing_open(m, f)?;
+    let start = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let at = words(m, b"impl", start, open).into_iter().next()?;
+    let from = words(m, b"for", at, open).last().map_or(at + 4, |p| p + 3);
+    let name = norm(&m[from..open]);
+    Some(name.split('<').next().unwrap_or_default().rsplit("::").next().unwrap_or_default().to_owned())
+}
+
+/// Whether the name at `call` calls the function of that name of `owner`, or the free one.
+fn calls(m: &[u8], call: usize, owner: Option<&str>) -> bool {
+    let before = m[..call].trim_ascii_end();
+    match (owner, before.strip_suffix(b"::").map(<[u8]>::trim_ascii_end)) {
+        (Some(owner), Some(path)) => path.ends_with(owner.as_bytes()) && !path[..path.len() - owner.len()].last().copied().is_some_and(is_ident),
+        (None, Some(path)) => path.ends_with(b"super") || path.ends_with(b"self"),
+        (Some(_), None) => false,
+        (None, None) => !before.ends_with(b".") && !before.ends_with(b"fn"),
+    }
+}
+
+/// The plain name a `let` gives the value that the expression at `at` starts.
+fn bound_to(m: &[u8], at: usize) -> Option<String> {
+    let start = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let eq = start + m[start..at].iter().position(|&c| c == b'=')?;
+    let pattern = m[start..eq].trim_ascii().strip_prefix(b"let ")?.trim_ascii_start();
+    let pattern = norm(pattern.strip_prefix(b"mut ").unwrap_or(pattern));
+    let name = pattern.split(':').next()?;
+    (!name.is_empty() && name.bytes().all(is_ident)).then(|| name.to_owned())
+}
+
+/// Whether `m[from..to]` removes `name` as a file or folder.
+fn removes(m: &[u8], name: &str, from: usize, to: usize) -> bool {
+    [&b"remove_dir_all"[..], b"remove_dir", b"remove_file"].iter().any(|remove| {
+        words(m, remove, from, to).into_iter().any(|at| {
+            let open = skip_ws(m, at + remove.len());
+            matching(m, open).filter(|_| m.get(open) == Some(&b'(')).is_some_and(|close| {
+                let arg = norm(&m[open + 1..close]);
+                arg.trim_start_matches('&').trim_end_matches(',') == name
+            })
+        })
+    })
+}
+
+// ---- shared-color ----
+
+/// The parameters of `edit.colorSettings` that change a setting.
+const COLOR_SETTINGS: &[&str] = &["rgb", "cmyk", "intent", "bpc", "rgbPolicy", "cmykPolicy", "askMismatchOpen", "askMismatchPaste", "askMissingOpen"];
+
+fn shared_colors(file: &File) -> Vec<Hit> {
+    let m = &file.m;
+    // An integration test has a binary of its own, whose tests take turns on a lock.
+    if !file.path.contains("/src/") {
+        return vec![];
+    }
+    let mut hits = vec![];
+    for t in file.tests.iter().filter(|t| !ignored(file, t)) {
+        let direct = [&b"use_document_profiles"[..], b"set_active"].into_iter().flat_map(|name| {
+            words(m, name, t.open, t.close).into_iter().filter(move |&at| {
+                let open = skip_ws(m, at + name.len());
+                m.get(open) == Some(&b'(')
+                    && (name != b"set_active" || m[..at].trim_ascii_end().ends_with(b"cms::"))
+                    && !matching(m, open).is_some_and(|close| expected_to_fail(m, (open, close)))
+            })
+        });
+        let commands = (t.open..t.close).filter(|&at| m[at] == b'"' && changes_color(file, at));
+        let first = direct.chain(commands).filter(|&at| !isolated(file, t, at)).min();
+        hits.extend(first.map(|at| {
+            let note = "changes the color settings that the tests beside it read".to_owned();
+            anywhere_in(file, t, file.hit(at, Rule::SharedColor, &t.name, note))
+        }));
+    }
+    hits
+}
+
+/// Whether the test asserts that the call whose arguments are in `open..=close` returns an error.
+fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
+    let after = norm(&m[close + 1..statement_end(m, close + 1)]);
+    // `assert!(app.run(…).is_err())`, not `!app.run(…).is_err()`.
+    let asserted = || {
+        enclosing_open(m, open).is_some_and(|outer| m[..outer].trim_ascii_end().ends_with(b"assert!") && m[skip_ws(m, outer + 1)] != b'!')
+            && after.strip_prefix(".is_err()").is_some_and(|rest| !["||", "==", "!="].iter().any(|op| rest.starts_with(op)))
+    };
+    [".unwrap_err()", ".expect_err("].iter().any(|e| after.starts_with(e)) || asserted()
+}
+
+/// Whether the string at `at` is a command that changes the color settings in use, with
+/// parameters that do: an intent, a policy, a switch, or a profile other than the working sRGB
+/// written as a name, a constant or a plain variable. The working RGB space is sRGB until a test
+/// changes it, which this rule reports there, so sRGB and `null` put it back. A value read from
+/// something else, such as `working.rgb`, can be the one in use already. A command the test
+/// expects to fail, or compares with the ones it gets, changes nothing.
+fn changes_color(file: &File, at: usize) -> bool {
+    let keys: &[&str] = match literal(file, at) {
+        Some((id, _)) if id == "edit.assignProfile" => &["rgb", "cmyk"],
+        Some((id, _)) if id == "edit.colorSettings" => COLOR_SETTINGS,
+        _ => return false,
+    };
+    let m = &file.m;
+    let Some((open, close)) = enclosing_open(m, at).and_then(|open| Some((open, matching(m, open)?))) else { return false };
+    if m[open] == b'(' && expected_to_fail(m, (open, close)) {
+        return false;
+    }
+    let mut outer = Some(open);
+    while let Some(at) = outer {
+        let before = m[..at].trim_ascii_end();
+        // A batch the test runs, also inside the assertion on its result.
+        if m[at] == b'(' && [&b"execute"[..], b"run"].iter().any(|run| before.ends_with(run)) {
+            break;
+        }
+        if before.strip_suffix(b"!").is_some_and(|name| [&b"assert_eq"[..], b"assert_ne"].iter().any(|a| name.ends_with(a))) && m[open] != b'(' {
+            return false;
+        }
+        outer = enclosing_open(m, at);
+    }
+    let params = file.src_norm((at, close.min(statement_end(m, at))));
+    keys.iter().any(|key| {
+        params.split_once(&format!("\"{key}\":")).is_some_and(|(_, value)| {
+            let value = value.split([',', '}']).next().unwrap_or_default();
+            if *key == "bpc" || key.starts_with("ask") {
+                return matches!(value, "true" | "false");
+            }
+            if value.starts_with('"') {
+                return !value.starts_with("\"sRGB");
+            }
+            let name = value.rsplit_once("cms::").map_or(value, |(_, name)| name);
+            !matches!(name, "SRGB" | "null" | "true" | "false") && name.bytes().all(is_ident) && !name.starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+
+    fn found(path: &str, src: &str, rule: &str) -> Vec<(usize, String)> {
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == rule).map(|h| (h.line, h.test)).collect()
+    }
+
+    fn folders(src: &str) -> Vec<(usize, String)> {
+        found("crates/x/src/tests.rs", src, "shared-folder")
+    }
+
+    fn colors(src: &str) -> Vec<(usize, String)> {
+        found("crates/x/src/tests.rs", src, "shared-color")
+    }
+
+    /// Two tests that name their folder with `one` and `two`.
+    fn pair(one: &str, two: &str) -> String {
+        let test = |name: &str, folder: &str| {
+            format!(
+                "#[test]\nfn {name}() {{\n    let dir = std::env::temp_dir().join({folder});\n    std::fs::create_dir_all(&dir).unwrap();\n    \
+                 assert_eq!(write(&dir), 1);\n    std::fs::remove_dir_all(&dir).unwrap();\n}}\n"
+            )
+        };
+        test("one", one) + &test("two", two)
+    }
+
+    const HARD: &str = "format!(\"vectorcraft-cut-file-hard-{}\", std::process::id())";
+
+    /// The two hard-link tests of the cutting files shared a folder, and each removed it.
+    #[test]
+    fn two_tests_of_one_folder_are_found_and_a_name_each_passes() {
+        let shared = [(3, "one".to_owned()), (10, "two".to_owned())];
+        assert_eq!(folders(&pair(HARD, HARD)), shared);
+        assert!(folders(&pair(HARD, &HARD.replace("hard", "claimed"))).is_empty());
+        assert_eq!(folders(&pair("\"vectorcraft-links\"", "\"vectorcraft-links\"")), shared);
+        assert!(folders(&pair(HARD, &HARD.replace("{}", "{:08x}"))).is_empty(), "written another way");
+        assert!(folders(&pair("\"vectorcraft\").join(\"a\"", "\"vectorcraft\").join(\"b\"")).is_empty());
+        let named = HARD.replace("{}", "{pid}").replace(", std::process::id()", "");
+        let local = pair(&named, HARD).replace("    let dir", "    let pid = std::process::id();\n    let dir");
+        assert_eq!(folders(&local).len(), 2);
+    }
+
+    /// The helper of the Save tests empties the folder it is given the name of.
+    #[test]
+    fn a_function_called_with_one_name_twice_is_found() {
+        let src = "fn dir(tag: &str) -> PathBuf {\n    let d = std::env::temp_dir().join(format!(\"vectorcraft-save-{tag}-{}\", std::process::id()));\n    \
+                   let _ = std::fs::remove_dir_all(&d);\n    d\n}\n\
+                   #[test]\nfn the_format_is_kept() { assert_eq!(save(&dir(\"save-link-format\")), 1); }\n\
+                   #[test]\nfn the_warnings_are_kept() { assert_eq!(save(&dir(\"save-link-format\")), 2); }\n";
+        assert_eq!(folders(src), [(7, "the_format_is_kept".to_owned()), (9, "the_warnings_are_kept".to_owned())]);
+        assert!(folders(&src.replacen("&dir(\"save-link-format\")", "&dir(\"save-link-warnings\")", 1)).is_empty());
+        let guard = src
+            .replace("fn dir(tag: &str) -> PathBuf {", "impl Folder {\nfn new(tag: &str) -> Self {")
+            .replace("    d\n}\n", "    Self(d)\n}\n}\n")
+            .replace("&dir(", "&Folder::new(");
+        assert_eq!(folders(&guard).len(), 2);
+        assert!(folders(&guard.replacen("Folder::new(\"", "Other::new(\"", 1)).is_empty());
+    }
+
+    /// Each test removes its own file of a folder that both keep.
+    #[test]
+    fn files_of_one_kept_folder_pass() {
+        let kept = "fn tmp(name: &str) -> PathBuf {\n    let d = std::env::temp_dir().join(\"vectorcraft-cli\");\n    std::fs::create_dir_all(&d).unwrap();\n    \
+                    d.join(name)\n}\n\
+                    #[test]\nfn one() { let out = tmp(\"a.png\"); assert_eq!(save(&out), 1); std::fs::remove_file(&out).unwrap(); }\n\
+                    #[test]\nfn two() { let out = tmp(\"b.png\"); assert_eq!(save(&out), 1); std::fs::remove_file(&out).unwrap(); }\n";
+        assert!(folders(kept).is_empty());
+        let once = kept
+            .replace("    let d = std", "    static DIR: OnceLock<PathBuf> = OnceLock::new();\n    let dir = DIR.get_or_init(|| {\n    let d = std")
+            .replace("    std::fs::create", "    let _ = std::fs::remove_dir_all(&d);\n    std::fs::create")
+            .replace("    d.join(name)", "    d\n    });\n    dir.join(name)");
+        assert!(once.contains("    dir.join(name)") && folders(&once).is_empty(), "made once");
+        let whole = kept.replace("    d.join(name)\n", "    d\n");
+        assert_eq!(folders(&whole).len(), 2, "the folder itself");
+        assert!(folders(&pair("\"a\"", "\"a\"").replace("std::env::temp_dir()", "vectorcraft_testkit::temp_dir(name)")).is_empty());
+    }
+
+    #[test]
+    fn folders_the_tests_do_not_share_at_once_pass() {
+        let shared = pair(HARD, HARD);
+        assert!(folders(&shared.replace("    std::fs::remove_dir_all(&dir).unwrap();\n", "")).is_empty(), "never removed");
+        assert!(folders(&shared.replace("    let dir", "    let _turn = TURN.lock().unwrap();\n    let dir")).is_empty(), "one at a time");
+        let two_locks = shared
+            .replacen("    let dir", "    let _a = A.lock();\n    let dir", 1)
+            .replace("}\n#[test]\nfn two() {\n", "}\n#[test]\nfn two() {\n    let _b = B.lock();\n");
+        assert_eq!((two_locks.matches(".lock()").count(), folders(&two_locks).len()), (2, 2), "two locks do not take turns");
+        assert_eq!(folders(&two_locks.replace("A.lock", "a::TURN.lock").replace("B.lock", "b::TURN.lock")).len(), 2, "one name, two locks");
+        let held = shared.replace("    let dir", "    let turn = TURN.lock();\n    let dir");
+        assert_eq!(folders(&shared.replace("let dir", "let mut dir")).len(), 2, "a folder in a binding that changes");
+        assert!(folders(&held.replace("(&dir).unwrap();\n}", "(&dir).unwrap();\n    drop(turn);\n}")).is_empty(), "dropped at the end");
+        assert_eq!(folders(&held.replace("    assert_eq!", "    drop(turn);\n    assert_eq!")).len(), 2, "dropped before the folder is removed");
+        let own = |name: &str| {
+            let guard =
+                format!("    if !in_own_process(\"tests::one\") {{\n        return;\n    }}\n    let dir = std::env::temp_dir().join({name});");
+            folders(&pair(name, name).replacen(&format!("    let dir = std::env::temp_dir().join({name});"), &guard, 1)).len()
+        };
+        assert_eq!((own(HARD), own("\"vectorcraft-links\"")), (0, 2), "a fixed name is the same in every process");
+        for apart in ["let _ = TURN.lock().unwrap();", "{ let _turn = TURN.lock().unwrap(); }", "let _turn = turn.lock().unwrap();"] {
+            assert_eq!(folders(&shared.replace("    let dir", &format!("    {apart}\n    let dir"))).len(), 2, "{apart}");
+        }
+        assert!(folders(&shared.replacen("#[test]", "#[cfg(windows)]\n#[test]", 1).replace("}\n#[test]", "}\n#[cfg(unix)]\n#[test]")).is_empty());
+        assert_eq!(folders(&shared.replacen("#[test]", "#[cfg(unix)]\n#[test]", 1)).len(), 2, "both run on FreeBSD");
+        assert!(folders(&shared.replacen("    let dir", "    if !in_own_process(\"tests::one\") { return; }\n    let dir", 1)).is_empty());
+        let counted = "format!(\"vectorcraft-{}\", NEXT.fetch_add(1, Ordering::Relaxed))";
+        assert!(folders(&pair(counted, counted)).is_empty(), "a name the rule cannot work out");
+    }
+
+    /// A test of the recolor panel's image theme, with `guard` before it assigns the profile.
+    fn assigning(guard: &str) -> String {
+        format!(
+            "#[test]\nfn image_theme_uses_the_working_space() {{\n{guard}    cms::with_active(profile(), || {{\n        let mut s = session();\n        \
+             s.execute(\"edit.assignProfile\", &json!({{\"rgb\": cms::PROPHOTO_RGB}})).unwrap();\n        assert_eq!(theme(&s), 1);\n    }});\n}}\n"
+        )
+    }
+
+    /// `with_active` holds only for its own thread, so the assigned profile reaches other tests.
+    #[test]
+    fn a_profile_assigned_beside_other_tests_is_found() {
+        let shared = assigning("");
+        assert_eq!(colors(&shared), [(5, "image_theme_uses_the_working_space".to_owned())]);
+        let guard = "    if !crate::tests::in_own_process(\"tests::image_theme_uses_the_working_space\") {\n        return;\n    }\n";
+        assert!(colors(&assigning(guard)).is_empty());
+        let nested = assigning("    if crate::tests::in_own_process(\"tests::t\") {\n").replace("    });\n}\n", "    });\n    }\n}\n");
+        assert!(colors(&nested).is_empty());
+        assert_eq!(colors(&nested.replace("if crate", "if !crate")).len(), 1);
+        let child = "    if std::env::var_os(CHILD).is_none() {\n        assert!(Command::new(std::env::current_exe().unwrap()).arg(NAME).env(CHILD, \"1\").status().unwrap().success());\n        return;\n    }\n";
+        assert!(colors(&assigning(child)).is_empty());
+        assert_eq!(colors(&assigning("    let exe = std::env::current_exe().unwrap();\n")).len(), 1, "starts nothing");
+        assert_eq!(colors(&assigning(&guard.replace("        return;\n", ""))).len(), 1, "goes on in the shared process");
+        let unread = "    let _child = in_own_process(\"tests::t\");\n    if skipped() {\n        return;\n    }\n";
+        assert_eq!(colors(&assigning(unread)).len(), 1, "the return is another condition's");
+        let sometimes = guard.replace("        return;\n", "        if skipped() {\n            return;\n        }\n");
+        assert_eq!(colors(&assigning(&sometimes)).len(), 1, "the shared process can go on");
+        assert_eq!(colors(&assigning(&format!("    if skipped() {{\n{guard}    }}\n"))).len(), 1, "the guard may not run");
+        assert_eq!(colors(&assigning(&guard.replacen(") {", ") && skipped() {", 1))).len(), 1, "another condition decides");
+        assert_eq!(colors(&assigning(&format!("    #[cfg(unix)]\n{guard}"))).len(), 1, "no guard on Windows");
+        // Taking the guard out of a test changes the lines beside it, not the one that assigns.
+        let hits = lint_file("crates/x/src/tests.rs", &shared, &Ctx::default());
+        let reported: Vec<usize> = (0..12).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();
+        assert_eq!(reported, (1..=8).collect::<Vec<_>>());
+        for (from, to) in [
+            ("\"rgb\": cms::PROPHOTO_RGB", "\"rgb\": null"),
+            ("\"rgb\": cms::PROPHOTO_RGB", "\"rgb\": cms::SRGB"),
+            (".unwrap();\n        assert_eq!", ".unwrap_err();\n        assert_eq!"),
+            ("\"rgb\": cms::PROPHOTO_RGB", "\"rgb\": working.rgb"),
+            ("\"rgb\": cms::PROPHOTO_RGB", "\"rgb\": 5"),
+            ("edit.assignProfile", "edit.convertToProfile"),
+        ] {
+            assert!(colors(&shared.replace(from, to)).is_empty(), "{to}");
+        }
+        assert!(found("crates/x/tests/color_settings.rs", &shared, "shared-color").is_empty(), "a binary of its own");
+    }
+
+    #[test]
+    fn every_way_to_change_the_color_settings_is_read() {
+        for change in [
+            "cms::set_active(&settings).unwrap();",
+            "cms::use_document_profiles(Some(name), None);",
+            "app.run(\"edit.colorSettings\", json!({\"intent\": \"saturation\"})).unwrap();",
+            "app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).unwrap();",
+            "assert!(!app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "app.run(\"edit.colorSettings\", json!({\"askMissingOpen\": true})).unwrap();",
+            "app.run(\"command.batch\", json!([{\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}}])).unwrap();",
+            "assert_eq!(s.execute(\"command.batch\", &json!([{\"command\": \"edit.assignProfile\", \"params\": {\"rgb\": name}}])).unwrap(), 1);",
+        ] {
+            assert_eq!(colors(&format!("#[test]\nfn t() {{\n    {change}\n    assert_eq!(f(), 1);\n}}\n")).len(), 1, "{change}");
+        }
+        for other in [
+            "app.session.set_active(0);",
+            "cms::set_active(&unknown).unwrap_err();",
+            "app.run(\"edit.colorSettings\", json!({})).unwrap();",
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err(), \"no such policy\");",
+            "let c = \"edit.colorSettings\";\n    refused(c, json!({\"rgb\": \"none\"}));",
+            "assert_eq!(steps(), vec![json!({\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}})]);",
+        ] {
+            assert!(colors(&format!("#[test]\nfn t() {{\n    {other}\n    assert_eq!(f(), 1);\n}}\n")).is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_advice_names_the_fix_and_a_reason_allows_a_line() {
+        let src = pair(HARD, HARD) + &assigning("");
+        let hits = lint_file("crates/x/src/tests.rs", &src, &Ctx::default());
+        let failed = finish(&hits, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("vectorcraft_testkit::TempDir") && failed.contains("in_own_process"), "{failed}");
+        let allowed = src
+            .replace("    let dir", "    // test-lint: allow shared-folder the binary runs its tests one at a time\n    let dir")
+            .replace("        s.execute", "        // test-lint: allow shared-color the binary runs its tests one at a time\n        s.execute");
+        assert_eq!(hits.len(), 3);
+        assert!(lint_file("crates/x/src/tests.rs", &allowed, &Ctx::default()).is_empty());
+    }
+}
