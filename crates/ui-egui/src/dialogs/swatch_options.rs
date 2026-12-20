@@ -1243,7 +1243,7 @@ mod tests {
         let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
         let Paint::Gradient(mut draft) = original.clone() else { panic!("gradient swatch") };
         let mut freeform = draft.freeform.clone().unwrap();
-        freeform.points[0].at = kurbo::Point::new(5_000_000.0, -5_000_000.0);
+        freeform.points[0].at = craft_geom::Point::new(5_000_000.0, -5_000_000.0);
         draft.set_freeform(freeform);
         open(&mut app, "Ramp").unwrap();
         set(&app, &ctx, &[("preview", json!(false)), ("gradient", json!(draft))]);
@@ -1566,7 +1566,7 @@ mod tests {
             let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap();
             if canvas == "infinite" {
                 let point = draft.expect("the infinite canvas accepts positions beyond the standard limit").freeform.unwrap().points[0].at;
-                assert_eq!(point, kurbo::Point::new(5_000_000.0, -5_000_000.0));
+                assert_eq!(point, craft_geom::Point::new(5_000_000.0, -5_000_000.0));
             } else if let Some(draft) = draft {
                 let point = draft.freeform.unwrap().points[0].at;
                 assert!(point.x.abs() <= vectorcraft_doc::MAX_COORD && point.y.abs() <= vectorcraft_doc::MAX_COORD);
