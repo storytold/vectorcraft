@@ -481,9 +481,10 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
     // What the text had under the old definition where it sets nothing: Normal's (its old
     // definition when Normal is the style redefined) over the defaults.
     let old_normal = if target.is_none() { old } else { &normal };
+    let char_default = default_char_style(d.color_mode);
     let over_defaults = |attrs: &Map<String, Value>| -> Result<Map<String, Value>> {
         Ok(match kind {
-            Kind::Char => char_attrs(&with_attrs(&CharStyle::default(), attrs, &kind.cmd("edit"))?),
+            Kind::Char => char_attrs(&with_attrs(&char_default, attrs, &kind.cmd("edit"))?),
             Kind::Para => para_attrs(&with_attrs(&ParaStyle::default(), attrs, &kind.cmd("edit"))?),
         })
     };
@@ -604,8 +605,13 @@ pub(crate) fn style_attrs(d: &Document, para: bool, name: &str) -> Option<Map<St
 /// pass its checks leave the defaults.
 pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
     let normal = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
-    let base = CharStyle { fill: vectorcraft_color::Paint::solid(super::newart::default_black(d.color_mode)), ..CharStyle::default() };
+    let base = default_char_style(d.color_mode);
     with_attrs(&base, &normal, "text.create").unwrap_or(base)
+}
+
+/// The built-in character defaults, including the black of the document's color mode.
+fn default_char_style(mode: vectorcraft_doc::ColorMode) -> CharStyle {
+    CharStyle { fill: vectorcraft_color::Paint::solid(super::newart::default_black(mode)), ..CharStyle::default() }
 }
 
 /// `attrs` in the form `charStyle.new` (`para`: `paraStyle.new`) stores them in `d`, or `None`
@@ -652,7 +658,7 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                         ));
                     }
                     CharStyle::check_whole_numbers(m).map_err(|e| bad(&c, e.message))?;
-                    let mut st = with_attrs(&CharStyle::default(), m, &c)?;
+                    let mut st = with_attrs(&default_char_style(d.color_mode), m, &c)?;
                     let changed = |key: &str| m.contains_key(key) && kept.and_then(|k| k.get(key)) != m.get(key);
                     st.check_ranges(changed).map_err(|e| bad(&c, e.message))?;
                     // A language of the list, stored as its tag (as text.setFormat takes it).
@@ -887,8 +893,9 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         None => text_targets(s, p, &c)?,
     };
     // Characters: Normal then the style over the defaults (clear) or over the current attributes.
+    let char_default = default_char_style(d.color_mode);
     let char_fn = |cur: &CharStyle| -> Result<CharStyle> {
-        let base = if clear { with_attrs(&CharStyle::default(), &normal, &c)? } else { cur.clone() };
+        let base = if clear { with_attrs(&char_default, &normal, &c)? } else { cur.clone() };
         let mut st = font_change(&base, with_attrs(&base, &attrs, &c)?, &attrs);
         st.style_name = style_name.clone();
         Ok(st)

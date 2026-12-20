@@ -1095,6 +1095,29 @@ fn the_normal_character_style_starts_with_process_black_unless_its_fill_was_chos
 }
 
 #[test]
+fn normal_style_redefinition_and_clear_overrides_share_the_document_default_color() {
+    use vectorcraft_color::{Color, Paint};
+    for (mode, black) in [("cmyk", Color::cmyk(0.0, 0.0, 0.0, 1.0)), ("rgb", Color::BLACK)] {
+        let mut s = new_doc(json!({"colorMode": mode}));
+        let inherited = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+        let explicit = s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Override", "color": "#00ff00", "keepModel": true})).unwrap()["id"]
+            .clone();
+        let green = Paint::solid(Color::rgb8(0, 255, 0));
+        let own = Paint::solid(black);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        assert_eq!(first_run(&s, &inherited).fill, own);
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+        assert_eq!(first_run(&s, &inherited).fill, cyan);
+        assert_eq!(first_run(&s, &explicit).fill, green);
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
+        assert_eq!(first_run(&s, &inherited).fill, own);
+        assert_eq!(first_run(&s, &explicit).fill, green);
+        s.execute("charStyle.apply", &json!({"name": "[Normal Character Style]", "id": explicit, "clearOverrides": true})).unwrap();
+        assert_eq!(first_run(&s, &explicit).fill, own);
+    }
+}
+
+#[test]
 fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke() {
     use vectorcraft_color::Paint;
     let (mut s, _, _root) = with_profiles("default-style");
