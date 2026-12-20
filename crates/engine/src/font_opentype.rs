@@ -2661,7 +2661,8 @@ mod tests {
 
         let mark = '\u{300}';
         let rect = |width, advance| (Rect::new(20., 0., width, 650.).to_path(0.1), advance);
-        let mut glyphs = Letters::from([('A', rect(300., 600)), ('B', rect(500., 600)), (mark, rect(70., 100))]);
+        let drawing = || Letters::from([('A', rect(300., 600)), ('B', rect(500., 600)), (mark, rect(70., 100))]);
+        let mut glyphs = drawing();
         let mut features = Features {
             glyph_metric_links: BTreeMap::from([('B', Links { advance: Some(Link::new(mark.to_string(), Metric::Advance)), ..Default::default() })]),
             ..Default::default()
@@ -2669,7 +2670,13 @@ mod tests {
         assert_eq!(features.updated_linked_metrics(&glyphs)?[&'B'].advance, 100, "an unpositioned mark retains its measured advance");
         features.base_anchors = "A=top:100:650".into();
         features.mark_anchors = format!("{mark}=top:30:0");
-        assert_eq!(features.updated_linked_metrics(&glyphs)?[&'B'].advance, 0, "the link measures the mark as exported");
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(features.glyph_metrics[&'B'].advance, 0, "the link measures the mark as exported");
+        assert!(!features.glyph_metrics.contains_key(&mark), "the source has no custom metrics");
+        let mut positioned = drawing();
+        features.apply(&mut positioned)?;
+        assert_eq!(positioned[&mark].1, 0, "positioning supplies the default zero advance");
+        assert_eq!(positioned[&'B'].1, positioned[&mark].1, "the linked glyph follows the exported source");
         features.glyph_metrics.insert(mark, GlyphMetrics { advance: 0, left_bearing: 20 });
         features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
         features.apply(&mut glyphs)?;
