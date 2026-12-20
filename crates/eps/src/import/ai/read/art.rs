@@ -116,18 +116,23 @@ impl<'a> Reader<'a> {
         let Some((text, art)) = self.text_frame() else { return };
         text.gs.take_paint(&gs);
         (text.pending_unread_fill, text.pending_unread_stroke) = unread;
-        if let [frame] = art.children.as_slice()
-            && matches!(frame.kind, NodeKind::Path { clipping: false, guide: false, .. })
-            && frame.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
-            && let Kind::Obj(o) = &mut text.kind
-        {
-            o.art = Some(Arc::new(frame.clone()));
-        }
+        let painted = match art.children.as_slice() {
+            [frame]
+                if frame.visible
+                    && matches!(frame.kind, NodeKind::Path { clipping: false, guide: false, .. })
+                    && frame.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) =>
+            {
+                Some((frame.clone(), (frame.opacity, frame.blend) != (text.gs.opacity, text.gs.blend)))
+            }
+            _ => None,
+        };
+        self.painted_frame = painted;
     }
 
     /// A text object (`/AI11Text`, what it holds from `start` in the data): an empty group standing
     /// for it, named after its story.
     pub(super) fn text_slot(&mut self, o: &Obj, start: usize) -> Result<(), String> {
+        let painted = self.painted_frame.take();
         if self.pattern.is_some() {
             self.unreadable("type in a pattern", false);
         }
@@ -185,8 +190,8 @@ impl<'a> Reader<'a> {
             }
             self.story_slots.insert(n.id, s);
         }
-        if let Some(frame) = &o.art {
-            self.painted_frames.insert(n.id, frame.clone());
+        if let Some(frame) = painted {
+            self.painted_frames.insert(n.id, frame);
         }
         self.add(n, hidden)
     }
