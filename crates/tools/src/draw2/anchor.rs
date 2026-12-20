@@ -167,10 +167,13 @@ impl ScissorsCut {
     }
 }
 
-/// Whether a Scissors click at `p` cuts at `p` itself, rather than at an anchor it picks
-/// instead of `p` (which may refuse the cut).
+/// Whether a Scissors click at `p` cuts at `p` itself, through the same snap-and-target
+/// calculation a press makes (on a fresh snap, so the live hover state is untouched),
+/// rather than at an anchor it picks instead of `p` (which may refuse the cut), or nowhere.
 fn click_cuts_at(cx: &ToolContext, p: Point) -> bool {
-    AnchorTool::scissors_cut(cx, p, &[]).and_then(|cut| cut.point(cx)).is_some_and(|q| q.distance(p) < 1e-6)
+    let snapped = DrawSnap::default().press(cx, p, &[], None);
+    let (_, cut, _) = AnchorTool::scissors_target(cx, p, snapped);
+    cut.and_then(|cut| cut.point(cx)).is_some_and(|q| q.distance(p) < 1e-6)
 }
 
 /// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
@@ -202,16 +205,23 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                 let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
                 let Some(mut p) = eligible(near.t).or_else(|| eligible(near.t.clamp(2e-6, 1.0 - 2e-6))) else { continue };
                 if !click_cuts_at(cx, p) {
-                    // A click on `p` is taken by an anchor at one end of the segment instead
-                    // (and may be refused there): the nearest point whose click cuts there
-                    // is just past that anchor's hit region.
+                    // A click on `p` is taken by an anchor instead (and may be refused
+                    // there): search the segment's click-eligible interval — just past
+                    // either end's anchor hit region, and the middle — for the nearest
+                    // point whose click cuts there.
                     let total = c.arclen(1e-3);
                     let want = cx.point_tol() + cx.tol(0.5);
-                    let advanced = (total > want).then(|| {
-                        let t = c.inv_arclen(if near.t <= 0.5 { want } else { total - want }, 1e-3);
-                        eligible(t)
-                    });
-                    match advanced.flatten().filter(|q| click_cuts_at(cx, *q)) {
+                    let mut ts = vec![0.5];
+                    if total > want {
+                        ts.push(c.inv_arclen(want, 1e-3));
+                        ts.push(c.inv_arclen(total - want, 1e-3));
+                    }
+                    let valid = ts
+                        .iter()
+                        .filter_map(|t| eligible(*t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6))))
+                        .filter(|q| click_cuts_at(cx, *q))
+                        .min_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
+                    match valid {
                         Some(q) => p = q,
                         None => continue,
                     }

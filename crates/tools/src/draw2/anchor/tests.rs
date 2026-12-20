@@ -1518,6 +1518,7 @@ fn scissors_pref_on_grid_snap_keeps_a_valid_raw_hit() {
         smart_guides: false,
         snap_to_point: false,
         snap_to_grid: true,
+        force_snap_to_grid: false,
         ..cx(&d, &selected, &paint)
     };
     let mut tool = AnchorTool::new("scissors");
@@ -1525,8 +1526,43 @@ fn scissors_pref_on_grid_snap_keeps_a_valid_raw_hit() {
     tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 150.0, 108.5));
     let marks = scissors_nearest_marks(&tool, &on);
     assert_eq!(marks.len(), 1, "{marks:?}");
-    assert!(marks[0].distance(Point::new(150.0, 106.0)) < 1e-6, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.distance(Point::new(150.0, 106.0)) < 1e-6, "{marks:?}");
     assert!(review_8655_markers(&tool, &on).is_empty());
+    // Clicking the mark itself cuts there: outside the grid tolerance, it is not snapped away.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// On a segment shorter than twice an end's hit region, the highlighted point is the
+/// click-eligible middle, not an offset that lands inside the other end's region.
+#[test]
+fn scissors_pref_on_nearest_point_on_a_short_segment() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(109.2, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.y == 300.0 && mark.x > 100.0 && mark.x < 109.2, "the mark is on the segment: {mark:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
 }
 
 /// The successful point is owned by path.split's consumer, including endpoint rejection and
