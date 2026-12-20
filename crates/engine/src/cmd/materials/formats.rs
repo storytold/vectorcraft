@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use craft_pbr::{TextureBinding, TextureEncoding, TextureInput, TextureSource};
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 use craft_texture::texture_set::{MapRole, NameLimits, recognize};
 use vectorcraft_doc::{ImageBlob, MaterialAlpha, MaterialMap, MaterialMapRole as Role, MaterialPreset, MaterialWrap, SurfaceMaterial};
 
@@ -96,6 +97,7 @@ fn orm(imported: &mut Imported, bytes: &[u8], ao: bool) -> ReadResult<()> {
     Ok(())
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 pub(super) fn texture_set(names: &[String], mut read: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> ReadResult<Imported> {
     let found = recognize(names.iter().map(String::as_str), &NameLimits::default()).map_err(failure)?;
     let [set] = found.sets.as_slice() else { return Err("Choose exactly one named texture set".into()) };
@@ -327,6 +329,7 @@ fn gltf(bytes: &[u8], mut resolve: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> R
     Ok(imported)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 fn zip(bytes: &[u8]) -> ReadResult<Imported> {
     let mut archive = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 4096, max_total_bytes: MAX_TOTAL_BYTES }).map_err(failure)?;
     if archive.has_duplicate_names() {
@@ -357,6 +360,11 @@ fn zip(bytes: &[u8]) -> ReadResult<Imported> {
         return materialx(&data, read);
     }
     texture_set(&names, read)
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+fn zip(_: &[u8]) -> ReadResult<Imported> {
+    Err(super::ARCHIVES_UNAVAILABLE.into())
 }
 
 pub(super) fn import(name: &str, bytes: Vec<u8>, resolve: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> ReadResult<Imported> {

@@ -4,6 +4,7 @@ use std::io::Cursor;
 use serde::{Deserialize, Serialize};
 use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialPreset, MaterialWrap, SurfaceMaterial};
 
+use super::Exported;
 use super::formats::{Imported, ReadResult};
 
 const MANIFEST: &str = "vectorcraft-material.json";
@@ -16,11 +17,6 @@ struct Manifest {
     version: u32,
     material: MaterialPreset,
     files: BTreeMap<String, String>,
-}
-
-pub(super) struct Exported {
-    pub bytes: Vec<u8>,
-    pub warnings: Vec<String>,
 }
 
 fn failure(err: impl std::fmt::Display) -> String {
