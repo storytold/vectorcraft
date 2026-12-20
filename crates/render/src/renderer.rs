@@ -313,7 +313,8 @@ impl Renderer {
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
         let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
-        let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick());
+        let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick());
+        let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -352,6 +353,7 @@ impl Renderer {
             editor_probe: None,
             blending_editor_marks: false,
             unseparated: unseparated.as_ref(),
+            bitmap_source: bitmap_source.as_ref(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             exact_pans: !display || exact_pans,
             patch,
@@ -957,6 +959,7 @@ impl Renderer {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            bitmap_source: None,
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             blended_editor_marks: None,
             editor_probe: None,

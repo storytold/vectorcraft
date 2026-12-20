@@ -321,8 +321,10 @@ pub(crate) struct Frame<'a> {
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
-    /// Source-colored resources and their overprint blends while drawing separated art.
+    /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
+    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,

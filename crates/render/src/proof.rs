@@ -767,7 +767,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let symbol_art: Vec<Arc<Node>> = doc.symbols.iter().map(|s| s.art.clone()).collect();
     let made_art = prepare_list(&symbol_art, &art.0, &art.1, &how);
     let same = |made: &[Arc<Node>], from: &[Arc<Node>]| made.iter().zip(from).all(|(a, b)| Arc::ptr_eq(a, b));
-    let patterns = if seps.is_some() { prepare_patterns(doc, earlier.as_ref(), &how) } else { Vec::new() };
+    let patterns = prepare_patterns(doc, earlier.as_ref(), &how);
     let same_patterns = patterns.iter().all(|(original, drawn)| same(original, drawn));
     let out = if same(&made_layers, &doc.layers) && same(&made_art, &symbol_art) && same_patterns {
         Cow::Borrowed(doc)

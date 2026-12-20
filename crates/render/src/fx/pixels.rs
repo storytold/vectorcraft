@@ -278,7 +278,7 @@ impl Renderer {
                 && chain.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
         });
         let source_opts = plate.map(|_| crate::RenderOptions { proof: None, overprint_preview: true, ..f.opts.clone() });
-        let source_symbols = plate.and(f.unseparated);
+        let source_symbols = plate.and(f.bitmap_source);
         let screen_colors = Frame {
             ink: if plate.is_some() { ink.screen() } else { separated.map_or(ink, Ink::screen) },
             opts: source_opts.as_ref().unwrap_or(f.opts),
@@ -291,6 +291,7 @@ impl Renderer {
             symbols: source_symbols.unwrap_or(f.symbols),
             plates: if plate.is_some() { None } else { f.plates },
             unseparated: if plate.is_some() { None } else { f.unseparated },
+            bitmap_source: if plate.is_some() { None } else { f.bitmap_source },
             unseparated_art: if plate.is_some() { None } else { f.unseparated_art },
             ..*f
         };

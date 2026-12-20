@@ -1441,8 +1441,12 @@ fn transparent_bitmap_pattern_source_preserves_white_overprint() {
             proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
             ..Default::default()
         };
-        let actual = Renderer::new().render(&document, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
-        assert_eq!(actual[3], if discard_white { 0 } else { 255 }, "pattern Bitmap, discard white={discard_white}");
+        let mut renderer = Renderer::new();
+        let ordinary = RenderOptions { proof: None, ..opts.clone() };
+        for options in [&ordinary, &opts, &ordinary] {
+            let actual = renderer.render(&document, 20, 20, Affine::IDENTITY, options).pixel(10, 10);
+            assert_eq!(actual[3], if discard_white { 0 } else { 255 }, "pattern Bitmap, discard white={discard_white}");
+        }
     }
 }
 

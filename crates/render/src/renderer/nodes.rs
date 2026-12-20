@@ -780,6 +780,7 @@ impl Renderer {
             symbols: symbols.unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
+            bitmap_source: None,
             brush_plate: None,
             unseparated_art: None,
             neutral_editor_marks: false,

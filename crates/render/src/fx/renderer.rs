@@ -1500,6 +1500,7 @@ mod tests {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            bitmap_source: None,
             brush_plate: None,
             blended_editor_marks: None,
             editor_probe: None,
