@@ -60,7 +60,7 @@ impl Drawing {
 enum Finished {
     Search { query: String, page: Page },
     Preview { id: String, image: Option<Vec<u8>> },
-    Download { drawing: Drawing, id: String, variant: &'static str, prepared: PreparedDownload, keep: bool },
+    Download { drawing: Drawing, id: String, variant: &'static str, prepared: Box<PreparedDownload>, keep: bool },
 }
 
 impl Model {
@@ -102,7 +102,7 @@ impl Model {
         let keep = self.keep;
         self.launch(ui, move |cancel| {
             let prepared = prepare_download(&material, &download, cancel)?;
-            Ok(Finished::Download { drawing, id: material.id().into(), variant: variant(&download), prepared, keep })
+            Ok(Finished::Download { drawing, id: material.id().into(), variant: variant(&download), prepared: Box::new(prepared), keep })
         })
     }
 
@@ -138,7 +138,7 @@ impl Model {
                     return;
                 }
                 super::finish(app);
-                app.session.prepared_material_source = Some(prepared);
+                app.session.prepared_material_source = Some(*prepared);
                 let result = app.run("material.source.install", json!({"assetId":id,"variant":variant,"consent":true}));
                 app.session.prepared_material_source = None;
                 match result {
