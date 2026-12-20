@@ -23,6 +23,7 @@ use crate::{GlyphSnap, Overlay, ScreenFrame, ToolContext};
 mod bitangent;
 mod snap;
 mod targets;
+pub(crate) mod ticks;
 
 pub(crate) use bitangent::TangentLine;
 pub use snap::{

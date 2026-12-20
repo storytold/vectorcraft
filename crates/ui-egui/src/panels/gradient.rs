@@ -52,7 +52,7 @@ use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::gradient::{MAX_REPEATS, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
+use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{
     Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
     GradientStop, Paint,
@@ -1052,10 +1052,10 @@ fn select_written_stop(app: &mut VectorcraftApp, select: Option<usize>, phase: L
 /// paint becomes that gradient). It runs `paint.setFill` or `paint.setStroke`, so characters
 /// selected with the Type tool take it alone and an unpainted stroke gets its 1 pt weight. With
 /// nothing selected it sets the default. Cmd/Ctrl-click on the Gradient Fill box or on the Tools
-/// panel's Gradient button runs it.
+/// panel's Gradient button runs it. An error goes to the status line.
 pub(crate) fn reset_to_linear_white_black(app: &mut VectorcraftApp) {
     let cmd = if app.session.fill_active { "paint.setFill" } else { "paint.setStroke" };
-    app.run(cmd, json!({ "gradient": { "kind": "linear", "stops": stops_json(&Gradient::default().stops) } })).ok();
+    super::run_or_report(app, cmd, json!({ "gradient": { "kind": "linear", "stops": stops_json(&Gradient::default().stops) } }));
 }
 
 /// Save the gradient as a swatch; its stops keep their color models.
@@ -1104,6 +1104,53 @@ fn percent(v: f32) -> f64 {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new().fill_width().show(ui, |ui, _| body(app, ui));
+}
+
+/// The active proxy and the direct controls that can change without a document edit.
+pub(crate) fn memo_inputs(app: &VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
+    use crate::dock::inputs;
+
+    let session = &app.session;
+    let edit = inputs::text_context(app, ctx);
+    let proxy = inputs::derived(
+        ctx,
+        "gradient-proxy",
+        (
+            session.active().map(|st| (st.uid, st.reverts, st.revision)),
+            inputs::selection(app, ctx),
+            inputs::editing(app, ctx),
+            inputs::tool_options(app, ctx),
+            session.tool_id(),
+            session.fill_active,
+            super::color_key(),
+            edit,
+        ),
+        || {
+            let draft = fill_draft(app).map(|draft| match draft {
+                FillDraft::Solid(paint) => Some(paint),
+                FillDraft::Mixed => None,
+            });
+            let current = draft.is_none().then(|| current(app)).flatten();
+            let stroke = (!session.fill_active && current.is_some()).then(|| session.proxy_stroke_mode()).flatten();
+            (draft, current, stroke, session.gradient_owner())
+        },
+    );
+    (
+        (part_hidden(app, HIDE_OPTIONS), part_hidden(app, HIDE_PRESETS), session.prefs.show_contour_gradient),
+        (session.selected_stop_mark(), session.shown_stop(), session.selected_midpoint_mark()),
+        session.selected_freeform_point(),
+        proxy,
+    )
+}
+
+/// Continue processing the ramp and Location field until the gesture or its restoration settles.
+pub(crate) fn memo_pending(app: &VectorcraftApp) -> bool {
+    let panel = &app.ui.gradient_panel;
+    panel.ramp.is_some()
+        || panel.location_scrub.as_ref().is_some_and(|scrub| !scrub.retired)
+        || panel.location_lost
+        || panel.location_restored
+        || panel.location_restore.is_some()
 }
 
 /// The panel's rows, top to bottom. Hide Options leaves the thumbnail, the proxy and the slider;
@@ -1615,8 +1662,11 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 (None, Some(s)) => percent(s.offset),
                 _ => 0.0,
             };
+            // A diamond's Location takes the midpoint range, so a keystroke outside it ("6" on the way to "60") keeps
+            // its text while the field holds the value to the range.
+            let range = if mid.is_some() { percent(*MIDPOINT_RANGE.start())..=percent(*MIDPOINT_RANGE.end()) } else { 0.0..=100.0 };
             let location = NumberField::new(tl!("Location"), Bind::given(Some(loc)))
-                .range(0.0..=100.0)
+                .range(range)
                 .unit("%")
                 .enabled(shown_at.is_some() || mid.is_some())
                 .edit_target((target, selected, mid))
@@ -1905,7 +1955,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let midpoints = midpoint_selectable(app);
     let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
-        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
+        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap).midpoint_range(MIDPOINT_RANGE))
         .fields(false)
         .midpoints(midpoints)
         .sampler(&sampler)

@@ -5,7 +5,7 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
 use super::slots::{recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
-use super::state::{checked, selected_image};
+use super::state::{checked, covered_document, selected_image};
 use super::ui_commands::UI_COMMANDS;
 use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zoom};
 use crate::UiState;
@@ -211,7 +211,11 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.newWithoutDialog" => crate::dialogs::new_document_without_dialog(app),
         "app.home" => {
+            // The marked text of a composition stays as typed before Home takes note of the document it covers, so
+            // keeping it does not count as an edit that shows the document again.
+            crate::type_editing::keep_marked_text(app);
             app.ui.home = Some(home_key(app));
+            app.ui.home_document = covered_document(app);
             Ok(Value::Null)
         }
         "file.open" => match s("path") {
@@ -287,6 +291,7 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.findFontsInFolder" => crate::dialogs::missing_fonts::find_in_folder_command(app, s("folder")),
         "file.clearRecent" => {
             app.ui.recent_files.clear();
+            app.ui.recent_keys.clear();
             Ok(Value::Null)
         }
         "file.recentFiles" => Ok(json!(io::recent_files(app).iter().filter(|path| recent_readable(path)).collect::<Vec<_>>())),
@@ -420,6 +425,18 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 json!(on)
             })
         }
+        // The preference itself (File Handling › Save Changes to File Automatically), as
+        // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
+        "file.saveToFileAutomatically" => {
+            if crate::io::is_web(app) {
+                return Some(Err("the web version makes no automatic saves".into()));
+            }
+            let on = !app.session.prefs.save_to_file_automatically;
+            app.run("prefs.set", json!({"key": "saveToFileAutomatically", "value": on})).map(|_| {
+                crate::prefs_dialog::snapshot(app);
+                json!(on)
+            })
+        }
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
         "edit.autoSpellCheck" => flag(&mut app.ui.view.auto_spell_check),
@@ -515,6 +532,9 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
             };
+            if zoom.is_some_and(|z| z <= 0.0) {
+                return Some(Err("`zoom` must be a percentage above 0".into()));
+            }
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
             match app.view_mut() {
                 Some(v) => {
@@ -639,9 +659,13 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "window.toolbar" => {
-            let on = !crate::toolbar::shown(&app.ui);
-            crate::toolbar::set_shown(app, on);
-            Ok(json!(on))
+            if let Some(reason) = crate::panel_docking::tools_reveal_unavailable(app) {
+                Err(reason.into())
+            } else {
+                let on = !crate::toolbar::shown(&app.ui);
+                crate::toolbar::set_shown(app, on);
+                Ok(json!(on))
+            }
         }
         "window.toolbarCompact" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.toolbar_compact);

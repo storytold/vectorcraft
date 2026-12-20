@@ -10,6 +10,9 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+mod font_audit;
+pub mod font_collection;
+mod font_components;
 mod font_design;
 pub mod font_export;
 mod font_formats;
@@ -17,6 +20,7 @@ mod font_import;
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;
+pub mod font_specimen;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
@@ -63,6 +67,7 @@ pub use tooling::{UiRequest, ViewInfo};
 pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
 pub use vectorcraft_doc::cancel;
+pub use vectorcraft_text::{font_folder_warning_count, font_folder_warnings};
 pub use vectorcraft_tools as tools;
 
 /// Coordinates beyond this (points) are rejected: ~1,400 m, far past Illustrator's large canvas.
@@ -79,6 +84,21 @@ pub struct ArtboardDeletionGuard {
 pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 /// The maximum retained identity notifications between frontend drains.
 pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
+
+pub(crate) enum BatchStepGroups {
+    Command { documents: Vec<u64>, switched: Option<usize> },
+    Selection(Option<u64>),
+}
+
+/// The values one action batch pass keeps for replay ([`Session::batch_input_notes`]).
+pub(crate) struct BatchInputNotes {
+    /// The batch depth whose steps are kept. Nested shape trails run deeper and keep their notes.
+    pub(crate) depth: u32,
+    /// What each step resolved beyond its requested params, in step order (null when nothing).
+    pub(crate) notes: Vec<Value>,
+    /// The estimated bytes the batch's kept values may still take; `None` once they exceeded it.
+    pub(crate) remaining: Option<usize>,
+}
 
 pub struct Session {
     docs: Vec<DocState>,
@@ -100,6 +120,8 @@ pub struct Session {
     pub fill_active: bool,
     /// Internal clipboard: the copied objects and the document resources they use.
     pub clipboard: Clipboard,
+    /// The geometry that Copy Repeater Geometry copied last, for Paste Repeater Geometry.
+    pub(crate) repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
@@ -195,6 +217,8 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
+    saved_files: Vec<cmd::fileio::SavedFile>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
     tool_panic: Option<EngineError>,
     /// How many times switching or closing documents, or replacing the active one, has started the
@@ -207,6 +231,9 @@ pub struct Session {
     pub draw_mode: DrawMode,
     /// The path new art is drawn inside (Draw Inside).
     pub draw_inside: Option<NodeId>,
+    /// How many times `view.drawMode` picked a drawing mode. A document left in Draw Inside gets
+    /// it back when it is current again only while this is unchanged ([`DocState::draw_inside_left`]).
+    pub(crate) draw_mode_picks: u64,
     untitled_counter: u32,
     /// Session-level state of the menu commands (saved selections, guide lock).
     pub(crate) menu: cmd::menucmds::MenuState,
@@ -344,6 +371,8 @@ pub struct Session {
     /// Parameters the running top-level command resolved from the preferences or the clock, added
     /// to its journal entry so a replay does the same ([`Session::note_journal`]).
     journal_note: serde_json::Map<String, Value>,
+    /// The child parameters one action batch pass keeps for replay, at its batch depth.
+    pub(crate) batch_input_notes: Option<BatchInputNotes>,
     /// The depth of the command whose values [`Session::note_journal`] keeps: 1 (the top-level
     /// command), or a step's while a batch runs it ([`Session::execute_step`]).
     note_depth: u32,
@@ -362,10 +391,15 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert), which an
     /// error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<Vec<DocState>>,
+    /// Selection commands to replay before a batch step switches documents. Present only
+    /// while running that step. The optional document UID identifies the departing undo group.
+    pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
+    /// The running command or tool is restoring a saved selection.
+    pub(crate) restoring_selection: bool,
     /// After `command.batch` ran its steps, until the top-level command notes its entry in the undo
     /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
     /// the index of the document it left active when it changed the active document.
-    pub(crate) batch_steps: Option<Vec<(Vec<u64>, Option<usize>)>>,
+    pub(crate) batch_steps: Option<Vec<BatchStepGroups>>,
     /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
     /// the new-art paints it changed, until the top-level command has inherited the selection's
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
@@ -420,10 +454,20 @@ pub struct Session {
     /// While [`Session::prepare_package`] runs `file.package`: the package the command prepared,
     /// which it leaves here instead of writing it; `None` otherwise.
     pub(crate) package_hand_off: Option<Option<cmd::package::Package>>,
+    /// Encoded files handed to [`Session::prepare_web_export`] instead of being written.
+    pub(crate) web_hand_off: Option<Option<cmd::webexport::WebExportFiles>>,
     /// While [`Session::prepare_screen_export`] runs `document.exportForScreens` or
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// The check the app makes of the files an export it runs is about to write: when it holds for
+    /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
+    /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
+    /// ask about. A collision during commit can follow already completed files.
+    /// A preset folder outside the read roots uses relative names in its reply.
+    /// The app sets it for the one command; `None` otherwise, and the files are
+    /// replaced.
+    pub replace_check: Option<cmd::fileio::ReplaceCheck>,
     /// Where Data Recovery keeps its copies ([`cmd::recovery`]).
     pub recovery: cmd::recovery::Recovery,
     /// The running script's job, while there is one: the mutation lease ([`script`]).
@@ -487,6 +531,8 @@ pub struct Session {
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// A Deselect notification to deliver after the active tool's actions finish.
+    pub(crate) pending_deselection: bool,
     /// The events plug-ins react to that wait for delivery, and how the documents were at the last
     /// check ([`plugin_events`]).
     pub(crate) plugin_events: plugin_events::PluginEvents,
@@ -502,6 +548,8 @@ pub struct Session {
     held_interaction: Option<HeldInteraction>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
+    /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
+    checking_before_edit: bool,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when
     /// it ends ([`cmd::DecodedImages`]).
     pub(crate) decoded_images: cmd::DecodedImages,
@@ -535,6 +583,11 @@ pub struct Session {
     /// dropped press selects again, with changes made by outside commands during the press
     /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
+    /// The last press took a dialog's live preview off the document
+    /// ([`Session::leave_dialog_preview`]). The marker lasts through release and a pending edit,
+    /// so an interaction the gesture begins, typing at the caret it placed included, is marked
+    /// [`crate::Interaction::over_dialog_preview`]. Choosing another tool clears it.
+    pub(crate) press_left_dialog_preview: bool,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
     /// The rulers' origin being dragged out of their corner ([`Session::ruler_origin_drag`]).
@@ -626,7 +679,9 @@ mod session;
 pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
-pub use command_sets::{DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
+pub use command_sets::{
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, waits_for_plugin_loads, waits_for_tool_edit,
+};
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]

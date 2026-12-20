@@ -46,13 +46,14 @@ impl Spans {
         let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
         let to_local = frame.to_doc().inverse();
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
-        // (`Node::painted_by_container`).
+        // (`Node::painted_by_container`), along the members the Transform box measures.
         let painted = |n: &Node, groups: &[&Appearance], s: &vectorcraft_doc::SymbolBoxes| {
             if groups.is_empty() {
                 return None;
             }
+            let member_paint = groups.iter().any(|a| a.paints_members());
             groups.iter().fold(None, |acc, a| {
-                let b = if frame.angle == 0.0 { n.painted_by_container(a, Some(s)) } else { n.container_strokes_in_frame(a, s, to_local) };
+                let b = n.container_paint_on_selection_in_frame(a, s, to_local, frame.angle == 0.0, member_paint);
                 craft_geom::union_opt(acc, b)
             })
         };

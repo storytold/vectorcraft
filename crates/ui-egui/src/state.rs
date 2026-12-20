@@ -1,6 +1,6 @@
 //! Serializable UI state (read and driven by the control channel).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use craft::behavior::canvas::{CanvasView, ZoomScheme};
 use craft::behavior::selection::Selection;
@@ -11,7 +11,17 @@ use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::panel_docking::FloatRect;
 use crate::theme::Brightness;
+
+/// Reads each floating panel record independently, drops those with no usable rect and treats a non-object field as empty.
+fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, FloatRect>, D::Error> {
+    let Value::Object(records) = Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    let usable = |record| serde_json::from_value(record).ok().filter(|saved: &FloatRect| saved.rect().is_some());
+    Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
+}
 
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
 #[derive(Clone, Debug, PartialEq)]
@@ -342,6 +352,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
+    (crate::panels::svg_source::ID, "SVG Source", "spline-pointer"),
     ("colorThemes", "Color Themes", "sun"),
     (crate::panels::color_wheel::ID, "Color Wheel", "circle"),
     (crate::panels::links::ID, "Links", "link"),
@@ -529,6 +540,9 @@ pub struct UiState {
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
     #[serde(rename = "dock")]
     pub dock_workspace: std::sync::Arc<craft::behavior::dock::Workspace<String>>,
+    /// Each panel's last floating rect in main-window points and its native placement if it floated in an OS window.
+    #[serde(default, deserialize_with = "deserialize_float_rects", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) float_rects: BTreeMap<String, FloatRect>,
     /// The tool each slot of the Tools panel showed last.
     pub tools_last_used: craft::ui::rails::LastUsed<String>,
     /// By a tool rail's panel: the strips torn off it that closed when it was hidden, which come
@@ -609,7 +623,21 @@ pub struct UiState {
     #[serde(skip)]
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
+    #[serde(skip)]
     pub(crate) font_import_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) scroll_to_font_import_error: bool,
+    /// How many PDF specimen exports the Create Font window has started, which numbers each one.
+    #[serde(skip)]
+    pub(crate) font_specimen_exports: u64,
+    /// What each drawing's last saved font export left out, in English, by document UID; the
+    /// Create Font panel translates each warning when it draws the active drawing's warnings.
+    #[serde(skip)]
+    pub(crate) font_export_warnings: std::collections::BTreeMap<u64, Vec<String>>,
+    /// The status text a saved font export left for what it omitted, and [`Self::status_sets`] after it was
+    /// shown. A later export that omits nothing clears the text if the status bar still shows it. Not saved.
+    #[serde(skip)]
+    pub(crate) font_export_status: Option<(String, u64)>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -784,6 +812,10 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub profile_defaults_warning: Option<(String, u64)>,
+    /// The status text a save left when it omitted an SVG Source draft, and [`Self::status_sets`] after it was shown.
+    /// Not saved.
+    #[serde(skip)]
+    pub(crate) svg_source_save_warning: Option<(String, u64)>,
     /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
     /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
     /// preview of the same command without a warning clears it while the status line still holds it.
@@ -807,6 +839,10 @@ pub struct UiState {
     /// The status text and its individual command warnings, kept for localization at draw time.
     #[serde(skip)]
     pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
+    /// for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_print_parts: Option<(String, Vec<String>)>,
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
@@ -883,6 +919,9 @@ pub struct UiState {
     /// with the UI preferences under its old key; the rest lasts the session.
     #[serde(rename = "action_button_mode", default, with = "crate::panels::actions::prefs::button_mode")]
     pub actions_panel: craft::automation::ui::actions::ActionsPanelState,
+    /// Inclusion flags saved while an Alt sweep is held in the Actions panel.
+    #[serde(skip)]
+    pub(crate) action_include_preview: Option<crate::panels::actions::IncludePreview>,
     /// The Script Console's selected entries. Not saved.
     #[serde(skip)]
     pub script_console_selection: Selection<u64>,
@@ -906,11 +945,11 @@ pub struct UiState {
     /// change the sets.
     #[serde(skip)]
     pub recording_base: Option<usize>,
-    /// The bytes that the steps recorded so far add to that file, at most, as last counted: (the
-    /// journal's rewrites, the recording's first entry, the journal's length, the bytes)
+    /// The steps recorded so far and the bytes they add to that file, at most, as last counted: (the
+    /// journal's rewrites, the recording's first entry, the journal's length, the steps, the bytes)
     /// ([`vectorcraft_engine::Journal::rewrites`]).
     #[serde(skip)]
-    pub recording_tail: Option<(u64, usize, usize, usize)>,
+    pub recording_tail: Option<(u64, usize, usize, usize, usize)>,
     /// The journal as the recording in progress last checked it against the limits of an action
     /// set file: (its rewrites, its length) ([`crate::panels::actions::after_journaled_edit`]).
     #[serde(skip)]
@@ -934,6 +973,18 @@ pub struct UiState {
     /// File → Open Recent Files, most recent first.
     #[serde(default)]
     pub recent_files: Vec<String>,
+    /// UTF-8 paths resolved on disk when entries in [`Self::recent_files`] were noted.
+    /// File → Open Recent Files uses matching cached paths to find entries to resolve again.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub recent_keys: HashMap<String, String>,
+    /// Entries of [`Self::recent_files`] looked up on disk this session, found or not, so an entry
+    /// with no path in [`Self::recent_keys`] is looked up at most once a session.
+    #[serde(skip)]
+    pub(crate) recent_looked_up: HashSet<String>,
+    /// Entries of [`Self::recent_files`] with a background lookup that has not ended: the automation
+    /// roots each lookup was started under. Noting an entry again drops its lookups from here.
+    #[serde(skip)]
+    pub(crate) recent_pending: HashMap<String, Vec<std::sync::Arc<vectorcraft_engine::file_access::ScopeHandle>>>,
     /// The folder each kind of file pick chose last, by the pick's purpose: the next pick of that
     /// kind starts there (the desktop host's file service).
     #[serde(default)]
@@ -1116,10 +1167,18 @@ pub struct UiState {
     /// becoming active, leaves it.
     #[serde(skip)]
     pub home: Option<(Option<u64>, usize)>,
+    /// The document the Home screen covered when it was shown ([`crate::menus::covered_document`]): a frame that finds
+    /// it changed closes the Home screen ([`crate::menus::reveal_changed`]). Dropped once the Home screen closes.
+    #[serde(skip)]
+    pub(crate) home_document: Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)>,
     /// The Image Trace objects the canvas draws with the Source Image view while the Image Trace
     /// panel's eye button is held down ([`vectorcraft_render::RenderOptions::trace_source`]).
     #[serde(skip)]
     pub trace_hold_source: Option<std::sync::Arc<Vec<vectorcraft_doc::NodeId>>>,
+    /// The window whose pointer holds the eye button down: the main window, or the floating
+    /// window of the Image Trace panel. The canvas ends the hold when that window's primary button is up.
+    #[serde(skip)]
+    pub trace_hold_viewport: egui::ViewportId,
     /// Ignore Color's one-shot canvas sampler; independent of the eye button's press lifetime.
     #[serde(skip)]
     pub trace_ignore_sampler: Option<TraceIgnoreSampler>,
@@ -1228,6 +1287,8 @@ pub struct UiState {
     /// The SVG Interactivity panel's chosen event. Not saved.
     #[serde(skip)]
     pub(crate) svg_interactivity_panel: crate::panels::svg_interactivity::SvgInteractivityPanel,
+    #[serde(skip)]
+    pub(crate) svg_source_editor: crate::panels::svg_source::Editor,
     /// The CSS Properties panel's options. Not saved.
     #[serde(skip)]
     pub(crate) css_properties_panel: crate::panels::css_properties::CssPropertiesPanel,
@@ -1584,6 +1645,7 @@ impl UiState {
         if !legacy.is_empty() {
             self.shortcut_sets = crate::keymap::stored::legacy(&legacy.overrides, legacy.set.as_deref(), &legacy.holds);
         }
+        crate::shortcut_editor::drop_saved_clicks(&mut self.shortcut_sets);
         self
     }
 
@@ -1627,6 +1689,7 @@ impl Default for UiState {
             legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
+            float_rects: Default::default(),
             tools_last_used: Default::default(),
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),
@@ -1652,6 +1715,10 @@ impl Default for UiState {
             font_studio: None,
             font_drafts: Default::default(),
             font_import_error: None,
+            scroll_to_font_import_error: false,
+            font_specimen_exports: 0,
+            font_export_warnings: Default::default(),
+            font_export_status: None,
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1701,11 +1768,13 @@ impl Default for UiState {
             script_print_receipt: None,
             replace_font_warning: None,
             profile_defaults_warning: None,
+            svg_source_save_warning: None,
             live_warning: None,
             last_find: None,
             find_action: None,
             status_notes: None,
             status_command_warnings: None,
+            status_print_parts: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),
@@ -1727,6 +1796,7 @@ impl Default for UiState {
             actions: crate::panels::actions::default_list(),
             action_set: None,
             actions_panel: Default::default(),
+            action_include_preview: None,
             script_console_selection: Selection::default(),
             recording: None,
             recording_id: 0,
@@ -1741,6 +1811,9 @@ impl Default for UiState {
             legacy_shortcuts: LegacyShortcuts::default(),
             touch_workspace_restore: None,
             recent_files: vec![],
+            recent_keys: HashMap::new(),
+            recent_looked_up: HashSet::new(),
+            recent_pending: HashMap::new(),
             last_folders: HashMap::new(),
             recent_fonts: vec![],
             recent_commands: vec![],
@@ -1790,7 +1863,9 @@ impl Default for UiState {
             dxf_import: Value::Null,
             psd_import: Value::Null,
             home: None,
+            home_document: None,
             trace_hold_source: None,
+            trace_hold_viewport: egui::ViewportId::ROOT,
             trace_ignore_sampler: None,
             layers_panel: Default::default(),
             navigator_panel: Default::default(),
@@ -1826,6 +1901,7 @@ impl Default for UiState {
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),
             svg_interactivity_panel: Default::default(),
+            svg_source_editor: Default::default(),
             css_properties_panel: Default::default(),
             preflight_panel: Default::default(),
             trace_pick_clicks: 0,
@@ -1855,6 +1931,15 @@ pub(crate) const FONT_INSTALL_POLL: std::time::Duration = std::time::Duration::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_import_error_does_not_persist_in_preferences() -> serde_json::Result<()> {
+        let ui = UiState { font_import_error: Some("Could not show the save dialog.".into()), ..Default::default() };
+        let saved = serde_json::to_value(&ui)?;
+        let restored: UiState = serde_json::from_value(saved)?;
+        assert!(restored.font_import_error.is_none());
+        Ok(())
+    }
 
     /// storytold/vectorcraft#2719: 100% in the zoom field matches Actual Size when Display Print Size is on.
     #[test]

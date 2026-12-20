@@ -359,7 +359,9 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
         &mut attrs,
         "composer",
         same,
-        choice("composer").filter(|v| matches!(v.as_str(), Some("singleLine" | "everyLine" | "standardSingleLine" | "standardEveryLine"))),
+        choice("composer").filter(|v| {
+            matches!(v.as_str(), Some("singleLine" | "everyLine" | "balanced" | "standardSingleLine" | "standardEveryLine" | "standardBalanced"))
+        }),
     );
     let same = unchanged("roman_hanging", "composition");
     keep_or(&mut attrs, "roman_hanging", same, switch("roman_hanging"));
@@ -697,8 +699,10 @@ fn composition_rows() -> Vec<PropertyRow> {
     let composers = [
         ("singleLine", tl!("Middle Eastern & South Asian Single-line Composer")),
         ("everyLine", tl!("Middle Eastern & South Asian Every-line Composer")),
+        ("balanced", tl!("Middle Eastern & South Asian Balanced Composer")),
         ("standardSingleLine", tl!("Standard Single-line Composer")),
         ("standardEveryLine", tl!("Standard Every-line Composer")),
+        ("standardBalanced", tl!("Standard Balanced Composer")),
     ];
     rows(vec![select("composer", tl!("Composition"), &composers), tri_state("roman_hanging", tl!("Roman Hanging Punctuation"))])
 }

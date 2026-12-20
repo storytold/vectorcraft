@@ -837,3 +837,135 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     assert!(later > 0, "the rest decode in later frames");
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
 }
+
+/// The kinds of the shapes the frame paints, in the order they are drawn.
+type Drawn = Vec<std::mem::Discriminant<Shape>>;
+
+/// What a stored gradient's chip paints (#12525): the kinds of its shapes in drawing order, and the
+/// vertices of its last mesh (the gradient, drawn over the checkerboard).
+fn chip(paint: GradientPaint) -> (Drawn, Vec<egui::epaint::Vertex>) {
+    use craft::ui::display::Picture;
+    use craft::ui::testing::Fixture;
+    fn walk(shape: &Shape, drawn: &mut Drawn, meshes: &mut Vec<egui::Mesh>) {
+        match shape {
+            Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, drawn, meshes)),
+            Shape::Mesh(mesh) => {
+                drawn.push(std::mem::discriminant(shape));
+                meshes.push(egui::Mesh::clone(mesh));
+            }
+            _ => drawn.push(std::mem::discriminant(shape)),
+        }
+    }
+    let mut fixture = Fixture::new(move |ui| {
+        let paint = paint.clone();
+        Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+    });
+    fixture.frame(vec![]);
+    let (mut drawn, mut meshes) = (Vec::new(), Vec::new());
+    fixture.frame_shapes().iter().for_each(|s| walk(s, &mut drawn, &mut meshes));
+    let vertices = meshes.pop().filter(|mesh| !mesh.indices.is_empty()).map(|mesh| mesh.vertices).unwrap_or_default();
+    (drawn, vertices)
+}
+
+/// The middle of the box around `vertices`.
+fn middle(vertices: &[egui::epaint::Vertex]) -> Pos2 {
+    let (min, max) =
+        vertices.iter().fold((Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN)), |(lo, hi), v| (lo.min(v.pos), hi.max(v.pos)));
+    min + (max - min) / 2.0
+}
+
+/// A stored radial gradient's chip darkens with the distance from its middle, where its White start
+/// stop is, as the Swatches panel shows it (#12525): it was drawn as a strip from left to right,
+/// White at the left edge.
+#[test]
+fn radial_gradient_chip_spreads_from_its_center() {
+    let (_, vertices) = chip(GradientPaint::new(vectorcraft_color::Gradient { kind: vectorcraft_color::GradientKind::Radial, ..Default::default() }));
+    assert!(!vertices.is_empty(), "the chip paints a mesh with triangles");
+    let center = middle(&vertices);
+    let nearest = |to: Pos2| vertices.iter().min_by(|a, b| a.pos.distance(to).total_cmp(&b.pos.distance(to))).map(|v| v.color.r());
+    let left = vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+    let (mid, left_edge) = (nearest(center), nearest(pos2(left, center.y)));
+    assert!(mid > left_edge, "middle {mid:?}, middle of the left edge {left_edge:?}");
+    let out_of_order = vertices.iter().find_map(|a| {
+        vertices
+            .iter()
+            .find(|b| a.pos.distance(center) + 0.5 < b.pos.distance(center) && a.color.r().saturating_add(1) < b.color.r())
+            .map(|b| (a.pos, b.pos))
+    });
+    assert_eq!(out_of_order, None, "a nearer point is darker than a farther one");
+}
+
+/// A stored linear gradient keeps its angle on the chip: at 90 degrees its colors run from White at
+/// the bottom to Black at the top and stay the same along each row (#12525).
+#[test]
+fn linear_gradient_chip_follows_its_angle() {
+    let mut paint = GradientPaint::new(vectorcraft_color::Gradient::default());
+    paint.angle = 90.0;
+    let (_, vertices) = chip(paint);
+    assert!(!vertices.is_empty(), "the chip paints a mesh with triangles");
+    let same_row_differs = vertices.iter().any(|a| vertices.iter().any(|b| a.pos.y == b.pos.y && a.color != b.color));
+    assert!(!same_row_differs, "a row changes color");
+    let top = vertices.iter().min_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).map(|v| v.color.r());
+    let bottom = vertices.iter().max_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).map(|v| v.color.r());
+    assert!(bottom > top, "bottom {bottom:?}, top {top:?}");
+}
+
+/// A see-through stop puts the checkerboard under the chip, and an opaque gradient draws none.
+#[test]
+fn a_see_through_gradient_chip_has_the_checkerboard_under_it() {
+    let opaque = GradientPaint::new(vectorcraft_color::Gradient::default());
+    let mut clear = opaque.clone();
+    clear.gradient.stops[0].opacity = 0.5;
+    let ((opaque_drawn, opaque_mesh), (clear_drawn, clear_mesh)) = (chip(opaque), chip(clear));
+    assert!(!opaque_mesh.is_empty() && !clear_mesh.is_empty(), "both chips paint the gradient's mesh");
+    assert_eq!(clear_drawn.len(), opaque_drawn.len() + 1, "the see-through chip draws one shape more, its checkerboard");
+    let checker = clear_drawn.iter().zip(&opaque_drawn).position(|(a, b)| a != b).unwrap_or(opaque_drawn.len());
+    let gradient = clear_drawn.iter().rposition(|d| *d == std::mem::discriminant(&Shape::Mesh(Default::default())));
+    assert!(gradient.is_some_and(|g| checker < g), "checkerboard drawn at {checker}, gradient at {gradient:?}");
+    assert!(clear_mesh.iter().any(|v| v.color.a() < u8::MAX), "the see-through stop stays see-through");
+}
+
+/// The shared tile/list chip draws non-linear gradients across both dimensions.
+#[test]
+fn gradient_chips_show_the_stored_geometry() {
+    use craft::ui::contract::Show as _;
+    use craft::ui::display::Picture;
+    use craft::ui::list::ThumbAspect;
+    use craft::ui::testing::Fixture;
+    use egui::Mesh;
+    use vectorcraft_color::{Gradient, GradientKind};
+
+    fn meshes<'a>(shape: &'a Shape, found: &mut Vec<&'a Mesh>) {
+        match shape {
+            Shape::Mesh(mesh) => found.push(mesh),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| meshes(s, found)),
+            _ => {}
+        }
+    }
+
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform] {
+        let mut paint = GradientPaint::new(Gradient { kind, ..Default::default() });
+        paint.gradient.stops[0].opacity = 0.5;
+        let mut fixture = Fixture::new(move |ui| {
+            let paint = paint.clone();
+            Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+        });
+        fixture.frame(vec![]);
+        let shapes = fixture.frame_shapes();
+        let mut found = Vec::new();
+        shapes.iter().for_each(|s| meshes(s, &mut found));
+        let mesh = found.last().expect("the gradient chip paints a mesh");
+        let vertices = &mesh.vertices;
+        assert!(vertices.iter().any(|v| v.color.a() < 255), "translucent stop remains translucent");
+        if kind == GradientKind::Linear {
+            assert!(vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x != b.pos.x && a.color != b.color)));
+            assert!(!vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x == b.pos.x && a.color != b.color)));
+        } else {
+            assert!(vertices.len() > 4);
+            let colors: std::collections::HashSet<_> = vertices.iter().map(|v| v.color).collect();
+            assert!(colors.len() > 1, "{kind:?} should show more than one color");
+            let rows_differ = vertices.iter().any(|a| vertices.iter().any(|b| b.pos.x == a.pos.x && b.pos.y != a.pos.y && b.color != a.color));
+            assert!(rows_differ, "{kind:?} should vary vertically");
+        }
+    }
+}

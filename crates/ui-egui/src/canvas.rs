@@ -32,6 +32,7 @@ mod drops;
 mod fill;
 mod grid;
 mod guides;
+mod hide_grid;
 mod home;
 pub(crate) mod marks;
 mod outline;
@@ -109,15 +110,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // passes the tool host gives it in.
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
-    // A release ends the Image Trace panel's eye-button hold, also when the panel is no longer
-    // drawn, so a later press elsewhere does not show the source image.
-    if app.ui.trace_hold_source.is_some() && !ui.input(|i| i.pointer.any_down()) {
-        app.ui.trace_hold_source = None;
-    }
-    // A document that opened, closed or became active since Home was chosen replaces it.
-    if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
-        app.ui.home = None;
-    }
+    end_released_trace_hold(app, ui.ctx());
+    app.clear_stale_home();
     // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
         app.canvas.selection_marks = None;
@@ -143,6 +137,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     show_document(app, ui, win, BodyKind::Live);
 }
 
+/// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
+/// is no longer drawn, so a later press elsewhere does not show the source image. The button is
+/// read in the window the hold started in ([`crate::state::UiState::trace_hold_viewport`]): a
+/// floating panel's window has a pointer of its own, which the main window does not see. The
+/// document area calls it every frame, tiled and floating documents included.
+pub(crate) fn end_released_trace_hold(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.ui.trace_hold_source.is_some() && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down()) {
+        app.ui.trace_hold_source = None;
+    }
+}
+
 /// What the body of one pass hands back to the host.
 #[derive(Default)]
 struct Body {
@@ -163,6 +168,15 @@ struct Body {
 /// Window `win`'s document in the framework canvas, filling the rest of `ui`. True when the canvas
 /// background got a press this pass, which asks for a pane's window to become the current one.
 pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
+    let t0 = craft::platform::clock::monotonic_ms();
+    let pressed = show_document_body(app, ui, win, kind);
+    let ctx = ui.ctx();
+    app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
+    pressed
+}
+
+/// [`show_document`]'s work.
+fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
     let area = ui.available_rect_before_wrap();
     let presenting = app.ui.screen_mode == 3;
     let scaling = app.ui_scaling();
@@ -222,6 +236,10 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
     app.canvas.theme_handle_side = Some(Env::of(ui).tokens.tokens().size.handle.md);
+    // Measured on a rect larger than any strip, so that a small pane does not shorten them.
+    let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
+    let clear = clear_of_scroll_bars(app, ui, roomy);
+    app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
@@ -553,11 +571,17 @@ fn show_body(
         }
         let view = app.view_info();
         let edited = app.session.tool_ime_target(view);
+        let focused = ui.ctx().memory(|m| m.focused());
         let editor = crate::type_editing::show(app, ui);
+        // The edit takes the keys of a pass whose focus stays on its editor (`menus::model::last_press`).
+        if editor.is_some_and(|id| craft::ui::runtime::focus::has(ui.ctx(), id)) && ui.ctx().memory(|m| m.focused()) == focused {
+            app.canvas.type_keys_at = Some(crate::menus::model::input_pass(ui.ctx()));
+        }
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
                 tool_adapter::show_overlays(app, ui, space, view_info);
+                hide_grid::show(app, ui, space, win, view_info);
             }
             out.reply = Some(reply);
             if let Some(editor) = editor {
