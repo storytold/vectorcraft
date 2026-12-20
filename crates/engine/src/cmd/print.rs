@@ -719,7 +719,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             .map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options.
         warnings.extend(r.warnings);
-        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
+        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
@@ -789,7 +789,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
-    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
+    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -807,11 +807,14 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
-/// came from preparing the raster effects of all of `art`, and count only when the art over the
-/// printed `areas` reports one too. Later fallbacks came from drawing what prints.
-fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64) -> Option<String> {
-    let printed =
-        vectorcraft_render::rasterize_band_fallbacks() != flattened || flattened != before && super::fileio::rasterize_band_fallback_over(art, areas);
+/// come from preparing the raster effects of all of `art`, and count only when the art over the
+/// printed `areas`, extended by 1 pt on each side for vector printing only, reports one too.
+/// Later fallbacks come from drawing what prints.
+fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64, bitmap: bool) -> Option<String> {
+    // Vector pages write objects within 1 pt of their area.
+    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
+    let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
+        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown);
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
 }
 
