@@ -345,6 +345,16 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
+/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+#[derive(Debug, Default)]
+pub(crate) struct BatchStash {
+    /// The documents its steps closed or replaced (Revert).
+    pub(crate) docs: Vec<crate::DocState>,
+    /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
+    /// `None` until then, so other batches copy nothing.
+    pub(crate) journal: Option<crate::Journal>,
+}
+
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
 pub struct UndoScope {
