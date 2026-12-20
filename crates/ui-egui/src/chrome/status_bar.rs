@@ -738,14 +738,15 @@ mod tests {
     fn selection_path_metrics_are_opt_in_cached_and_show_no_selection_clearly() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
         let mut panel = Panel::new(app, status_bar);
         panel.room(egui::vec2(1600.0, 300.0));
-        panel.frame();
-        assert!(panel.texts().iter().any(|(text, _)| text == "No artwork selected"));
 
         let rect = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
         panel.app().run("select.set", json!({"ids": [rect["id"].clone()]})).unwrap();
+        panel.frame();
+        assert!(panel.app().canvas.status_bar_path_info.is_none(), "Current Tool does not measure selected paths");
+
+        panel.app().run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
         panel.frame();
         let texts = panel.texts();
         let metrics = texts.iter().find(|(text, _)| text.contains("Path Length:") && text.contains("Path Area:")).map(|(text, _)| text);
@@ -768,6 +769,10 @@ mod tests {
         panel.app().run("select.set", json!({"ids": [text["id"].clone()]})).unwrap();
         panel.frame();
         assert!(panel.texts().iter().any(|(text, _)| text == "No selected paths"));
+
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "No artwork selected"));
     }
 
     #[test]

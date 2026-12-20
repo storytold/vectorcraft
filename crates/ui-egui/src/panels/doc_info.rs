@@ -174,9 +174,9 @@ pub(crate) fn status_bar_path_metrics(app: &mut VectorcraftApp) -> Option<Arc<Va
     if st.selection.objects.is_empty() {
         return None;
     }
-    let selection = st.selection.objects.to_vec();
-    let key = (st.uid, st.revision, selection);
     let info = Arc::new(app.session.execute("document.info", &json!({ "selectionOnly": true, "category": "objects", "pathArea": true })).ok()?);
+    let st = app.session.active()?;
+    let key = (st.uid, st.revision, st.selection.objects.to_vec());
     app.canvas.status_bar_path_info = Some((key, Arc::clone(&info)));
     Some(info)
 }
