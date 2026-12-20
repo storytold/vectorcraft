@@ -357,25 +357,48 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
         .expect("the cyan plate makes some light source colors dark in grayscale");
     let dark_red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let neutral = RenderOptions { background: None, artboards: false, ..Default::default() };
-    for (source, alpha, plate) in [(light_cyan, 0, "Cyan"), (dark_red, 255, "Black")] {
-        let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
-        let layer = document.layers[0].id;
-        Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(transparent_bitmap());
-        let mut renderer = Renderer::new();
-        let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 20, 20, Affine::IDENTITY, options).pixel(10, 10);
-        assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "the fixture straddles the Bitmap cutoff: {source:?}");
-        for colored in [false, true, false] {
-            let options = RenderOptions {
-                proof: Some(ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
-                color_single_plate: colored,
-                ..neutral.clone()
-            };
-            let pixel = draw(&mut renderer, &options);
-            assert_eq!(pixel[3], alpha, "{source:?}, {plate}, colored={colored}: the displayed plate changed Bitmap coverage: {pixel:?}");
-            if alpha == 255 {
-                assert!(pixel[..3].iter().all(|&value| value < 128), "the final Bitmap should put black on the Black plate: {pixel:?}");
+    let image = craft_image_codecs::Image::from_raw(10, 10, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, [0, 0, 0, 255].repeat(100)).unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut frozen = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    frozen.images.insert("bitmap".into(), ImageBlob::new("image/png", png));
+    let n = Node::new(frozen.alloc_id(), NodeKind::Image(Box::new(ImageObject {
+        key: "bitmap".into(), width: 10, height: 10, xf: Affine::translate((5.0, 5.0)), link: None,
+        placement: Default::default(), pixels: None,
+    })));
+    add(&mut frozen, n);
+    for (source, alpha) in [(light_cyan, 0), (dark_red, 255)] {
+        for placement in ["object", "fill", "group"] {
+            let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
+            let layer = document.layers[0].id;
+            match placement {
+                "fill" => Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.items[0].effects_mut().push(transparent_bitmap()),
+                "group" => {
+                    let members = std::mem::take(document.children_mut(Some(layer)).unwrap());
+                    let mut group = Node::group(document.alloc_id(), members);
+                    group.appearance.effects.push(transparent_bitmap());
+                    add(&mut document, group);
+                }
+                _ => Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(transparent_bitmap()),
             }
-            assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "switching the proof must not leave a stale raster");
+            let mut renderer = Renderer::new();
+            let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 20, 20, Affine::IDENTITY, options).pixel(10, 10);
+            assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "{placement}: {source:?}");
+            for plate in ["Cyan", "Magenta", "Yellow", "Black"] {
+                for colored in [false, true, false] {
+                    let options = RenderOptions {
+                        proof: Some(ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+                        color_single_plate: colored,
+                        ..neutral.clone()
+                    };
+                    let pixel = draw(&mut renderer, &options);
+                    assert_eq!(pixel[3], alpha, "{placement}: {source:?}, {plate}, colored={colored}: {pixel:?}");
+                    if alpha == 255 {
+                        let expected = Renderer::new().render(&frozen, 20, 20, Affine::IDENTITY, &options).pixel(10, 10);
+                        assert!(near(pixel, expected, 2), "{placement}: {plate}, colored={colored}: {pixel:?} vs {expected:?}");
+                    }
+                    assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "switching the proof must not leave a stale raster");
+                }
+            }
         }
     }
 }
