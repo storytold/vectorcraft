@@ -487,6 +487,27 @@ fn checked_type_outlines_refuse_warp_that_leaves_a_linked_mask() {
     assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
 }
 
+/// An Outline Stroke effect whose stroke is too complex to outline completely is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_a_stroke_too_complex_to_outline() {
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_doc::color::{Color, Paint};
+    for (subpaths, fits) in [(1, true), (2048, false)] {
+        let mut type_node = projected_type_for_warp();
+        let mut path = craft_geom::BezPath::new();
+        for _ in 0..subpaths {
+            path.move_to((0.0, 0.0));
+            path.line_to((1.0, 0.0));
+            path.line_to((1.0, 1.0));
+        }
+        let mut letter = Node::path(type_node.id, PathData::from_bezpath(&path), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+        letter.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(letter)]);
+        type_node.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        assert_eq!(reshape_type_checked(None, &type_node, &outlines).is_some(), fits, "{subpaths} subpaths");
+    }
+}
+
 /// Bitmap-only outlines have no path on which a missing plug-in run could report failure.
 #[test]
 fn checked_bitmap_type_outlines_refuse_a_missing_plugin() {

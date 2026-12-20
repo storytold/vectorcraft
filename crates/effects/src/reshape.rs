@@ -1605,13 +1605,15 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
 }
 
 /// Supplied outlines of projected type, as in [`reshape`], when its object geometry effects
-/// can be applied in full. Returns `None` when reshaping fails or exceeds its geometry budget.
+/// can be applied in full. Returns `None` when reshaping fails, exceeds its geometry budget or
+/// meets a stroke too complex to outline completely ([`crate::try_live_outlines`]).
 pub fn reshape_type_checked(doc: Option<&Document>, n: &Node, outlines: &Node) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Text(_)) || n.projection().is_none() {
         return None;
     }
     let mut complete = true;
-    as_art_opts(doc, doc, n, Some(outlines), &outline_text, &SymbolNodes::default(), (false, Some(&mut complete)))
+    let flags = (false, Some(&mut complete));
+    crate::try_live_outlines(|| as_art_opts(doc, doc, n, Some(outlines), &outline_text, &SymbolNodes::default(), flags)).ok()?
 }
 
 /// `n` (see [`needs_outline`], or a path with [`has_transform_art`]) as plain art for Expand
