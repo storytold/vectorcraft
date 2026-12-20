@@ -1850,6 +1850,42 @@ fn a_clipping_path_selected_on_its_own_expands_in_its_clip_group() {
     }
 }
 
+/// A piece of a clipping path that paints as a group expands with the whole clipping path.
+#[test]
+fn a_painted_clipping_piece_selected_on_its_own_keeps_its_paint() {
+    let mut s = session();
+    let art = backdrop(&mut s);
+    let piece = square(&mut s);
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    apply(&mut s, piece, OFFSET);
+    let group = s
+        .edit("Clip by painted pieces", |d, _| {
+            let mask = d.alloc_id();
+            d.wrap(&[piece], |children| {
+                let mut n = Node::group(mask, children);
+                n.extras_mut().clip_pieces = true;
+                n
+            })?;
+            let group = d.alloc_id();
+            d.wrap(&[mask, art], |children| Node::new(group, NodeKind::Group { children, clip: true }))?;
+            Ok(group)
+        })
+        .unwrap();
+    let (want, before) = (region(&node(&s, group)), render(&s));
+    run(&mut s, "select.set", json!({"ids": [piece.0]}));
+    assert!(expandable(&s));
+    let result = run(&mut s, "effect.expandAppearance", json!({}));
+    let inner = first_clip(&node(&s, group)).unwrap();
+    assert_same_region("painted piece", region(&inner), want);
+    assert!(differing(&before, &render(&s), 8) < 10);
+    node(&s, group).walk(&mut |n| assert!(n.appearance.effects.is_empty()));
+    let ids = result["ids"].as_array().unwrap();
+    assert!(!ids.is_empty());
+    for id in ids {
+        assert!(s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).is_some());
+    }
+}
+
 /// A clipping path with a stroke too complex for its live Outline Stroke effect stays as it is, and
 /// the command reports it.
 #[test]

@@ -110,6 +110,36 @@ fn expand_art_expands_a_clipping_paths_brushed_stroke() {
     }
 }
 
+/// The pieces of a clipping path that paints as a group expand, in a group in it as well.
+#[test]
+fn expand_art_expands_the_members_of_a_painted_clipping_group() {
+    let mut stroke = clipping_path(2, vec![]);
+    stroke.set_clipping_path(false);
+    stroke.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+    stroke.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+    let mut fill = clipping_path(3, vec![]);
+    fill.set_clipping_path(false);
+    fill.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let item = fill.appearance.items[0].clone();
+    fill.appearance.items.push(item);
+    let nested = Node::group(NodeId(4), vec![Arc::new(stroke), Arc::new(fill)]);
+    let mut pieces = Node::group(NodeId(5), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    let mut group = clip_group(1, pieces);
+    let mut d = Document::new(400.0, 400.0);
+    let mut calls = 0;
+    crate::expand_art(&mut d, &mut group, &mut |d, path, _, _| {
+        calls += 1;
+        Some(Node::path(d.alloc_id(), path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    });
+    assert_eq!(calls, 1);
+    group.walk(&mut |n| {
+        assert!(n.appearance.stroke().is_none_or(|s| s.brush.is_none()));
+        assert!(n.appearance.is_basic());
+    });
+    assert!(group.children().unwrap().iter().any(|n| n.clips()));
+}
+
 #[test]
 fn roughen_clips_as_an_export_does() {
     let mut d = Document::new(400.0, 400.0);

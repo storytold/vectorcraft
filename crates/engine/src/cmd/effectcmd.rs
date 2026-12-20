@@ -1334,7 +1334,7 @@ fn clip_expandable(clip: &Node, skipped: &dyn Fn(&NodeId) -> bool) -> bool {
 /// Where a clipping path holds an object ([`clip_place`]).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum ClipPlace {
-    /// The object is the clipping path of this clip group or clipping layer, and can paint.
+    /// The object is the clipping path of this clip group or clipping layer, or one of its painted pieces.
     Clips(NodeId),
     /// The object is in another object that is a clipping path, and paints nothing.
     Inside,
@@ -1354,7 +1354,7 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
             return None;
         }
         // The clipping path of a clip group that is one itself paints nothing either.
-        let paints = child == id && clip_place(d, parent).is_none();
+        let paints = (child == id || d.node(child)?.extras().clip_pieces) && clip_place(d, parent).is_none();
         return Some(if paints { ClipPlace::Clips(parent) } else { ClipPlace::Inside });
     }
     None
@@ -1364,7 +1364,11 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
 /// ([`clip_expandable`]), or as ordinary art.
 pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
     d.node(id).is_some_and(|n| match clip_place(d, id) {
-        Some(ClipPlace::Clips(_)) => clip_expandable(n, &|id| skip.contains(id)),
+        Some(ClipPlace::Clips(group)) => d
+            .node(group)
+            .and_then(Node::children)
+            .and_then(|ch| ch.first())
+            .is_some_and(|clip| !skip.contains(&group) && clip_expandable(clip, &|id| skip.contains(id))),
         Some(ClipPlace::Inside) => effects::clip_has_effects(n) && clip_expandable(n, &|id| skip.contains(id)),
         None => expandable_except(n, skip),
     })
@@ -2305,7 +2309,12 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
 /// one, expands by [`clip_expandable`].
 fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
     d.node(id).is_some_and(|n| match clip_place(d, id) {
-        Some(_) => clip_expandable(n, &|id| keep.contains(id)) && clip_holds_plugin_effect(d, n, seen, keep),
+        Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::children).and_then(|ch| ch.first()).is_some_and(|clip| {
+            !keep.contains(&group) && clip_expandable(clip, &|id| keep.contains(id)) && clip_holds_plugin_effect(d, clip, seen, keep)
+        }),
+        Some(ClipPlace::Inside) => {
+            effects::clip_has_effects(n) && clip_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, seen, keep)
+        }
         None => holds_plugin_effect(d, n, false, seen, keep),
     })
 }

@@ -115,7 +115,8 @@ pub fn clip_has_effects(clip: &Node) -> bool {
 /// its geometry effects, and those of what it clips by, are in its shape, and its other effects,
 /// which do not change the region, are gone. [`clip_outline`] gives the same region for both. An
 /// object that a geometry effect reshapes becomes one path of its region, a group or layer keeps
-/// its members, and an object with other effects only stays what it is. Pieces can share an id.
+/// its members unless its own geometry effect reshapes their overlap, and an object with other
+/// effects only stays what it is. Pieces can share an id.
 /// `None` when it has no effects ([`clip_has_effects`]).
 pub fn expanded_clip(clip: &Node) -> Option<Node> {
     if !clip_has_effects(clip) {

@@ -1113,12 +1113,24 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
     }
     // Type that clips in this art is outlined, with its paint and its frame beside it, before it
     // gets here ([`crate::reshape::outline_nested_text`]).
+    /// Does a path, or one in a plain group, have an appearance that expands?
+    fn piece_expands(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                !n.appearance.is_basic()
+                    || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible))
+            }
+            NodeKind::Group { clip: false, children } => {
+                !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || children.iter().any(|c| piece_expands(c))
+            }
+            _ => false,
+        }
+    }
     let expands = |clip: &Node| {
         !matches!(clip.kind, NodeKind::Path { clipping: true, .. })
             && (crate::clip_has_effects(clip)
-                || (matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                    && (!clip.appearance.is_basic()
-                        || clip.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible)))
+                || ((matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_pieces)
+                    && piece_expands(clip)
                     && crate::clip_paints(clip)))
     };
     if n.clips()

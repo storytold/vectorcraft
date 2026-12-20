@@ -1555,6 +1555,10 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
     pieces.extras_mut().clip_pieces = true;
     assert!(effects::clip_paints(&pieces));
     assert!(target_holds(pieces.clone()));
+    let mut d = Document::new(100.0, 100.0);
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(clipped_by(pieces.clone())));
+    assert!(super::expandable_at(&d, NodeId(101), &[]));
+    assert!(super::target_holds_plugin_effect(&d, NodeId(101), &mut Default::default(), &Default::default()));
 
     pieces.extras_mut().clip_pieces = false;
     pieces.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
