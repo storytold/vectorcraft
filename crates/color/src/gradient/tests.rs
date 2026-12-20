@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::in_prophoto;
 
 #[test]
 fn sample_endpoints_and_mid() {
@@ -763,13 +764,6 @@ fn hue_methods_turn_one_way_around_the_wheel() {
     assert_eq!(back.sample(0.5).0.to_hex(), "#00ff00");
     // A position that is not a number gives the first color.
     assert_eq!(hue_mix(&red, &blue, f32::NAN, true).to_hex(), "#ff0000");
-}
-
-/// `f` with ProPhoto RGB as the working RGB space.
-fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
-    use crate::cms::{Cms, ColorSettings, PROPHOTO_RGB, with_active};
-    let settings = ColorSettings { rgb: PROPHOTO_RGB.into(), ..Default::default() };
-    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), f)
 }
 
 /// Every channel of two display colors within half a color level.
