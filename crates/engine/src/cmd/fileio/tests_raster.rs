@@ -648,8 +648,9 @@ fn hidden_pattern_rasterize_band_warnings_follow_written_art() {
         ("wmf", "document.export", json!({"format": "wmf"})),
         ("pict", "document.export", json!({"format": "pict"})),
         ("eps", "document.export", json!({"format": "eps", "previewFormat": "none", "thumbnails": false})),
-        ("print pdf", "file.print", json!({"format": "pdf"})),
-        ("print postscript", "file.print", json!({"format": "postscript"})),
+        ("print pdf", "file.print", json!({"format": "pdf", "settings": {"scaling": "fit"}})),
+        ("print postscript", "file.print", json!({"format": "postscript", "settings": {"scaling": "fit"}})),
+        ("print all layers", "file.print", json!({"format": "pdf", "settings": {"scaling": "fit", "printLayers": "all"}})),
     ];
     let mut found = vec![];
     let mut expected = vec![];
@@ -665,7 +666,7 @@ fn hidden_pattern_rasterize_band_warnings_follow_written_art() {
         for (name, command, options) in &exports {
             let out = s.execute(command, options).unwrap();
             found.push((state, *name, warnings_with(&out, BAND_FALLBACK)));
-            let kept = state == "visible" || *name == "svg hidden" || state == "hidden layer" && *name == "pdf layers";
+            let kept = state == "visible" || *name == "svg hidden" || state == "hidden layer" && matches!(*name, "pdf layers" | "print all layers");
             expected.push((state, *name, usize::from(kept)));
         }
     }
