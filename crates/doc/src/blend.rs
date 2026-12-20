@@ -2329,6 +2329,40 @@ struct OwnStart {
     reversed: bool,
 }
 
+impl OwnStart {
+    /// The start of a key's `drawn` contour at prepared anchor `anchor`, or none where the key
+    /// has no such contour or it is a single `point`. A folded contour runs both ways, so its own
+    /// direction follows its own start.
+    fn of(drawn: Option<&SubPath>, point: Option<Point>, o: &Orient, anchor: usize) -> Option<Self> {
+        (drawn.is_some() && point.is_none()).then_some(Self { anchor, reversed: o.reversed && o.fold.is_none() })
+    }
+}
+
+/// The prepared anchor of a closed contour's own first one after its start moves to picked anchor
+/// `k`.
+fn own_after_pick(sp: &SubPath, k: Option<usize>) -> usize {
+    let n = sp.anchors.len();
+    k.filter(|&k| sp.closed && k < n).map_or(0, |k| (n - k) % n)
+}
+
+/// The anchor of open contour `sp`, turned as `o` says, that is its own first one before it is
+/// folded out and back: a reversed contour runs from its far end, the way back runs as it was
+/// drawn.
+fn own_before_fold(sp: &SubPath, o: &Orient) -> usize {
+    if o.reversed { sp.anchors.len().saturating_sub(1) } else { 0 }
+}
+
+/// Move each contour's own first anchor `own` past the anchors that `splits` and growth `parts`
+/// add before it.
+fn own_after_growth(own: &mut [usize; 2], splits: Option<&[Vec<crate::live::BlendSplit>; 2]>, parts: [&[u32]; 2]) {
+    for (i, own) in own.iter_mut().enumerate() {
+        if let Some(splits) = splits {
+            *own += splits[i].iter().take_while(|split| (split.segment as usize) < *own).count();
+        }
+        *own += parts[i].iter().take(*own).map(|&k| (k as usize).saturating_sub(1)).sum::<usize>();
+    }
+}
+
 /// How to recover an equal-count contour before its interpolation splits, using the caller's
 /// original path. The second contour may start inside an original segment.
 #[derive(Clone, Debug)]
@@ -2390,11 +2424,7 @@ impl PathPair {
             let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
             let explicit = ka.is_some() || kb.is_some();
             // Where each contour's own first anchor is, followed through the changes below.
-            let after_pick = |sp: &SubPath, k: Option<usize>| {
-                let n = sp.anchors.len();
-                k.filter(|&k| sp.closed && k < n).map_or(0, |k| (n - k) % n)
-            };
-            let mut own = [after_pick(&sa, ka), after_pick(&sb, kb)];
+            let mut own = [own_after_pick(&sa, ka), own_after_pick(&sb, kb)];
             if let Some((ta, tb)) = open_turns {
                 if ta {
                     oa.reverse();
@@ -2427,8 +2457,7 @@ impl PathPair {
                     if ka.is_none() {
                         face_start(&mut sa, &mut oa, &sb);
                     }
-                    // Run from its far end, the way back runs as the contour was drawn.
-                    own[0] = if oa.reversed { sa.anchors.len() - 1 } else { 0 };
+                    own[0] = own_before_fold(&sa, &oa);
                     out_and_back(&mut sa);
                     oa.fold = Some(0.0);
                     Some(BlendFold::First(oa.reversed))
@@ -2436,7 +2465,7 @@ impl PathPair {
                     if kb.is_none() {
                         face_start(&mut sb, &mut ob, &sa);
                     }
-                    own[1] = if ob.reversed { sb.anchors.len() - 1 } else { 0 };
+                    own[1] = own_before_fold(&sb, &ob);
                     out_and_back(&mut sb);
                     ob.fold = Some(0.0);
                     Some(BlendFold::Second(ob.reversed))
@@ -2482,15 +2511,10 @@ impl PathPair {
             if let Some(m) = &by_position {
                 contours::split_contour(&mut sa, &m.splits[0]);
                 contours::split_contour(&mut sb, &m.splits[1]);
-                for (own, splits) in own.iter_mut().zip(&m.splits) {
-                    *own += splits.iter().take_while(|split| (split.segment as usize) < *own).count();
-                }
             }
             let m = if by_position.is_some() { sa.anchors.len() } else { m };
             let parts = (grow_by(&mut sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(&mut sb, m, given.filter(|_| drawn[1] < drawn[0])));
-            for (own, parts) in own.iter_mut().zip([&parts.0, &parts.1]) {
-                *own += parts.iter().take(*own).map(|&k| (k as usize).saturating_sub(1)).sum::<usize>();
-            }
+            own_after_growth(&mut own, by_position.as_ref().map(|m| &m.splits), [&parts.0, &parts.1]);
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
             // length at its end, so that pairing the anchors drops none of the other side's.
             pad(&mut sa, m);
@@ -2557,11 +2581,7 @@ impl PathPair {
                 sb.anchors.rotate_left(r);
                 own[1] = (own[1] + sb.anchors.len() - r) % sb.anchors.len();
             }
-            // A folded contour runs both ways, so its own direction follows its own start.
-            let start = |drawn: Option<&SubPath>, point: Option<Point>, o: &Orient, anchor| {
-                drawn.filter(|_| point.is_none()).map(|_| OwnStart { anchor, reversed: o.reversed && o.fold.is_none() })
-            };
-            own_starts.push([start(a_contour, points.0, &oa, own[0]), start(b_contour, points.1, &ob, own[1])]);
+            own_starts.push([OwnStart::of(a_contour, points.0, &oa, own[0]), OwnStart::of(b_contour, points.1, &ob, own[1])]);
             // One stroke runs along every subpath of a key, each reading it by its own length, so
             // it turns only when all of the key's subpaths turned alike.
             if i == 0 {
@@ -2615,6 +2635,48 @@ impl PathPair {
                 }
             } else if directions && own.reversed {
                 sp.reverse();
+            }
+        }
+    }
+
+    /// Start and run the contours of the step at `t` as in the `source` key of its strokes
+    /// ([`Self::start_as_drawn`]), and at an exact key with no other key's stroke, give contours
+    /// that gained splits their original anchors. `base` is the nearer key, which supplies the
+    /// fill `rule`. Under the nonzero rule, a fill covers what the contours' directions say, so
+    /// with the other key's stroke a filled step runs them as `base` does.
+    #[allow(clippy::too_many_arguments)]
+    fn place_contours(
+        &self,
+        path: &mut PathData,
+        source: Option<Side>,
+        base: &Node,
+        t: f64,
+        rule: FillRule,
+        appearance: &Appearance,
+        keep_seam: bool,
+    ) {
+        let near = if t < 0.5 { Side::A } else { Side::B };
+        let filled = |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && !fill_source(f).is_none());
+        let keep_winding = source.is_some_and(|side| side != near) && rule == FillRule::NonZero && appearance.items.iter().any(filled);
+        if let Some(side) = source {
+            self.start_as_drawn(path, side, !keep_winding);
+        }
+        // With the other key's stroke, an exact key keeps that key's starts.
+        if (t == 0.0 || t == 1.0)
+            && source.is_none_or(|side| side == near)
+            && !self.split_endpoints.is_empty()
+            && let Some((key, ..)) = node_path(base)
+        {
+            self.restore_endpoint(path, &key, t, keep_seam);
+        }
+        if keep_winding
+            && let Some((key, ..)) = node_path(base)
+            && key.subpaths.len() == path.subpaths.len()
+        {
+            for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
+                if sp.closed && own.closed && sp.area() * own.area() < 0.0 {
+                    reverse_closed(sp);
+                }
             }
         }
     }
@@ -4046,33 +4108,8 @@ impl Lerp {
                 // The contours start and run as in the key the strokes come from, the one with the
                 // arrowheads if they have any.
                 let source = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke).map(|side| self.heads_from.unwrap_or(side));
-                let (near, rule) = if t < 0.5 { (Side::A, rules.0) } else { (Side::B, rules.1) };
-                // Under the nonzero rule, a fill covers what the contours' directions say, so they
-                // follow the key that the fill rule comes from.
-                let filled =
-                    |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && !fill_source(f).is_none());
-                let keep_winding = source.is_some_and(|side| side != near) && rule == FillRule::NonZero && appearance.items.iter().any(filled);
-                if let Some(side) = source {
-                    pair.start_as_drawn(&mut path, side, !keep_winding);
-                }
-                // With the other key's stroke, an exact key keeps that key's starts.
-                if (t == 0.0 || t == 1.0)
-                    && source.is_none_or(|side| side == near)
-                    && !pair.split_endpoints.is_empty()
-                    && let Some((key, ..)) = node_path(base)
-                {
-                    pair.restore_endpoint(&mut path, &key, t, keep_seam);
-                }
-                if keep_winding
-                    && let Some((key, ..)) = node_path(base)
-                    && key.subpaths.len() == path.subpaths.len()
-                {
-                    for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
-                        if sp.closed && own.closed && sp.area() * own.area() < 0.0 {
-                            reverse_closed(sp);
-                        }
-                    }
-                }
+                let rule = if t < 0.5 { rules.0 } else { rules.1 };
+                pair.place_contours(&mut path, source, base, t, rule, &appearance, keep_seam);
                 let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
                 let heads = (sources.start.is_some(), sources.end.is_some());
                 let from = |(side, sub): HeadSource| (self.heads_from.unwrap_or(side), sub);
