@@ -32,7 +32,7 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{PointSnap, Targets, snap_pick, snap_reference_point};
+use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
 use crate::select::{matrix_json, selection_bounds, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Readout, Tool, ToolContext, ToolKey};
 
@@ -186,9 +186,21 @@ pub struct TransformTool {
     hover: Vec<Overlay>,
     /// What the dragged pointer snaps to, gathered when the drag begins.
     snap: Option<PointSnap>,
-    /// What the dragged reference point snaps to, and the View options it was gathered for
+    /// What the dragged reference point snaps to, and the options it was gathered for
     /// ([`TransformTool::snap_dragged_point`]).
-    point_snap: Option<([bool; 6], PointSnap)>,
+    point_snap: Option<(PointSnapOptions, PointSnap)>,
+}
+
+/// The options a dragged reference point's targets are gathered with
+/// ([`TransformTool::snap_dragged_point`]).
+#[derive(Clone, Copy, PartialEq)]
+struct PointSnapOptions {
+    /// Smart Guides, Snap to Point, the grid and pixels snapping, and the guides unlocked and shown.
+    view: [bool; 6],
+    /// The Smart Guides and the Snap to Point distance.
+    tolerances: [f64; 2],
+    /// How the lines and labels that show where it lands are drawn.
+    style: GuideStyle,
 }
 
 /// The selected objects and ruler guides, which a reference point set by a click belongs to.
@@ -458,13 +470,17 @@ impl TransformTool {
 
     /// Where the reference point dragged to `p` goes, and the guides showing why. The selection
     /// stays where it is, so its own anchors, center and paths are targets too. They are gathered
-    /// once for the drag, and again when a snapping option is switched, or the guides are hidden,
-    /// shown, locked or unlocked, during it.
+    /// once for the drag, and again when a snapping option or distance is changed, or the guides are
+    /// hidden, shown, locked or unlocked, during it.
     fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
-        let view = [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible];
-        if self.point_snap.as_ref().is_none_or(|(v, _)| *v != view) {
-            self.point_snap = Some((view, PointSnap::reference_point(cx)));
+        let options = PointSnapOptions {
+            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible],
+            tolerances: [cx.snapping_tolerance, cx.snap_tolerance],
+            style: GuideStyle::of(cx),
+        };
+        if self.point_snap.as_ref().is_none_or(|(o, _)| *o != options) {
+            self.point_snap = Some((options, PointSnap::reference_point(cx)));
         }
         self.point_snap.as_ref().map_or((p, vec![]), |(_, s)| s.snap(cx, p))
     }
@@ -1475,6 +1491,61 @@ mod tests {
             assert_ne!(t.drag.unwrap().pointer, Point::new(350.0, 470.0));
             t.pointer(&shown, &ev(PointerKind::Drag, 350.0, 471.0));
             assert_eq!(t.drag.unwrap().pointer, Point::new(350.0, 470.0));
+        }
+    }
+
+    /// A snapping distance changed while the reference point is dragged counts from the next move on,
+    /// at the release too: the Smart Guides tolerance, and Snap to Point's with Smart Guides off. So
+    /// does Anchor/Path Labels.
+    #[test]
+    fn snapping_preferences_changed_during_a_reference_point_drag_take_effect() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let smart = cx(&d, &s, &p);
+        let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        // 6 px from the upright ruler guide.
+        let (at, on_guide) = (Point::new(456.0, 320.0), Point::new(450.0, 320.0));
+        for (near, far) in [
+            (&smart, &ToolContext { snapping_tolerance: 8.0, ..cx(&d, &s, &p) }),
+            (&points, &ToolContext { smart_guides: false, snap_tolerance: 8.0, ..cx(&d, &s, &p) }),
+        ] {
+            for (last, want) in [(near, at), (far, on_guide)] {
+                let mut t = TransformTool::new(TransformKind::Rotate);
+                let from = t.reference_point(near).unwrap();
+                t.pointer(near, &ev(PointerKind::Down, from.x, from.y));
+                for (cx, want) in [(near, at), (far, on_guide), (near, at), (far, on_guide)] {
+                    t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
+                    assert_eq!(t.drag.unwrap().pointer, want);
+                }
+                t.pointer(last, &ev(PointerKind::Up, at.x, at.y));
+                assert_eq!(t.reference_point(last), Some(want));
+            }
+        }
+        let unlabeled = ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let from = t.reference_point(&smart).unwrap();
+        t.pointer(&smart, &ev(PointerKind::Down, from.x, from.y));
+        for (cx, want) in [(&smart, vec!["path"]), (&unlabeled, vec![]), (&smart, vec!["path"])] {
+            t.pointer(cx, &ev(PointerKind::Drag, 120.0, 102.0));
+            assert_eq!(labels(&t, cx), want);
+        }
+    }
+
+    /// A ruler guide locked on its own, or on a locked layer, still pulls the reference point, as it
+    /// pulls the points of the other tools. Lock Guides is what lets go of the ruler guides.
+    #[test]
+    fn a_ruler_guide_locked_on_its_own_pulls_the_reference_point() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let (at, on_guide) = (Point::new(451.0, 320.0), Point::new(450.0, 320.0));
+        let guide = d.ruler_guides().iter().find(|g| g.vertical).and_then(|g| g.id).unwrap();
+        for id in [guide, d.layers[0].id] {
+            let mut d = d.clone();
+            d.node_mut(id).unwrap().locked = true;
+            assert!(!d.guide_editable(&d.ruler_guide(guide).unwrap()));
+            let cx = cx(&d, &s, &p);
+            assert_eq!(clicked(TransformKind::Rotate, &cx, at), on_guide);
+            assert_eq!(dragged(TransformKind::Rotate, &cx, at).0, on_guide);
         }
     }
 

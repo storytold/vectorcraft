@@ -739,8 +739,9 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
 }
 
 /// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, else to the
-/// ruler guides (shown and unlocked) and, with Smart Guides on, to the path segments of the same
-/// objects. An anchor or a centre in reach wins, then a crossing, then a path.
+/// ruler guides (shown, with Lock Guides off; one locked on its own counts) and, with Smart Guides
+/// on, to the path segments of the same objects. An anchor or a centre in reach wins, then a
+/// crossing, then a path.
 pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, cx.smart_guides, |t| t.with_rulers(cx))
 }
