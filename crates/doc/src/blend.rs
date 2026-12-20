@@ -3641,12 +3641,14 @@ impl Lerp {
     fn held_points(&self) -> usize {
         let own = |n: &Node| {
             let mesh = if let NodeKind::Mesh(m) = &n.kind { m.points.len() } else { 0 };
+            let paints = |p: &Paint, source: Option<&Paint>| paint_weight(p) + source.map_or(0, paint_weight);
             let rows = n.appearance.items.iter().map(|it| match it {
-                AppearanceItem::Fill(f) => paint_weight(&f.paint) + f.plate_source.as_deref().map_or(0, paint_weight),
+                AppearanceItem::Fill(f) => paints(&f.paint, f.plate_source.as_deref()),
                 AppearanceItem::Stroke(s) => {
                     let width = s.profile.as_ref().map_or(0, |p| p.points.len());
                     let pen = [&s.pressure, &s.tilt, &s.wheel].into_iter().flatten().map(|p| p.points.len()).sum::<usize>();
-                    paint_weight(&s.paint) + width + pen + [&s.bearing, &s.rotation].into_iter().flatten().map(|p| p.points.len()).sum::<usize>()
+                    let turns = [&s.bearing, &s.rotation].into_iter().flatten().map(|p| p.points.len()).sum::<usize>();
+                    paints(&s.paint, s.plate_source.as_deref()) + width + pen + turns
                 }
             });
             mesh + rows.sum::<usize>() + n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum())
@@ -10687,8 +10689,11 @@ mod tests {
         // So does a freeform gradient's points.
         let mut freeform = (*dense[1]).clone();
         let fill = freeform_fill(0.0, &vec![Color::BLACK; CountedBlend::MAX_POINTS]);
-        freeform.appearance.items.insert(0, AppearanceItem::Fill(crate::FillLayer::new(fill)));
-        for key in [pen, freeform] {
+        freeform.appearance.items.insert(0, AppearanceItem::Fill(crate::FillLayer::new(fill.clone())));
+        // And the paint a stroke had before it was drawn on a separation plate.
+        let mut plate = (*dense[1]).clone();
+        plate.appearance.stroke_mut().unwrap().plate_source = Some(Box::new(fill));
+        for key in [pen, freeform, plate] {
             let keys = [dense[0].clone(), Arc::new(key)];
             assert!(CountedBlend::new(&keys, &turned_spec(2)).pairs.is_empty());
         }
