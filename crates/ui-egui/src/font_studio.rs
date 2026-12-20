@@ -375,15 +375,10 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
                 if let Some(link) = link {
                     ui.push_id((ch, metric as u8), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!(
-                                "{ch} {} = {} {} × {} + {}",
-                                tr(metric_label(metric)),
-                                link.glyph,
-                                tr(metric_label(link.metric)),
-                                link.scale,
-                                link.offset
-                            ));
+                            let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
+                            ui.label(format!("{link_name} × {} + {}", link.scale, link.offset));
                             let button = ui.button(tr("Remove link"));
+                            ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(format!("{} {link_name}", tr("Remove link"))));
                             if button.clicked() {
                                 remove = Some((ch, metric, button.has_focus()));
                             }
@@ -3737,8 +3732,9 @@ mod tests {
         panel.set_text("Source character", "A");
         panel.click("Set metric link");
         panel.frame();
-        panel.focus("Remove link");
-        assert!(panel.focused("Remove link"), "the link button has keyboard focus");
+        let remove = "Remove link B Advance = A Advance";
+        panel.focus(remove);
+        assert!(panel.focused(remove), "the link button has keyboard focus");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         panel.frame();
         panel.frame();
@@ -3746,6 +3742,39 @@ mod tests {
         assert!(studio.features.glyph_metric_links.is_empty(), "the link is removed");
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 }, "the numeric metrics are retained");
         assert!(panel.focused("Target character"), "keyboard focus returns to the existing editor");
+        Ok(())
+    }
+
+    #[test]
+    fn linked_metric_remove_buttons_have_distinct_accessible_names() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(linked_metrics_document()?, None);
+        let uid = session.active().map(|state| state.uid);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        let mut studio = Studio { open: true, uid, family: "Linked Proof".into(), ..Default::default() };
+        studio.features.glyph_metrics.insert('B', GlyphMetrics { advance: 600, left_bearing: 30 });
+        let links = studio.features.glyph_metric_links.entry('B').or_default();
+        links.advance = Some(MetricLink::new("A", Metric::Advance));
+        links.left = Some(MetricLink::new("A", Metric::Left));
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Linked glyph metrics");
+        panel.frame();
+        let advance = "Remove link B Advance = A Advance";
+        let left = "Remove link B Left bearing = A Left bearing";
+        let names = panel.read_out();
+        assert!(names.iter().any(|name| name.ends_with(advance)), "the advance removal is named by its link");
+        assert!(names.iter().any(|name| name.ends_with(left)), "the left bearing removal is named by its link");
+        panel.click(advance);
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        let links = &studio.features.glyph_metric_links[&'B'];
+        assert!(links.advance.is_none(), "the identified link is removed");
+        assert_eq!(links.left, Some(MetricLink::new("A", Metric::Left)), "the other link remains");
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
         Ok(())
     }
 
