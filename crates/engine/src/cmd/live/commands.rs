@@ -309,7 +309,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Mesh Point",
             [],
             None,
-            "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or an anchor of a top object envelope's outline (numbered as in object.mesh.movePoint), joining its neighbors; at least 3 anchors must be left in the outline; refused while the envelope's contents are edited",
+            "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or an anchor of a top object envelope's outline (numbered as in object.mesh.movePoint), joining its neighbors; at least 3 anchors must be left in the outline's largest subpath, and another subpath left with one anchor is removed too; refused while the envelope's contents are edited",
             has_doc,
             mesh_delete_point
         ),

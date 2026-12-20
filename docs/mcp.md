@@ -6906,9 +6906,9 @@ are kept, and selecting an ancestor together with its descendants deletes that s
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
 Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove, by default
 those picked with the active tool on a selected envelope (a saved step without `points` deletes the envelope whole);
-the envelope keeps its other anchors and stays selected, while
-the rest of the selection is deleted in the same undo step. `points` together with `ids` is an error, and so is an
-envelope in `points` that is inside a selected object.
+the envelope keeps its other anchors and stays selected, except that a smaller subpath of its outline left with one
+anchor is removed with that anchor, while the rest of the selection is deleted in the same undo step. `points`
+together with `ids` is an error, and so is an envelope in `points` that is inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -22223,8 +22223,9 @@ and leaves the envelope selected. The help page above describes dragging an enve
 and deleting them. These are VectorCraft's own rules: the envelope stays a top object envelope; the content's corners
 stay on their anchors when they lie on anchors, unless one of those anchors is removed or the edit makes another
 subpath of the outline the largest one; otherwise the corners are found from the outline again. A deletion must leave
-at least 3 anchors in the outline, and Delete with every anchor picked deletes the envelope. Each edit is one undo
-step, and an edit that moves nothing records none. While the contents are edited, the outline shows no anchors.
+at least 3 anchors in the outline's largest subpath, and another subpath left with one anchor is removed too. Delete
+with every anchor picked deletes the envelope. Each edit is one undo step, and an edit that moves nothing records none.
+While the contents are edited, the outline shows no anchors.
 Outline edits are refused while the contents are edited or the object is hidden or locked.
 
 The Control bar shows Edit Envelope / Edit Contents, the warp's
