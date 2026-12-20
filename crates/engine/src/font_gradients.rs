@@ -321,13 +321,14 @@ mod tests {
                 let glyph = face.glyph_index('A').ok_or("Missing A")?;
                 assert!(face.is_color_glyph(glyph), "{kind} {format}");
                 let image = crate::font_export::proof(&bytes, "A", &letters, &features)?;
-                let red = image.data().chunks_exact(4).filter(|pixel| i16::from(pixel[0]) - i16::from(pixel[2]) > 50).count();
-                let blue = image.data().chunks_exact(4).filter(|pixel| i16::from(pixel[2]) - i16::from(pixel[0]) > 50).count();
+                let pixels = image.data().as_chunks::<4>().0;
+                let red = pixels.iter().filter(|pixel| i16::from(pixel[0]) - i16::from(pixel[2]) > 50).count();
+                let blue = pixels.iter().filter(|pixel| i16::from(pixel[2]) - i16::from(pixel[0]) > 50).count();
                 assert!(red > 20 && blue > 20, "{kind} {format}: {red} {blue}");
                 let mut alternate = features.clone();
                 alternate.preview_palette = 1;
                 let image = crate::font_export::proof(&bytes, "A", &letters, &alternate)?;
-                let green = image.data().chunks_exact(4).filter(|pixel| pixel[1] > 150 && pixel[0] < 50).count();
+                let green = image.data().as_chunks::<4>().0.iter().filter(|pixel| pixel[1] > 150 && pixel[0] < 50).count();
                 assert!(green > 20, "{kind} {format}");
             }
         }
