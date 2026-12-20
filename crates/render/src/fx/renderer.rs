@@ -7,7 +7,7 @@ use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_ou
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, effect_paint, effect_rgb, frame_banded_pixel_budget, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette,
+    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette, transparent_bitmap,
 };
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
@@ -679,6 +679,7 @@ impl Renderer {
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
         let mut art = self.fx_art(f.symbols, a, cache);
         if let Some(proof) = separations
+            && !super::raster::draws_transparent_bitmap(effects::outer_effects(a))
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
             // Symbol effects outline their type before drawing, so live foreground
@@ -691,6 +692,7 @@ impl Renderer {
                     let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
+                None if super::raster::draws_transparent_bitmap(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
             if !Arc::ptr_eq(&made, &art) {
@@ -1177,7 +1179,12 @@ impl Renderer {
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                 };
-                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, false, paint));
+                let bitmap = split > at && matches!(&rfx[at], RasterFx::Rasterize(r) if transparent_bitmap(r));
+                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| {
+                    // Darkness shades the finished Bitmap (black and transparent), never the colors deciding its cutoff.
+                    let frame = Frame { ink: if bitmap { fr.ink.base() } else { fr.ink }, ..*fr };
+                    r.raster_fx(c, &frame, &inner, before, false, paint);
+                });
                 // The image made on its own grid is the one the other placements draw.
                 if let (Some(shared), Some(kept)) = (placements, &kept) {
                     shared.copy_grids_from(kept);

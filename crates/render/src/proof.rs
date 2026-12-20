@@ -351,6 +351,17 @@ impl PlateLut {
             None => self.cms.proof_srgb(rgb, &self.proof),
         }
     }
+
+    /// Show finished premultiplied display pixels through the same tables as a placed RGB image.
+    pub(crate) fn show_rgb_pixels(&self, pixels: &mut Pixmap) {
+        let t = self.rgb.get_or_init(|| ProofLut::build(|rgb| self.shown_rgb(rgb)));
+        for px in pixels.data_mut().iter_mut().filter(|p| p.a > 0) {
+            let a = f32::from(px.a);
+            let un = |v: u8| (f32::from(v) / a).min(1.0);
+            let [r, g, b] = t.apply([un(px.r), un(px.g), un(px.b)]).map(|v| (v.clamp(0.0, 1.0) * a).round() as u8);
+            (px.r, px.g, px.b) = (r, g, b);
+        }
+    }
 }
 
 /// The tables [`plate_lut`] handed out last, the newest last: a few, so renderers drawing with
@@ -441,15 +452,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
                 *o = PremulRgba8 { r, g, b, a };
             }
         }
-        None => {
-            let t = lut.rgb.get_or_init(|| ProofLut::build(|rgb| lut.shown_rgb(rgb)));
-            for px in out.data_mut().iter_mut().filter(|p| p.a > 0) {
-                let a = f32::from(px.a);
-                let un = |v: u8| (f32::from(v) / a).min(1.0);
-                let [r, g, b] = t.apply([un(px.r), un(px.g), un(px.b)]).map(|v| (v.clamp(0.0, 1.0) * a).round() as u8);
-                (px.r, px.g, px.b) = (r, g, b);
-            }
-        }
+        None => lut.show_rgb_pixels(&mut out),
     }
     let out = images::store().insert(want.clone(), Arc::new(out));
     (want, out)
@@ -692,6 +695,13 @@ impl How<'_> {
     /// their own colors before Separations Preview maps them to the visible plates; the renderer
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
+        // A transparent Bitmap's cutoff uses the source paint, before mapping it to visible plates.
+        let bitmap_items: Vec<_> = if self.plates.is_some() {
+            a.appearance.items.iter().enumerate().filter(|(_, item)| crate::fx::draws_transparent_bitmap(item.effects()))
+                .map(|(i, item)| (i, item.clone())).collect()
+        } else {
+            Vec::new()
+        };
         darken_overprints(a, self.discard_white, &self.doc.images);
         if self.white_characters(a)
             && let NodeKind::Text(t) = &mut Arc::make_mut(a).kind
@@ -708,6 +718,9 @@ impl How<'_> {
             map_node_inks(node, &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));
             if let Some(colorize) = colorize {
                 node.extras_mut().colorize = Some(colorize);
+            }
+            for (i, item) in bitmap_items {
+                node.appearance.items[i] = item;
             }
         }
     }
@@ -798,6 +811,11 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         && Arc::ptr_eq(was, n)
     {
         return made.clone();
+    }
+    // An object-level transparent Bitmap first draws this whole subtree in its own source colors.
+    // The resulting image is separated after the cutoff, just as Object › Rasterize is.
+    if how.plates.is_some() && crate::fx::draws_transparent_bitmap(&n.appearance.effects) {
+        return n.clone();
     }
     let members = n.children().map(|ch| {
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();
