@@ -48,6 +48,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::hit::placed_within;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
 
 use crate::group::has_own_paint;
@@ -246,10 +247,12 @@ fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
 }
 
 /// The box of `n`'s art, or of the art its geometry effects draw with `m.preview`. Symbol instances
-/// take from the allowance `drawn` has left, which the members of one object share.
+/// take from the allowance `drawn` has left, which the members of one object share. The keys of a
+/// blend in it count where the blend draws them.
 fn art_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     let art = if m.preview { drawn.drawn_art(n) } else { None };
-    art.as_ref().unwrap_or(n).transform_bounds_in(drawn.symbols, a, m.preview)
+    let shown = art.as_ref().unwrap_or(n);
+    placed_within(shown).as_ref().unwrap_or(shown).transform_bounds_in(drawn.symbols, a, m.preview)
 }
 
 /// The box of the ink of type `t`'s glyphs with its text space mapped by `a * t.xf`: the cached

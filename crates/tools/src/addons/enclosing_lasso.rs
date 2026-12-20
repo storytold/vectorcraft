@@ -8,7 +8,7 @@ use craft_geom::kurbo::{ParamCurve, PathEl};
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use serde_json::json;
-use vectorcraft_doc::hit::enclosure_candidates;
+use vectorcraft_doc::hit::{drawn_object, enclosure_candidates};
 use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind, SymbolBoxes};
 
 use self::region::Region;
@@ -141,7 +141,7 @@ impl Tool for EnclosingLassoTool {
                 let mut ids = if let Some(region) = region {
                     enclosure_candidates(cx.doc, region.path.bounding_box(), cx.isolation, cx.outline, !cx.guides)
                         .into_iter()
-                        .filter(|id| cx.doc.node(*id).is_some_and(|n| node_inside(n, &symbols, &region)))
+                        .filter(|id| drawn_object(cx.doc, *id).is_some_and(|n| node_inside(&n, &symbols, &region)))
                         .collect()
                 } else {
                     vec![]

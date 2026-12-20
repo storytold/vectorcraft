@@ -31,6 +31,7 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
+use crate::drawn::{shown_selection, transform_on_canvas};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
 use crate::select::{matrix_json, selection_bounds, selection_box};
@@ -215,13 +216,13 @@ fn about(o: Point, a: Affine) -> Affine {
 
 /// The transform `m` of the selection (of a copy with `copy`): of the anchors selected with Direct
 /// Selection alone, when there are some.
-fn preview(m: Affine, copy: bool, backquote: bool) -> Action {
+fn preview(cx: &ToolContext, m: Affine, copy: bool, backquote: bool) -> Action {
     let mut params = json!({ "matrix": matrix_json(m), "copy": copy, "anchors": true });
     if backquote {
         params["objects"] = json!(false);
         params["patterns"] = json!(true);
     }
-    Action::Preview("object.transform".into(), params)
+    Action::Preview("object.transform".into(), transform_on_canvas(cx, params))
 }
 
 /// Reflection across the line through the origin at angle `theta` (radians, screen space).
@@ -292,7 +293,7 @@ impl TransformTool {
             return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
-        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
+        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown_selection(cx.doc, cx.selection), cx.bounds_measure())
             .map(|b| b.center())
             .or_else(|| if self.guide_lines(cx).is_empty() { selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) })
     }
@@ -586,7 +587,7 @@ impl Tool for TransformTool {
                 self.guide = self.guide_end(angle, d.origin, drag, a);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                out.push(preview(m, ev.mods.alt, ev.backquote));
+                out.push(preview(cx, m, ev.mods.alt, ev.backquote));
                 out
             }
             PointerKind::Up => {
@@ -622,7 +623,7 @@ impl Tool for TransformTool {
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
                     self.drop_axis();
-                    vec![preview(m, ev.mods.alt, ev.backquote), Action::Commit]
+                    vec![preview(cx, m, ev.mods.alt, ev.backquote), Action::Commit]
                 } else if d.revision != cx.revision {
                     // The document or the selection changed since the press, as for a drag: the
                     // release sets no reference point or Reflect axis.
@@ -642,7 +643,7 @@ impl Tool for TransformTool {
                         first,
                         SolveDrag { start: first, p: d.point, moved: d.point - first, shift: ev.mods.shift, bounds: d.bounds, ticks: TickSnap::NONE },
                     );
-                    vec![Action::Begin(self.kind.label().into()), preview(m, copy, ev.backquote), Action::Commit]
+                    vec![Action::Begin(self.kind.label().into()), preview(cx, m, copy, ev.backquote), Action::Commit]
                 } else {
                     // A click sets the reference point; with Alt, it opens the dialog too. With the
                     // Reflect tool, a plain click also sets the first point of an axis.

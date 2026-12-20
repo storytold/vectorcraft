@@ -1225,21 +1225,7 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
 
 /// The box round the selected anchors and the objects selected whole, each where it is drawn.
 fn drawn_anchor_bounds(cx: &ToolContext) -> Option<Rect> {
-    use vectorcraft_effects::preview::{anchor_bounds_with, bounds_in_with};
-    if moving_objects(cx).into_iter().all(|id| drawn_transform(cx.doc, id) == Affine::IDENTITY) {
-        return anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure());
-    }
-    let symbols = cx.doc.symbol_boxes();
-    let whole = cx.selection.whole();
-    let objects = whole.iter().filter_map(|id| bounds_in_with(&symbols, cx.doc.node(*id)?, drawn_transform(cx.doc, *id), cx.bounds_measure()));
-    let anchors = cx.selection.anchors.iter().flat_map(|(id, set)| {
-        let path = drawn::path(cx.doc, *id);
-        set.iter().filter_map(move |&(si, ai)| {
-            let q = path.as_ref()?.subpaths.get(si)?.anchors.get(ai)?.p;
-            Some(Rect::from_points(q, q))
-        })
-    });
-    objects.chain(anchors).reduce(|a, b| a.union(b))
+    vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &drawn::shown_selection(cx.doc, cx.selection), cx.bounds_measure())
 }
 
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke.
@@ -2702,7 +2688,7 @@ impl DirectSelectionTool {
         if ev.mods.alt {
             params["drawBehind"] = json!(true);
         }
-        out.push(Action::Preview("object.transform".into(), params));
+        out.push(Action::Preview("object.transform".into(), drawn::transform_on_canvas(cx, params)));
         out
     }
     /// Commit a drag or finish a click, preserving type path selection when Shift removes a path.

@@ -7,6 +7,8 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod turned;
+
 fn id_of(made: &serde_json::Value) -> NodeId {
     NodeId(made["id"].as_u64().unwrap())
 }

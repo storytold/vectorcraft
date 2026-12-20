@@ -3932,7 +3932,7 @@ left out.
 
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
-undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects` and `typeAreas` in
+undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
 `object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
@@ -11928,6 +11928,20 @@ they look different (the fill and the dashes from Expand Dashes into Paths, or t
 `object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
 
+`object.transform`, `object.move`, `object.nudge`, `object.setBounds`, `object.scale`, `object.rotate`,
+`object.reflect`, `object.shear` and `object.distort` take `drawn` too, for whole objects. With it the matrix, the
+offset, the origin, the corners, the bounds and the bounding box's angle are those of what the canvas shows, for a key,
+an object inside a key, and any mix of them with other objects, in one undo step. Without it they are in stored
+coordinates. The bounds of a whole blend, and of a group that holds one, are those of its drawn keys with and without
+`drawn`. A key moved off the line the spine ends with lands where it is sent, and the blend then aligns it to the
+spine again, which follows its keys. `object.transformAgain` repeats such a transform on the canvas. The selection's
+bounding box and its handles, the fields of Transform, Properties and the Control bar, the sizes in `info.readout` and
+`addon.units.selectionSize`, an enclosing marquee, the Enclosing Lasso and the edges that Smart Guides and Snap to Grid
+line up all go by the art where the canvas shows it. The tools, the panels, the transform dialogs and the arrow keys
+send `drawn` when a blend draws a selected object away from where it is stored. The `selectionBounds` of
+`inspect_document`, Align and Distribute for whole objects, and Transform Each take a key, or an object inside one, at its stored place.
+These are VectorCraft's own rules.
+
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
 the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
@@ -18620,7 +18634,8 @@ square to the page. `object.rotateBoundingBox {angle}` turns the selection's box
 (`absolute: true` turns it to `angle`; the menu's Rotate Bounding Box… asks for the angle). Selected objects with
 different angles get one shared angle, and the objects inside them keep their angle relative to them. A path of a
 compound path selected on its own turns or squares only its own box. A box already at the angle adds no undo step.
-`object.resetBoundingBox` squares the box again without moving the art. It also squares every
+The angles are those of the canvas: a key that a blend turns, and an object inside it, gets the box angle that the
+canvas shows at the angle asked for. `object.resetBoundingBox` squares the box again without moving the art. It also squares every
 object inside the selected ones: the children of groups, compound paths, clip groups, blends, envelopes, repeats and
 intertwines, and the art of linked opacity masks (an unlinked mask's art keeps its angle). Ungroup, Release Clipping
 Mask, Release Compound Path, Blend Expand, Release Envelope, Release Repeat, Release Intertwine and Release Opacity Mask

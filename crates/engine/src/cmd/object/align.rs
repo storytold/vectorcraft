@@ -7,7 +7,7 @@ use super::{
 };
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::oncanvas::{holding, stored_move};
-use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::hit::{drawn_document, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -23,9 +23,16 @@ impl Session {
     pub fn transform_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
-    /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info.
-    /// With Direct Selection, the bounds include the selected anchors and any objects selected whole.
-    /// Returns `None` when the selection has no bounds.
+    /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
+    /// moves is measured there. The box around the selection and its handles.
+    pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        let shown = drawn_document(&self.doc().ok()?.doc, ids.iter().copied());
+        effects::preview::oriented_bounds_with(&shown, ids, self.bounds_measure())
+    }
+    /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
+    /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
+    /// Selection, the bounds include the selected anchors and any objects selected whole. Returns
+    /// `None` when the selection has no bounds.
     pub fn selection_page_bounds(&self) -> Option<Rect> {
         self.selection_page_readout().map(|readout| readout.rect)
     }
@@ -34,8 +41,9 @@ impl Session {
     pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
         let st = self.active()?;
         let measure = self.bounds_measure();
-        effects::preview::anchor_page_readout_with(&st.selection, &st.doc, measure)
-            .or_else(|| effects::preview::page_bounds_readout_with(&st.doc, &st.selection.objects, measure))
+        let shown = drawn_document(&st.doc, st.selection.objects.iter().chain(st.selection.anchors.keys()).copied());
+        effects::preview::anchor_page_readout_with(&st.selection, &shown, measure)
+            .or_else(|| effects::preview::page_bounds_readout_with(&shown, &st.selection.objects, measure))
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds

@@ -4,7 +4,10 @@ use super::{
     bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
     selected_roots_to_transform,
 };
+use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform};
+use std::collections::HashMap;
 use vectorcraft_doc::AngledGuides;
+use vectorcraft_doc::hit::HeldKeys;
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -24,8 +27,9 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     }
     // Direct-selected anchors transform alone (see [`apply_transform`]), about their own centre.
     let st = s.doc()?;
+    let shown = measured_doc(st, p, ids);
     if !bool_or(p, "copy", false)
-        && let Some(b) = effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure())
+        && let Some(b) = effects::preview::anchor_bounds_with(&st.selection, &shown, s.bounds_measure())
     {
         return Ok(b.center());
     }
@@ -33,7 +37,7 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     // with Transform Objects off), so the center is that of the objects' box and the guides'
     // lines together.
     let guides = if p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) { editable_guides(s)? } else { vec![] };
-    let boxed = s.transform_box(ids);
+    let boxed = effects::preview::oriented_bounds_with(&shown, ids, s.bounds_measure());
     if guides.is_empty() {
         return boxed.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()));
     }
@@ -63,7 +67,8 @@ fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
         let st = s.doc()?;
         let anchors = !bool_or(p, "copy", false) && effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure()).is_some();
         let guides = p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) && !editable_guides(s)?.is_empty();
-        let center = st.doc.node(*id).and_then(Node::live_shape).and_then(vectorcraft_doc::LiveShape::center);
+        let shown = measured_doc(st, p, ids);
+        let center = shown.node(*id).and_then(Node::live_shape).and_then(vectorcraft_doc::LiveShape::center);
         if !anchors
             && !guides
             && let Some(c) = center.filter(|c| c.x.is_finite() && c.y.is_finite())
@@ -137,10 +142,10 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 }
 
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
-/// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
-/// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 9] =
-    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
+/// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
+/// this file check them with [`check_switches`] before they change anything.
+pub(super) const TRANSFORM_SWITCHES: [&str; 10] =
+    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "drawn"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -157,10 +162,11 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
 
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
 /// `patterns`: see [`transform_patterns`]; `objects`: see [`transforms_objects`]; `typeAreas`:
-/// see [`resize_type_area`]). Outside an
-/// interaction, records `xf` and the options it used for Transform Again. In an interaction whose
-/// document is still its snapshot, a transform with `copy` keeps its copies ([`preview_copies`]),
-/// and the next one that copies the same objects of the same snapshot transforms those copies.
+/// see [`resize_type_area`]; `drawn`: `xf` maps what the canvas shows, where a blend can draw a key
+/// turned or away from where it is stored). Outside an interaction, records `xf` and the options it
+/// used for Transform Again. In an interaction whose document is still its snapshot, a transform
+/// with `copy` keeps its copies ([`preview_copies`]), and the next one that copies the same objects
+/// of the same snapshot transforms those copies.
 ///
 /// `anchors` (`ids` being the selection): with anchors selected with Direct Selection and no
 /// copy, only those anchors transform, their handles with them, and the objects selected whole.
@@ -209,6 +215,7 @@ fn apply_transform_moving_guides(
     let copy = bool_or(p, "copy", false);
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
+    let drawn = is_drawn(p);
     // A guide path made from a ruler guide gets its box turned with it ([`Document::transform_ruler_guides`]) unless
     // `guideBox` is false. A saved step without `guideBox` was recorded before such boxes turned: its path stays
     // square to the page, so a later absolute rotation in the same recording turns as far as when it was recorded.
@@ -254,7 +261,7 @@ fn apply_transform_moving_guides(
         let mut ids = ids;
         edited = xf != Affine::IDENTITY;
         if edited {
-            let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?;
+            let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled, drawn)?;
             ids.extend(guides);
             snapped = aligned;
         }
@@ -269,14 +276,25 @@ fn apply_transform_moving_guides(
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
+        // The objects a blend turns, with `xf` as a transform of where they are stored, and the keys
+        // among them whose copies keep the placement of the key.
+        let doc = &s.doc()?.doc;
+        let turned: HashMap<NodeId, Affine> = if drawn && objects {
+            ids.iter().map(|id| (*id, stored_transform(doc, *id, xf))).filter(|(_, by)| *by != xf).collect()
+        } else {
+            HashMap::new()
+        };
+        let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
+        let originals: Vec<NodeId> = ids.iter().copied().filter(|id| paths.contains_key(id)).collect();
         let transform_mesh = |doc: &Document, id| {
             let ancestors = doc.ancestry(id)?;
-            (objects && !copy && ids.iter().any(|id| ancestors.contains(id))).then_some((xf, sc))
+            let moved = ids.iter().find(|id| ancestors.contains(id)).filter(|_| objects && !copy)?;
+            Some((turned.get(moved).copied().unwrap_or(xf), sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let outer_suppression = s.suppress_step_subject;
         s.suppress_step_subject |= !objects;
-        let edited = s.edit_reporting_snap(label, mesh_effect, |d, sel| {
+        let edit = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -306,13 +324,22 @@ fn apply_transform_moving_guides(
             // Transforms don't move nodes in the tree, so reuse the paths found for the no-copy
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
+            let turned_copies = copy && !(turned.is_empty() && copied_keys.is_empty());
+            let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
+            let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
             for id in &targets {
-                if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p))
-                    && !(objects && areas && resize_type_area(n, xf, sc.patterns))
-                {
-                    snapped |= transform_node(n, xf, sc, objects);
+                let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
+                let by = turned.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(xf);
+                // A blend turns a key's art but not its pattern tiles: they take the transform on the canvas.
+                let tiles = sc.patterns && by != xf;
+                if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
+                    snapped |= transform_node(n, by, Scaling { patterns: sc.patterns && !tiles, ..sc }, objects);
+                    if tiles {
+                        vectorcraft_doc::pattern::transform_patterns_only(n, xf);
+                    }
                 }
             }
+            copied_keys.of_copies(&copies).hold(d);
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
             if from.is_some() {
                 held = targets.iter().filter_map(|id| paths.get(id)).filter_map(|p| Some((p.clone(), node_arc(d, p)?))).collect();
@@ -337,7 +364,9 @@ fn apply_transform_moving_guides(
                 targets.extend(d.transform_ruler_guides(sel, xf, angled));
             }
             Ok(targets)
-        });
+        };
+        let keeping = if drawn && objects { ids.clone() } else { vec![] };
+        let edited = holding(s, keeping, |s| s.edit_reporting_snap(label, mesh_effect, edit));
         s.suppress_step_subject = outer_suppression;
         let (targets, refreshed) = edited?;
         snapped |= refreshed;
@@ -369,8 +398,8 @@ fn apply_transform_moving_guides(
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);
         }
-        // A move by canvas offset repeated on objects that no blend turns stays one for the next repeat.
-        if is_translation && bool_or(p, "drawn", false) {
+        // A transform on the canvas repeated on objects that no blend turns stays one for the next repeat.
+        if drawn {
             options["drawn"] = json!(true);
         }
         crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
@@ -466,8 +495,8 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
 /// Area type resized by its bounding box: `xf` reshapes its frame (the type area) and the text
 /// reflows at its size. False for anything else (and type in perspective), which transforms as
 /// usual. Gradients follow the frame without scaling stroke weights or characters; pattern
-/// tiles follow it only when `patterns` is true.
-pub(super) fn resize_type_area(n: &mut Node, xf: Affine, patterns: bool) -> bool {
+/// tiles take `patterns`, and stay without it.
+pub(super) fn resize_type_area(n: &mut Node, xf: Affine, patterns: Option<Affine>) -> bool {
     if n.extras().perspective.is_some() {
         return false;
     }
@@ -479,11 +508,11 @@ pub(super) fn resize_type_area(n: &mut Node, xf: Affine, patterns: bool) -> bool
         let changed = std::mem::replace(&mut t.kind, original);
         t.transform_type_path_paint(xf, &vectorcraft_doc::Scaling::default());
         t.kind = changed;
-        if patterns
+        if let Some(tiles) = patterns
             && paint.is_some()
             && let Some(mut shape) = super::super::typepath::shape_of(n)
         {
-            vectorcraft_doc::pattern::transform_pattern_paints(&mut shape, xf);
+            vectorcraft_doc::pattern::transform_pattern_paints(&mut shape, tiles);
             if let NodeKind::Text(t) = &mut n.kind {
                 t.type_path_paint = Some(Box::new((*shape.appearance).clone()));
             }
@@ -605,10 +634,12 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let st = s.doc()?;
         let paths = st.doc.index_paths(ids.iter().copied());
-        let mut uses_patterns = false;
-        for node in ids.iter().filter_map(|id| paths.get(id)).filter_map(|path| st.doc.node_at(path)) {
-            node.walk(&mut |n| uses_patterns |= vectorcraft_doc::pattern::uses_pattern(n, None));
-        }
+        // The tiles of a linked opacity mask's art move with the art it masks.
+        let uses_patterns = ids
+            .iter()
+            .filter_map(|id| paths.get(id))
+            .filter_map(|path| st.doc.node_at(path))
+            .any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
         if !uses_patterns {
             return ok();
         }
@@ -641,7 +672,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     let o = rotate_origin(s, p, &ids)?;
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
-        angle = craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
+        angle = craft_geom::normalize_deg(angle - measured_doc(s.doc()?, p, &ids).bbox_angle(&ids));
     }
     // Angles are counter-clockwise; y is down, so negate.
     let a = about(o, Affine::rotate(-angle.to_radians()));
@@ -684,7 +715,7 @@ fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<
     let anchors = !bool_or(p, "copy", false)
         && transforms_objects(p)
         && effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure()).is_some();
-    let angle = if page || anchors { 0.0 } else { st.doc.bbox_angle(ids) };
+    let angle = if page || anchors { 0.0 } else { measured_doc(st, p, ids).bbox_angle(ids) };
     s.note_journal("basis", json!(if page { "page" } else { "box" }));
     Ok(OrientedBox { angle, rect: Rect::ZERO })
 }
@@ -807,7 +838,8 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         LastTransform::Matrix(m, options) => {
             let options = merge(options);
             // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
-            let on_canvas = bool_or(&options, "drawn", false) && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
+            let on_canvas = moves && is_drawn(&options) && !bool_or(&options, "copy", false) && transforms_objects(&options);
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
             if on_canvas && st.selection.objects.iter().any(turned) {
@@ -838,9 +870,11 @@ mod type_path_review_tests {
             Some(Box::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
         let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
         let before = node.clone();
-        assert!(!resize_type_area(&mut node, Affine::translate((crate::MAX_COORD * 2.0, 0.0)), true));
+        let off = Affine::translate((crate::MAX_COORD * 2.0, 0.0));
+        assert!(!resize_type_area(&mut node, off, Some(off)));
         assert_eq!(node, before);
-        assert!(resize_type_area(&mut node, Affine::scale_non_uniform(2.0, 1.0), true));
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        assert!(resize_type_area(&mut node, wide, Some(wide)));
         assert_ne!(node, before);
     }
 }
