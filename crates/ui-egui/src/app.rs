@@ -211,6 +211,7 @@ impl VectorcraftApp {
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
                 smooth_paths: None,
+                task_bar_members: Default::default(),
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
@@ -616,7 +617,12 @@ impl VectorcraftApp {
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        // The current window's document sets the zoom range: an infinite canvas zooms further.
+        let canvas = self.canvas_of(None);
+        if canvas.is_infinite() {
+            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas));
+        }
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -812,7 +818,9 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        self.session.poll_fonts();
+        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
+            self.status(warning);
+        }
         // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
         // same way. One that installs below is followed in the frame it asks for.
         self.session.poll_plugin_art();
@@ -1138,7 +1146,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
     root.sizes = theme::app_sizes();
-    root.values.set(view::zoom_scheme(print, native_ppp));
+    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
     // whole and lengths to a thousandth of a point (357.114 pt).

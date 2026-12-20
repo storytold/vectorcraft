@@ -10,6 +10,7 @@ use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
 use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vectorcraft_engine::doc::CanvasKind;
 
 use crate::panel_docking::FloatRect;
 use crate::theme::Brightness;
@@ -89,6 +90,11 @@ pub struct View {
     /// document opens in Preview.
     #[serde(default)]
     pub outline: bool,
+    /// The document's canvas kind when this view was last drawn, or, for a view not drawn yet, the
+    /// kind the document had when the view was made ([`Self::of`]) or the one a saved view's zoom was
+    /// clamped for ([`Self::saved`]).
+    #[serde(skip)]
+    pub(crate) shown_canvas: Option<CanvasKind>,
     /// The density of the display the view was last shown on ([`crate::Services::screen_ppi`]),
     /// which its zoom percentage counts from with Display Print Size at 100% Zoom; `None` until
     /// the view was first shown ([`crate::VectorcraftApp::settle_screen_ppi`]).
@@ -130,6 +136,7 @@ impl Default for View {
             rotation: 0.0,
             artboard: 0,
             outline: false,
+            shown_canvas: None,
             shown_ppi: None,
             fit_zoom: None,
             fit_unread: false,
@@ -156,20 +163,22 @@ impl View {
     /// else the first.
     pub fn of(st: &vectorcraft_engine::DocState) -> Self {
         let artboard = st.doc.opened_artboard.and_then(|id| st.doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
-        Self { artboard, ..st.view.as_ref().and_then(Self::saved).unwrap_or_default() }
+        let view = st.view.as_ref().and_then(|v| Self::saved(v, st.doc.canvas)).unwrap_or_default();
+        Self { artboard, shown_canvas: Some(st.doc.canvas), ..view }
     }
 
     /// The view `v` saved (the one a document was saved with, or a View → New View… one), within
-    /// the zoom range; `None` when the canvas can't show it (a zoom or centre that isn't finite, a
-    /// zoom of 0 or less).
-    pub fn saved(v: &vectorcraft_engine::doc::SavedView) -> Option<Self> {
-        let zoom = v.zoom.clamp(0.0313, 640.0);
+    /// the zoom range of `canvas`; `None` when the canvas can't show it (a zoom or centre that isn't
+    /// finite, a zoom of 0 or less).
+    pub fn saved(v: &vectorcraft_engine::doc::SavedView, canvas: CanvasKind) -> Option<Self> {
+        let zoom = canvas.clamp_zoom(v.zoom);
         v.is_usable().then(|| Self {
             zoom,
             fit_zoom: Some(zoom),
             center: v.center,
             fitted: true,
             rotation: if v.rotation.is_finite() { v.rotation } else { 0.0 },
+            shown_canvas: Some(canvas),
             ..Self::default()
         })
     }
@@ -245,9 +254,33 @@ fn zoom_stops(print: Option<f64>) -> ZoomScheme {
     ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(print))
 }
 
-/// The zoom stops in the percent the status bar shows, lowest first.
-pub fn zoom_stop_percents() -> impl DoubleEndedIterator<Item = f64> {
-    zoom_stops(None).rungs.iter().map(|rung| rung * 100.0)
+/// The zoom stops of an infinite canvas, lowest first: a standard canvas's stops, with more below
+/// 3.13% down to [`CanvasKind::zoom_range`]'s least zoom and more above 64,000% up to its greatest.
+const INFINITE_RUNGS: [f64; 46] = [
+    0.000001, 0.000002, 0.000005, 0.00001, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.0156, 0.0313, 0.0417, 0.0625,
+    0.0833, 0.125, 0.1667, 0.25, 0.3333, 0.5, 0.6667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0, 256.0, 640.0,
+    1280.0, 2560.0, 6400.0, 12800.0, 25600.0, 100000.0,
+];
+
+/// The zoom scheme of `canvas` in scheme units (100% at 1): the reference stops and range for a
+/// standard canvas, [`INFINITE_RUNGS`] and [`CanvasKind::zoom_range`] for an infinite one.
+pub fn canvas_zoom_scheme(canvas: CanvasKind) -> ZoomScheme {
+    match canvas {
+        CanvasKind::Standard => ZoomScheme::ILLUSTRATOR,
+        CanvasKind::Infinite => {
+            let (min, max) = canvas.zoom_range();
+            ZoomScheme::new(&INFINITE_RUNGS, craft::behavior::canvas::ZoomFloor::Fixed(min), max)
+        }
+    }
+}
+
+/// The zoom stops of a document on `canvas` in the percent the status bar shows, lowest first.
+pub fn zoom_stop_percents(canvas: CanvasKind) -> impl DoubleEndedIterator<Item = f64> {
+    let rungs: &'static [f64] = match canvas {
+        CanvasKind::Standard => zoom_stops(None).rungs,
+        CanvasKind::Infinite => &INFINITE_RUNGS,
+    };
+    rungs.iter().map(|rung| rung * 100.0)
 }
 
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
@@ -260,17 +293,22 @@ pub fn zoom_from_display_percent(pct: f64, print: Option<f64>) -> f64 {
     zoom_stops(print).device(pct)
 }
 
-/// The zoom stop after `z`, up or down, within the zoom range. The range has a fixed floor, so
-/// the document's size does not enter. The stops count from [`zoom_baseline`]`(print)`; past the
+/// The zoom stop after `z`, up or down, within `canvas`'s zoom range. The range has a fixed floor,
+/// so the document's size does not enter. The stops count from [`zoom_baseline`]`(print)`; past the
 /// last stop in that direction, the zoom stays where it is.
-pub fn next_zoom(z: f64, up: bool, print: Option<f64>) -> f64 {
-    let stop = zoom_stops(print).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(0.0313, 640.0);
+pub fn next_zoom(z: f64, up: bool, print: Option<f64>, canvas: CanvasKind) -> f64 {
+    let (min, max) = canvas.zoom_range();
+    let stop = canvas_zoom_scheme(canvas).with_hundred(zoom_baseline(print)).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(min, max);
     if up { stop.max(z) } else { stop.min(z) }
 }
 
-/// Format for the tab/zoom field: up to 2 decimals, no trailing zeros.
+/// Format zoom labels for document tab and window titles, the status bar's Zoom Presets menu,
+/// and the Info panel's Zoom readout with up to 2 decimals and no trailing zeros.
+/// A zoom below 1% (an infinite canvas zooms out to 0.0001%) keeps three significant digits, so it never reads 0%.
 pub fn zoom_label(z: f64, print: Option<f64>) -> String {
-    let s = format!("{:.2}", zoom_display_percent(z, print));
+    let pct = zoom_display_percent(z, print);
+    let decimals = if pct > 0.0 && pct < 1.0 { (2 - pct.log10().floor() as i32).clamp(2, 9) as usize } else { 2 };
+    let s = format!("{pct:.decimals$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{s}%")
 }
@@ -628,6 +666,12 @@ pub struct UiState {
     /// The name of the export that `font_import_error` comes from, in English; `None` for an import error.
     #[serde(skip)]
     pub(crate) font_import_error_export: Option<&'static str>,
+    /// A font collection picked for the Create Font window, awaiting explicit face selection.
+    #[serde(skip)]
+    pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
+    /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
+    #[serde(skip)]
+    pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
     #[serde(skip)]
     pub(crate) scroll_to_font_import_error: bool,
     /// How many PDF specimen exports the Create Font window has started, which numbers each one.
@@ -1722,6 +1766,8 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_error_export: None,
+            font_import_collection: None,
+            font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
             font_export_warnings: Default::default(),
@@ -1958,8 +2004,8 @@ mod tests {
             let baseline = zoom_baseline(display_print_size);
             assert!((zoom_display_percent(baseline, display_print_size) - 100.0).abs() < 1e-9, "{display_print_size:?}");
             assert!((zoom_from_display_percent(100.0, display_print_size) - baseline).abs() < 1e-9, "{display_print_size:?}");
-            let up = next_zoom(baseline, true, display_print_size);
-            let down = next_zoom(baseline, false, display_print_size);
+            let up = next_zoom(baseline, true, display_print_size, CanvasKind::Standard);
+            let down = next_zoom(baseline, false, display_print_size, CanvasKind::Standard);
             assert!(up > baseline && down < baseline, "{display_print_size:?}: {down} < {baseline} < {up}");
             assert!(zoom_display_percent(up, display_print_size) > 100.0, "{display_print_size:?}");
         }
@@ -1982,11 +2028,39 @@ mod tests {
         assert_eq!(print_ppi(true, Some(1600.0)), Some(1600.0), "and one at a scale below 1 many");
         assert_eq!(zoom_label(zoom_from_display_percent(100.0, dense), dense), "100%");
         let thin = print_ppi(true, Some(40.0));
-        assert!(next_zoom(0.0313, false, thin) >= 0.0313, "the last stop down stays in the zoom range");
-        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0))) <= 640.0, "and the last stop up");
+        let standard = CanvasKind::Standard;
+        assert!(next_zoom(0.0313, false, thin, standard) >= 0.0313, "the last stop down stays in the zoom range");
+        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0)), standard) <= 640.0, "and the last stop up");
         let reference = print_ppi(true, None);
-        assert!(next_zoom(0.0313, false, reference) <= 0.0313, "past the last stop, zooming out does not zoom in");
-        assert!(next_zoom(640.0, true, thin) >= 640.0, "nor zooming in out");
+        assert!(next_zoom(0.0313, false, reference, standard) <= 0.0313, "past the last stop, zooming out does not zoom in");
+        assert!(next_zoom(640.0, true, thin, standard) >= 640.0, "nor zooming in out");
+    }
+
+    /// An infinite canvas zooms past a standard canvas's stops in both directions and stops at its
+    /// own range; a standard canvas keeps its range.
+    #[test]
+    fn an_infinite_canvas_steps_past_the_standard_zoom_range() {
+        let infinite = CanvasKind::Infinite;
+        let (min, max) = infinite.zoom_range();
+        assert!(next_zoom(640.0, true, None, infinite) > 640.0, "zooms in past 64,000%");
+        assert!(next_zoom(0.0313, false, None, infinite) < 0.0313, "zooms out past 3.13%");
+        assert_eq!(next_zoom(640.0, true, None, CanvasKind::Standard), 640.0, "a standard canvas stops at 64,000%");
+        assert_eq!(next_zoom(max, true, None, infinite), max, "the greatest zoom stays");
+        assert_eq!(next_zoom(min, false, None, infinite), min, "the least zoom stays");
+        assert_eq!(zoom_label(min, None), "0.0001%", "the least zoom does not read 0%");
+        assert_eq!(zoom_label(0.005, None), "0.5%");
+        assert_eq!(zoom_label(0.0313, None), "3.13%", "a zoom of 1% or more keeps two decimals");
+        // Every step stays in the range and moves the way asked.
+        let mut z = 1.0;
+        for _ in 0..INFINITE_RUNGS.len() {
+            let up = next_zoom(z, true, None, infinite);
+            assert!(up >= z && up <= max, "{z} → {up}");
+            z = up;
+        }
+        assert_eq!(z, max, "stepping in reaches the greatest zoom");
+        let saved = vectorcraft_engine::doc::SavedView { name: "Far".into(), center: Point::new(3.0e8, 0.0), zoom: 5000.0, rotation: 0.0 };
+        assert_eq!(View::saved(&saved, infinite).map(|v| v.zoom), Some(5000.0));
+        assert_eq!(View::saved(&saved, CanvasKind::Standard).map(|v| v.zoom), Some(640.0));
     }
 
     #[test]

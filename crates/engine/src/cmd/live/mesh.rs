@@ -961,8 +961,8 @@ fn image_mesh_samples(
         return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
     }
     if d.color_mode == ColorMode::Rgb {
-        let (grid, profile, model) = blob.grid_samples_rgb8_with_profile(rows, cols).ok_or(UNREADABLE)?;
-        let space = super::super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), model == ProfileKind::Rgb);
+        let (grid, working) = blob.grid_samples_rgb8_for_working(rows, cols).ok_or(UNREADABLE)?;
+        let space = super::super::colormgmt::ImageSampleSpace::from_working(working);
         return Ok((
             grid.into_iter().map(|[r, g, b, alpha]| (space.color([r, g, b].map(unit)), unit(alpha))).collect(),
             recovered.then_some(RECOVERED).into_iter().collect(),
@@ -1873,16 +1873,62 @@ mod tests {
 
     #[test]
     fn image_mesh_preserves_tagged_working_rgb() {
+        image_mesh_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+    }
+
+    #[test]
+    fn image_mesh_uses_displayed_colors_of_other_rgb_profiles() {
+        image_mesh_tagged_rgb(vectorcraft_color::cms::SRGB);
+        image_mesh_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+    }
+
+    #[test]
+    fn image_mesh_averages_profiled_pixels_before_the_display_color_is_created() {
+        use crate::tests::prophoto_png;
+        use vectorcraft_color::cms;
+
+        let png = prophoto_png(4, 4, |x, _| if x % 2 == 0 { [140, 75, 60, 255] } else { [20, 160, 190, 128] });
+        let src = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        let shown = vectorcraft_doc::source_icc::in_srgb(decoded, Some(&src)).into_rgba8();
+        let [r, g, b, _] = shown.get_pixel(0, 0).0;
+        let [r2, g2, b2, _] = shown.get_pixel(1, 0).0;
+        let expected = [r, g, b]
+            .map(f32::from)
+            .into_iter()
+            .zip([r2, g2, b2].map(f32::from))
+            .map(|(a, b)| ((a * 255.0 + b * 128.0) / 383.0).round() / 255.0)
+            .collect::<Vec<_>>();
+        let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+            run(&mut s, "edit.assignProfile", json!({"rgb": cms::SRGB}));
+            run(&mut s, "file.place", json!({"name": "mixed.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+            let id = s.doc().unwrap().selection.objects[0];
+            run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+            assert_eq!(mesh.points.len(), 4);
+            for point in &mesh.points {
+                assert!((point.opacity - 192.0 / 255.0).abs() < 1e-6);
+                let rgb = point.color.to_rgb();
+                assert!(rgb.iter().zip(&expected).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{rgb:?} vs {expected:?}");
+            }
+        });
+    }
+
+    fn image_mesh_tagged_rgb(working: &str) {
         use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
         use vectorcraft_color::cms;
 
         let [r, g, b] = TAGGED_INK;
         let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
-        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
         cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 100, "height": 100}));
-            run(&mut s, "edit.assignProfile", json!({"rgb": cms::PROPHOTO_RGB}));
+            run(&mut s, "edit.assignProfile", json!({"rgb": working}));
             run(&mut s, "file.place", json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
             let before = s.doc().unwrap();
             let id = before.selection.objects[0];

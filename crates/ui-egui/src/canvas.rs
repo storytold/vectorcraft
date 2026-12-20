@@ -10,12 +10,13 @@ use craft::ui::canvas::{
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::primitives::PaintSlot;
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::style::StyleCx;
 use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
+use vectorcraft_doc::CanvasKind;
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -171,7 +172,11 @@ struct Body {
 /// background got a press this pass, which asks for a pane's window to become the current one.
 pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
     let t0 = craft::platform::clock::monotonic_ms();
-    let pressed = show_document_body(app, ui, win, kind);
+    // Each window zooms by its own document's canvas and display, whichever window is current: the
+    // root's zoom scheme is the current window's.
+    let native_ppp = ui.ctx().pixels_per_point() / ui.ctx().zoom_factor();
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, app.canvas_of(Some(win)));
+    let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
     let ctx = ui.ctx();
     app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
     pressed
@@ -195,9 +200,19 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         app.before_view_command(win, command);
     }
     let ppp = ui.ctx().pixels_per_point();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let native_ppp = ppp / ui.ctx().zoom_factor();
+    let canvas_kind = app.canvas_of(Some(win));
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind);
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
+    // A canvas made standard again brings the view back into the window's zoom range, including Display Print Size.
+    if !measuring && view.shown_canvas.is_some_and(|shown| shown != canvas_kind) {
+        let device_zoom = view.zoom * f64::from(native_ppp);
+        let clamped = scheme.clamp(device_zoom, target.document);
+        if clamped != device_zoom {
+            view.zoom = CanvasView::points_per_unit(clamped, native_ppp);
+        }
+    }
     let refit = refits(view);
     let (request, moved) = if measuring {
         (view.request, view.moved)
@@ -247,10 +262,19 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let precise = app.precise_cursors() != host_caps_lock;
     let prefs = &app.session.prefs;
     let before_wheel = cv;
+    // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
+    let mut canvas_target = target;
+    if let Some(bounds) = infinite_bounds(canvas_kind)
+        && !queued.iter().any(|r| matches!(r.command(), ViewCommands::FitOnScreen | ViewCommands::FillScreen))
+        && !ui.input(|i| i.pointer.primary_pressed() && i.key_down(egui::Key::H))
+    {
+        canvas_target.origin = bounds.origin();
+        canvas_target.document = bounds.size();
+    }
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
-        .document(target)
+        .document(canvas_target)
         .layer_bounds(&layers)
         .queued(&queued)
         .navigation(crate::app::view::navigation(prefs))
@@ -363,6 +387,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let (view_now, pan) = settled_on_device_pixels(pan, view_now, !absolute_drag);
     if let Some(view) = doc_windows::view_mut(app, win) {
         view.set_canvas(&view_now, scaling);
+        view.shown_canvas = Some(canvas_kind);
         view.pan_rest = pan.map(|rest| PanRest { kept: Some((view.center, view.zoom, view.rotation)), ..rest });
         // Fitted once, the view stays where it is moved.
         view.fitted |= refit;
@@ -542,7 +567,7 @@ fn show_body(
             crate::dialogs::revolve_gizmo::show(app, ui, space);
         }
         selection_widgets::show(app, ui, space, win, kind);
-        out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space));
+        out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
         let mut task_bar_visible = false;
         if app.ui.screen_mode < 3 {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
@@ -690,15 +715,21 @@ fn bar_area(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
 /// a thumb drag or page press moved.
-fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<CanvasView> {
+fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win) -> Option<CanvasView> {
     if app.ui.screen_mode >= 2 {
         return None;
     }
     let visible = space.view.visible();
-    let extent = app.content_bounds()?.inflate(visible.width() / 2.0, visible.height() / 2.0);
+    let bounds = infinite_bounds(app.canvas_of(Some(win))).or_else(|| app.content_bounds())?;
+    let extent = bounds.inflate(visible.width() / 2.0, visible.height() / 2.0);
     let mut bar_view = space.view;
     CanvasScrollbars::new(tl!("Scroll"), Bind::bound(&mut bar_view), extent).show_at(ui, space.view.rect);
     (bar_view != space.view).then_some(bar_view)
+}
+
+fn infinite_bounds(canvas: CanvasKind) -> Option<Rect> {
+    let limit = canvas.coord_limit();
+    canvas.is_infinite().then(|| Rect::new(-limit, -limit, limit, limit))
 }
 
 /// The bounds of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
@@ -716,7 +747,7 @@ pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomSchem
     }
 }
 
-/// The bounds the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
+/// The bounds the view fits: the art and the artboards together (`all`), at least 1 × 1.
 /// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
 pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
     all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))

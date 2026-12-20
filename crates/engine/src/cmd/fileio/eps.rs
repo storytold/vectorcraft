@@ -15,6 +15,7 @@ use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
+    symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -419,7 +420,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
-    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
+    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
+        || placed_art_shows_transparency(source, &set.flatten)
+        || symbol_art_shows_transparency(source, &set.flatten);
     // The flattener prepares the raster effects of all the art; the band warning covers the art
     // over the pages.
     let (flat, band) = super::export::with_band_warning_over(

@@ -1491,6 +1491,56 @@ pub(crate) fn story_frames(s: &Session, id: NodeId) -> Vec<(NodeId, usize)> {
         .collect()
 }
 
+/// A Type tool caret or range before font metrics change, expressed as byte positions in its story.
+/// Select All already represents the whole story. Typing and IME compositions keep their own edit.
+pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize)> {
+    // Command batches hold an interaction for their steps, but the rescan lays out their current
+    // document immediately. An unrelated live preview instead keeps its own editing baseline.
+    if !s.tool_has_text_selection() || (s.in_interaction() && s.batch_stash.is_none()) {
+        return None;
+    }
+    let options = s.tool_options();
+    if options["story"].as_array().is_some_and(|story| !story.is_empty()) || options["typing"] == true || options["composing"] == true {
+        return None;
+    }
+    let id = NodeId(options["editing"].as_u64()?);
+    let frames = story_frames(s, id);
+    if frames.len() < 2 {
+        return None;
+    }
+    let len = frames.iter().find(|(frame, _)| *frame == id)?.1;
+    let start = frames.iter().take_while(|(frame, _)| *frame != id).map(|(_, len)| len).sum::<usize>();
+    let at = |key: &str| usize::try_from(options[key].as_u64()?).ok().map(|byte| start + byte.min(len));
+    Some((id, at("anchor")?, at("caret")?))
+}
+
+pub(crate) const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
+
+/// Restore the same characters after a font reflow. A partial range cannot be selected across
+/// frames, or inside a locked or hidden frame. Clear the selection in that case so the next edit
+/// cannot act on a different range or on all of the previously selected object.
+pub(crate) fn restore_font_reflow_selection(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> bool {
+    let Some((id, anchor, caret)) = before else { return false };
+    match select_story_range_impl(s, id, anchor, caret, true) {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(error) => log::warn!("restoring the Type selection after a font change: {error}"),
+    }
+    // End the Type edit now, including within a batch whose next command could read its range.
+    // The Eyedropper holds a transferred Type range and drops it when the object is deselected.
+    let eyedropper = s.tool_id() == "eyedropper";
+    if !eyedropper {
+        s.set_tool_option("stopEditing", &Value::Null);
+    }
+    if let Err(error) = s.select(|_, selection| selection.clear()) {
+        log::warn!("clearing an unavailable Type selection after a font change: {error}");
+    }
+    if eyedropper {
+        s.after_command(None);
+    }
+    true
+}
+
 /// After Convert to Text inserted `inserted` (each a frame, the byte it went in at and its length),
 /// the Type tool's anchor and caret in frame `id` (`editing`, read before the call, in a story
 /// whose frames had the lengths `before`) move past the characters inserted at or before them in
@@ -1524,35 +1574,51 @@ fn move_editing_selection(
 /// and else goes to the frame that holds it, with the anchor in that frame; that frame becomes the
 /// selection when it was not selected.
 pub(crate) fn select_story_range(s: &mut Session, id: NodeId, anchor: usize, caret: usize) -> Result<()> {
-    let start_of = |frames: &[(NodeId, usize)], f: NodeId| frames.iter().take_while(|(g, _)| *g != f).map(|(_, n)| n).sum::<usize>();
-    let len_of = |frames: &[(NodeId, usize)], f: NodeId| frames.iter().find(|(g, _)| *g == f).map_or(0, |(_, n)| *n);
-    let after = story_frames(s, id);
-    let fits = |f: NodeId| (start_of(&after, f)..=start_of(&after, f) + len_of(&after, f)).contains(&caret);
-    let frame = if fits(id) { Some(id) } else { after.iter().map(|(f, _)| *f).find(|f| fits(*f)) };
-    let Some(frame) = frame else { return Ok(()) };
-    let (start, len) = (start_of(&after, frame), len_of(&after, frame));
+    select_story_range_impl(s, id, anchor, caret, false).map(|_| ())
+}
+
+fn select_story_range_impl(s: &mut Session, id: NodeId, anchor: usize, caret: usize, complete: bool) -> Result<bool> {
+    let edit_context = if complete {
+        let Some(st) = s.active() else { return Ok(false) };
+        Some((st, st.doc.locked_artboards()))
+    } else {
+        None
+    };
+    let mut start = 0;
+    let mut found = None;
+    for (frame, len) in story_frames(s, id) {
+        let span = start..=start + len;
+        if span.contains(&caret)
+            && (!complete || span.contains(&anchor))
+            && edit_context.as_ref().is_none_or(|(st, locked)| {
+                st.doc.is_editable_with(locked, frame) && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)))
+            })
+        {
+            if frame == id {
+                found = Some((frame, start, len));
+                break;
+            }
+            if found.is_none() {
+                found = Some((frame, start, len));
+            }
+        }
+        start += len;
+    }
+    let Some((frame, start, len)) = found else { return Ok(false) };
     let local = |at: usize| at.saturating_sub(start).min(len);
-    if frame == id {
+    let selected =
+        |s: &Session| s.active().is_some_and(|st| std::iter::successors(Some(frame), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)));
+    if frame == id && (!complete || s.tool_id() != "eyedropper") {
         s.set_tool_option("select", &json!({"start": local(anchor), "end": local(caret)}));
-        return Ok(());
+        return Ok(!complete || selected(s));
     }
     s.set_tool_option("textSelection", &json!({"editing": frame.0, "anchor": local(anchor), "caret": local(caret)}));
     // The Type tool ends editing after a command when the frame it edits is not selected, itself
     // or through a selected group, so that frame becomes the selection, as a click in it does.
-    let selected = s.active().is_some_and(|st| {
-        let mut cur = Some(frame);
-        while let Some(c) = cur {
-            if st.selection.contains(c) {
-                return true;
-            }
-            cur = st.doc.parent_of(c);
-        }
-        false
-    });
-    if !selected {
+    if !selected(s) {
         s.select(|_, sel| sel.set([frame]))?;
     }
-    Ok(())
+    Ok(!complete || selected(s))
 }
 
 /// Type › Bullets and Numbering › Convert to Text (`text.convertListToText`): the markers of the
