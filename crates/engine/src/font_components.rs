@@ -383,6 +383,15 @@ pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<cha
     Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
 }
 
+/// Characters used as sources by a component recipe, including sources that are also composed glyphs.
+pub(crate) fn sources(components: &str) -> Result<std::collections::BTreeSet<char>, String> {
+    Ok(rules(components)?
+        .into_iter()
+        .flat_map(|(_, recipe)| recipe.split('+'))
+        .filter_map(|part| glyph_character(part.split_once('@').map_or(part, |(source, _)| source)))
+        .collect())
+}
+
 /// Maps each glyph to the glyph whose placement moves its outline and anchors: the first component, followed through
 /// nested recipes. Glyphs without a recipe map to themselves.
 pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, String> {

@@ -55,6 +55,62 @@ pub struct OutlineAudit {
     pub component_error: Option<String>,
 }
 
+/// Readiness and OpenType roles used to narrow the mapped glyph list in Create Font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlyphFilter {
+    #[default]
+    All,
+    EmptyOutline,
+    AuditFindings,
+    ComponentSources,
+    ComposedGlyphs,
+    CustomMetrics,
+    AttachedMarks,
+    WeightMasters,
+    WeightMasterFindings,
+    WeightMastersClear,
+}
+
+impl GlyphFilter {
+    /// `None` means all mapped characters. Audit-dependent filters use the already completed outline check.
+    pub fn characters(self, features: &Features, audit: Option<&OutlineAudit>) -> Result<Option<BTreeSet<char>>, String> {
+        let audit = || audit.ok_or_else(|| "Run Check Outlines to use this filter.".to_owned());
+        let selected = match self {
+            Self::All => return Ok(None),
+            Self::EmptyOutline => audit()?.issues.iter().filter(|issue| issue.message == NO_OUTLINE).map(|issue| issue.character).collect(),
+            Self::AuditFindings => audit()?.issues.iter().map(|issue| issue.character).collect(),
+            Self::ComponentSources => crate::font_components::sources(&features.components)?,
+            Self::ComposedGlyphs => crate::font_components::targets(&features.components)?,
+            Self::CustomMetrics => features.glyph_metrics.keys().copied().collect(),
+            Self::AttachedMarks => crate::font_components::attached_marks(&features.base_anchors, &features.mark_anchors),
+            Self::WeightMasters => weight_glyphs(features, None, false)?,
+            Self::WeightMasterFindings => weight_glyphs(features, Some(audit()?), true)?,
+            Self::WeightMastersClear => weight_glyphs(features, Some(audit()?), false)?,
+        };
+        Ok(Some(selected))
+    }
+}
+
+/// A comparison affects a family together. Include the regular glyph and all corresponding weight sources.
+fn weight_glyphs(features: &Features, audit: Option<&OutlineAudit>, with_findings: bool) -> Result<BTreeSet<char>, String> {
+    let masters = features.metric_masters()?;
+    let findings = if let Some(audit) = audit {
+        if audit.weight_error.is_some() || (!with_findings && audit.component_error.is_some()) {
+            return Err("Correct the outline check errors before filtering weight master families.".into());
+        }
+        Some(audit.issues.iter().map(|issue| issue.character).collect::<BTreeSet<_>>())
+    } else {
+        None
+    };
+    Ok(masters
+        .into_iter()
+        .filter(|(base, sources)| {
+            findings.as_ref().is_none_or(|found| (found.contains(base) || sources.iter().any(|source| found.contains(source))) == with_findings)
+        })
+        .flat_map(|(base, sources)| std::iter::once(base).chain(sources))
+        .collect())
+}
+
 struct Issues(BTreeSet<(char, &'static str, String)>);
 
 impl Issues {
@@ -860,6 +916,47 @@ mod tests {
 
     fn audit(doc: &Document, auto_space: bool, features: &Features) -> crate::Result<OutlineAudit> {
         outline_audit(doc, "", 800, auto_space, 50, features).map_err(|error| bad("audit", error))
+    }
+
+    #[test]
+    fn glyph_filters_reuse_outline_findings_and_weight_master_comparison() -> crate::Result<()> {
+        let square = |x: f64| shapes::rectangle(Rect::new(x + 100., 100., x + 300., 300.));
+        let doc = glyph_doc(
+            &["A", "B", "C", "D", "E", "F"],
+            vec![square(0.), polygon(&[(740., 100.), (940., 100.), (840., 300.)]), square(2560.), square(3200.)],
+        )?;
+        let features = Features { components: "D=A".into(), weight_masters: "A=B,E=F".into(), ..Default::default() };
+        let report = audit(&doc, false, &features)?;
+        for (filter, expected) in [
+            (GlyphFilter::EmptyOutline, "C"),
+            (GlyphFilter::AuditFindings, "AC"),
+            (GlyphFilter::WeightMasters, "ABEF"),
+            (GlyphFilter::WeightMasterFindings, "AB"),
+            (GlyphFilter::WeightMastersClear, "EF"),
+        ] {
+            assert_eq!(filter.characters(&features, Some(&report)), Ok(Some(expected.chars().collect())), "{filter:?}: {report:?}");
+        }
+        assert!(GlyphFilter::EmptyOutline.characters(&features, None).is_err());
+        assert!(GlyphFilter::WeightMastersClear.characters(&features, None).is_err());
+        let incomplete = OutlineAudit { weight_error: Some("Invalid master rule".into()), ..report };
+        assert!(GlyphFilter::WeightMastersClear.characters(&features, Some(&incomplete)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_filters_keep_nested_component_sources_and_custom_metrics() {
+        let features = Features {
+            components: r"B=A+\u{002B}@5:0,C=B".into(),
+            glyph_metrics: [('A', crate::font_export::GlyphMetrics { advance: 500, left_bearing: 20 })].into(),
+            base_anchors: "A=top:200:700".into(),
+            mark_anchors: r"\u{0301}=top:100:0,\u{0316}=bottom:100:0".into(),
+            ..Default::default()
+        };
+        assert_eq!(GlyphFilter::All.characters(&features, None), Ok(None));
+        assert_eq!(GlyphFilter::ComponentSources.characters(&features, None), Ok(Some(['+', 'A', 'B'].into())));
+        assert_eq!(GlyphFilter::ComposedGlyphs.characters(&features, None), Ok(Some(['B', 'C'].into())));
+        assert_eq!(GlyphFilter::CustomMetrics.characters(&features, None), Ok(Some(['A'].into())));
+        assert_eq!(GlyphFilter::AttachedMarks.characters(&features, None), Ok(Some(['\u{0301}'].into())));
     }
 
     #[test]
