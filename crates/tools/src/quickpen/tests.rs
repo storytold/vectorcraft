@@ -486,8 +486,8 @@ fn pressed_piece(y: f64, stroke: Stroke, turn: f64) -> (Document, NodeId, QuickP
             id: Some(id),
             pieces: vec![pc],
             kept: vec![1],
-            seen: Some(seen),
-            before_press: Some(Arc::new(before)),
+            seen: Some(Seen { node: seen, place: Affine::IDENTITY }),
+            before_press: Some(Seen { node: Arc::new(before), place: Affine::IDENTITY }),
             ..Default::default()
         }),
         press: Some(Press { at: pc.to, dragged: false, begun: true, end: None }),

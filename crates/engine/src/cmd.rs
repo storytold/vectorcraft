@@ -10,6 +10,7 @@ mod assets;
 pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
+pub mod bookmarks;
 pub mod brushlib;
 mod brushsym;
 mod buildcmds;
@@ -67,6 +68,7 @@ pub(crate) mod newart;
 pub mod newdoc;
 mod object;
 pub(crate) mod objects_on_path;
+pub(crate) mod oncanvas;
 mod opacitymask;
 mod overprint;
 pub mod package;
@@ -110,6 +112,7 @@ pub mod stylelib;
 mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
+pub mod materials;
 mod swatch;
 pub mod swatchlib;
 pub(crate) mod symboledit;
@@ -368,6 +371,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(bookmarks::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
@@ -443,6 +447,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(paint::proxy_specs());
         v.extend(overprint::specs());
         v.extend(swatchlib::specs());
+        v.extend(materials::specs());
         v.extend(freeform::specs());
         v.extend(flatten::specs());
         v.extend(stylelib::specs());
@@ -919,9 +924,10 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// A group or layer that a paint command gives to its contents: any but a compound shape.
-fn stands_for_contents(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
+/// Does a paint command given `n` change its contents: a group or layer but a compound shape, or a
+/// blend, whose steps follow its key objects (#12843)?
+pub(crate) fn stands_for_contents(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.is_compound_shape()
 }
 
 /// Returns the object whose appearance draws selected or given object `n`: the outermost compound
@@ -932,15 +938,17 @@ pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
     d.appearance_owner(n)
 }
 
-/// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
-/// and compound paths and compound shapes own their members' appearance, so a member stands for
-/// its compound path or compound shape ([`appearance_owner`]), which is listed once.
+/// Leaves whose appearance a paint command changes: groups, layers and blends expand to their
+/// contents ([`stands_for_contents`]), and compound paths and compound shapes own their members'
+/// appearance, so a member stands for its compound path or compound shape ([`appearance_owner`]),
+/// which is listed once.
 pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, false)
 }
 
-/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
-/// layers in a compound expand to their contents too, and a selected member keeps its own stack.
+/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups,
+/// layers and blends in a compound expand to their contents too, and any other selected member of a
+/// compound is edited on its own stack.
 pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, true)
 }

@@ -313,6 +313,110 @@ fn anchor_drag_targets_leave_out_what_moves() {
     assert_eq!(t.snap_point(Point::new(101.0, 99.0), 4.0).0, Point::new(100.0, 100.0), "in line with its neighbours, not on itself");
 }
 
+/// Art in a turned blend key gives its targets where the blend draws it, and none where it is
+/// stored: its anchors, edges, segments and bounds, and the box a moved object beside it in the
+/// key spaces itself evenly with.
+#[test]
+fn art_in_a_turned_blend_key_is_a_target_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, plain) = doc_with_rect();
+    let mut bar = |r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+    let (left, right) = (bar(Rect::new(60.0, 90.0, 90.0, 110.0)), bar(Rect::new(110.0, 90.0, 140.0, 110.0)));
+    let (left_id, right_id) = (left.id, right.id);
+    let key = Node::group(d.alloc_id(), vec![Arc::new(left), Arc::new(right)]);
+    let key_id = key.id;
+    let m = add_turned_blend_key(&mut d, key);
+    let blend = d.ancestry(key_id).unwrap()[1];
+    // The right bar's lower right corner, and where the quarter turn draws it.
+    let stored = Point::new(140.0, 110.0);
+    let drawn = m * stored;
+    assert!(drawn.distance(Point::new(90.0, 140.0)) < 1e-6, "{drawn:?}");
+    let near = |a: Point, b: Point| a.distance(b) < 1e-6;
+    let gives = |t: &Targets, at: Point| {
+        t.points.iter().any(|(p, _)| near(*p, at))
+            || t.xs.iter().chain(&t.ys).any(|(_, p, _)| near(*p, at))
+            || t.segments.iter().any(|(_, s)| near(s.start(), at) || near(s.end(), at))
+    };
+    let none = Selection::default();
+    for (name, t) in [
+        ("collect", Targets::collect(&d, &[], None)),
+        ("drawing", Targets::for_drawing(&d, &[], None, None)),
+        ("handle", Targets::for_handle(&d, plain)),
+        ("anchor drag", Targets::for_anchor_drag(&d, &none)),
+    ] {
+        assert!(gives(&t, drawn), "{name}: the drawn corner");
+        assert!(!gives(&t, stored), "{name}: the stored corner");
+        let (q, _) = t.snap_point(drawn + Vec2::new(1.0, 1.5), 4.0);
+        assert!(near(q, drawn), "{name}: {q:?}");
+        assert!(t.points.iter().any(|(p, k)| *k == Kind::Center && near(*p, Point::new(100.0, 125.0))), "{name}: the drawn center");
+    }
+    let around = |p: Point| Rect::from_center_size(p, (8.0, 8.0));
+    for root in [blend, key_id, right_id] {
+        let t = Targets::near(&d, &[root], around(drawn), true, false, false);
+        assert!(t.points.iter().any(|(p, _)| near(*p, drawn)), "{root:?}: the drawn corner");
+        let sides: Vec<_> = t.segments.iter().flat_map(|(_, s)| [(s.start(), s.end()), (s.end(), s.start())]).collect();
+        for to in [Point::new(110.0, 140.0), Point::new(90.0, 110.0)] {
+            assert!(sides.iter().any(|(a, b)| near(*a, drawn) && near(*b, to)), "{root:?}: the drawn side to {to:?}");
+        }
+        assert!(!gives(&Targets::near(&d, &[root], around(stored), true, false, false), stored), "{root:?}");
+    }
+    let boxes = object_boxes(&d, &[left_id], false);
+    let has = |r: Rect| boxes.iter().any(|b| near(b.origin(), r.origin()) && near(Point::new(b.x1, b.y1), Point::new(r.x1, r.y1)));
+    assert!(has(Rect::new(90.0, 110.0, 110.0, 140.0)), "{boxes:?}");
+    assert!(!has(Rect::new(110.0, 90.0, 140.0, 110.0)), "{boxes:?}");
+}
+
+/// A blend that holds none of the moved objects gives its spacing box with its keys where it draws
+/// them, on its layer, in a group, and in a group whose guide object is left out.
+#[test]
+fn spacing_boxes_measure_a_turned_blend_key_where_it_is_drawn() {
+    let (mut d, plain) = doc_with_rect();
+    let key = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 90.0, 140.0, 110.0)), Default::default());
+    let key_id = key.id;
+    add_turned_blend_key(&mut d, key);
+    let blend = d.ancestry(key_id).unwrap()[1];
+    // From the first key's left and top to the turned key's right and bottom. The key is stored out
+    // to x 140 and down to y 110.
+    let drawn = Rect::new(-210.0, -110.0, 110.0, 140.0);
+    let check = |d: &Document, skip_guides: bool, at: &str| {
+        let boxes = object_boxes(d, &[plain], skip_guides);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let same = |b: &Rect| near(b.x0, drawn.x0) && near(b.y0, drawn.y0) && near(b.x1, drawn.x1) && near(b.y1, drawn.y1);
+        assert!(matches!(&boxes[..], [b] if same(b)), "{at}: {boxes:?}");
+    };
+    check(&d, false, "on the layer");
+    let guide = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let (guide, blend) = (d.remove(guide).unwrap(), d.remove(blend).unwrap());
+    let (group, l) = (Node::group(d.alloc_id(), vec![guide, blend]), d.layers[0].id);
+    d.insert(Some(l), 0, group).unwrap();
+    check(&d, false, "in a group");
+    check(&d, true, "in a group without its guide");
+}
+
+/// An edge in a clip group that is a turned blend key gives its angle where it is drawn, cut to the
+/// mask as drawn.
+#[test]
+fn angle_guides_clip_edges_in_a_turned_blend_key_to_its_drawn_mask() {
+    let mut d = Document::new(500.0, 500.0);
+    let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(80.0, 90.0, 120.0, 110.0)), Default::default());
+    let mut edge = BezPath::new();
+    edge.move_to((60.0, 95.0));
+    edge.line_to((140.0, 105.0));
+    let edge = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&edge), Default::default());
+    let mut key = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(edge)]);
+    if let NodeKind::Group { clip, .. } = &mut key.kind {
+        *clip = true;
+    }
+    let m = add_turned_blend_key(&mut d, key);
+    let (a, b) = (m * Point::new(80.0, 97.5), m * Point::new(120.0, 102.5));
+    let (s, p) = (Selection::default(), paint());
+    for t in [Targets::for_angle_guides(&cx(&d, &s, &p), &[]), Targets::for_drawing(&d, &[], None, None)] {
+        let slanted: Vec<Line> =
+            t.angle_segments.iter().map(|(l, _)| *l).filter(|l| (l.p1.x - l.p0.x).abs() > 1e-3 && (l.p1.y - l.p0.y).abs() > 1e-3).collect();
+        assert!(matches!(slanted.as_slice(), [l] if l.p0.distance(a) < 1e-6 && l.p1.distance(b) < 1e-6), "{slanted:?}, want {a:?} {b:?}");
+    }
+}
+
 /// A Shaper Group's original shapes, which are not shown, are no targets: not their
 /// anchors, edges or segments, not their bounds as an object a moved face spaces itself evenly
 /// with, and not the anchors a transform tool's reference point snaps to on the selected group.
@@ -334,8 +438,8 @@ fn shaper_sources_are_no_targets() {
     assert!(!gives_corner(&Targets::for_handle(&d, face)));
     assert!(!object_boxes(&d, &[face], false).contains(&Rect::new(0.0, 300.0, 150.0, 400.0)), "the source shapes' bounds");
     let near = Rect::new(146.0, 296.0, 154.0, 304.0);
-    assert!(!gives_corner(&Targets::points_near(&d, &[g], near)));
-    assert!(gives_corner(&Targets::points_near(&d, &[b], near)));
+    assert!(!gives_corner(&Targets::near(&d, &[g], near, true, false, false)));
+    assert!(gives_corner(&Targets::near(&d, &[b], near, true, false, false)));
 }
 
 /// Art inside a hidden group or layer is no target, even while its own visibility is on: not
@@ -348,6 +452,7 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
+    let square_id = square.id;
     let mut inner = Node::group(d.alloc_id(), vec![Arc::new(square)]);
     inner.visible = false;
     let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
@@ -362,7 +467,10 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     assert!(!gives(&Targets::collect(&d, &[], None), corner));
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None), corner));
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), corner));
-    assert!(!gives(&Targets::points_near(&d, &[g], Rect::new(296.0, 296.0, 304.0, 304.0)), corner));
+    // From the shown group around it, and from the square itself, still selected.
+    for root in [g, square_id] {
+        assert!(!gives(&Targets::near(&d, &[root], Rect::new(296.0, 296.0, 304.0, 304.0), true, false, false), corner));
+    }
     // The shown rectangle on the same layer still is one, until the layer is hidden.
     let shown = Point::new(100.0, 100.0);
     assert!(gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), shown));

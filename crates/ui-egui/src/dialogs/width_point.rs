@@ -956,7 +956,10 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
     let assigned = seam_edit.map(|e| (e.left / half, e.right / half));
     let old = profile.points;
     let mut points = old.clone();
-    let selected = |j: usize| (assigned.is_some() && seam_entry(j)) || open.binary_search_by_key(&j, |o| o.index).is_ok();
+    // A smooth seam is not a point of its own: the nearest points are looked for round the loop
+    // past it, and it stays on the curve through the edited points.
+    let round = assigned.is_none() && app.session.active().is_some_and(|s| vectorcraft_tools::distort::runs_round(&s.doc, NodeId(id)));
+    let selected = |j: usize| ((round || assigned.is_some()) && seam_entry(j)) || open.binary_search_by_key(&j, |o| o.index).is_ok();
     // The nearest unselected point before and after each point.
     let (mut prev, mut next) = (vec![None; old.len()], vec![None; old.len()]);
     let mut last = None;
@@ -973,6 +976,9 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
             last = Some(j);
         }
     }
+    // The first and last unselected points, next to each other round a smooth seam.
+    let (first, last) = ((0..old.len()).find(|j| !selected(*j)), (0..old.len()).rev().find(|j| !selected(*j)));
+    let mut incoming_adjustment = None;
     for (o, e) in open.iter().zip(new).filter(|_| adjust) {
         if o.left == e.left && o.right == e.right {
             continue;
@@ -995,9 +1001,17 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
         } else {
             // Both halves of a discontinuous point measure from the incoming half's place.
             let t = old[if o.sets[0] { o.index } else { o.index.saturating_sub(1) }].0;
-            (nearest(&prev, o.index, t).filter(|_| o.sets[0]), nearest(&next, o.index, t).filter(|_| o.sets[1]))
+            let far = |j: &usize| round && (old[*j].0 - t).abs() > SAME_T;
+            let before = nearest(&prev, o.index, t).or(last.filter(far));
+            let after = nearest(&next, o.index, t).or(first.filter(far));
+            (before.filter(|_| o.sets[0]), after.filter(|_| o.sets[1]))
         };
         let after = after.filter(|&j| before != Some(j) && seam.is_none_or(|((a, b), _)| before != Some(a) || j != b));
+        // A shared neighbor changes with the incoming half if it changed.
+        let after = after.filter(|&j| !round || o.sets != [false, true] || incoming_adjustment != Some((o.index, j)));
+        if round && o.sets == [true, false] {
+            incoming_adjustment = before.map(|j| (o.index + 1, j));
+        }
         for j in before.into_iter().chain(after) {
             let q = &mut points[j];
             (q.1, q.2) = (scale(q.1, o.left / half, e.left / half), scale(q.2, o.right / half, e.right / half));
@@ -1008,6 +1022,9 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
     }
     if let Some((_, before)) = seam {
         WidthProfile::rejoin_seam(&mut points, before, assigned);
+        if round {
+            WidthProfile::snap_seam(&mut points);
+        }
     }
     if points.iter().any(|q| !q.1.is_finite() || !q.2.is_finite()) {
         return Err("invalid stroke widths".into());

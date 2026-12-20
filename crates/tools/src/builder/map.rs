@@ -449,8 +449,8 @@ pub fn merge_inputs(leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeI
         .collect()
 }
 
-/// What is left of an input a merge or a delete changes: its faces not touched, united
-/// (`united`), or its own outline, with the deleted edges cut out of it.
+/// What is left of an input a merge or a delete changes: its faces not touched, united except
+/// across its own edges (`united`), or its own outline, with the deleted edges cut out of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rest {
     pub path: PathData,
@@ -464,21 +464,25 @@ pub struct MergeGeometry {
     pub union: PathData,
     /// For each closed input, what goes in its place when the gesture changes it.
     pub rests: Vec<Option<Rest>>,
+    /// Whether a rest loses its own edges at the winding level limit.
+    pub winding_limited: bool,
 }
 
 /// The new shapes of a gesture over `map` that touched `touched`, closing gaps up to `gap`: the
 /// union of the touched regions, and for each closed input that has a touched region or a deleted
-/// edge, what is left of it. An input a touched region covers keeps its other faces, united
-/// (they share their edges with the merged faces exactly, where subtracting the merged shape left
+/// edge, what is left of it. An input a touched region covers keeps its other faces, united (they
+/// share their edges with the merged faces exactly, where subtracting the merged shape left
 /// slivers of the outline along them, #569; a sliver goes in only where the input covers it and
-/// the merged shape does not take it in); then each deleted edge is cut out of it. Inputs with
-/// pieces of open paths (`map.lines`) are left to the caller.
+/// the merged shape does not take it in) except across its own edges ([`by_winding`]); then each
+/// deleted edge is cut out of it. Inputs with pieces of open paths (`map.lines`) are left to the
+/// caller.
 pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[MergeInput]) -> MergeGeometry {
     MERGES_COMPUTED.with(|n| n.set(n.get() + 1));
     let cuts: Vec<&SubPath> = touched.edges.iter().filter_map(|&k| map.edges.get(k)?.0.path.subpaths.first()).collect();
     let picked: Vec<&po::Region> = touched.regions.iter().filter_map(|&i| map.regions.get(i).map(|r| &r.0)).collect();
     let faces = map.face_merger(gap);
     let union = if picked.is_empty() { PathData::default() } else { faces.merge(&picked) };
+    let mut winding_limited = false;
     let rests = map
         .shapes
         .iter()
@@ -489,7 +493,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
             if map.lines.iter().any(|(l, _)| l.key == i as u64) || (!in_union && cuts.is_empty()) {
                 return None;
             }
-            let mut rest = if in_union {
+            let mut parts: Vec<PathData> = if in_union {
                 let kept: Vec<&po::Region> = map
                     .regions
                     .iter()
@@ -497,24 +501,162 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
                     .filter(|(k, (r, ..))| r.sources.contains(&i) && !touched.regions.contains(k))
                     .map(|(_, (r, ..))| r)
                     .collect();
-                if kept.is_empty() { PathData::default() } else { faces.merge_rest(i, &kept, &picked) }
+                let (groups, limited) = by_winding(sh, &kept);
+                winding_limited |= limited;
+                // One union alone keeps the way round it comes back.
+                let one = groups.len() == 1;
+                groups
+                    .into_iter()
+                    .map(|(count, group)| {
+                        let path = faces.merge_rest(i, &group, &picked);
+                        if one { path } else { turned(path, count) }
+                    })
+                    .collect()
             } else {
-                input.outline.clone().unwrap_or_else(|| sh.path.clone())
+                vec![input.outline.clone().unwrap_or_else(|| sh.path.clone())]
             };
             // Edges come back from the planar map within a few hundredths of the outlines they
             // follow, whatever else is selected.
             let cut_tol = outline_snap(&sh.path);
             let mut cut = false;
-            for piece in &cuts {
-                if let Some(r) = po::cut_out(&rest, piece, input.fill_closes, cut_tol) {
-                    rest = r;
-                    cut = true;
+            // An edge can be on the outline of several unions, and is cut out of each.
+            for part in &mut parts {
+                for piece in &cuts {
+                    if let Some(r) = po::cut_out(part, piece, input.fill_closes, cut_tol) {
+                        *part = r;
+                        cut = true;
+                    }
                 }
             }
-            (in_union || cut).then_some(Rest { path: rest, united: in_union })
+            let path = PathData::new(parts.into_iter().flat_map(|p| p.subpaths).collect());
+            (in_union || cut).then_some(Rest { path, united: in_union })
         })
         .collect();
-    MergeGeometry { union, rests }
+    MergeGeometry { union, rests, winding_limited }
+}
+
+/// The limit on unions of the faces an input keeps, with one extra allowed to keep both winding
+/// directions ([`by_winding`]).
+pub(super) const MAX_LEVELS: usize = 256;
+
+/// `faces`, faces of input `shape`, by how many times its outline winds round each: for each
+/// count found, the faces it winds round that many times or more that way round (negative counts
+/// are the other way), from the nearest to 0 out. Crossing one of the input's own edges changes
+/// the count, so the outline of each group's union runs along the input's edges between its faces,
+/// such as where its outline crosses itself (#12847), and not along other inputs' edges. The
+/// unions lie over each other, all turning the way their count says ([`turned`]), so that the
+/// remnant winds round its faces as differently as the input did, and the next gesture finds them
+/// divided by the same edges. The edge that closes a filled open path counts as one of its edges,
+/// as it does round the outside of its faces. A face with no count goes with those nearest to 0.
+/// Only closed subpaths contribute to the winding counts.
+/// Each group merges over the whole map, so only the first [`MAX_LEVELS`] levels are kept, plus
+/// the first level in either direction if needed to cover every face. The second result says
+/// whether any levels are dropped.
+pub(super) fn by_winding<'a>(shape: &po::Shape, faces: &[&'a po::Region]) -> (Vec<(i32, Vec<&'a po::Region>)>, bool) {
+    let points: Vec<Option<Point>> = faces.iter().map(|f| po::interior_point(&f.path)).collect();
+    let mut closed = BezPath::new();
+    for sp in shape.path.subpaths.iter().filter(|sp| sp.closed) {
+        sp.to_bezpath_into(&mut closed);
+    }
+    let counts: Vec<Option<i32>> = windings(&closed, &points).into_iter().map(|w| w.filter(|w| *w != 0)).collect();
+    let mut levels: Vec<i32> = counts.iter().flatten().copied().collect();
+    levels.sort_unstable_by_key(|w| (w.abs(), -w));
+    levels.dedup();
+    // The first each way round stays, so that every face is in a group.
+    let (mut seen, mut met) = (0, [false; 2]);
+    levels.retain(|w| {
+        seen += 1;
+        !std::mem::replace(&mut met[usize::from(*w > 0)], true) || seen <= MAX_LEVELS
+    });
+    let limited = levels.len() < seen;
+    let nearest = levels.first().copied().unwrap_or(1);
+    let counts: Vec<i32> = counts.into_iter().map(|w| w.unwrap_or(nearest)).collect();
+    if levels.is_empty() && !faces.is_empty() {
+        levels.push(nearest);
+    }
+    let in_level = |w: i32, level: i32| w.signum() == level.signum() && w.abs() >= level.abs();
+    let groups =
+        levels.into_iter().map(|level| (level, faces.iter().zip(&counts).filter(|(_, w)| in_level(**w, level)).map(|(f, _)| *f).collect())).collect();
+    (groups, limited)
+}
+
+/// How many times `path` winds round each of `points`, summed over its contours. Each closed
+/// contour tests the smaller of the points in its x and y ranges, and each open contour tests
+/// the points in its y range. A sweep measures the points inside those bounds against the
+/// contour's segments level with them.
+pub(super) fn windings(path: &BezPath, points: &[Option<Point>]) -> Vec<Option<i32>> {
+    use kurbo::{ParamCurve as _, PathEl};
+    let mut counts: Vec<_> = points.iter().map(|p| p.map(|_| 0)).collect();
+    let mut by_y: Vec<(usize, Point)> = points.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))).collect();
+    // Non-finite coordinates cannot be searched by bounds.
+    let finite_path = path.is_finite();
+    by_y.retain(|(i, p)| {
+        let finite = finite_path && p.is_finite();
+        if !finite {
+            #[cfg(test)]
+            WINDING_SEGMENTS.with(|n| n.set(n.get() + path.segments().count()));
+            counts[*i] = Some(path.winding(*p));
+        }
+        finite
+    });
+    if by_y.is_empty() {
+        return counts;
+    }
+    by_y.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let mut by_x = by_y.clone();
+    by_x.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    for contour in path.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))) {
+        let mut segments: Vec<_> = kurbo::segments(contour.iter().copied()).map(|s| (s.bounding_box(), s)).collect();
+        let Some(((first_bounds, first), (_, last))) = segments.first().zip(segments.last()) else { continue };
+        let closed = first.start() == last.end();
+        let bounds = segments.iter().fold(*first_bounds, |bounds, (b, _)| bounds.union(*b));
+        // Open contours can have nonzero winding outside their x bounds.
+        let ys = &by_y[by_y.partition_point(|(_, p)| p.y < bounds.y0)..];
+        let ys = &ys[..ys.partition_point(|(_, p)| p.y <= bounds.y1)];
+        let mut candidates = ys;
+        let mut x_order = false;
+        if closed {
+            let xs = &by_x[by_x.partition_point(|(_, p)| p.x < bounds.x0)..];
+            let xs = &xs[..xs.partition_point(|(_, p)| p.x <= bounds.x1)];
+            if xs.len() < ys.len() {
+                candidates = xs;
+                x_order = true;
+            }
+        }
+        #[cfg(test)]
+        WINDING_SEGMENTS.with(|n| n.set(n.get() + candidates.len()));
+        let mut candidates: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(_, p)| bounds.y0 <= p.y && p.y <= bounds.y1 && (!closed || (bounds.x0 <= p.x && p.x <= bounds.x1)))
+            .collect();
+        if x_order {
+            candidates.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        }
+        segments.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
+        let mut segments = segments.into_iter().peekable();
+        let mut level = vec![];
+        for (i, p) in candidates {
+            while let Some((b, s)) = segments.next_if(|(b, _)| b.y0 <= p.y) {
+                level.push((b, s));
+            }
+            #[cfg(test)]
+            WINDING_SEGMENTS.with(|n| n.set(n.get() + level.len()));
+            level.retain(|(b, _)| b.y1 >= p.y);
+            let winding = BezPath::from_path_segments(level.iter().map(|(_, s)| *s)).winding(p);
+            counts[i] = counts[i].map(|w| w + winding);
+        }
+    }
+    counts
+}
+
+/// `path`, the outline of a union, turning the way that winds round its inside `count` times the
+/// same sign.
+fn turned(mut path: PathData, count: i32) -> PathData {
+    if path.to_bezpath().area() * f64::from(count) < 0.0 {
+        path.reverse();
+    }
+    path
 }
 
 /// A merge computed on another thread for a Shape Builder click or drag
@@ -592,6 +734,8 @@ pub fn sample_polyline(pts: &[Point], step: f64) -> Vec<Point> {
 thread_local! {
     /// The edges [`hatch`] has tested against a scanline on this thread.
     pub(super) static HATCH_EDGE_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The candidate points and active segments [`windings`] examines on this thread.
+    pub(super) static WINDING_SEGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A region's edges in [`hatch`]'s rotated space, met in order of rising scanline. Each line tests

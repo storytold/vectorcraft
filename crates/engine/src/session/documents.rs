@@ -132,6 +132,7 @@ impl Session {
             recent_colors: vec![],
             pending_paint: None,
             swatch_libraries: Default::default(),
+            material_library_dir: None,
             graph_design_libraries: Default::default(),
             freeform_point: None,
             style_libraries: Default::default(),
@@ -206,6 +207,7 @@ impl Session {
             held_interaction: None,
             previewing: false,
             checking_before_edit: false,
+            held_keys: None,
             decoded_images: Default::default(),
             envelope_defaults: None,
             liquify_stroke: None,
@@ -496,6 +498,9 @@ impl Session {
                 log::warn!("{warning}");
             }
         });
+        if st.interaction.is_none() {
+            st.history.follow_current(&st.doc);
+        }
     }
 
     /// Lays out again the type of each open document measured before the fonts last changed
@@ -530,7 +535,9 @@ impl Session {
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
             return (false, true);
         }
-        self.measure_type_in_fonts_now(true)
+        let measured = self.measure_type_in_fonts_now(true);
+        self.follow_bookmarks();
+        measured
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
@@ -612,6 +619,7 @@ impl Session {
         self.stamp_activated(i);
         self.sync_opened_composite_fonts(i);
         self.sync_front_profiles();
+        self.evaluate_plugin_art(i);
         if self.depth == 0
             && let Some(label) = self.explicit_undo_group.clone()
         {
@@ -691,6 +699,7 @@ impl Session {
             self.sync_opened_composite_fonts(index);
             self.sync_front_profiles();
         }
+        self.evaluate_plugin_art(index);
         true
     }
 
@@ -893,7 +902,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             cmd::maskedit::sync(d);
         }
     });
-    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+    let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
@@ -901,8 +910,10 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     changed || sampled_changed
 }
 
-/// Stage sampling and everything it invalidates together, outside edit history.
-fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+/// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
+/// whether the document changed. Stage sampling and everything it invalidates together, outside
+/// edit history.
+pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::RenderInputs) -> Result<bool> {
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
@@ -913,7 +924,7 @@ fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
         &st.doc,
         &HashSet::new(),
         &mut cmd::textwrap::WrapRefreshBudget::new(),
-        true,
+        Some(inputs),
     )?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);

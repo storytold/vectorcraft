@@ -1298,6 +1298,26 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+/// Show App Icon Instead of Artwork in File Explorer is a row of File Handling on Windows only. Elsewhere prefs.set
+/// stores it and OK in Preferences keeps it, and Reset Section of the page turns it off everywhere.
+#[test]
+fn the_file_explorer_icon_setting_shows_on_windows_only() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    open(&mut a, Some("File Handling"));
+    assert_eq!(row_state(&mut a, "explorerAppIcon").is_some(), cfg!(windows));
+    assert!(row_state(&mut a, "useCompression").is_some(), "the page's other rows show everywhere");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.explorer_app_icon, "OK keeps it");
+
+    open(&mut a, Some("File Handling"));
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut a, w: &mut w }.reset_page("File Handling");
+    a.prefs = Some(w);
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.explorer_app_icon, "Reset Section turns it off");
+}
+
 /// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
 /// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
 /// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import

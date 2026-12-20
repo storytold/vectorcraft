@@ -50,6 +50,7 @@ impl Document {
             swatches,
             swatch_groups,
             graphic_styles,
+            materials,
             char_styles,
             para_styles,
             composite_fonts,
@@ -98,6 +99,7 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
@@ -125,6 +127,7 @@ impl Document {
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
             && *graphic_styles == other.graphic_styles
+            && *materials == other.materials
             && *char_styles == other.char_styles
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
@@ -290,6 +293,7 @@ impl Document {
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
             graphic_styles: default_graphic_styles().into(),
+            materials: Vec::new().into(),
             char_styles: Default::default(),
             para_styles: Default::default(),
             composite_fonts: Default::default(),
@@ -338,6 +342,7 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
