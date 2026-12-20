@@ -336,7 +336,10 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
 /// Is `id` an export that writes one file at its `path`, which Override Export points into the
 /// destination folder?
 fn redirects_export_file(id: &str) -> bool {
-    matches!(id, "document.export" | "document.exportSelection" | "document.exportFont" | crate::font_specimen::COMMAND)
+    matches!(
+        id,
+        "document.export" | "document.exportSelection" | "document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND
+    )
 }
 
 /// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
@@ -1709,11 +1712,12 @@ fn rewrite_paths<'a>(
         let reserved: Vec<_> = destination_output(run, doc, saved, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open: Vec<_> = if matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
-            sources.filter_map(|source| open_font_source(source, folder)).collect()
-        } else {
-            Vec::new()
-        };
+        let open: Vec<_> =
+            if matches!(step["command"].as_str(), Some("document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND)) {
+                sources.filter_map(|source| open_font_source(source, folder)).collect()
+            } else {
+                Vec::new()
+            };
         // Skip an existing file Batch may write in the destination folder that an earlier
         // step wrote, also through a link or under another spelling of its name.
         let leads_to_written = |path: &Path| {
@@ -1772,6 +1776,7 @@ fn file_step_stem(stem: &str, number: usize) -> Cow<'_, str> {
 fn step_extension(id: &str, format: Option<&str>, default_ext: &str) -> Option<String> {
     match id {
         crate::font_specimen::COMMAND => Some("pdf".into()),
+        "document.exportFontFeatures" => Some("fea".into()),
         // A web font package is one ZIP archive.
         "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(|f| if f == "web" { "zip" } else { f }.to_owned()),
         _ => match format {
@@ -4361,7 +4366,8 @@ mod tests {
         let dest = tmp("recorded-font-exports");
         let folder = dest.to_string_lossy();
         let doc = vectorcraft_doc::Document::new(100., 80.);
-        for (id, format, ext) in std::iter::once((crate::font_specimen::COMMAND, None, "pdf"))
+        for (id, format, ext) in [(crate::font_specimen::COMMAND, None, "pdf"), ("document.exportFontFeatures", None, "fea")]
+            .into_iter()
             .chain(["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"].map(|ext| ("document.exportFont", Some(ext), ext)))
         {
             let recorded = format!("original/Recorded.{ext}");
@@ -5753,6 +5759,7 @@ mod tests {
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "pairs": "AV nope"}),
                 "Enter pairs as AV -60, To -30 using mapped characters.",
             ),
+            ("document.exportFontFeatures", json!({"sequence": "A", "pairs": "AV nope"}), "Enter pairs as AV -60, To -30 using mapped characters."),
             (
                 "document.exportFont",
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewWeight": 399}}),
