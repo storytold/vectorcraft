@@ -699,8 +699,8 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
 
 /// Commits a labeled number in the local gradient draft, using the shared field's keyboard and mouse behavior.
 fn gradient_number(ui: &mut egui::Ui, label: &str, value: f64, range: std::ops::RangeInclusive<f64>, unit: &'static str) -> Option<f64> {
-    let field =
-        Field::new(label).show(ui, |ui, _| NumberField::new(label.to_owned(), Bind::given(Some(value))).range(range.clone()).unit(unit).show(ui));
+    let field = Field::new(label.to_owned())
+        .show(ui, |ui, _| NumberField::new(label.to_owned(), Bind::given(Some(value))).range(range.clone()).unit(unit).show(ui));
     field.inner?.edit.events.committed().copied().flatten()
 }
 
