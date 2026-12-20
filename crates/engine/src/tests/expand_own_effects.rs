@@ -189,6 +189,15 @@ fn repeat_release_keeps_the_transparency() {
 /// when Object Expand expands both levels as when Repeat Expand is staged.
 #[test]
 fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
+    fn repeats_under(n: &Node, out: &mut Vec<NodeId>) {
+        if matches!(n.kind, NodeKind::Repeat(_)) {
+            out.push(n.id);
+        } else if let Some(children) = n.children() {
+            for child in children {
+                repeats_under(child, out);
+            }
+        }
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
     s.execute("text.create", &json!({"x": 25, "y": 65, "text": "Hi", "size": 38})).unwrap();
@@ -201,6 +210,9 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     let steps = undo_steps(&s);
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
     let direct = draw(&s);
+    let mut live = vec![];
+    repeats_under(node(&s, outer), &mut live);
+    assert_eq!(live, [], "Object Expand expands both Repeat levels");
     assert!(apart(&before, &direct) <= 1, "Object Expand preserves the original placement");
     assert_eq!(undo_steps(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -209,16 +221,7 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     select(&mut s, &[outer]);
     s.execute("object.repeat.expand", &json!({})).unwrap();
     let mut grids = vec![];
-    fn grids_under(n: &Node, out: &mut Vec<NodeId>) {
-        if matches!(n.kind, NodeKind::Repeat(_)) {
-            out.push(n.id);
-        } else if let Some(children) = n.children() {
-            for child in children {
-                grids_under(child, out);
-            }
-        }
-    }
-    grids_under(node(&s, outer), &mut grids);
+    repeats_under(node(&s, outer), &mut grids);
     assert_eq!(grids.len(), 3);
     select(&mut s, &grids);
     s.execute("object.repeat.expand", &json!({})).unwrap();
