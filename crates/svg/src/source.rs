@@ -982,12 +982,12 @@ mod tests {
         let commented = original.replace(">ab<", ">a<!-- note -->b<").replace(">cd<", ">c<!-- note -->d<");
         assert_eq!(changes(original, &commented).unwrap().len(), 0);
         let changed = commented.replace("-->d", "-->x");
-        assert!(changes(original, &changed).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        assert!(changes(original, &changed).is_err_and(|error| error.contains("can edit the ID, classes, opacity, and path data")));
         let reordered = original.replace("ab<tspan>cd</tspan>ef", "a<tspan>cd</tspan>bef");
-        assert!(changes(original, &reordered).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        assert!(changes(original, &reordered).is_err_and(|error| error.contains("can edit the ID, classes, opacity, and path data")));
         let moved = original.replace("ab<tspan>cd</tspan>ef", "<tspan>cd</tspan>ab<g/>ef");
         let original = original.replace("</tspan>ef", "</tspan><g/>ef");
-        assert!(changes(&original, &moved).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        assert!(changes(&original, &moved).is_err_and(|error| error.contains("can edit the ID, classes, opacity, and path data")));
     }
 
     #[test]
