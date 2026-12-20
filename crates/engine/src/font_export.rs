@@ -914,12 +914,12 @@ pub(crate) fn proof_instance(
 
 /// A glyph [`shape_line`] places: its id, its pen position and vertical offset in font units, and
 /// its color.
-pub(crate) type Placed = (ttf_parser::GlyphId, f32, f32, [u8; 3]);
+pub(crate) type Placed = (ttf_parser::GlyphId, f32, f32, vectorcraft_color::Paint);
 
 /// The font-wide data shared by the shapers for a face's instances.
 pub(crate) struct ShapeData<'a> {
     data: harfrust::ShaperData,
-    layers: BTreeMap<u16, &'a [(char, [u8; 3])]>,
+    layers: BTreeMap<u16, (char, &'a [(char, [u8; 3])])>,
 }
 
 #[cfg(test)]
@@ -956,13 +956,13 @@ pub(crate) fn shape_line(
     let x = shape_runs(face, shaper, bidi, line, features, |placement| {
         let origin = placement.x as f32;
         let offset = placement.y as f32;
-        if let Some(colors) = data.layers.get(&placement.glyph.0) {
-            for (layer, color) in colors.iter() {
-                let color = letters.plan.palette_color(features.preview_palette, *color);
-                positions.push((face.glyph_index(*layer).ok_or("A color layer is missing.")?, origin, offset, color));
+        if let Some((base, colors)) = data.layers.get(&placement.glyph.0) {
+            for (index, &(layer, color)) in colors.iter().enumerate() {
+                let paint = crate::font_gradients::proof_paint(letters, features.preview_palette, *base, index, layer, color);
+                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, paint));
             }
         } else {
-            positions.push((placement.glyph, origin, offset, [0, 0, 0]));
+            positions.push((placement.glyph, origin, offset, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)));
         }
         Ok(())
     })?;
@@ -990,8 +990,8 @@ impl harfrust::font::FontFuncs for ProofMetrics {
     }
 }
 
-fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> std::collections::BTreeMap<u16, &'a [(char, [u8; 3])]> {
-    letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors.as_slice()))).collect()
+fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> std::collections::BTreeMap<u16, (char, &'a [(char, [u8; 3])])> {
+    letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, (*ch, colors.as_slice())))).collect()
 }
 
 fn shape_proof(
@@ -1109,15 +1109,20 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
-    for &(glyph, origin, offset, _) in &positions {
-        if let Some(b) = face.glyph_bounding_box(glyph) {
-            left = left.min(origin + f32::from(b.x_min));
-            top = top.max(offset + f32::from(b.y_max));
-            bottom = bottom.min(offset + f32::from(b.y_min));
+    for (glyph, origin, offset, _) in &positions {
+        if let Some(b) = face.glyph_bounding_box(*glyph) {
+            left = left.min(*origin + f32::from(b.x_min));
+            top = top.max(*offset + f32::from(b.y_max));
+            bottom = bottom.min(*offset + f32::from(b.y_min));
         }
     }
     let scale = 140. / (top - bottom);
-    for (id, position, offset, [r, g, b]) in positions {
+    if positions.iter().any(|(_, _, _, paint)| matches!(paint, vectorcraft_color::Paint::Gradient(_))) {
+        return crate::font_gradients::render_proof(&face, positions, scale, left, top);
+    }
+    for (id, position, offset, paint) in positions {
+        let vectorcraft_color::Paint::Solid { color, .. } = paint else { continue };
+        let [r, g, b] = color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8);
         let x = 12. + (position - left) * scale;
         let baseline = 20. + (top - offset) * scale;
         let mut pen = Pen(tiny_skia::PathBuilder::new());
@@ -1201,7 +1206,7 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
             }
             let mut width = bounds.map_or(0, |b| i32::from(b.x_max) - i32::from(b.x_min));
             let mut estimated_bearings = false;
-            if let Some(colors) = layers.get(&glyph.0) {
+            if let Some((_, colors)) = layers.get(&glyph.0) {
                 let mut visible = None::<(i32, i32)>;
                 for (ch, _) in colors.iter() {
                     let layer = face.glyph_index(*ch).ok_or("A color layer is missing.")?;
@@ -1789,6 +1794,23 @@ pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, Stri
     export(&letters, &settings.family, &settings.pairs, format)
 }
 
+/// Colors available for palette replacement, including authored gradient stops.
+pub fn color_layer_palette_colors(doc: &Document, sequence: &str, baseline: u16, features: &Features) -> Result<Vec<(String, [u8; 3])>, String> {
+    let wanted = crate::font_gradients::sources(&features.layers)?;
+    let mut colors: BTreeMap<_, _> = features.layer_colors().into_iter().collect();
+    if !wanted.is_empty() {
+        let boards: Vec<_> = glyph_artboards(doc, sequence)?.into_iter().filter(|(ch, _)| wanted.contains(ch)).map(|(ch, index)| {
+            let rect = doc.artboards[index].rect;
+            (ch, rect, artboard_to_font(rect, baseline, 1000. / rect.height()))
+        }).collect();
+        for paint in crate::font_gradients::collect(doc, &boards, &wanted)?.values() {
+            for rgb @ [r,g,b] in crate::font_gradients::colors(paint) {
+                colors.insert(format!("{r:02X}{g:02X}{b:02X}"), rgb);
+            }
+        }
+    }
+    Ok(colors.into_iter().collect())
+}
 pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
     collect_spaced(doc, sequence, baseline, false, default_margin())
 }
@@ -2543,6 +2565,10 @@ fn collect_outlines(
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
     let shapes = collect_glyph_shapes(doc, &boards, required, false)?;
+    if matches!(use_for, OutlineUse::Output(_)) {
+        let wanted = crate::font_gradients::sources(&features.layers)?;
+        letters.plan.gradient_sources = crate::font_gradients::collect(doc, &boards, &wanted)?;
+    }
     let preserve_metric_contours = if features.glyph_metrics.is_empty() || only.is_some() {
         BTreeSet::new()
     } else {

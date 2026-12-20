@@ -1,0 +1,305 @@
+//! Gradient color-layer artboards, in the same design coordinate space as the font outlines.
+use crate::font_design::Letters;
+use crate::font_export::{outline_sources, outline_path};
+use crate::font_opentype::{Plan, rules};
+use craft_geom::{Affine, Rect, Shape};
+use std::collections::{BTreeMap, BTreeSet};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientMethod, GradientPaint, GradientSpread, Paint};
+use vectorcraft_doc::{AppearanceItem, Document, Node};
+
+pub(crate) fn sources(layers: &str) -> Result<BTreeSet<char>, String> {
+    rules(layers)?
+        .into_iter()
+        .flat_map(|(_, layers)| layers.split('+'))
+        .filter_map(|layer| layer.strip_suffix("@gradient"))
+        .map(|source| {
+            let mut chars = source.chars();
+            chars.next().filter(|_| chars.next().is_none()).ok_or_else(|| "Use one gradient source character.".into())
+        })
+        .collect()
+}
+
+fn simple_ancestry(doc: &Document, node: &Node) -> bool {
+    let mut parent = doc.parent_of(node.id);
+    while let Some(id) = parent {
+        let Some(node) = doc.node(id) else { return false };
+        if node.opacity != 1. || node.blend != BlendMode::Normal {
+            return false;
+        }
+        parent = doc.parent_of(id);
+    }
+    node.blend == BlendMode::Normal
+}
+
+pub(crate) fn collect(
+    doc: &Document,
+    boards: &[(char, Rect, Affine)],
+    wanted: &BTreeSet<char>,
+) -> Result<BTreeMap<char, GradientPaint>, String> {
+    if wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut gradients: BTreeMap<char, GradientPaint> = BTreeMap::new();
+    let cms = crate::cmd::colormgmt::doc_cms(doc);
+    for source in outline_sources(doc, &doc.symbol_boxes(), |_| {}, |source, _| source) {
+        let Some(&(ch, _, matrix)) = boards.iter().find(|(ch, rect, _)| wanted.contains(ch) && rect.contains(source.bounds.center())) else {
+            continue;
+        };
+        let error = || format!("Draw the gradient source on one artboard with a single gradient fill and expanded outlines.\n{ch}");
+        if !source.filled || source.clipped || !simple_ancestry(doc, source.node) || source.node.appearance.has_drawn_stroke() {
+            return Err(error());
+        }
+        let mut fills = source.node.appearance.items.iter().filter_map(|item| match item {
+            AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0. && !fill.paint.is_none() => Some(fill),
+            _ => None,
+        });
+        let fill = fills.next().ok_or_else(error)?;
+        if fills.next().is_some() {
+            return Err(error());
+        }
+        let Paint::Gradient(paint) = &fill.paint else { return Err(error()) };
+        let mut paint = (**paint).clone();
+        if !matches!(paint.gradient.kind, GradientKind::Linear | GradientKind::Radial | GradientKind::Conic)
+            || paint.gradient.method != GradientMethod::Classic
+            || paint.gradient.dither
+            || paint.gradient.stops.iter().any(|stop| stop.midpoint != 0.5)
+        {
+            return Err(format!("Use a linear, radial or conic undithered Classic gradient with centered midpoints for this color layer.\n{ch}"));
+        }
+        let bounds = outline_path(source.node).ok_or_else(error)?.bounding_box();
+        paint.pin(bounds);
+        paint.transform(matrix);
+        paint.swatch = None;
+        paint.gradient.dither = false;
+        for stop in &mut paint.gradient.stops {
+            let [r, g, b, _] = vectorcraft_color::cms::with_active(cms.clone(), || stop.color.to_rgba8(1.));
+            stop.set_color(Color::rgb8(r, g, b), None);
+            stop.opacity *= fill.opacity * source.node.opacity;
+        }
+        if let Some(previous) = gradients.get(&ch) {
+            // A single outline may be formed from several opaque paths that
+            // share exactly one placed gradient. A translucent union would
+            // otherwise change how those separate fills overlap.
+            if previous != &paint || paint.gradient.stops.iter().any(|stop| stop.opacity < 1.) {
+                return Err(error());
+            }
+        } else {
+            gradients.insert(ch, paint);
+        }
+    }
+    Ok(gradients)
+}
+
+pub(crate) fn colors(paint: &GradientPaint) -> impl Iterator<Item = [u8; 3]> + '_ {
+    paint.gradient.stops.iter().map(|stop| {
+        stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8)
+    })
+}
+
+pub(crate) fn paint_for_palette(plan: &Plan, palette: usize, gradient: &GradientPaint) -> Paint {
+    let mut paint = gradient.clone();
+    for stop in &mut paint.gradient.stops {
+        let rgb = stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8);
+        let [r, g, b] = plan.palette_color(palette, rgb);
+        stop.color = Color::rgb8(r, g, b);
+    }
+    Paint::Gradient(Box::new(paint))
+}
+
+pub(crate) fn positioned(letters: &Letters, ch: char, mut paint: GradientPaint) -> GradientPaint {
+    let shift = letters.fitted_offsets.get(&ch).copied().unwrap_or_default() + f64::from(letters.plan.bearing_offset(ch));
+    paint.transform(Affine::translate((shift, 0.)));
+    paint
+}
+
+fn fixed_transform(transform: Affine) -> Result<[i32; 6], String> {
+    let mut output = [0; 6];
+    for (value, coefficient) in output.iter_mut().zip(transform.as_coeffs()) {
+        let scaled = (coefficient * 65536.).round();
+        if !scaled.is_finite() || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&scaled) {
+            return Err("Gradient placement is outside the COLR coordinate range.".into());
+        }
+        *value = scaled as i32;
+    }
+    Ok(output)
+}
+
+fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) -> Result<craft_font_color::Layer, String> {
+    use craft_font_color::{ColorStop, Extend, Fill, Gradient, Layer};
+    let source = &paint.gradient;
+    let geom = paint.geom.ok_or("The gradient has no placement.")?;
+    let extend = match source.spread {
+        GradientSpread::Pad => Extend::Pad,
+        GradientSpread::Repeat => Extend::Repeat,
+        GradientSpread::Reflect => Extend::Reflect,
+    };
+    let repeats = if extend == Extend::Pad { 1 } else { source.repeat_count() };
+    let stops = source.stops.iter().zip(colors(paint)).map(|(stop, rgb)| {
+        let offset = stop.offset / repeats as f32;
+        ColorStop {
+            offset: (offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
+            palette_index: indices[&rgb],
+            alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
+        }
+    }).collect();
+    let gradient = Gradient { extend, stops };
+    let (fill, transform) = match source.kind {
+        GradientKind::Linear => {
+            let vector = geom.end - geom.start;
+            let frame = Affine::new([vector.x, vector.y, -vector.y, vector.x, geom.start.x, geom.start.y]);
+            (Fill::Linear { points: [[0, 0], [1000, 0], [0, 1000]], gradient }, frame * Affine::scale(0.001))
+        }
+        GradientKind::Radial => {
+            let frame = geom.unit_frame().ok_or("A radial color gradient must have a nonzero extent.")?;
+            let focal = frame.inverse() * geom.focal_point();
+            let focal = [(focal.x * 1000.).round() as i16, (focal.y * 1000.).round() as i16];
+            (Fill::Radial { centers: [focal, [0, 0]], radii: [0, 1000], gradient }, frame * Affine::scale(0.001))
+        }
+        GradientKind::Conic => (
+            Fill::Sweep { center: [0, 0], angles: [-16384, 16384], gradient },
+            geom.conic_frame() * Affine::scale(0.001),
+        ),
+        _ => return Err("This gradient cannot be represented by COLR.".into()),
+    };
+    Ok(Layer { glyph, fill, transform: Some(fixed_transform(transform)?) })
+}
+
+pub(crate) fn add_tables(
+    font: &mut write_fonts::FontBuilder<'_>,
+    letters: &Letters,
+    ids: &BTreeMap<char, u16>,
+) -> Result<(), String> {
+    use craft_font_color::{Fill, Glyph, Layer};
+    use write_fonts::types::Tag;
+    let plan = &letters.plan;
+    let mut indices = BTreeMap::new();
+    let mut palette_colors = Vec::new();
+    for (base, layers) in &plan.layers {
+        for (index, &(_, color)) in layers.iter().enumerate() {
+            let values: Vec<_> = match plan.gradient_layers.get(&(*base, index)) {
+                Some(paint) => colors(paint).collect(),
+                None => vec![color],
+            };
+            for rgb in values {
+                if let std::collections::btree_map::Entry::Vacant(entry) = indices.entry(rgb) {
+                    let index = u16::try_from(palette_colors.len()).map_err(|_| "Use fewer color stops.")?;
+                    entry.insert(index);
+                    palette_colors.push(rgb);
+                }
+            }
+        }
+    }
+    let palettes = (0..=plan.palettes.len()).map(|index| {
+        palette_colors.iter().map(|&rgb| {
+            let [r, g, b] = plan.palette_color(index, rgb);
+            [r, g, b, 255]
+        }).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
+    let mut glyphs = Vec::new();
+    for (base, layers) in &plan.layers {
+        let mut output = Vec::new();
+        for (index, &(ch, rgb)) in layers.iter().enumerate() {
+            let glyph = ids[&ch];
+            output.push(match plan.gradient_layers.get(&(*base, index)) {
+                Some(paint) => layer(&positioned(letters, ch, paint.clone()), glyph, &indices)?,
+                None => Layer { glyph, fill: Fill::Solid { palette_index: indices[&rgb], alpha: 16384 }, transform: None },
+            });
+        }
+        glyphs.push(Glyph { base: ids[base], layers: output });
+    }
+    let glyph_count = ids.values().copied().max().unwrap_or(1).checked_add(1).ok_or("Too many color glyphs.")?;
+    let tables = craft_font_color::encode(glyph_count, &glyphs, &palettes, 32 * 1024 * 1024)?;
+    font.add_raw(Tag::new(b"COLR"), tables.colr);
+    font.add_raw(Tag::new(b"CPAL"), tables.cpal);
+    Ok(())
+}
+
+pub(crate) fn proof_paint(letters: &Letters, palette: usize, base: char, index: usize, source: char, color: [u8; 3]) -> Paint {
+    if let Some(gradient) = letters.plan.gradient_layers.get(&(base, index)) {
+        let gradient = positioned(letters, source, gradient.clone());
+        return paint_for_palette(&letters.plan, palette, &gradient);
+    }
+    let [r, g, b] = letters.plan.palette_color(palette, color);
+    Paint::solid(Color::rgb8(r, g, b))
+}
+
+pub(crate) fn render_proof(
+    face: &ttf_parser::Face<'_>,
+    positions: Vec<crate::font_export::Placed>,
+    scale: f32,
+    left: f32,
+    top: f32,
+) -> Result<tiny_skia::Pixmap, String> {
+    use craft_geom::PathData;
+    use vectorcraft_doc::Appearance;
+    let mut doc = Document::new(840., 180.);
+    let layer = doc.layers[0].id;
+    let mut index = 0;
+    for (glyph, x, y, mut paint) in positions {
+        let Some((path, _)) = crate::font_specimen::glyph_outline(face, glyph) else { continue };
+        let at = Affine::new([
+            f64::from(scale), 0., 0., -f64::from(scale),
+            f64::from(12. + (x - left) * scale), f64::from(20. + (top - y) * scale),
+        ]);
+        if let Paint::Gradient(gradient) = &mut paint {
+            gradient.transform(at);
+        }
+        let item = Node::path(doc.alloc_id(), PathData::from_bezpath(&(at * path)), Appearance::basic(paint, Paint::None, 0.));
+        doc.insert(Some(layer), index, item).map_err(|error| error.to_string())?;
+        index += 1;
+    }
+    let options = vectorcraft_render::RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
+    let rendered = vectorcraft_render::Renderer::new().render(&doc, 840, 180, Affine::IDENTITY, &options);
+    tiny_skia::Pixmap::from_vec(rendered.pixels, tiny_skia::IntSize::from_wh(840, 180).unwrap()).ok_or_else(|| "Cannot allocate the preview.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn run(session: &mut crate::Session, command: &str, params: Value) -> Result<Value, String> {
+        session.execute(command, &params).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn authored_gradient_layers_export_and_preview_their_colors() -> Result<(), String> {
+        let mut session = crate::Session::new();
+        run(&mut session, "file.new", json!({"width": 600, "height": 1000, "artboards": 2}))?;
+        run(&mut session, "artboard.setProps", json!({"index": 0, "name": "A", "x": 0, "y": 0}))?;
+        run(&mut session, "artboard.setProps", json!({"index": 1, "name": "B", "x": 1000, "y": 0}))?;
+        run(&mut session, "shape.rectangle", json!({"x": 25, "y": 150, "width": 400, "height": 650}))?;
+        let id = run(&mut session, "shape.rectangle", json!({"x": 1025, "y": 150, "width": 400, "height": 650}))?["id"].clone();
+        run(&mut session, "paint.setStroke", json!({"ids": [id], "none": true}))?;
+        let features = crate::font_opentype::Features {
+            layers: "A=B@gradient".into(),
+            palettes: vec![BTreeMap::from([("FF0000".into(), [0, 255, 0])])],
+            ..Default::default()
+        };
+        for kind in ["linear", "radial", "conic"] {
+            run(&mut session, "paint.setFill", json!({"ids": [id], "gradient": {
+                "kind": kind, "start": [1225, 475], "end": [1425, 475],
+                "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
+            }}))?;
+            let doc = &session.doc().map_err(|error| error.to_string())?.doc;
+            for format in ["ttf", "otf"] {
+                let mut letters = crate::font_export::collect_with_metrics(doc, "AB", 800, false, 25, &features, format)?;
+                features.apply(&mut letters)?;
+                let bytes = crate::font_export::export(&letters, "Gradient Proof", "", format)?;
+                let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+                let glyph = face.glyph_index('A').ok_or("Missing A")?;
+                assert!(face.is_color_glyph(glyph), "{kind} {format}");
+                let image = crate::font_export::proof(&bytes, "A", &letters, &features)?;
+                let red = image.data().chunks_exact(4).filter(|pixel| i16::from(pixel[0]) - i16::from(pixel[2]) > 50).count();
+                let blue = image.data().chunks_exact(4).filter(|pixel| i16::from(pixel[2]) - i16::from(pixel[0]) > 50).count();
+                assert!(red > 20 && blue > 20, "{kind} {format}: {red} {blue}");
+                let mut alternate = features.clone();
+                alternate.preview_palette = 1;
+                let image = crate::font_export::proof(&bytes, "A", &letters, &alternate)?;
+                let green = image.data().chunks_exact(4).filter(|pixel| pixel[1] > 150 && pixel[0] < 50).count();
+                assert!(green > 20, "{kind} {format}");
+            }
+        }
+        Ok(())
+    }
+}

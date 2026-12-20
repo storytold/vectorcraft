@@ -16,6 +16,7 @@ mod font_components;
 mod font_design;
 pub mod font_export;
 mod font_formats;
+mod font_gradients;
 mod font_import;
 mod font_metadata;
 mod font_opentype;

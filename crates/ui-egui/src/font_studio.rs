@@ -171,17 +171,18 @@ fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> 
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
-fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) -> bool {
+fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
     let features = &mut studio.features;
     let notice = &mut studio.palette_notice;
     let focus = &mut studio.palette_focus;
     let tr = |s| crate::i18n::tr(lang, s);
     let colors = features.layer_colors();
     let mut changed = false;
-    if colors.is_empty() && features.palettes.is_empty() {
+    if colors.is_empty() && features.palettes.is_empty() && features.color_layer_rows().next().is_none() {
         return false;
     }
     ui.collapsing(tr("Color palettes"), |ui| {
+        let colors = vectorcraft_engine::font_export::color_layer_palette_colors(doc, &studio.sequence, studio.baseline.unwrap_or(800), features).unwrap_or(colors);
         let mut reorder = None;
         egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
             for (ch, layers) in features.color_layer_rows() {
@@ -1610,7 +1611,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
                     ("Weight masters (A=B)", &mut f.weight_masters),
                 ] {
-                    let label = ui.label(tr(title));
+                    let label = if title == "Color layers (A=B#FF0000+C#0066FF)" {
+                        ui.label(format!("{} · C@gradient", tr(title)))
+                    } else {
+                        ui.label(tr(title))
+                    };
                     changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
                 }
                 if !f.alternates.is_empty() {
@@ -1658,7 +1663,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                changed |= edit_palettes(ui, &mut s, lang);
+                changed |= edit_palettes(ui, &mut s, &st.doc, lang);
             });
             if changed {
                 s.suggestion = None;
