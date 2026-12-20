@@ -1973,6 +1973,9 @@ struct SplitEndpoint {
     reversed: bool,
     rotation: usize,
     split_seam: bool,
+    /// How this contour of each key was turned. The keys' strokes turn with it only where this
+    /// agrees with [`PathPair::orient`].
+    turned: (Orient, Orient),
 }
 
 impl PathPair {
@@ -2142,6 +2145,9 @@ impl PathPair {
                 } else {
                     0
                 };
+                if r != 0 && (ob.closed || ob.fold.is_some()) {
+                    ob.rotate(arc_fraction(&sb, r));
+                }
                 if drawn[0] == drawn[1]
                     && let Some(m) = &by_position
                     && !m.splits[0].is_empty()
@@ -2152,7 +2158,8 @@ impl PathPair {
                     let before = m.splits[1].iter().enumerate().take_while(|(index, split)| split.segment as usize + index + 1 < r).count();
                     let split_seam = m.splits[1].get(before).is_some_and(|split| split.segment as usize + before + 1 == r);
                     let rotation = r - before - usize::from(split_seam);
-                    split_endpoints.push(SplitEndpoint { contour: i, picked: [ka.unwrap_or(0), kb.unwrap_or(0)], reversed, rotation, split_seam });
+                    let picked = [ka.unwrap_or(0), kb.unwrap_or(0)];
+                    split_endpoints.push(SplitEndpoint { contour: i, picked, reversed, rotation, split_seam, turned: (oa, ob) });
                 }
                 matcher.used.push(BlendMatch {
                     contour: at,
@@ -2165,9 +2172,6 @@ impl PathPair {
                     parts,
                     splits: by_position.map(|m| m.splits).unwrap_or_default(),
                 });
-                if r != 0 && (ob.closed || ob.fold.is_some()) {
-                    ob.rotate(arc_fraction(&sb, r));
-                }
                 sb.anchors.rotate_left(r);
             }
             // One stroke runs along every subpath of a key, each reading it by its own length, so
@@ -2267,9 +2271,20 @@ impl PathPair {
     }
 
     /// Restore the drawn anchors at an exact key of an equal-count positional match. Keep
-    /// the prepared direction and original-anchor start; a stroke that needs a generated
-    /// seam keeps its prepared contour. Other contour preparation is left alone.
+    /// the prepared direction and original-anchor start. With `keep_seam`, the step's stroke
+    /// depends on where its contours start: a prepared contour stays where the stroke turned with
+    /// it to a generated seam. Where the stroke did not turn with one of these contours, all of
+    /// the key's contours are its own, so they keep their directions against each other too.
+    /// Other contour preparation is left alone.
     fn restore_endpoint(&self, path: &mut PathData, key: &PathData, t: f64, keep_seam: bool) {
+        let turned_with =
+            |e: &SplitEndpoint| if t == 0.0 { self.orient.0.same_direction(&e.turned.0) } else { self.orient.1.same_direction(&e.turned.1) };
+        if keep_seam && !self.split_endpoints.iter().all(turned_with) {
+            for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
+                sp.clone_from(own);
+            }
+            return;
+        }
         for endpoint in &self.split_endpoints {
             let i = endpoint.contour;
             if t == 1.0 && endpoint.split_seam && keep_seam {
@@ -3580,7 +3595,7 @@ impl Lerp {
                     && let Some((key, ..)) = node_path(base)
                 {
                     // The appearance is still interpolated at tc, including its prepared
-                    // stroke direction. Keep a generated seam for path-dependent strokes.
+                    // stroke direction. Path-dependent strokes need the start they were turned to.
                     let keep_seam = appearance.items.iter().any(|item| match item {
                         AppearanceItem::Stroke(s) => {
                             s.dash.is_some()
@@ -7329,6 +7344,51 @@ mod tests {
         assert_eq!(blend_matches(&children, &read), spec.matches);
         assert_eq!(middle_step(&children, &read), middle_step(&children, &spec));
         assert_ne!(middle_step(&children, &read), middle_step(&children, &plain));
+    }
+
+    /// A key with one stroke on two contours that turn to different starts keeps that stroke as it
+    /// is, so the key's own contours carry it at the exact key. A key of one contour turns its
+    /// stroke to the start the contour was split at.
+    #[test]
+    fn exact_keys_keep_a_stroke_gradient_where_split_contours_start_apart() {
+        let key = |paths: &[PathData]| {
+            let mut appearance = Appearance::default();
+            appearance.set_stroke(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+            appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+            Node::path(NodeId(1), PathData::new(paths.iter().map(|p| p.subpaths[0].clone()).collect()), appearance)
+        };
+        let disk = |x: f64| Rect::new(x - 100.0, -100.0, x + 100.0, 100.0);
+        let pies = [shapes::ellipse_pie(disk(0.0), 45.0, 225.0), shapes::ellipse_pie(disk(300.0), 80.0, 260.0)];
+        let circles = [shapes::ellipse(disk(0.0)), shapes::ellipse(disk(300.0))];
+        // A square hole, drawn against the outline round it. Both of the second key's contours run
+        // the other way from the first's, and only the outline is split.
+        let backward = |p: &PathData| {
+            let mut p = p.clone();
+            p.subpaths[0].reverse();
+            p
+        };
+        let hole = shapes::rectangle(Rect::new(20.0, -20.0, 60.0, 20.0));
+        let holed = ([pies[0].clone(), backward(&hole)], [backward(&circles[0]), hole]);
+        for (name, paths, splits) in [("side by side", (&pies, &circles), 2), ("with a hole", (&holed.0, &holed.1), 1)] {
+            let (a, b) = (key(paths.0), key(paths.1));
+            let blend = Lerp::new(&a, &b, (None, None));
+            let Shape::Path { pair, .. } = &blend.shape else { panic!("a path blend") };
+            assert!(pair.split_endpoints.len() == splits && pair.split_endpoints.iter().all(|e| e.split_seam), "{name}");
+            assert!(pair.orient.1.is_identity(), "{name}: the contours start apart, so the stroke does not turn: {:?}", pair.orient.1);
+            for (t, key) in [(0.0, &a), (1.0, &b)] {
+                let step = blend.at(t);
+                assert_eq!(step.appearance.stroke().unwrap().paint, key.appearance.stroke().unwrap().paint);
+                assert_eq!(step.path_data().unwrap().subpaths, key.path_data().unwrap().subpaths, "{name} at {t}");
+            }
+        }
+        // One contour: the stroke turns with it, and both start at the split.
+        let (a, b) = (key(&pies[..1]), key(&circles[..1]));
+        let blend = Lerp::new(&a, &b, (None, None));
+        let Shape::Path { pair, .. } = &blend.shape else { panic!("a path blend") };
+        assert!(pair.split_endpoints[0].split_seam && pair.orient.1.seam() > 0.0);
+        let step = blend.at(1.0);
+        assert_eq!(step.path_data().unwrap().subpaths[0].anchors, pair.b[0].anchors);
+        assert_ne!(step.appearance.stroke().unwrap().paint, b.appearance.stroke().unwrap().paint);
     }
 
     /// A blend read back from a native file keeps its stored splits, also when its keys would now

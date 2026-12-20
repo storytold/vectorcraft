@@ -31,6 +31,10 @@ const CORNER_ROUNDS: usize = 8;
 /// The least turn, in radians, an outline makes at a corner.
 const CORNER_TURN: f64 = TAU / 24.0;
 
+/// The least turn, in radians, at a vertex between two straight sides. A regular polygon of
+/// [`MAX_ANCHORS`] sides turns by about three times as much at each vertex.
+const VERTEX_TURN: f64 = 1e-4;
+
 /// Evenly spaced starts tried before refining the shift when contours are matched by length.
 const STARTS: usize = 256;
 
@@ -107,7 +111,8 @@ pub(super) fn split_contour(sp: &mut SubPath, splits: &[BlendSplit]) {
 /// Match closed contours `a` and `b`, which run the same way round. With `picked`, their first
 /// anchors pair up. `None` when a contour has no size, has coordinates that are not finite, has
 /// more than [`MAX_ANCHORS`] anchors, or both contours have the same number of anchors and every
-/// anchor is a corner. The latter keeps the existing one-to-one corner correspondence.
+/// anchor is a corner or a polygon vertex ([`Course::all_corners`]). The latter keeps the existing
+/// one-to-one corner correspondence.
 pub(super) fn match_contours(a: &SubPath, b: &SubPath, picked: bool) -> Option<ContourMatch> {
     if a.anchors.len().max(b.anchors.len()) > MAX_ANCHORS {
         return None;
@@ -123,7 +128,7 @@ pub(super) fn match_contours(a: &SubPath, b: &SubPath, picked: bool) -> Option<C
     };
     // With a corner at every anchor on both sides, a rotation can pair every corner with a
     // corner. Keep that correspondence for equal-count polygons, including picked starts.
-    if ca.len() == cb.len() && ca.corners().len() == ca.len() && cb.corners().len() == cb.len() {
+    if ca.len() == cb.len() && ca.all_corners() && cb.all_corners() {
         return None;
     }
     let shift = if picked { cb.anchor(0) - ca.anchor(0) } else { shift };
@@ -269,18 +274,27 @@ impl<'a> Course<'a> {
         0.5 * (before + after)
     }
 
-    /// The anchors where the outline turns by more than [`CORNER_TURN`].
-    fn corners(&self) -> Vec<usize> {
+    /// Whether the outline turns by more than `least` radians at anchor `i`.
+    fn turns_at(&self, i: usize, least: f64) -> bool {
         let n = self.len();
         let direction = |points: [Vec2; 3]| points.into_iter().find(|v| v.hypot2() > 0.0);
-        (0..n)
-            .filter(|&i| {
-                let (c, d) = (self.sp.segment((i + n - 1) % n), self.sp.segment(i));
-                let into = direction([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0]);
-                let out = direction([d.p1 - d.p0, d.p2 - d.p0, d.p3 - d.p0]);
-                into.zip(out).is_some_and(|(v, w)| v.cross(w).atan2(v.dot(w)).abs() > CORNER_TURN)
-            })
-            .collect()
+        let (c, d) = (self.sp.segment((i + n - 1) % n), self.sp.segment(i));
+        let into = direction([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0]);
+        let out = direction([d.p1 - d.p0, d.p2 - d.p0, d.p3 - d.p0]);
+        into.zip(out).is_some_and(|(v, w)| v.cross(w).atan2(v.dot(w)).abs() > least)
+    }
+
+    /// The anchors where the outline turns by more than [`CORNER_TURN`].
+    fn corners(&self) -> Vec<usize> {
+        (0..self.len()).filter(|&i| self.turns_at(i, CORNER_TURN)).collect()
+    }
+
+    /// Whether every anchor is a corner, or a vertex between two straight sides that turns by more
+    /// than [`VERTEX_TURN`].
+    fn all_corners(&self) -> bool {
+        let n = self.len();
+        let straight = |i: usize| self.sp.segment_is_line((i + n - 1) % n) && self.sp.segment_is_line(i);
+        (0..n).all(|i| self.turns_at(i, if straight(i) { VERTEX_TURN } else { CORNER_TURN }))
     }
 }
 
@@ -788,6 +802,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Polygons with the same number of sides keep one anchor per vertex however slightly each
+    /// vertex turns. A vertex of a 24-sided one turns by exactly [`CORNER_TURN`].
+    #[test]
+    fn equal_count_polygons_keep_their_vertices() {
+        for sides in [5, 23, 24, 30, 200] {
+            let half_side = 180.0 / sides as f64;
+            let a = polygon(Point::ZERO, &vec![100.0; sides], 0.0);
+            let b = polygon(Point::new(400.0, 0.0), &vec![80.0; sides], half_side);
+            assert_eq!(match_contours(&a.subpaths[0], &b.subpaths[0], false), None, "{sides} sides");
+            let pair = PathPair::new(&a, &b, (None, None));
+            assert_eq!((pair.a[0].anchors.len(), pair.b[0].anchors.len()), (sides, sides), "{sides} sides");
+            for (x, y) in pair.a[0].anchors.iter().zip(&pair.b[0].anchors) {
+                let off = between(direction(x.p, Point::ZERO), direction(y.p, Point::new(400.0, 0.0)));
+                assert!(off < half_side + 1e-6, "{sides} sides: a vertex turns by {off}");
+            }
+        }
+        // An anchor part way along a side is no vertex, so it goes to a place of its own.
+        let mut square = polygon(Point::ZERO, &[100.0; 4], 45.0);
+        square.subpaths[0].insert_anchor(0, 0.5);
+        let pentagon = polygon(Point::new(400.0, 0.0), &[80.0; 5], 0.0);
+        assert!(match_contours(&square.subpaths[0], &pentagon.subpaths[0], false).is_some());
     }
 
     #[test]
