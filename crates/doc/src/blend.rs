@@ -4054,13 +4054,21 @@ impl Lerp {
                     let directions = side == near || rule == FillRule::EvenOdd || !appearance.items.iter().any(filled);
                     pair.start_as_drawn(&mut path, side, directions);
                 }
-                // With the other key's stroke, an exact key keeps that key's starts.
                 if (t == 0.0 || t == 1.0)
-                    && source.is_none_or(|side| side == near)
                     && !pair.split_endpoints.is_empty()
                     && let Some((key, ..)) = node_path(base)
                 {
-                    pair.restore_endpoint(&mut path, &key, t, keep_seam);
+                    if source.is_none_or(|side| side == near) {
+                        pair.restore_endpoint(&mut path, &key, t, keep_seam);
+                    } else if rule == FillRule::NonZero {
+                        // With the other key's stroke, an exact key keeps that key's starts, and its
+                        // own contour directions for the fill.
+                        for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
+                            if sp.closed && own.closed && sp.area() * own.area() < 0.0 {
+                                reverse_closed(sp);
+                            }
+                        }
+                    }
                 }
                 let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
                 let heads = (sources.start.is_some(), sources.end.is_some());
@@ -8260,6 +8268,27 @@ mod tests {
         let blend = Lerp::new(&a, &b, (None, None));
         assert!(!runs_alike(&blend.at_eased(0.25, 0.75)), "the nonzero rule needs the hole to run back");
         assert!(runs_alike(&blend.at_eased(0.75, 0.75)), "the second key's contours run its way");
+        // So does an exact key whose contours gained anchors, with the other key's stroke.
+        let filled = |paths: [PathData; 2], hole_back: bool, rule: FillRule| {
+            let [outline, mut hole] = paths.map(|p| p.subpaths[0].clone());
+            if hole_back {
+                reverse_closed(&mut hole);
+            }
+            let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 2.0);
+            ap.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![14.0, 9.0], offset: 0.0, align_corners: false });
+            let mut n = Node::path(NodeId(1), PathData::new(vec![outline, hole]), ap);
+            if let NodeKind::Path { rule: own, .. } = &mut n.kind {
+                *own = rule;
+            }
+            n
+        };
+        let (outer, inner) = (Rect::new(-100.0, -100.0, 100.0, 100.0), Rect::new(-40.0, -40.0, 40.0, 40.0));
+        let a = filled([shapes::ellipse_pie(outer, 45.0, 225.0), shapes::ellipse_pie(inner, 80.0, 260.0)], false, FillRule::EvenOdd);
+        let b = filled([shapes::ellipse(outer), shapes::ellipse(inner)], true, FillRule::NonZero);
+        let blend = Lerp::new(&a, &b, (None, None));
+        let Shape::Path { pair, .. } = &blend.shape else { panic!("a path blend") };
+        assert!(!pair.split_endpoints.is_empty(), "the contours gain anchors");
+        assert!(!runs_alike(&blend.at_eased(1.0, 0.25)), "the exact key's hole runs back");
     }
 
     /// A blend read back from a native file keeps its stored splits, also when its keys would now
