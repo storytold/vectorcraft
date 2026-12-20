@@ -3742,7 +3742,7 @@ mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         panel.frame();
         panel.frame();
-        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?;
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
         assert!(studio.features.glyph_metric_links.is_empty(), "the link is removed");
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 }, "the numeric metrics are retained");
         assert!(panel.focused("Target character"), "keyboard focus returns to the existing editor");
