@@ -271,10 +271,11 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Opt
     // Checked here too: a `pattern` is used without reading them.
     check_switches(source, &["none"], cmd)?;
     super::paint::swatch_name(source, cmd)?;
-    super::paint::tint_param(source, cmd)?;
+    let tint = super::paint::tint_param(source, cmd)?;
     if let Some(v) = source.get("pattern").filter(|v| !v.is_null()) {
         let name = v.as_str().ok_or_else(|| bad(cmd, "`pattern` must be a string"))?;
         return match s.doc()?.doc.pattern(name) {
+            Some(_) if tint.is_some() => Err(bad(cmd, "`tint` needs a global or spot colour")),
             Some(_) => Ok(Some(pattern_paint(name))),
             None => Err(bad(cmd, format!("no pattern `{name}`"))),
         };

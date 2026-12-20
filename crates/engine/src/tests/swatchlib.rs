@@ -2831,6 +2831,29 @@ fn a_pattern_swatch_takes_a_pattern_by_name() {
     assert_eq!(doc(&s).swatch("Dots").unwrap().paint, before);
 }
 
+/// A pattern has no tints: `swatch.new` and `swatch.edit` refuse a `tint` with a `pattern`, also
+/// when a `swatch` is named beside them, and leave the document and the undo history as they were.
+#[test]
+fn a_tint_of_a_pattern_given_by_name_is_refused() {
+    let mut s = session();
+    let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(&mut s, "select.set", json!({"ids": [r["id"]]}));
+    run(&mut s, "object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20}));
+    run(&mut s, "object.pattern.done", json!({}));
+    let before = (doc(&s).clone(), undo_len(&s));
+    for paint in [json!({"pattern": "Dots", "tint": 40}), json!({"pattern": "Dots", "swatch": "Dots", "tint": 40})] {
+        for (cmd, p) in [
+            ("swatch.new", paint.clone()),
+            ("swatch.new", json!({ "paint": paint })),
+            ("swatch.edit", json!({"name": "Dots", "paint": paint})),
+        ] {
+            let e = s.execute(cmd, &p).expect_err(&format!("{cmd} {p}")).to_string();
+            assert!(e.contains("`tint` needs"), "{cmd} {p}: {e}");
+            assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{cmd} {p}");
+        }
+    }
+}
+
 /// `swatch.new` saves the color, tint, gradient or pattern that its `paint` gives, as it saves the
 /// same one given directly, and not the current fill.
 #[test]
