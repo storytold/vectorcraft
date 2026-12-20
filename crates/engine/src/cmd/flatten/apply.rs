@@ -3700,6 +3700,121 @@ mod tests {
         (s, id)
     }
 
+    fn repeat_source_selection(nested: bool, mirror: bool) -> (Session, NodeId, Vec<NodeId>) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 700, "height": 700})).unwrap();
+        let mut selected = vec![];
+        for (x, text) in [(25, "Hi"), (70, "Wo")] {
+            let id = s.execute("text.create", &json!({"x": x, "y": 65, "text": text, "size": 38})).unwrap();
+            selected.push(NodeId(id["id"].as_u64().unwrap()));
+            s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+        }
+        let sibling = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 8, "height": 8})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#00bd40"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut sources: Vec<_> = selected.iter().map(|id| id.0).collect();
+        sources.push(sibling["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": sources})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let params = if mirror { json!({"angle": 90}) } else { json!({"rows": 2, "cols": 2, "hSpacing": 16, "vSpacing": 12}) };
+        let kind = if mirror { "object.repeat.mirror" } else { "object.repeat.grid" };
+        let result = s.execute(kind, &params).unwrap();
+        let mut repeat = NodeId(result["id"].as_u64().unwrap());
+        if nested {
+            let result = s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 180})).unwrap();
+            repeat = NodeId(result["id"].as_u64().unwrap());
+        }
+        (s, repeat, selected)
+    }
+
+    fn check_repeat_source_selection(nested: bool, both: bool) {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut actual, repeat, selected) = repeat_source_selection(nested, false);
+        let (mut expected, expected_repeat, _) = repeat_source_selection(nested, false);
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
+        if nested {
+            let mut inner = vec![];
+            expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Repeat(_)) {
+                    inner.push(n.id.0);
+                }
+            });
+            expected.execute("object.repeat.expand", &json!({"ids": inner})).unwrap();
+        }
+        let mut expected_ids = vec![];
+        let mut before_siblings = vec![];
+        let root = expected.doc().unwrap().doc.node(expected_repeat).unwrap();
+        root.walk(&mut |node| {
+            if let NodeKind::Text(t) = &node.kind {
+                if both || t.plain_text() == "Hi" {
+                    expected_ids.push(node.id.0);
+                }
+            } else if node.path_data().is_some() {
+                before_siblings.push((node.path_data().cloned(), node.appearance.clone()));
+            }
+        });
+        let selected = if both { &selected[..] } else { &selected[..1] };
+        let picked: Vec<_> = selected.iter().map(|id| id.0).collect();
+        expected.execute("object.flattenTransparency", &json!({"ids": expected_ids, "textToOutlines": true})).unwrap();
+        let output = actual.execute("object.flattenTransparency", &json!({"ids": picked, "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        let count = if nested { 12 } else { 4 };
+        assert_eq!(output["ids"].as_array().unwrap().len(), count * selected.len());
+        let mut remaining_type = 0;
+        let mut unchanged_siblings = 0;
+        doc.node(repeat).unwrap().walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "placement must be fixed");
+            if matches!(n.kind, NodeKind::Text(_)) {
+                remaining_type += 1;
+            }
+            if n.path_data().is_some() && before_siblings.iter().any(|(path, appearance)| &n.path_data().cloned() == path && &n.appearance == appearance) {
+                unchanged_siblings += 1;
+            }
+        });
+        assert_eq!(remaining_type, if both { 0 } else { count });
+        assert_eq!(unchanged_siblings, count);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let region = Rect::new(0., 0., 700., 700.);
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "only selected repeated type should be outlined in place");
+    }
+
+    #[test]
+    fn flatten_direct_repeat_source_type_preserves_unselected_siblings() {
+        check_repeat_source_selection(false, false);
+    }
+
+    #[test]
+    fn flatten_nested_repeat_source_type_places_all_affected_levels() {
+        check_repeat_source_selection(true, false);
+    }
+
+    #[test]
+    fn flatten_several_repeat_source_roots_places_their_common_repeat_once() {
+        check_repeat_source_selection(false, true);
+    }
+
+    #[test]
+    fn flatten_direct_mirror_source_type_keeps_the_live_mirror() {
+        let (mut s, repeat, selected) = repeat_source_selection(false, true);
+        s.execute("object.flattenTransparency", &json!({"ids": [selected[0].0], "textToOutlines": true})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+        assert!(matches!(doc.node(selected[1]).unwrap().kind, NodeKind::Text(_)));
+    }
+
+    #[test]
+    fn flatten_direct_repeat_source_rejects_hidden_or_locked_type() {
+        for command in ["object.hide", "object.lock"] {
+            let (mut s, repeat, selected) = repeat_source_selection(false, false);
+            s.execute(command, &json!({"ids": [selected[0].0]})).unwrap();
+            assert!(s.execute("object.flattenTransparency", &json!({"ids": [selected[0].0], "textToOutlines": true})).is_err());
+            assert!(matches!(s.doc().unwrap().doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+        }
+    }
+
     #[test]
     fn flatten_repeat_text_outlines_keep_the_original_copy_placements() {
         let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
