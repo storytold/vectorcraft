@@ -11864,6 +11864,28 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
+
+A blend with Align to Path draws its key objects turned along its spine, so a point of such a key is drawn away from
+where it is stored. Points and offsets are in stored coordinates unless `drawn` is `true`; then they are where the
+canvas shows the object. The key keeps the turn it had before the edit, and its other points stay where they are drawn
+unless the edit also changes the direction of the spine at the key. One call moves points of objects turned differently
+by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
+`path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
+`path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
+`text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
+no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+`object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
+the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
+joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
+nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
+`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
+the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
+its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+`object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
+
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
 the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
@@ -22379,7 +22401,7 @@ The first drag chooses the nearer row or column and keeps that choice until rele
 or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
 point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
 
-`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt}` exposes the same operation.
+`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt, drawn?: bool}` exposes the same operation.
 It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
 `tolerance` in both directions (default 0.1 pt, range 0.001–1 pt). This is an approximation for general curves,
 not exact reconstruction. The crossing line changes as its intersection moves. Point colors and opacity stay

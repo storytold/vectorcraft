@@ -26,7 +26,7 @@ use vectorcraft_doc::NodeId;
 use super::{FEEDBACK, anchor_owners, hit_owner_anchor, hit_owner_segment, insert_anchor, remove_anchor};
 use crate::direct::hit_handle_over;
 use crate::guides::{DrawSnap, HandleSnap};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use craft_geom::constrain_angle_from;
 
 #[derive(Clone, Copy, Debug)]
@@ -117,10 +117,11 @@ impl ScissorsCut {
         }
     }
 
-    /// Where the cut points, using the stored anchor for canonicalized segment ends.
+    /// Where the cut points on the canvas, using the path's own anchor for canonicalized segment
+    /// ends.
     fn location(&self, cx: &ToolContext) -> Option<Point> {
         let (id, si) = self.subpath();
-        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        let sp = drawn::subpath(cx.doc, id, si)?;
         match *self {
             Self::Anchor { ai, .. } => sp.anchors.get(ai).map(|a| a.p),
             Self::Segment { seg, t, .. } => {
@@ -139,7 +140,7 @@ impl ScissorsCut {
 
     fn point(&self, cx: &ToolContext) -> Option<Point> {
         let (id, si) = self.subpath();
-        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        let sp = drawn::subpath(cx.doc, id, si)?;
         if sp.anchors.len() < 2 {
             return None;
         }
@@ -256,7 +257,7 @@ impl AnchorTool {
     fn scissors_fallback_exclusions(cx: &ToolContext, snapped: Point, snapped_cut: Option<ScissorsCut>) -> Vec<(NodeId, usize)> {
         let mut excluded: Vec<_> = snapped_cut.map(|cut| cut.subpath()).into_iter().collect();
         for id in super::candidate_paths(cx) {
-            let Some(path) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+            let Some(path) = drawn::path(cx.doc, id) else { continue };
             for (si, ai, anchor) in path.anchors() {
                 if anchor.p == snapped && (ScissorsCut::Anchor { id, si, ai }).point(cx).is_none() {
                     excluded.push((id, si));
@@ -276,7 +277,7 @@ impl AnchorTool {
     /// A segment hit exactly at `p` that the split command treats as an open end.
     fn scissors_canonical_end(cx: &ToolContext, id: NodeId, si: usize, p: Point) -> Option<ScissorsCut> {
         use craft_geom::kurbo::ParamCurveNearest;
-        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        let sp = drawn::subpath(cx.doc, id, si)?;
         if sp.closed || sp.segment_count() == 0 {
             return None;
         }
@@ -308,7 +309,7 @@ impl AnchorTool {
     fn scissors_path_cut(cx: &ToolContext, id: NodeId, p: Point, segment_tol: Option<f64>, excluded: &[(NodeId, usize)]) -> Option<ScissorsCut> {
         use craft_geom::kurbo::{ParamCurveNearest, Rect};
 
-        let path = cx.doc.node(id)?.path_data()?;
+        let path = drawn::path(cx.doc, id)?;
         let cuttable = |cut: &ScissorsCut| cut.point(cx).is_some();
         let mut excluded = excluded.to_vec();
         let mut anchor = None;
@@ -460,14 +461,13 @@ impl AnchorTool {
     }
 
     fn anchor_pos(cx: &ToolContext, id: NodeId, si: usize, ai: usize) -> Option<Point> {
-        cx.doc.node(id).and_then(|n| n.anchor_path()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+        drawn::anchor(cx.doc, id, si, ai).map(|a| a.p)
     }
 
     /// Where anchor `ai` is in the document a preview edits: the document as the interaction
     /// began, since each preview runs on that, otherwise the document `cx` shows.
     fn began_anchor_pos(cx: &ToolContext, id: NodeId, si: usize, ai: usize) -> Option<Point> {
-        let d = cx.interaction_doc.unwrap_or(cx.doc);
-        d.node(id).and_then(|n| n.anchor_path()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+        drawn::anchor(cx.interaction_doc.unwrap_or(cx.doc), id, si, ai).map(|a| a.p)
     }
 
     /// Where a blend's spine point `ai` is in the spine a spine edit changes: the spine pinned
@@ -800,16 +800,15 @@ impl Tool for AnchorTool {
                         // Shift pressed once the drag is under way keeps the pulled-out handles at
                         // 45° steps; Shift at the press moved the anchor instead (`moving`).
                         let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::began_anchor_pos(cx, id, si, ai));
-                        Action::Preview(
-                            "path.convertAnchor".into(),
-                            json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y}),
-                        )
+                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y});
+                        Action::Preview("path.convertAnchor".into(), drawn::on_canvas(cx, [id], params))
                     }
                     State::Move { id, si, ai, from, start, .. } => {
                         let d = Self::move_delta(cx, start, p, ev.mods.shift);
                         self.measure = Some((p, d.x, d.y));
                         let q = from + d;
-                        Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y}))
+                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y});
+                        Action::Preview("path.moveAnchor".into(), drawn::on_canvas(cx, [id], params))
                     }
                     State::SpineMove { id, ai, from, start, .. } => {
                         let d = Self::move_delta(cx, start, p, ev.mods.shift);
@@ -851,22 +850,18 @@ impl Tool for AnchorTool {
                     State::Handle { id, si, ai, out, .. } => {
                         let (q, guides) = self.snap.snap(cx, (id, si, ai), p, ev.mods.shift);
                         self.guides = guides;
-                        Action::Preview(
-                            "path.setHandle".into(),
-                            self.handle_mode(
-                                json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y}),
-                                ev.mods.alt,
-                            ),
-                        )
+                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y});
+                        Action::Preview("path.setHandle".into(), drawn::on_canvas(cx, [id], self.handle_mode(params, ev.mods.alt)))
                     }
                     State::Reshape { id, seg, t, start, spine: true, .. } => Action::Preview(
                         "object.blend.spine.reshapeSegment".into(),
                         json!({"id": id.0, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y, "perpendicular": ev.mods.shift}),
                     ),
-                    State::Reshape { id, si, seg, t, start, .. } => Action::Preview(
-                        "path.reshapeSegment".into(),
-                        json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y, "perpendicular": ev.mods.shift}),
-                    ),
+                    State::Reshape { id, si, seg, t, start, .. } => {
+                        let d = p - start;
+                        let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
+                        Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, [id], params))
+                    }
                 };
                 out.push(preview);
                 out
@@ -894,7 +889,8 @@ impl Tool for AnchorTool {
                             .and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).copied())
                             .is_some_and(|a| a.has_in() || a.has_out());
                         if has_handles {
-                            vec![Action::Exec("path.convertAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "to": "corner"}))]
+                            let params = json!({"id": id.0, "subpath": si, "anchor": ai, "to": "corner"});
+                            vec![Action::Exec("path.convertAnchor".into(), drawn::on_canvas(cx, [id], params))]
                         } else {
                             vec![]
                         }
@@ -925,14 +921,10 @@ impl Tool for AnchorTool {
                         )]
                     }
                     State::Handle { id, si, ai, out, began: false, .. } => {
-                        let Some(a) = cx.doc.node(id).and_then(|n| n.anchor_path()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).copied())
-                        else {
-                            return vec![];
-                        };
-                        vec![Action::Exec(
-                            "path.setHandle".into(),
-                            json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": a.p.x, "y": a.p.y, "independent": true}),
-                        )]
+                        let Some(a) = drawn::anchor(cx.doc, id, si, ai) else { return vec![] };
+                        let which = if out { "out" } else { "in" };
+                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": which, "x": a.p.x, "y": a.p.y, "independent": true});
+                        vec![Action::Exec("path.setHandle".into(), drawn::on_canvas(cx, [id], params))]
                     }
                     _ => vec![],
                 }
