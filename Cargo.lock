@@ -8926,6 +8926,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-stream-codecs",
+ "craft-vectorcraft-format",
  "craft-xml",
  "flate2",
  "getrandom 0.4.3",

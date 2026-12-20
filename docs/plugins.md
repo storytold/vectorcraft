@@ -1188,8 +1188,8 @@ declares `paintOutput` ([painted live effects](#painted-live-effects)).
 An **exporter** gets something else: the native `.vectorcraft` document JSON without indentation, optional preview/PDF
 renditions or save-preference metadata (the format is documented in
 [`crates/format/src/lib.rs`](../crates/format/src/lib.rs)). That is every layer, object, appearance and effect record,
-artboard, swatch and symbol, so an exporter reads whatever the document holds; it checks `version`, since a later host
-may write a newer one. Images of 8 KiB or more are listed in `images` with their MIME type and `blob` but without their
+artboard, swatch and symbol. The host omits imported PDF form fields, their values and appearances.
+An exporter checks `version` because a later host may write a newer one. Images of 8 KiB or more are listed in `images` with their MIME type and `blob` but without their
 data, which follows the JSON in a saved file; smaller ones keep their base64 `data`.
 
 An **importer** gets the bytes of the file being opened, as they are (not JSON), at most 128 MiB of them.

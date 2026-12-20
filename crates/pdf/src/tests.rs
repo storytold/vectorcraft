@@ -8,6 +8,7 @@ use vectorcraft_doc::{
 
 use crate::*;
 
+mod acroform;
 mod actual_text;
 mod blend;
 mod charstroke;

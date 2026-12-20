@@ -659,6 +659,7 @@ fn read_opened(
         }
     }
     warnings.extend(depth_notes);
+    crate::acroform::keep(original, &mut doc, opts.crop, picked.iter().copied().eq(0..pages.len()), &mut warnings);
     let mut picked_pages = picked.iter().filter_map(|&n| pages.get(n));
     let first = picked_pages.next();
     let user_unit = first.map_or(1.0, |page| f64::from(page.user_unit()));

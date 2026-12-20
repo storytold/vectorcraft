@@ -400,6 +400,9 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     // The file is hashed once for all its pages.
     let hash = link.hash.clone().unwrap_or_else(|| vectorcraft_doc::links::hash_bytes(bytes));
     let (mut warnings, mut cmyk_pages) = (Vec::<String>::new(), 0);
+    if opened.has_form() {
+        warnings.push(vectorcraft_pdf::LINKED_FORM_NOTE.into());
+    }
     // Each page as read, with its bleed (top, bottom, left, right). The pages are laid out once
     // the document's bleed is known.
     let mut read_pages = Vec::with_capacity(picked.len());

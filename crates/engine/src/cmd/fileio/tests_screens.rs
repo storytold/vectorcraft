@@ -1402,6 +1402,80 @@ fn the_document_remembers_its_export_settings() {
     assert!(vectorcraft_format::load(plain.as_bytes()).unwrap().export_settings.is_empty());
 }
 
+fn screens_form() -> Session {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with_catalog};
+
+    let mut pages = vec![PdfPage::new(120.0, 80.0, "5 5 15 15 re f"); 3];
+    pages[0].entries = "/Annots [9 0 R]".into();
+    let widget = "<< /Subtype /Widget /FT /Tx /T (Flower) /V (Daisy) /Rect [10 30 90 50] >>";
+    let input = pdf_with_catalog(&pages, &[widget], "/AcroForm << /Fields [9 0 R] >>", None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "flowers.pdf", "dataBase64": vectorcraft_format::base64_encode(&input)})).unwrap();
+    s
+}
+
+#[test]
+fn separate_native_artboards_keep_the_form_only_in_the_master() {
+    let mut s = screens_form();
+    for compatible in [true, false] {
+        let options = json!({"format": "vectorcraft", "separateArtboards": true, "pdfCompatible": compatible});
+        let reply = s.execute("file.saveCopy", &options).unwrap();
+        assert!(reply["warnings"].to_string().contains("form fields"));
+        let files = files(&reply);
+        assert_eq!(files.len(), 4);
+        for (index, (_, bytes)) in files.iter().enumerate() {
+            let doc = vectorcraft_format::load(bytes).unwrap();
+            assert_eq!(vectorcraft_pdf::has_form(&doc), index == 0);
+        }
+    }
+}
+
+#[test]
+fn split_screen_pdfs_leave_out_form_fields_and_warn_once() {
+    let mut s = screens_form();
+    let dir = vectorcraft_testkit::TempDir::new("screens-forms");
+    for (mode, range, pages) in [("multiple", "all", 1), ("single", "2", 1), ("single", "1-2", 2)] {
+        let folder = dir.join(range);
+        let params =
+            json!({"folder": folder, "range": range, "pdfs": mode, "formats": [{"format": "png"}, {"format": "pdf", "preserveEditing": true}]});
+        let prepared = s.prepare_screen_export("document.exportForScreens", &params).unwrap();
+        let (reply, staged) = write_prepared(prepared);
+        assert_eq!(reply["warnings"].as_array().unwrap().iter().filter(|w| w.to_string().contains("form fields")).count(), 1);
+        let written = on_disk(&export(&mut s, params));
+        assert_eq!(written.keys().collect::<Vec<_>>(), staged.keys().collect::<Vec<_>>());
+        for files in [&staged, &written] {
+            let pdfs: Vec<_> = files.iter().filter(|(name, _)| name.ends_with(".pdf")).collect();
+            assert_eq!(pdfs.len(), if mode == "multiple" { 3 } else { 1 });
+            for (_, bytes) in pdfs {
+                assert_eq!(vectorcraft_pdf::import(bytes).unwrap().artboards.len(), pages);
+                assert!(!vectorcraft_pdf::open_pdf(bytes, None).unwrap().has_form());
+                assert!(!String::from_utf8_lossy(bytes).contains("(Daisy)"));
+            }
+        }
+    }
+    for mut params in [json!({"fullDocument": true}), json!({"pdfs": "single", "range": "1-3"})] {
+        params["formats"] = json!([{"format": "pdf"}]);
+        let reply = export(&mut s, params);
+        let bytes = b64(&reply["files"][0]);
+        assert!(vectorcraft_pdf::open_pdf(&bytes, None).unwrap().has_form());
+        assert!(String::from_utf8_lossy(&bytes).contains("(Daisy)"));
+        assert!(!reply["warnings"].to_string().contains("form fields"));
+    }
+}
+
+#[test]
+fn an_incompatible_full_pdf_stops_before_an_earlier_screen_row_writes() {
+    let mut s = screens_form();
+    let dir = vectorcraft_testkit::TempDir::new("screens-forms");
+    let folder = dir.join("output");
+    for pdf in [json!({"format": "pdf", "marks": {"trim": true}}), json!({"format": "pdf", "useArtboards": false})] {
+        let params = json!({"folder": folder, "fullDocument": true, "formats": [{"format": "png"}, pdf]});
+        let error = s.execute("document.exportForScreens", &params).unwrap_err();
+        assert!(error.to_string().contains("form fields"), "{error}");
+        assert!(!folder.exists());
+    }
+}
+
 /// Export PDFs As › Single file: with several artboards, a PDF row writes them as the pages of one
 /// file named after the document (raster rows still write a file per artboard); with one artboard
 /// the PDF is that artboard's, as Multiple files writes it.

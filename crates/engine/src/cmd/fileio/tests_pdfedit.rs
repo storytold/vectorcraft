@@ -29,6 +29,158 @@ fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Original test artwork and a text field with its own appearance (ISO 32000-1 §12.7).
+fn form_pdf() -> Vec<u8> {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with_catalog};
+    let page = PdfPage { entries: "/Annots [5 0 R]".into(), ..PdfPage::new(200.0, 100.0, "5 5 15 15 re f") };
+    let field = "<< /Subtype /Widget /FT /Tx /T (Flower) /V (Tulip) /P 3 0 R /Rect [10 60 90 80] /AP << /N 6 0 R >> >>";
+    let font = "<< /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+    let text = "BT /Helv 12 Tf 2 5 Td (Tulip) Tj ET";
+    let appearance =
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 80 20] /Resources 7 0 R /Length {} >>\nstream\n{text}\nendstream", text.len());
+    let catalog = "/AcroForm << /Fields [5 0 R] /DR 7 0 R /DA (/Helv 12 Tf 0 g) >>";
+    pdf_with_catalog(&[page], &[field, &appearance, font], catalog, None)
+}
+
+#[test]
+fn resizing_a_form_keeps_native_save_available() {
+    let dir = vectorcraft_testkit::TempDir::new("native-form");
+    let project = tmp(&dir, "flowers.vectorcraft");
+    let mut s = Session::new();
+    open(&mut s, "flowers.pdf", &form_pdf());
+    let initial = s.execute("file.saveAs", &json!({"path": project})).unwrap();
+    assert_eq!(initial["warnings"], json!([]));
+    let embedded = vectorcraft_format::pdf_content(&std::fs::read(&project).unwrap()).unwrap();
+    assert!(vectorcraft_pdf::open_pdf(&embedded, None).unwrap().has_form());
+
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 250})).unwrap();
+    let saved = s.execute("document.save", &json!({})).unwrap();
+    assert!(saved["warnings"].to_string().contains("embedded PDF"), "{saved}");
+    let bytes = std::fs::read(&project).unwrap();
+    let embedded = vectorcraft_format::pdf_content(&bytes).unwrap();
+    assert!(!vectorcraft_pdf::open_pdf(&embedded, None).unwrap().has_form());
+    let copy = s.execute("file.saveCopy", &json!({})).unwrap();
+    assert_eq!(copy["warnings"], saved["warnings"]);
+    let compact = s.execute("file.saveCopy", &json!({"pdfCompatible": false})).unwrap();
+    assert_eq!(compact["warnings"], json!([]));
+    assert!(vectorcraft_format::pdf_content(&b64(&compact)).is_none());
+
+    let mut reopened = Session::new();
+    reopened.execute("document.open", &json!({"path": project})).unwrap();
+    let target = tmp(&dir, "wrong-size.pdf");
+    // A background Save As PDF must refuse the layout too, without offering the native fallback.
+    let plan = save_plan(&reopened, SaveMode::SaveAs, &json!({"path": target})).unwrap();
+    let job = save_job(&mut reopened, plan).unwrap();
+    assert!(!job.known_warnings().iter().any(|note| note.contains("embedded PDF")));
+    assert!(job.encode().is_err());
+    let error = reopened.execute("document.exportPdf", &json!({"path": target})).unwrap_err();
+    assert!(error.to_string().contains("original size"), "{error}");
+    assert!(!std::path::Path::new(&target).exists());
+    reopened.execute("artboard.setProps", &json!({"index": 0, "width": 200})).unwrap();
+    let pdf = b64(&reopened.execute("document.exportPdf", &json!({})).unwrap());
+    assert!(vectorcraft_pdf::open_pdf(&pdf, None).unwrap().has_form());
+    assert_eq!(String::from_utf8_lossy(&pdf).matches("(Tulip)").count(), 2, "value and appearance");
+}
+
+#[test]
+fn revert_refreshes_the_overwrite_guard_when_the_source_form_changes() {
+    let dir = vectorcraft_testkit::TempDir::new("revert-form");
+    let path = tmp(&dir, "flowers.pdf");
+    let supported = form_pdf();
+    let unsupported = patched(&supported, b"/DR 7 0 R", b"/XFA [ ] ");
+    std::fs::write(&path, &supported).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let edit = json!({"x": 20, "y": 20, "width": 10, "height": 10});
+    s.execute("shape.rectangle", &edit).unwrap();
+    std::fs::write(&path, &unsupported).unwrap();
+    let reverted = s.execute("file.revert", &json!({})).unwrap();
+    assert!(reverted["warnings"].to_string().contains("XFA"), "{reverted}");
+    for (cmd, params) in [("document.save", json!({})), ("document.exportPdf", json!({"path": path}))] {
+        let error = s.execute(cmd, &params).unwrap_err();
+        assert!(error.to_string().contains("acknowledgeLoss"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), unsupported);
+    }
+
+    s.execute("shape.rectangle", &edit).unwrap();
+    std::fs::write(&path, &supported).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    s.execute("document.exportPdf", &json!({"path": path})).unwrap();
+    assert!(vectorcraft_pdf::open_pdf(&std::fs::read(&path).unwrap(), None).unwrap().has_form());
+}
+
+/// The editing copies in other artwork formats must not include the PDF's fields.
+#[test]
+fn artwork_attachments_leave_out_pdf_form_data() {
+    let mut s = Session::new();
+    open(&mut s, "flowers.pdf", &form_pdf());
+    let svg = b64(&s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap());
+    let data = vectorcraft_svg::editing_data(std::str::from_utf8(&svg).unwrap()).unwrap();
+    let eps = b64(&s.execute("document.export", &json!({"format": "eps"})).unwrap());
+    let saved = s.execute("file.saveCopy", &json!({"format": "ai"})).unwrap();
+    assert!(saved["warnings"].to_string().contains("form fields"));
+    let ai = b64(&saved);
+    assert!(!vectorcraft_pdf::open_pdf(&ai, None).unwrap().has_form());
+    for native in
+        [vectorcraft_format::base64_decode(&data).unwrap(), vectorcraft_eps::native(&eps).unwrap(), vectorcraft_pdf::editing(&ai).unwrap().data]
+    {
+        let art = vectorcraft_format::load(&native).unwrap();
+        assert!(!vectorcraft_pdf::has_form(&art));
+    }
+    assert!(vectorcraft_pdf::has_form(&s.doc().unwrap().doc));
+}
+
+#[test]
+fn reopening_editable_art_uses_the_current_pdf_form() {
+    let mut s = Session::new();
+    open(&mut s, "flowers.pdf", &form_pdf());
+    // Pasteboard art gives the file both a native attachment and an editor's copy.
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+    let saved = b64(&s.execute("document.exportPdf", &json!({})).unwrap());
+    let native = vectorcraft_format::load(&vectorcraft_pdf::editing(&saved).unwrap().data).unwrap();
+    let art = vectorcraft_pdf::export(&native, &Default::default()).unwrap();
+    assert!(!vectorcraft_pdf::open_pdf(&art, None).unwrap().has_form(), "the attachment must not retain a second copy of the values");
+
+    // Another reader changes both /V and the appearance without changing the page artwork.
+    let changed = patched(&patched(&saved, b"(Tulip)", b"(Daisy)"), b"(Tulip)", b"(Daisy)");
+    for native in [true, false] {
+        let opened = load::load_with("flowers.pdf", &changed, &LoadOptions { native, ..Default::default() }).unwrap();
+        assert_eq!((opened.restored, opened.editing_data), (native, !native), "{:?}", opened.warnings);
+        let again = vectorcraft_pdf::export(&opened.doc, &Default::default()).unwrap();
+        let text = String::from_utf8_lossy(&again);
+        assert_eq!(text.matches("(Daisy)").count(), 2, "current value and appearance");
+        assert!(!text.contains("(Tulip)"), "the earlier value returned");
+    }
+}
+
+#[test]
+fn a_selection_does_not_include_the_documents_form_fields() {
+    let mut s = Session::new();
+    open(&mut s, "flowers.pdf", &form_pdf());
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap();
+    let selected = b64(&s.execute("document.exportSelection", &json!({"format": "pdf"})).unwrap());
+    assert!(!vectorcraft_pdf::open_pdf(&selected, None).unwrap().has_form());
+    let error = s.execute("document.exportPdf", &json!({"useArtboards": false})).unwrap_err();
+    assert!(error.to_string().contains("original artboards"), "{error}");
+    let full = b64(&s.execute("document.exportPdf", &json!({})).unwrap());
+    assert!(vectorcraft_pdf::open_pdf(&full, None).unwrap().has_form());
+}
+
+#[test]
+fn linking_a_pdf_warns_and_does_not_import_its_form() {
+    let scratch = vectorcraft_testkit::TempDir::new("pdf-linked-form");
+    let path = tmp(&scratch, "flowers.pdf");
+    std::fs::write(&path, form_pdf()).unwrap();
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"path": path, "linkPages": true})).unwrap();
+    assert!(opened["warnings"].to_string().contains("interactive form fields"), "{opened}");
+    let error = s.execute("document.exportPdf", &json!({"path": path})).unwrap_err();
+    assert!(error.to_string().contains("acknowledgeLoss"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), form_pdf());
+    let saved = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": false})).unwrap());
+    assert!(!vectorcraft_pdf::open_pdf(&saved, None).unwrap().has_form());
+}
+
 #[test]
 fn a_pdf_saved_with_preserve_editing_reopens_as_the_same_document() {
     let mut s = rich();

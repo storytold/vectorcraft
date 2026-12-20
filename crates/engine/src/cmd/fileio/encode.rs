@@ -955,7 +955,8 @@ pub(super) fn page_rect(f: &Format, p: &Value) -> Result<Option<Rect>> {
 
 /// A copy of `doc` with one artboard, `rect` (exports of the art's or the selection's bounds).
 pub(super) fn single_artboard(doc: &Document, rect: Rect, name: &str) -> Document {
-    with_single_artboard(doc.clone(), rect, name)
+    // A selection can cover exactly the original page. It still mustn't disclose its fields.
+    with_single_artboard(vectorcraft_pdf::without_form(doc).into_owned(), rect, name)
 }
 
 /// `d` with one artboard, `rect`.
@@ -1125,7 +1126,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
 
 /// The file exporter plug-in `plugin` writes of `doc` in its format `f`
 /// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
-/// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
+/// ([`vectorcraft_format::json_part`]), without imported form fields or an Export for Screens folder outside the read roots
 /// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
@@ -1135,6 +1136,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
+    let doc = vectorcraft_pdf::without_form(&doc);
     let doc = &*super::access::with_readable_settings_folder(&doc);
     let file = vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::default()).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
@@ -1251,12 +1253,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
-        "vectorcraft" => super::native::encode(C, f, doc, p)?,
+        "vectorcraft" => return super::native::encode(C, f, doc, p),
         // A native file flagged so opening it starts a new untitled document.
         "template" => {
             let mut d = doc.clone();
             d.template = true;
-            super::native::encode(C, f, &d, p)?
+            return super::native::encode(C, f, &d, p);
         }
         "txt" => super::text::encode(doc, p)?,
         "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
