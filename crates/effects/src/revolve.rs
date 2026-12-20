@@ -573,7 +573,9 @@ fn surface(
     let order = crate::solids::surface_order(faces.iter().map(|f| (f.points.as_slice(), f.plane, f.depth)));
     let faces = in_order(faces, &order);
     let graphics = crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params));
-    let shade = |face: &vectorcraft_three_d::Face, c: Color| shaded_paint(face, c, colored);
+    let shade = |face: &vectorcraft_three_d::Face, c: Color| {
+        if colored { lit_paint(c, face.illumination, face.light_gradient) } else { shaded_paint(c, face.brightness, face.gradient) }
+    };
     // Graphics past the limits are left out, and the surface draws without them and their paints'
     // copies.
     let mut used = copies.graphics;
@@ -642,7 +644,8 @@ fn surface(
             let mut fill = FillLayer::new(paint.clone());
             let mut items = vec![];
             if let Some(c) = paint.color() {
-                fill.paint = shaded_paint(&face, c, colored);
+                fill.paint =
+                    if colored { lit_paint(c, face.illumination, face.light_gradient) } else { shaded_paint(c, face.brightness, face.gradient) };
                 items.push(AppearanceItem::Fill(fill));
             } else if colored && matches!(paint, Paint::Gradient(_)) {
                 items = crate::lighting::fills(&paint, face.illumination, face.brightness, true);
@@ -803,17 +806,17 @@ fn rule_options(fx: &Effect, rule: FillRule) -> Revolve {
     Revolve { fill_rule: rule, ..fx_options(fx) }
 }
 
-/// The paint of solid color `c` on `face`, the surface's fill or a graphic's, as the face shades
-/// it: across the face with its smooth shading, under colored lights (`colored`) with their color.
-fn shaded_paint(face: &vectorcraft_three_d::Face, c: Color, colored: bool) -> Paint {
-    if colored {
-        return face
-            .light_gradient
-            .map_or_else(|| Paint::solid(crate::lighting::shade(c, face.illumination)), |g| crate::lighting::smooth_paint(g, c));
-    }
+/// The paint of solid color `c`, the surface's fill or a graphic's, on a face of `brightness`, across
+/// the face with its smooth shading `gradient`.
+fn shaded_paint(c: Color, brightness: f64, gradient: Option<vectorcraft_three_d::ShadeGradient>) -> Paint {
     let shown = c.to_rgb();
     let color = |s: f64| Color::from_display_rgb(crate::lighting::lit_rgb(shown, [s; 3]));
-    face.gradient.map_or_else(|| Paint::solid(color(face.brightness)), |g| shading_paint(g, color, |_| 1.0))
+    gradient.map_or_else(|| Paint::solid(color(brightness)), |g| shading_paint(g, color, |_| 1.0))
+}
+
+/// [`shaded_paint`] under colored lights: `illumination`, and across the face `gradient`.
+fn lit_paint(c: Color, illumination: [f64; 3], gradient: Option<vectorcraft_three_d::LightGradient>) -> Paint {
+    gradient.map_or_else(|| Paint::solid(crate::lighting::shade(c, illumination)), |g| crate::lighting::smooth_paint(g, c))
 }
 
 fn shading_paint(g: vectorcraft_three_d::ShadeGradient, color: impl Fn(f64) -> Color, opacity: impl Fn(f64) -> f32) -> Paint {
