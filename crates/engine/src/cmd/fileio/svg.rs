@@ -277,7 +277,8 @@ fn encode_flattening(
         // the opacity masks and other inputs that contribute to the baked pixels. The SVG writes
         // only the symbols and patterns that art uses.
         let artwork = super::export::raster_art_over_any(doc, regions);
-        let written_band = match super::export::without_unused_resources(&artwork) {
+        let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
+        let written_band = match super::export::without_unused_resources(&artwork, hidden) {
             None if regions.is_empty() => band,
             used => without_lobe_fallback(|| prepare(used.as_ref().unwrap_or(&*artwork))).2,
         };
