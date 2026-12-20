@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, PathData, Point, Rect};
 use craft_objects::model::{
     self as co, Align, Arrowhead, ArrowheadShape, Arrowheads, Cap, ClipMode, Colour, ColourSpace, Fallback, Generator, GradientShape, Group,
     ImageLink, Join, NodeId as CoId, NodeKind as CoKind, Profile, ProfileId, Solid, Source, Stop, Stroke, SubPath, SwatchId,
@@ -94,9 +94,11 @@ pub(super) struct Writer<'a> {
     profiles: [Option<ProfileId>; 2],
     /// A session Object › Expand runs in for vector fallbacks, made on first use.
     session: Option<Session>,
-    /// How many clipping paths enclose the node being written. Type in a clipping path is written
-    /// with its flat outlines, which the canvas clips to.
-    pub(super) clipping: u32,
+    /// Is the node being written a clipping path or in one? Type there is written with its flat
+    /// outlines, which the canvas clips to, and a fallback there is the region the canvas clips to
+    /// ([`Self::clip_fallback`]). The art a clip group clips is not in a clipping path, even when
+    /// that clip group is one.
+    clipping: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -110,7 +112,7 @@ impl<'a> Writer<'a> {
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
-            clipping: 0,
+            clipping: false,
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
@@ -153,7 +155,7 @@ impl<'a> Writer<'a> {
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
         // Type in a clipping path is written, fallback included, without its perspective.
         let flat;
-        let n = if self.clipping > 0 && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
+        let n = if self.clipping && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
             let mut c = n.clone();
             c.extras_mut().perspective = None;
             flat = c;
@@ -190,6 +192,12 @@ impl<'a> Writer<'a> {
         let text = matches!(node.kind, CoKind::Text(_));
         match mode {
             Mode::Core => lost.extend(own),
+            Mode::Full if self.clipping && !own.is_empty() => {
+                node.fallback = self.clip_fallback(n, node.transform);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
             // Type and symbol instances on a perspective plane show as they are drawn there. Type
             // with inline graphics, which the outlines there leave out, keeps the text fallback.
             Mode::Full if n.projection().is_some() && (text || !own.is_empty()) && !own.contains(&needs::INLINE_ART) => {
@@ -302,10 +310,12 @@ impl<'a> Writer<'a> {
         let mut out = Vec::new();
         for (i, c) in children.iter().enumerate() {
             let mut lost = Vec::new();
-            let clipping = i == 0 && clip_path.is_some();
-            self.clipping += u32::from(clipping);
+            let around = self.clipping;
+            if clip_path.is_some() {
+                self.clipping = i == 0;
+            }
             out.extend(self.node(c, knockout, mode, &mut lost));
-            self.clipping -= u32::from(clipping);
+            self.clipping = around;
             own.extend(lost);
         }
         if let Some(c) = clip_path {
@@ -563,6 +573,23 @@ impl<'a> Writer<'a> {
             }
         }
         self.rendered(plain, unit)
+    }
+
+    /// The fallback of `n`, a clipping path or an object in one, in the space `transform` (the
+    /// node's) places it in: the region the canvas clips to, as a path without paint. Object ›
+    /// Expand and a PNG hold what `n` paints instead, which is usually nothing. The path is empty
+    /// when `n` clips to nothing, so the art it clips stays hidden. `None` when `transform`
+    /// collapses the node.
+    fn clip_fallback(&mut self, n: &Node, transform: Option<Affine>) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let (outline, rule) = vectorcraft_render::effects::clip_outline(n).unwrap_or_default();
+        let subpaths = SubPath::from_geom(&PathData::from_bezpath(&outline).transformed(to_local));
+        let path = co::Path { subpaths, fill_rule: rule.into(), fills: Vec::new(), strokes: Vec::new() };
+        Some(Fallback::Nodes(vec![co::Node::new(self.id(), CoKind::Path(path))]))
     }
 
     /// The fallback of type or a symbol instance `n` on a perspective plane, in the space

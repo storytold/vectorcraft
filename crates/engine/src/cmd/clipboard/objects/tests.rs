@@ -724,6 +724,110 @@ fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// `clip_path` clipping `art`, in a group `id`.
+fn clip_group(id: u64, clip_path: Node, art: Node) -> Node {
+    let mut group = Node::group(NodeId(id), vec![Arc::new(clip_path), Arc::new(art)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    group
+}
+
+/// `n` made a clipping path, then given a live effect.
+fn clipping_with_effect(mut n: Node, effect: &str, params: serde_json::Value) -> Node {
+    crate::cmd::object::as_clipping_path(&mut n).unwrap();
+    n.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+    n
+}
+
+/// Filled art from (0, 0) to (900, 900).
+fn large_square(id: u64) -> Node {
+    path(id, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))])
+}
+
+/// The bounds of the region clip group `group` clips to.
+fn clip_region(group: &Node) -> Rect {
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("expected a clip group: {:?}", group.kind) };
+    vectorcraft_render::effects::clip_outline(&children[0]).map_or(Rect::ZERO, |(outline, _)| craft_geom::kurbo::Shape::bounding_box(&outline))
+}
+
+/// A clipping path with an effect pastes clipping to the region the canvas clips to: a geometry
+/// effect reshapes it, on its own or in a group that is the clipping path, and a shadow adds
+/// nothing to it.
+#[test]
+fn a_clipping_path_with_an_effect_pastes_as_the_region_it_clips_to() {
+    let mut t = TextObject::point(Point::ZERO, "HELLO", styled(48.0, Color::gray(1.0)));
+    // Rotated, so the fallback is placed by more than a move.
+    t.xf = Affine::translate((200.0, 400.0)) * Affine::rotate(0.4);
+    let text = text_node(1, t);
+    let square = path(1, shapes::rectangle(Rect::new(100.0, 300.0, 190.0, 390.0)), vec![fill(Paint::solid(Color::gray(1.0)))]);
+    let offset = json!({ "offset": 2.0 });
+    for (name, source, effect, params) in [
+        ("type, offset", &text, "path.offsetPath", offset.clone()),
+        ("type, shadow", &text, "stylize.dropShadow", json!({})),
+        ("path, offset", &square, "path.offsetPath", offset),
+        ("path, shadow", &square, "stylize.dropShadow", json!({})),
+    ] {
+        for grouped in [false, true] {
+            let mut mask = clipping_with_effect(source.clone(), effect, params.clone());
+            if grouped {
+                mask = Node::group(NodeId(2), vec![Arc::new(mask)]);
+                mask.set_clipping_path(true);
+            }
+            let group = clip_group(3, mask, large_square(4));
+            let want = clip_region(&group);
+            assert!(want.width() > 0.0 && want.height() > 0.0, "{name}: {want:?}");
+            let (back, report) = round_trip(&Clipboard { nodes: vec![group], ..Clipboard::default() });
+            assert!(report.dropped().contains(&Feature::Other("vectorcraft_effects".into())), "{name}: {:?}", report.dropped());
+            assert_eq!(back.nodes.len(), 1);
+            assert_bounds_near(clip_region(&back.nodes[0]), want, 1e-6);
+        }
+    }
+}
+
+/// A clipping path with an effect that clips to nothing keeps hiding the art when it is pasted.
+#[test]
+fn a_clipping_path_with_an_effect_that_clips_to_nothing_pastes_hiding_the_art() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 900, "height": 900})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 300, "width": 90, "height": 90})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    let id = s.execute("symbol.place", &json!({"name": "Box", "x": 300, "y": 300})).unwrap()["id"].as_u64().unwrap();
+    let doc = &s.doc().unwrap().doc;
+    // Symbol instances have no outline to clip to.
+    let mut instance = doc.node(NodeId(id)).unwrap().clone();
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 2.0 }), visible: true });
+    instance.set_clipping_path(true);
+    assert!(vectorcraft_render::effects::clip_outline(&instance).is_none());
+    let (back, _) = round_trip(&Clipboard::gather(doc, vec![clip_group(id + 1, instance, large_square(id + 2))]));
+    assert_eq!(back.nodes.len(), 1);
+    let region = clip_region(&back.nodes[0]);
+    assert_eq!(region.area(), 0.0, "{region:?}");
+}
+
+/// The art in a clip group that is itself the clipping path of another keeps the look of its own
+/// fallback: only that clip group's clipping path is written as the region it clips to.
+#[test]
+fn the_art_of_a_nested_clip_group_keeps_its_fallback() {
+    let inner_path = clipping_with_effect(
+        path(1, shapes::rectangle(Rect::new(100.0, 300.0, 190.0, 390.0)), vec![fill(Paint::solid(Color::gray(1.0)))]),
+        "path.offsetPath",
+        json!({ "offset": 2.0 }),
+    );
+    let mut art = large_square(2);
+    art.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 2.0 }), visible: true });
+    let mut mask = clip_group(3, inner_path, art);
+    mask.set_clipping_path(true);
+    let group = clip_group(4, mask, large_square(5));
+    let want = clip_region(&group);
+    let (back, _) = round_trip(&Clipboard { nodes: vec![group], ..Clipboard::default() });
+    assert_bounds_near(clip_region(&back.nodes[0]), want, 1e-6);
+    let mask = &back.nodes[0].children().unwrap()[0];
+    let mut painted = 0;
+    mask.children().unwrap()[1].walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(|i| !i.paint().is_none())));
+    assert!(painted > 0, "the clipped art lost its paint: {mask:?}");
+}
+
 /// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and
 /// `localhost`, the one-slash form, the fragment left out.
 #[cfg(not(windows))]
