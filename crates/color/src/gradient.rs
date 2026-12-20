@@ -558,6 +558,17 @@ impl Gradient {
             m => self.sample_with(t, |a, b, v| m.mix(a, b, v)),
         }
     }
+    /// [`Self::sample_keep_model`] for many points in no order, as [`Self::sampler`] prepares the
+    /// stops once.
+    fn sampler_keep_model(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
+        let reach = StopReach::new(&self.stops);
+        move |t| {
+            reach.sample_with(&self.stops, t, &|a, b, v| match self.method {
+                GradientMethod::Classic => a.lerp_keep_model(b, v),
+                m => m.mix(a, b, v),
+            })
+        }
+    }
     /// [`Gradient::sample`] with neighbouring stop colours mixed by `mix` (e.g. in their own colour
     /// model rather than display RGB).
     pub fn sample_with(&self, t: f32, mix: impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
@@ -1164,6 +1175,61 @@ impl GradientGeom {
         self.focal = self.focal.map(|f| rebase_point(f, from, to));
     }
 
+    /// The middle of a `kind` gradient's placement: the start of a centered one, else the middle
+    /// of the vector.
+    fn middle(&self, kind: GradientKind) -> Point {
+        if kind.is_centered() { self.start } else { self.start.midpoint(self.end) }
+    }
+
+    /// This placement with its middle at `middle` and its vector `vector`, its aspect kept.
+    fn with_vector(&self, kind: GradientKind, middle: Point, vector: Vec2) -> Self {
+        let start = if kind.is_centered() { middle } else { middle - vector / 2.0 };
+        Self { start, end: start + vector, aspect: self.aspect, focal: None }
+    }
+
+    /// Move the placement from box `from` to box `to` as a gradient fitted to the box moves: its
+    /// middle keeps its position relative to the box (as [`Self::rebase`] moves a point), its
+    /// angle and aspect stay, and its length keeps its ratio to the length [`Self::fit`] gives at
+    /// that angle. The focal point keeps its place in the extent ellipse.
+    pub fn refit(&mut self, kind: GradientKind, from: Rect, to: Rect) {
+        let before = *self;
+        let angle = self.angle_deg();
+        let fitted = Self::fit(kind, from, angle).length();
+        let scale = if fitted > 1e-9 { Self::fit(kind, to, angle).length() / fitted } else { 1.0 };
+        *self = self.with_vector(kind, rebase_point(self.middle(kind), from, to), (self.end - self.start) * scale);
+        self.keep_focal_from(&before);
+    }
+
+    /// The placement of a `kind` gradient at `t` between this one (0) and `other` (1): the middle,
+    /// length and aspect between theirs, the vector turned the shorter way round, and the focal
+    /// point between their places in the extent ellipses. A vector without length takes the other's
+    /// direction. Between a conic and a mirrored one, the sweep turns over halfway.
+    pub fn lerp(&self, other: &Self, kind: GradientKind, t: f64) -> Self {
+        if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
+            return *self;
+        }
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let (u, v) = (self.end - self.start, other.end - other.start);
+        let (from, to) = match (u.hypot() > 1e-9, v.hypot() > 1e-9) {
+            (true, false) => (u.atan2(), u.atan2()),
+            (false, true) => (v.atan2(), v.atan2()),
+            _ => (u.atan2(), v.atan2()),
+        };
+        let half = std::f64::consts::PI;
+        let turn = (to - from + half).rem_euclid(2.0 * half) - half;
+        let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
+        let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
+        out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });
+        if self.focal.is_some() || other.focal.is_some() {
+            let place = |g: &Self| g.unit_frame().map(|m| m.inverse() * g.focal_point());
+            let (a, b) = (place(self), place(other));
+            if let (Some(a), Some(b), Some(m)) = (a.or(b), b.or(a), out.unit_frame()) {
+                out.set_focal(Some(m * a.lerp(b, t)));
+            }
+        }
+        out
+    }
+
     /// The gradient parameter (0 at the start, 1 at the end) at document point `p`: the projection
     /// onto the vector for linear gradients, the elliptical radius (honouring `aspect`) for radial,
     /// measured from the focal point (each level is the ellipse scaled about the line from the
@@ -1496,6 +1562,33 @@ impl GradientPaint {
         if let Some(f) = &mut self.freeform {
             f.map_points(|p| rebase_point(p, from, to));
         }
+    }
+    /// Does it draw at a place of its own in its paint's space: a placed gradient, or a freeform
+    /// one with points whose vector is fitted to the box?
+    pub fn is_positioned(&self) -> bool {
+        self.is_placed() || (self.gradient.kind == GradientKind::Freeform && self.has_freeform_points())
+    }
+    /// Move a placed gradient from box `from` to box `to`, keeping its angle (see
+    /// [`GradientGeom::refit`]); freeform points keep their position relative to the box.
+    pub fn refit(&mut self, from: Rect, to: Rect) {
+        if let Some(g) = &mut self.geom {
+            g.refit(self.gradient.kind, from, to);
+        }
+        if let Some(f) = &mut self.freeform {
+            f.map_points(|p| rebase_point(p, from, to));
+        }
+    }
+    /// The color and opacity a linear, radial, conic or diamond gradient on box `bounds` paints at
+    /// each of `points`, mixed as [`Gradient::sample_keep_model`] mixes them. `None` for a freeform
+    /// or contour gradient, and for one without stops.
+    pub fn colors_at(&self, bounds: Rect, points: &[Point]) -> Option<Vec<(Color, f32)>> {
+        let g = &self.gradient;
+        if matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) || g.stops.is_empty() {
+            return None;
+        }
+        let geom = self.resolve(bounds);
+        let sample = g.sampler_keep_model();
+        Some(points.iter().map(|p| sample(g.spread_param(geom.param_at(g.kind, *p)) as f32)).collect())
     }
     /// Map a placed gradient (and freeform points) through `a` (see [`GradientGeom::transform`]).
     pub fn transform(&mut self, a: Affine) {

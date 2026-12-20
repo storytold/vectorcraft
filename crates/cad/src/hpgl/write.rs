@@ -704,6 +704,10 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, patterns: false };
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 self.generated += count;
                 self.nest += 1;
                 art.iter().for_each(|c| self.node(c, false));

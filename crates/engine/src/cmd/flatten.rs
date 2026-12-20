@@ -55,12 +55,12 @@ mod report;
 pub(crate) use analysis::{carry, in_clipping_path, outline_text_in_place, see_through_images};
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text};
-#[cfg(test)]
-pub(crate) use apply::flatten_expanded;
 pub(crate) use apply::{
-    expand_transparent_tile_images, flatten_document, flatten_document_noting_in, flatten_expanded_noting_in, has_transparent_tile_images,
-    placed_art_shows_transparency, raster_scale,
+    OutputNotes, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in,
+    has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,
 };
+#[cfg(test)]
+pub(crate) use apply::{flatten_document, flatten_expanded};
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
 #[cfg(test)]

@@ -122,15 +122,120 @@ fn at_mut<'a>(mut n: &'a mut Arc<Node>, steps: &[Step]) -> Option<&'a mut Node> 
     Some(Arc::make_mut(n))
 }
 
-/// Gives every node from `n` down that `fresh` names a new id from `next`, counting nodes in
-/// [`visit`] order from `*count`; only the nodes on the way to one are copied. Each part below is
-/// renumbered through a second handle, so a new pointer marks a change.
-fn renumber(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize, next: &mut impl FnMut() -> u64, copied: bool) {
+/// Gives every node from `root` down that `fresh` names, by its place in [`visit`] order, a new id
+/// from `next`. What names the nodes by id follows: blend matches, Objects on Path groups, the
+/// objects a trace made, and connectors.
+fn renumber(root: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, next: &mut impl FnMut() -> u64) {
+    let old = Arc::clone(root);
+    renumber_from(root, fresh, &mut 0, next);
+    if !Arc::ptr_eq(&old, root) && holds_connector(&old) {
+        follow_connectors(&old, root);
+    }
+}
+
+/// Whether `n`, anything below it or their opacity-mask art is a connector.
+fn holds_connector(n: &Node) -> bool {
+    n.extras().connector.is_some()
+        || n.extras().mask.as_ref().is_some_and(|m| holds_connector(&m.art))
+        || n.children().into_iter().flatten().any(|c| holds_connector(c))
+}
+
+/// Points the connectors of the tree `new` at the objects they named in `old`, the same tree before
+/// its nodes took new ids. The art of each opacity mask is a tree of its own, as it is when it is
+/// copied ([`Document::reid`]). A link to an object outside its tree stays as it is.
+fn follow_connectors(old: &Node, new: &mut Arc<Node>) {
+    let mut ids = std::collections::HashMap::new();
+    let mut pairs = vec![(old, &**new)];
+    while let Some((was, is)) = pairs.pop() {
+        // An id that repeats names the first object that has it.
+        ids.entry(was.id).or_insert(is.id);
+        if let (Some(a), Some(b)) = (was.children(), is.children()) {
+            pairs.extend(a.iter().zip(b).rev().map(|(a, b)| (&**a, &**b)));
+        }
+    }
+    follow_connectors_in(old, new, &ids);
+}
+
+/// [`follow_connectors`] for the node `new` and those below it, with the new ids of the tree's nodes
+/// by their old ones. Only the nodes on the way to a change are copied.
+fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections::HashMap<NodeId, NodeId>) {
+    if let Some(was) = new.extras().connector {
+        let mut connector = was;
+        for link in [&mut connector.start, &mut connector.end].into_iter().flatten() {
+            link.object = ids.get(&link.object).copied().unwrap_or(link.object);
+        }
+        if connector != was {
+            Arc::make_mut(new).extras_mut().connector = Some(connector);
+        }
+    }
+    if let (Some(was), Some(is)) = (&old.extras().mask, &new.extras().mask) {
+        let mut art = Arc::clone(&is.art);
+        follow_connectors(&was.art, &mut art);
+        if !Arc::ptr_eq(&art, &is.art)
+            && let Some(m) = Arc::make_mut(new).extras_if_any().and_then(|e| e.mask.as_mut())
+        {
+            m.art = art;
+        }
+    }
+    for (i, was) in old.children().into_iter().flatten().enumerate() {
+        let Some(is) = new.children().and_then(|c| c.get(i)) else { break };
+        let mut child = Arc::clone(is);
+        follow_connectors_in(was, &mut child, ids);
+        if !Arc::ptr_eq(&child, is)
+            && let Some(slot) = Arc::make_mut(new).children_mut().and_then(|c| c.get_mut(i))
+        {
+            *slot = child;
+        }
+    }
+}
+
+/// `art` to compare with other art whatever ids the objects of each have: its objects, those of
+/// opacity-mask art included, are numbered by their place, and what names them by id follows
+/// ([`renumber`]), so art still differs when, say, another child is the path of an Objects on Path
+/// group. A link to an object outside `art` keeps the id it names. Blends take the matches they draw
+/// with. Two things files do not keep are left out: the measurements of type and the session state
+/// of an expanded mesh.
+pub fn comparable_art(art: &Node) -> Node {
+    let mut art = art.clone();
+    settle(&mut art);
+    let mut root = Arc::new(art);
+    // Above every id a document gives out, so that a link out of `art` never reads as one into it.
+    let mut next = MAX_NEXT_ID;
+    renumber(&mut root, &|_| true, &mut || take_id(&mut next));
+    Arc::unwrap_or_clone(root)
+}
+
+/// Gives the blends of `n` and everything below it the matches they draw with, and drops what
+/// [`comparable_art`] leaves out.
+fn settle(n: &mut Node) {
+    n.resolve_blend_matches();
+    if let crate::NodeKind::Text(t) = &mut n.kind {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+        t.cached_ink = None;
+    }
+    if let Some(e) = n.extras_if_any() {
+        e.mesh_ink_sources = None;
+        e.mesh_grid = None;
+        e.expanded_mesh_session = None;
+        if let Some(m) = e.mask.as_mut() {
+            settle(Arc::make_mut(&mut m.art));
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        settle(Arc::make_mut(c));
+    }
+}
+
+/// [`renumber`] from `n` down, counting nodes from `*count`, without the connectors; only the nodes
+/// on the way to a change are copied. Each part below is renumbered through a second handle, so a
+/// new pointer marks a change.
+fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize, next: &mut impl FnMut() -> u64) {
     let own = fresh(*count);
     *count += 1;
     let mask = n.extras().mask.as_ref().and_then(|m| {
         let mut art = Arc::clone(&m.art);
-        renumber(&mut art, fresh, count, next, copied);
+        renumber_from(&mut art, fresh, count, next);
         (!Arc::ptr_eq(&art, &m.art)).then_some(art)
     });
     let mut slots = vec![];
@@ -140,7 +245,7 @@ fn renumber(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize
     let mut kept = HashSet::new();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         let mut new = Arc::clone(c);
-        renumber(&mut new, fresh, count, next, copied);
+        renumber_from(&mut new, fresh, count, next);
         if new.id == c.id {
             kept.insert(c.id);
         } else {
@@ -154,7 +259,7 @@ fn renumber(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize
     if !own && mask.is_none() && slots.is_empty() {
         return;
     }
-    let traced = copied.then(|| n.trace_made().map(|made| (Arc::clone(n), made))).flatten();
+    let traced = n.trace_made().map(|made| (Arc::clone(n), made));
     let node = Arc::make_mut(n);
     if own {
         node.id = NodeId(next());
@@ -218,7 +323,7 @@ fn copy_size(roots: &[Arc<Node>]) -> u64 {
 
 fn number_copies(roots: &mut [Arc<Node>], mut next: impl FnMut() -> u64) {
     for root in roots {
-        renumber(root, &|_| true, &mut 0, &mut next, true);
+        renumber(root, &|_| true, &mut next);
     }
 }
 
@@ -436,7 +541,7 @@ impl Document {
         let mut next = self.peek_next_id();
         for (r, f) in fresh {
             if let Some(root) = self.stored_root_mut(r) {
-                renumber(root, &|i| f.contains(&i), &mut 0, &mut || take_id(&mut next), false);
+                renumber(root, &|i| f.contains(&i), &mut || take_id(&mut next));
             }
         }
         self.raise_next_id(next);
@@ -603,6 +708,114 @@ mod tests {
         let on_path = art.extras().objects_on_path.as_ref().unwrap();
         assert_eq!(on_path.path, kids[0]);
         assert_eq!(on_path.members.iter().map(|m| m.id).collect::<Vec<_>>(), [kids[1]]);
+    }
+
+    /// The children of `n`.
+    fn kids(n: &Node) -> Vec<NodeId> {
+        n.children().unwrap().iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn a_renumbered_tracing_keeps_naming_what_it_made() {
+        // A symbol's tracing made its second object, which repeats the layer's object 10.
+        let mut d = doc([12, 13, 14]);
+        let mut tracing = Node::group(NodeId(15), vec![Arc::new(rect(16)), Arc::new(rect(10))]);
+        tracing.extras_mut().trace = Some(Box::new(serde_json::json!({})));
+        tracing.set_trace_made(&crate::TraceMade::of([NodeId(10)]));
+        d.symbols[0].art = Arc::new(tracing);
+        d.fix_next_id();
+        let art = &d.symbols[0].art;
+        let ids = kids(art);
+        assert!(ids[0] == NodeId(16) && ids[1] != NodeId(10), "{ids:?}");
+        assert_eq!(art.trace_made(), Some(crate::TraceMade::of([ids[1]])));
+    }
+
+    /// A rectangle `id` linked as a connector from object `start` to object `end`.
+    fn wire(id: u64, start: u64, end: u64) -> Arc<Node> {
+        use crate::connector::{Binding, Connector, Port, Route};
+        let to = |object| Some(Binding { object: NodeId(object), port: Port::Top });
+        let mut n = rect(id);
+        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false });
+        Arc::new(n)
+    }
+
+    /// The objects the connector `n` links.
+    fn linked(n: &Node) -> [NodeId; 2] {
+        let c = n.extras().connector.unwrap();
+        [c.start.unwrap().object, c.end.unwrap().object]
+    }
+
+    #[test]
+    fn renumbered_objects_keep_their_connectors() {
+        // The symbol's object 10 repeats the layer's, as does the object 10 in its mask art. Each
+        // connector links the object of its own tree; 99 is an object neither has.
+        let mut d = doc([12, 13, 14]);
+        let mask = Node::group(NodeId(20), vec![Arc::new(rect(10)), wire(21, 10, 99)]);
+        let nested = Arc::new(Node::group(NodeId(22), vec![wire(23, 10, 16)]));
+        let art =
+            Node::group(NodeId(15), vec![Arc::new(rect(10)), Arc::new(rect(16)), nested]).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        d.symbols[0].art = Arc::new(art);
+        let layer = Arc::clone(&d.layers[0]);
+        d.fix_next_id();
+        let art = &d.symbols[0].art;
+        let (own, nested) = (kids(art), &art.children().unwrap()[2]);
+        assert_ne!(own[0], NodeId(10));
+        assert_eq!(linked(&nested.children().unwrap()[0]), [own[0], NodeId(16)]);
+        let mask = &art.extras().mask.as_ref().unwrap().art;
+        let in_mask = kids(mask);
+        assert!(in_mask[0] != NodeId(10) && in_mask[0] != own[0], "{in_mask:?}");
+        assert_eq!(linked(&mask.children().unwrap()[1]), [in_mask[0], NodeId(99)]);
+        assert!(Arc::ptr_eq(&d.layers[0], &layer), "the layer tree is not copied");
+    }
+
+    #[test]
+    fn comparable_art_differs_by_what_names_its_objects_and_not_by_ids() {
+        use crate::objects_on_path::{CENTER, ObjectsOnPath};
+        // An Objects on Path group whose child `path` is the path and whose other child is on it.
+        let on_path = |ids: [u64; 3], path: usize| {
+            let children = [Arc::new(rect(ids[1])), Arc::new(rect(ids[2]))];
+            let record = ObjectsOnPath::new(children[path].id, &[&children[1 - path]], CENTER, 0.0);
+            let mut g = Node::group(NodeId(ids[0]), children.to_vec());
+            g.extras_mut().objects_on_path = Some(Box::new(record));
+            g
+        };
+        let first = comparable_art(&on_path([3, 4, 5], 0));
+        assert_eq!(first, comparable_art(&on_path([9, 8, 7], 0)));
+        assert_ne!(first, comparable_art(&on_path([3, 4, 5], 1)), "the other child is the path");
+
+        let linked = |ids: [u64; 4], end: usize| {
+            let wire = wire(ids[3], ids[1], ids[end]);
+            comparable_art(&Node::group(NodeId(ids[0]), vec![Arc::new(rect(ids[1])), Arc::new(rect(ids[2])), wire]))
+        };
+        assert_eq!(linked([3, 4, 5, 6], 2), linked([9, 8, 7, 12], 2));
+        assert_ne!(linked([3, 4, 5, 6], 2), linked([3, 4, 5, 6], 1), "the connector ends on another object");
+
+        // A link out of the art is not one to the object at the place its id counts to.
+        let outside = |end: u64| comparable_art(&Node::group(NodeId(30), vec![Arc::new(rect(31)), Arc::new(rect(32)), wire(33, 31, end)]));
+        assert!((1..=4).all(|id| outside(id) != outside(32)));
+        assert_ne!(outside(1), outside(2), "two objects outside");
+    }
+
+    #[test]
+    fn comparable_art_leaves_out_what_files_do_not_keep() {
+        let type_in_mask = |id: u64, measured: bool| {
+            let mut t = crate::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Hi", crate::CharStyle::default());
+            if measured {
+                t.cached_bounds = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
+                t.cached_baselines = vec![(craft_geom::Point::ZERO, craft_geom::Point::new(10.0, 0.0))];
+                t.cached_ink = Some((Rect::ZERO, None));
+            }
+            masked(id, Node::new(NodeId(id + 1), crate::NodeKind::Text(Box::new(t))))
+        };
+        assert_eq!(comparable_art(&type_in_mask(3, true)), comparable_art(&type_in_mask(8, false)));
+        let mesh = |session: u64| {
+            let mut n = rect(3);
+            n.extras_mut().mesh_grid = Some((session, craft_geom::Affine::IDENTITY));
+            n.extras_mut().expanded_mesh_session = Some((session, NodeId(session), NodeId(3)));
+            n
+        };
+        assert_eq!(comparable_art(&mesh(1)), comparable_art(&mesh(2)));
+        assert_eq!(comparable_art(&mesh(1)), comparable_art(&rect(8)));
     }
 }
 

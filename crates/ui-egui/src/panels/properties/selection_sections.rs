@@ -29,13 +29,14 @@ impl MemoProps for Live {
 
 /// Whether a panel's field, a dialog or a menu previews an edit, or the active tool computes one
 /// ([`vectorcraft_engine::Session::tool_waiting`]). The active tool's own gesture (a drag on the canvas, the Type tool's
-/// typing) is not such a preview: the sections key on the values it changes.
+/// typing) is not such a preview, and neither is the font of the font menu's row under the pointer or the keys
+/// ([`crate::font_menu::owns_preview`]): the sections key on the values and the revision they change.
 pub(super) fn previewing(app: &VectorcraftApp) -> bool {
     let session = &app.session;
     !app.edit_previews.is_empty()
         || !app.edit_scopes.is_empty()
         || session.tool_waiting()
-        || (session.in_interaction() && !session.interaction_joined_by_tool())
+        || (session.in_interaction() && !session.interaction_joined_by_tool() && !crate::font_menu::owns_preview(app))
 }
 
 /// The version the containers in a section measure under while the active tool's gesture is in progress: one for the
