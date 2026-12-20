@@ -7,6 +7,11 @@ use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
 impl UndoGroup {
+    /// The redo steps set aside while this group is open.
+    pub(crate) fn saved_redo(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.redo.iter().chain(&self.earlier_redo)
+    }
+
     fn has_undo_step(&self, history: &History) -> bool {
         self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
     }
@@ -65,6 +70,7 @@ impl Session {
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
+                symbol_edit_return: st.history.symbol_edit_return.clone(),
                 undone_target: None,
                 reselect_changed: false,
                 journal: vec![],
@@ -101,6 +107,7 @@ impl Session {
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
+                    symbol_edit_return: st.history.symbol_edit_return.clone(),
                     undone_target: None,
                     reselect_changed: false,
                     journal: vec![],
@@ -249,7 +256,7 @@ impl Session {
             {
                 after.clone_from(&self.paint);
                 e.recost_paints();
-                st.history.trim();
+                st.trim_history();
             }
             // Only while the group's step is still the newest one.
             if cancel
@@ -300,6 +307,7 @@ impl Session {
                 st.revision += 1;
             }
             if cancel {
+                st.history.restore_symbol_edit_return(g.symbol_edit_return);
                 restore_reselect_target(st, g.undone_target, g.reselect_changed);
                 // Restore the repeat state that playback reaches with the group's entries removed,
                 // even if Undo has already taken the group's step back.
@@ -307,6 +315,8 @@ impl Session {
                     g.transform_again.restore(st);
                 }
             }
+            // What only the group could give back is out of reach now.
+            st.prune_bookmarks();
         }
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
@@ -484,6 +494,7 @@ impl Session {
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
+        let symbol_edit_return = st.history.symbol_edit_return.clone();
         let transform_again = RepeatBaseline::capture(st);
         let group_transform_again = st.undo_group.as_ref().map(|g| g.transform_again.clone());
         let step_selections = match &st.undo_group {
@@ -512,6 +523,7 @@ impl Session {
             row_remaps,
             journal,
             joined,
+            symbol_edit_return,
             isolation,
             isolation_changes,
             paint,
@@ -699,7 +711,9 @@ impl Session {
                     let moved = g.moved_states.get(scope.moved_states..).unwrap_or_default();
                     doc = e.doc;
                     // The journal also drops what the scope changed without an undo step.
+                    let was = Arc::as_ptr(&doc);
                     cmd::put_unrecorded(kept, &mut doc);
+                    st.history.rebind_bookmarks(was, &doc);
                     selection = play_back_selections(selection, moved, &mut st.history);
                     if let Some((before, _)) = e.color_mode_paints {
                         scope.paint = before;
@@ -766,6 +780,7 @@ impl Session {
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
+        st.history.restore_symbol_edit_return(scope.symbol_edit_return);
         if !Arc::ptr_eq(&undone, &st.doc) {
             st.note_history_restore(undone.peek_next_id());
         }
