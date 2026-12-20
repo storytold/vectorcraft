@@ -1670,7 +1670,13 @@ impl VectorcraftApp {
         if copies.is_empty() {
             return Ok(None);
         }
-        let rest = self.read_system_flavour_later().map_err(ClipboardError::Other)?;
+        // Preparing a public-format fallback can fail even while a native copy is available. Keep
+        // that failure for use only if none of the captured copies decodes. A busy or replaced
+        // offer still stops the paste immediately.
+        let rest = match self.read_system_flavour_later() {
+            Err(error) if matches!(error.as_str(), BUSY | OFFER_CHANGED) => return Err(ClipboardError::Other(error)),
+            rest => rest,
+        };
         Ok(Some(Box::new(move || {
             for read in copies {
                 match read() {
@@ -1683,6 +1689,10 @@ impl VectorcraftApp {
                     Err(e) => log::debug!("the clipboard's copy can't be read: {e}"),
                 }
             }
+            let rest = match rest {
+                Ok(rest) => rest,
+                Err(error) => return (Err(error), false),
+            };
             match rest.map(|rest| rest()) {
                 Some((Ok(None), forget)) => (Err(unreadable("no copy on offer decodes")), forget),
                 Some(read) => read,
