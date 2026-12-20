@@ -364,9 +364,9 @@ fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, in
     // which prints as it is.
     let display = |swatch: &vectorcraft_color::Swatch| {
         let color = swatch.paint.color()?;
-        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (srgba(&color), OnceLock::new())))
+        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (srgba(&color), OnceLock::<Srgba>::new())))
     };
-    let colors: Vec<Vec<Option<(Srgba, OnceLock<Srgba>)>>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
+    let colors: Vec<Vec<_>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
     let gamut = inks.map(|inks| gamut_of(inks.clone()));
     dialog.swatches_drawn(move |at| {
         let (shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
