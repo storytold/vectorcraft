@@ -12,8 +12,16 @@ use vectorcraft_doc::{Document, Node, NodeId};
 
 use crate::ToolContext;
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`drawn_part`] has read on this thread.
+    pub(crate) static OBJECT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What `f` reads from object `id` of `doc` as the canvas draws it.
 pub(crate) fn drawn_part<T: Clone>(doc: &Document, id: NodeId, f: impl for<'n> Fn(&'n Node) -> Option<Cow<'n, T>>) -> Option<Cow<'_, T>> {
+    #[cfg(test)]
+    OBJECT_READS.with(|n| n.set(n.get() + 1));
     match drawn_object(doc, id)? {
         Cow::Borrowed(n) => f(n),
         Cow::Owned(n) => f(&n).map(|part| Cow::Owned(part.into_owned())),
