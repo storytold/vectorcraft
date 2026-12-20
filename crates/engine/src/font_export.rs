@@ -3270,6 +3270,35 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn saved_unicode_variation_sequences_drive_native_font_export() -> crate::Result<()> {
+        let mut doc = metric_artboards([
+            ('A', Rect::new(0., 0., 100., 200.).to_path(0.1)),
+            ('B', Rect::new(10., 20., 210., 320.).to_path(0.1)),
+        ])?;
+        doc.artboards[1].name = "glyph:A.alt".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"variationSequences": [
+            {"base":"A", "selector":"\u{FE00}"},
+            {"base":"A", "selector":"\u{FE01}", "glyph":"A.alt"},
+        ]});
+        session.execute("document.setFontSettings", &json!({"family":"Variation Test", "features":features}))?;
+        assert_eq!(session.doc()?.doc.unknown[KEY]["features"]["variationSequences"], features["variationSequences"]);
+        let saved = session.doc()?.doc.clone();
+        let mut reopened = crate::Session::new();
+        reopened.add_document(saved, None);
+        let result = reopened.execute("document.exportFont", &json!({"format":"ttf"}))?;
+        assert_eq!(result["glyphs"], 2);
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad("font", "Missing font"))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad("font", error.to_string()))?;
+        assert_eq!(face.glyph_variation_index('A', '\u{FE00}'), face.glyph_index('A'));
+        let alternate = face.glyph_variation_index('A', '\u{FE01}').ok_or_else(|| bad("font", "Missing variation glyph"))?;
+        assert_ne!(Some(alternate), face.glyph_index('A'));
+        assert_eq!(face.glyph_bounding_box(alternate).map(|bounds| (bounds.x_min, bounds.x_max)), Some((130, 330)));
+        assert!(reopened.execute("document.exportFont", &json!({"format":"svg"})).is_err());
+        Ok(())
+    }
     fn component_artboards(glyphs: &[(char, Option<Rect>)]) -> crate::Result<Document> {
         let mut doc = Document::new(600., 1000.);
         let layer = doc.layers[0].id;
