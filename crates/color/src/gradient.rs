@@ -141,6 +141,11 @@ impl GradientMethod {
     }
 }
 
+/// A stop of [`Gradient::expanded_with_stops`]: offset, color, opacity, the midpoint it stands
+/// for, the index of the gradient's own stop it is, and, between two stops of a Perceptual or hue
+/// curve, the index of the first of them and the mix position.
+type CurveStop = (f32, Color, f32, Option<f32>, Option<usize>, Option<(usize, f32)>);
+
 /// The OKLab mix of `a` and `b` at `t` in display RGB, before conversion to the working RGB space.
 fn perceptual_mix_display(a: &Color, b: &Color, t: f32) -> [f32; 3] {
     use crate::libraries::{oklab_to_srgb, srgb_to_oklab};
@@ -676,7 +681,7 @@ impl Gradient {
     /// [`Self::expanded`], each of the gradient's own stops with its index in [`Self::stops`]
     /// (`None` on the stops in between), and each stop of a Perceptual or hue curve in between
     /// with the index of the stop before it and its mix position.
-    fn expanded_with_stops(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>, Option<usize>, Option<(usize, f32)>)> + '_ {
+    fn expanded_with_stops(&self) -> impl Iterator<Item = CurveStop> + '_ {
         // Direct interpolation matches `sample` only for strictly increasing offsets.
         let increasing = self.stops.windows(2).all(|w| w[0].offset < w[1].offset);
         // Otherwise (repeated or unsorted offsets) each midpoint is looked up as `sample` would
