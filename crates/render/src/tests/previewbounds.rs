@@ -513,6 +513,14 @@ fn an_image_has_the_room_of_an_instances_own_stroke() {
             assert!(near(measured, Rect::new(80.0 - left, 70.0, 260.0 + right, 190.0), 1e-6), "{measured:?}");
         }
     }
+    // The stroke itself paints nothing, so a shadow of the group spreads from the art without it.
+    let mut d = doc();
+    let art = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 40.0)]);
+    let mut n = instance(&mut d, art, Affine::translate((120.0, 120.0)));
+    n.appearance = Appearance::basic(Paint::None, black(), 2.0).into();
+    let g = with(group(&mut d, vec![n]), &[shadow(100.0, 0.0)]);
+    let measured = assert_measured_as_painted(d, g, 1e-6, "a shadow around a stroked instance");
+    assert!(near(measured, Rect::new(110.0, 110.0, 240.0, 180.0), 1e-6), "{measured:?}");
 }
 
 #[test]

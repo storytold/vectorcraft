@@ -13897,10 +13897,11 @@ the distance from the shadow's edge where blurring occurs. The members of a clip
 are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
 of the path. In one object, the art of at
 most 4,096 symbol instances is measured with its geometry, 3D or raster effects, and the other instances are measured
-without them. Instances of a symbol that have the same scale and angle count once for its shadows, glows and blurs.
+without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
+and not at all when another object of the selection was measured with one like them before.
 An instance counts separately when it or the art has geometry or 3D effects, when the art has a Rasterize or an SVG
-filter, when the instance has paint overrides or scaled art strokes, or when it or an instance in the art has raster
-effects on its fill or stroke. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
+filter, when the instance has paint overrides, scaled art strokes or a perspective projection, or when it or an
+instance in the art has raster effects on its fill or stroke. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
 
 ```json
