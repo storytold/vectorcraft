@@ -3294,16 +3294,58 @@ fn run_middles(runs: &[crate::text::TextRun]) -> Vec<f64> {
         .collect()
 }
 
+/// Whether two point-type keys differ only in placement, layout caches, run sizes or paint.
+/// Their run boundaries and all other type attributes must match to interpolate measured boxes.
+fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
+    if x.runs.len() != y.runs.len()
+        || x.vertical != y.vertical
+        || x.para != y.para
+        || x.paras != y.paras
+        || x.runs.iter().zip(&y.runs).any(|(a, b)| {
+            a.text != b.text || a.style.font_family != b.style.font_family || a.style.font_style != b.style.font_style
+        })
+    {
+        return false;
+    }
+    let normalized = |text: &TextObject| {
+        let mut text = text.clone();
+        text.xf = Affine::IDENTITY;
+        text.cached_bounds = None;
+        text.cached_baselines.clear();
+        text.cached_ink = None;
+        for run in &mut text.runs {
+            let s = &mut run.style;
+            s.size = 0.0;
+            s.fill = Paint::None;
+            s.stroke = Paint::None;
+            s.fill_plate_source = None;
+            s.stroke_plate_source = None;
+            s.fill_source_inks = Default::default();
+            s.stroke_source_inks = Default::default();
+            s.stroke_width = 0.0;
+            s.overprint_fill = false;
+            s.overprint_stroke = false;
+            s.stroke_cap = Default::default();
+            s.stroke_join = Default::default();
+            s.stroke_miter_limit = 0.0;
+            s.stroke_dash = None;
+            s.stroke_align = Default::default();
+        }
+        text
+    };
+    normalized(x) == normalized(y)
+}
+
 /// The box, in text space, of the step at `t` between text objects `x` and `y`, whose type is that
-/// of the nearer key `near`: interpolate the keys' boxes for area type or point type with the same
-/// text. For other point type, map `near`'s box between estimates using the character-weighted mean
-/// font sizes of the nearer key and the step, keeping its box if no sizes change.
+/// of the nearer key `near`: interpolate the keys' boxes for area type or matching point type
+/// with only run sizes, paint, placement or caches differing. For other point type, map
+/// `near`'s box between estimates using the character-weighted mean font sizes of the nearer
+/// key and the step, keeping its box if no sizes change.
 fn text_step_box(near: &TextObject, x: &TextObject, y: &TextObject, t: f64) -> Rect {
     use crate::text::TextKind;
     let b = near.local_bounds();
-    let same_text = || x.runs.iter().flat_map(|r| r.text.chars()).eq(y.runs.iter().flat_map(|r| r.text.chars()));
     if matches!((&near.kind, &x.kind, &y.kind), (TextKind::Area { .. }, TextKind::Area { .. }, TextKind::Area { .. }))
-        || (matches!((&near.kind, &x.kind, &y.kind), (TextKind::Point, TextKind::Point, TextKind::Point)) && same_text())
+        || (matches!((&near.kind, &x.kind, &y.kind), (TextKind::Point, TextKind::Point, TextKind::Point)) && same_point_type(x, y))
     {
         let (p, q) = (x.local_bounds(), y.local_bounds());
         return Rect::new(lerp_f64(p.x0, q.x0, t), lerp_f64(p.y0, q.y0, t), lerp_f64(p.x1, q.x1, t), lerp_f64(p.y1, q.y1, t));
@@ -8728,6 +8770,33 @@ mod tests {
         let (a, b) = (text(10.0), text(30.0));
         let step = Lerp::new(&a, &b, (None, None)).at(0.25);
         assert!((length(&step) - (length(&a) * 0.75 + length(&b) * 0.25)).abs() < 1e-6, "{}", length(&step));
+    }
+
+    #[test]
+    fn a_run_gradient_fits_the_nearer_keys_font() {
+        let text = |font: &str, bounds: Rect, gradient: bool| {
+            let style = crate::CharStyle { font_family: font.into(), size: 20.0, ..Default::default() };
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", style);
+            t.cached_bounds = Some(bounds);
+            let mut g = red_to_blue(GradientKind::Linear);
+            g.pin(bounds);
+            t.runs[0].style.fill = if gradient { gradient_fill(g) } else { Paint::solid(Color::BLACK) };
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let (a_bounds, b_bounds) = (Rect::new(0.0, -16.0, 20.0, 4.0), Rect::new(2.0, -18.0, 42.0, 6.0));
+        let a = text("Serif", a_bounds, true);
+        let b = text("Sans", b_bounds, false);
+        let lerp = Lerp::new(&a, &b, (None, None));
+        for (fraction, font, bounds) in [(0.25, "Serif", a_bounds), (0.75, "Sans", b_bounds)] {
+            let step = lerp.at(fraction);
+            let NodeKind::Text(t) = &step.kind else { panic!("type") };
+            assert_eq!(t.runs[0].style.font_family, font);
+            assert_eq!(t.local_bounds(), bounds);
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("a gradient run") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?}");
+            assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?}");
+        }
     }
 
     #[test]

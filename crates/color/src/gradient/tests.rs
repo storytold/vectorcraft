@@ -389,9 +389,16 @@ fn placements_interpolate_by_middle_angle_and_length() {
     let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
     assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
     // Between a conic and its mirror image the sweep turns over without going flat.
-    let mirrored = GradientGeom { aspect: -1.0, ..linear((0.0, 0.0), (10.0, 0.0)) };
-    let aspect = |t: f64| linear((0.0, 0.0), (10.0, 0.0)).lerp(&mirrored, GradientKind::Conic, t).aspect;
-    assert_eq!((aspect(0.4), aspect(0.6)), (1.0, -1.0));
+    for magnitude in [1.0_f64, 0.0] {
+        let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
+        let mirrored = GradientGeom { aspect: -magnitude, ..original };
+        for (from, to) in [(original, mirrored), (mirrored, original)] {
+            let aspect = |t: f64| from.lerp(&to, GradientKind::Conic, t).aspect;
+            assert_eq!(aspect(0.4).to_bits(), from.aspect.to_bits());
+            assert_eq!(aspect(0.5).to_bits(), to.aspect.to_bits());
+            assert_eq!(aspect(0.6).to_bits(), to.aspect.to_bits());
+        }
+    }
 }
 
 #[test]

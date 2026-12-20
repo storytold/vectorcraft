@@ -1161,7 +1161,7 @@ impl GradientGeom {
     /// point between their places in the extent ellipses. A vector without length takes the other's
     /// direction. Between a conic and a mirrored one, the sweep turns over halfway.
     pub fn lerp(&self, other: &Self, kind: GradientKind, t: f64) -> Self {
-        if self == other {
+        if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
             return *self;
         }
         let mix = |a: f64, b: f64| a + (b - a) * t;
