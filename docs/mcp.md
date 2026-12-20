@@ -22277,8 +22277,9 @@ the mesh or envelope selected, in one undo step: a point on an edge has one line
 envelope. The help page linked in Editing envelopes describes deleting anchor points of an envelope's mesh grid this
 way. These are VectorCraft's own rules: a gradient mesh does the same; with every point
 picked, as when a 1×1 mesh has its four corners picked, Delete deletes the object; and otherwise a picked corner has no
-line to remove, so with only corners picked Delete is an error that changes nothing. `points` of `edit.clear` never
-deletes the object.
+line to remove, so with only corners picked Delete is an error that changes nothing. An object named in `points` of
+`edit.clear` is never deleted. An empty list, `points: []`, names no object: the picked mesh points are ignored, so a
+selected mesh or envelope is deleted, and the rest of the selection is deleted as usual.
 
 While a selected, editable mesh has
 points picked, an Eyedropper click or Shift-click on an image or other art samples the color under the pointer into
