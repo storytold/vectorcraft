@@ -3113,3 +3113,22 @@ fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
     assert!(ink.is_some(), "the fitted story draws ink");
     assert_eq!(ink, laid.ink_bounds());
 }
+
+/// A frame whose top edge slopes a little (a rectangle turned a fraction of a degree) sets its
+/// first line as near its top as a level frame does, not a whole leading lower, and holds as many
+/// lines.
+#[test]
+fn a_frame_turned_a_little_keeps_its_first_line_at_its_top() {
+    let frame = Rect::new(10.0, 10.0, 210.0, 60.0);
+    let mut level = area("First line\nSecond line\nThird line", style(10.0), frame, Justify::Left);
+    for r in &mut level.runs {
+        r.style.leading = Some(12.0);
+    }
+    let mut turned = level.clone();
+    let turn = Affine::rotate_about(0.0015, frame.center());
+    turned.kind = TextKind::Area { frame: PathData::from_bezpath(&(turn * frame.to_path(0.1))) };
+    let (a, b) = (layout(db(), &level), layout(db(), &turned));
+    let (first_a, first_b) = (a.lines[0].baseline, b.lines[0].baseline);
+    assert!(first_b - first_a < 1.0, "the turned frame's first line drops {}", first_b - first_a);
+    assert_eq!((a.lines.len(), a.overflow), (b.lines.len(), b.overflow));
+}
