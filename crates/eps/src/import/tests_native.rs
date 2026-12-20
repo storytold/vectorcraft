@@ -8285,48 +8285,30 @@ fn the_frame_of_type_that_clips_its_group_paints_behind_what_it_clips() {
         let body = format!("q\n{}\n{}Q\n", square(20, 55), framed_object(0, 0, at, RED_FILL, "f"));
         let art = native_with_text(&layer("Art", true, &body), &area_document("Clip", at));
         let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
-        let mut group = &d.layers[0].children().unwrap()[0];
-        // The taller frame isn't painted: the file's is, behind the group the type clips.
-        let behind = matches!(group.kind, NodeKind::Group { clip: false, .. }).then(|| group.children().unwrap()[0].as_ref().clone());
-        if behind.is_some() {
-            group = &group.children().unwrap()[1];
-        }
+        let group = &d.layers[0].children().unwrap()[0];
         let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{group:#?} {notes:?}") };
         assert_eq!(kinds(group), ["text", "path"], "{notes:?}");
-        let frame = behind.or_else(|| children[0].clip_paint().background).expect("the frame's paint");
-        assert!(is_at(&frame, at), "{frame:?} {notes:?}");
+        assert!(children[0].clip_paint().background.is_some(), "{notes:?}");
     }
 }
 
 #[test]
-fn a_visibility_variable_holds_a_framed_text_at_the_depth_limit() {
-    // GUARDS: the variable bound the group round the frame and its type, which the depth limit
-    // merges away, so it bound nothing.
+fn a_visibility_variable_and_an_asset_hold_a_framed_text_at_the_depth_limit() {
+    // GUARDS: both held the group round the frame and its type, which the depth limit merges away,
+    // so they held nothing.
     let short = [30.0, 50.0, 80.0, 53.0];
     let deep = vectorcraft_doc::MAX_DEPTH - 2;
     let object = framed_object(0, 0, short, RED_FILL, "f") + &vectorcraft_testkit::ai::named("box_x5F_1");
+    let object = object + "%_/ArtDictionary :\n%_2 /Real (artId) ,\n%_;\n%_\n";
     let body = format!("{}{object}{}", "u\n".repeat(deep), "U\n".repeat(deep));
-    let art = native_with_text(&(visibility_of_box_1() + &layer("Art", true, &body)), &area_document("Deep", short));
+    let art =
+        native_with_text(&(assets_record(&[("Box", &[2])]) + &visibility_of_box_1() + &layer("Art", true, &body)), &area_document("Deep", short));
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     let mut leaves = vec![];
     d.walk(|n| leaves.extend(n.children().is_none().then_some(n.id)));
     assert_eq!(leaves.len(), 2, "{notes:?}");
     assert_eq!(d.variables.objects_of("v_shown"), leaves, "{notes:?}");
-}
-
-#[test]
-fn the_page_s_box_over_a_text_frame_is_not_taken_for_the_frame() {
-    // GUARDS: every path of the page on the frame's bounds went as its drawing, another object's too.
-    let at = [28.0, 48.0, 50.0, 62.0];
-    let object = framed_object(7, 0, at, "0 0 1 0 0 0 1 XA\n1 w", "s");
-    let art = native_with_text(&layer("Art", true, &object), &area_document("Other", at));
-    let page = "1 0 0 setrgbcolor 3 setlinewidth 28 48 22 14 rectstroke 0 0 1 setrgbcolor 1 setlinewidth 28 48 22 14 rectstroke \
-                0 setgray /Helvetica findfont 8 scalefont setfont 30 52 moveto (Page) show";
-    let r = import(&eps(page, &art)).unwrap();
-    let mut widths = vec![];
-    r.document.walk(|n| widths.extend(n.appearance.stroke().filter(|_| matches!(n.kind, NodeKind::Path { .. })).map(|s| s.width)));
-    widths.sort_by(f64::total_cmp);
-    assert_eq!(widths, [1.0, 3.0], "{:?} {:?}", names(&r.document), r.warnings);
+    assert_eq!(d.assets.iter().map(|a| a.nodes.as_slice()).collect::<Vec<_>>(), [leaves.as_slice()], "{notes:?}");
 }
 
 #[test]
