@@ -1183,8 +1183,10 @@ fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> 
         let source = (side, stroke.end_arrow_subpath);
         let drawn = draws_in_composite(item, stroke);
         if drawn && depends_on_start(stroke) {
-            // Dashes that open out of a solid stroke are the other key's.
-            let side = match both.map(|(x, y)| (depends_on_start(x), depends_on_start(y))) {
+            // Dashes that open out of a solid stroke, or fade in from one that does not draw, are
+            // the other key's.
+            let supplies = |s: &StrokeLayer| depends_on_start(s) && s.visible && s.opacity > 0.0 && s.width > 0.0;
+            let side = match both.map(|(x, y)| (supplies(x), supplies(y))) {
                 Some((true, false)) => Side::A,
                 Some((false, true)) => Side::B,
                 _ => side,
@@ -8152,7 +8154,7 @@ mod tests {
     }
 
     /// The contours of a step start as in the key its stroke comes from: the nearer one in color,
-    /// or the only one whose stroke is painted and depends on the start. Its arrowheads stay at
+    /// or the only one whose stroke draws and depends on the start. Its arrowheads stay at
     /// that key's end of an open contour picked to run the other way.
     #[test]
     fn contours_that_start_apart_follow_the_key_the_stroke_comes_from() {
@@ -8193,6 +8195,14 @@ mod tests {
         let b = dashed(vec![rect(0.0, 1), rect(200.0, 2)], black());
         assert_eq!(first(&Lerp::new(&solid, &b, (None, None)).at(0.25)), first(&b), "a solid stroke to a dashed one");
         assert_eq!(first(&Lerp::new(&b, &solid, (None, None)).at(0.75)), first(&b), "a dashed stroke to a solid one");
+        // So are dashes that fade or grow in from a stroke that does not draw.
+        for (name, opacity, width) in [("clear", 0.0, 2.0), ("no weight", 1.0, 0.0)] {
+            let mut unseen = dashed(vec![rect(0.0, 0), rect(200.0, 0)], black());
+            let stroke = unseen.appearance.stroke_mut().unwrap();
+            (stroke.opacity, stroke.width) = (opacity, width);
+            assert_eq!(first(&Lerp::new(&unseen, &b, (None, None)).at(0.25)), first(&b), "{name} to dashed");
+            assert_eq!(first(&Lerp::new(&b, &unseen, (None, None)).at(0.75)), first(&b), "dashed to {name}");
+        }
         // The line of `a` is picked at its far end, so it runs the other way to pair with `b`'s.
         let headed = || {
             let mut n = dashed(vec![rect(0.0, 0), line()], black());
