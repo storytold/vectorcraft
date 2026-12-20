@@ -438,6 +438,27 @@ fn profile_samples_per_span(max_points: Option<usize>, positions: usize, same_po
     if same_positions { 1 } else { (max_points.unwrap_or(4096) / positions.max(1)).clamp(1, 8) }
 }
 
+/// The places between profile position `p` and the `next` one where samples are added, for
+/// `per_span` samples from each to the next ([`profile_samples_per_span`]). None in a gap of 1e-9
+/// or less, and with a `smooth` seam none at the seam pair.
+fn added_profile_places(p: f64, next: Option<f64>, per_span: usize, smooth: bool) -> impl Iterator<Item = f64> {
+    let span = next.map(|q| q - p).filter(|d| *d > 1e-9);
+    let places = span.into_iter().flat_map(move |d| (1..per_span).map(move |j| p + d * j as f64 / per_span as f64));
+    places.filter(move |f| !smooth || off_seam_places(*f))
+}
+
+/// How many samples [`PreparedProfile::new`] makes of two profiles without a limit on the places
+/// they are read at.
+fn unlimited_profile_samples(x: &WidthProfile, y: &WidthProfile) -> usize {
+    let (at, smooth) = merged_profile_positions(x, y);
+    let per_span = profile_samples_per_span(None, at.len(), same_profile_positions(x, y));
+    let samples = |(k, &p): (usize, &f64)| {
+        let step = (steps_at(x, p) || steps_at(y, p)) && (!smooth || off_seam_places(p));
+        1 + usize::from(step) + added_profile_places(p, at.get(k + 1).copied(), per_span, smooth).count()
+    };
+    at.iter().enumerate().map(samples).sum()
+}
+
 /// Whether profile position `p` is farther from 0 and 1 than a point sharing their place is
 /// ([`WidthProfile::seam`]).
 fn off_seam_places(p: f64) -> bool {
@@ -488,18 +509,8 @@ impl PreparedProfile {
             if (x_step || y_step) && (!smooth || off_seam_places(p)) {
                 samples.push(ProfileSample { p, a: xa, b: ya });
             }
-            if let Some(&q) = at.get(k + 1)
-                && q - p > 1e-9
-            {
-                for j in 1..per_span {
-                    let f = p + (q - p) * j as f64 / per_span as f64;
-                    // Keep added samples away from the smooth seam pair.
-                    if smooth && !off_seam_places(f) {
-                        continue;
-                    }
-                    samples.push(ProfileSample { p: f, a: x.at(f), b: y.at(f) });
-                }
-            }
+            let added = added_profile_places(p, at.get(k + 1).copied(), per_span, smooth);
+            samples.extend(added.map(|f| ProfileSample { p: f, a: x.at(f), b: y.at(f) }));
         }
         Self { samples, smooth }
     }
@@ -562,7 +573,6 @@ fn must_keep_at(w: &WidthProfile, p: f64) -> bool {
 }
 
 /// Whether width profile `w` has a discontinuous step right at `p` (within `1e-12`).
-#[cfg(test)]
 fn steps_at(w: &WidthProfile, p: f64) -> bool {
     exact_step_around(w, p).is_some()
 }
@@ -4336,18 +4346,7 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
         }
         let est = if !thinned {
             let uniform = uniform_profile();
-            let (xp, yp) = (x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform));
-            if same_profile_positions(xp, yp) {
-                xp.points.len()
-            } else {
-                // Unshifted/mixed path merging distinct grids keeps both input tables plus step duplicates
-                // (two tuples at most at one place), and the samples added between their positions.
-                let merged = merged_profile_positions(xp, yp).0.len();
-                let steps = x.profile.as_ref().map_or(0, profile_step_tuples).saturating_add(y.profile.as_ref().map_or(0, profile_step_tuples));
-                let per_span = profile_samples_per_span(None, merged, false);
-                let added = merged.saturating_sub(1).saturating_mul(per_span - 1);
-                merged.saturating_add(steps).min(merged.saturating_mul(2)).saturating_add(added)
-            }
+            unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform))
         } else {
             let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
             mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).min(sum.saturating_mul(2))
@@ -8523,6 +8522,11 @@ mod tests {
                 assert_eq!(appearance_profile_weight(&key(x, 0.0), &key(y, 0.0), closed), profile_tuple_weight(want));
             }
         }
+        // Points too close together for samples between them are charged for themselves alone.
+        let at = |i: usize| ((i / 8) as f64 + (i % 8) as f64 * 1e-8) / (63.0 + 7e-8);
+        let close = WidthProfile { points: (0..512).map(|i| (at(i), 1.0 + (i % 2) as f64, 1.0)).collect() };
+        assert_eq!(PreparedProfile::new(Some(&close), None, None).samples.len(), 953);
+        assert_eq!(appearance_profile_weight(&key(Some(&close), 0.0), &key(None, 0.0), closed), 0);
         // Profiles that start at different places are thinned instead, and cost nothing here.
         let (a, b) = (key(Some(&smooth), 0.0), key(Some(&own), 0.25));
         let (Some(x), Some(y)) = (a.stroke(), b.stroke()) else { panic!("strokes") };

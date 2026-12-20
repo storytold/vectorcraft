@@ -330,9 +330,16 @@ fn setting_or_removing_a_smooth_seam_by_index_resets_both_points() {
 }
 
 /// Moving a seam point to another place by its index leaves the other seam point's place and widths
-/// as they are, whether or not the seam was smooth.
+/// as they are when the two matched, whether or not the seam was smooth. With different widths the
+/// other one is an adjoining point like any other.
 #[test]
 fn moving_a_seam_point_by_index_leaves_the_other_one_alone() {
+    let (mut s, id, _) = circle();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": [[0, 1, 1], [1, 2, 2]]})).unwrap();
+    let moved = json!({"id": id.0, "index": 0, "t": 0.5, "left": 20, "right": 20, "adjustAdjoining": true});
+    s.execute("stroke.widthPoint.set", &moved).unwrap();
+    assert_eq!(profile(&s, id).unwrap(), vec![(0.5, 2.0, 2.0), (1.0, 4.0, 4.0)]);
+
     let smooth = json!([[0, 3, 3], [0.25, 4, 4], [0.75, 2, 2], [1, 3, 3]]);
     let matched = json!([[0, 1, 1], [0.25, 4, 4], [0.75, 2, 2], [1, 1, 1]]);
     for (points, end) in [(smooth, 3.0), (matched, 1.0)] {

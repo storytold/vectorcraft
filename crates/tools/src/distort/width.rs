@@ -167,9 +167,9 @@ struct Drag {
     /// one of several selected points and the seam point of a closed stroke keep the mode the press
     /// gave them ([`WidthTool::switches_with_alt`]).
     live_alt: bool,
-    /// Whether the widths ran round the path when the drag began ([`runs_round`]). Each preview
-    /// starts from that profile, whatever the one before it left on the stroke.
-    smooth: bool,
+    /// The profile when the drag began, if the widths ran round the path ([`runs_round`]). Each
+    /// preview starts from it, whatever the one before it left on the stroke.
+    round: Option<WidthProfile>,
 }
 
 impl Drag {
@@ -796,6 +796,11 @@ pub fn runs_round(doc: &Document, owner: NodeId) -> bool {
         .is_some_and(|pr| pr.smooth_seam() && if pr.is_even() { smooth_closed_start(doc, owner) } else { closed_stroke(doc, owner) })
 }
 
+/// `owner`'s width profile, if its widths run round the path ([`runs_round`]).
+fn round_profile(doc: &Document, owner: NodeId) -> Option<WidthProfile> {
+    stroke_of(doc, owner).and_then(|st| st.profile.clone()).filter(|_| runs_round(doc, owner))
+}
+
 /// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
 /// applies to its closed subpaths and open subpaths ignore it.
 pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
@@ -880,7 +885,7 @@ impl WidthTool {
             let sp = path.subpaths.get(sub)?;
             let mut at = (st.profile_t(t, sp.closed), q, left_normal(tan));
             if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
-                at = Self::off_seam(st, sp, at);
+                at = Self::off_seam(st, st.profile.as_ref(), sp, at);
             }
             let (prof_t, q, n) = at;
             let (left, right) = sides_at(st, prof_t);
@@ -902,10 +907,10 @@ impl WidthTool {
 
     /// The place (fraction along the profile, point and left normal) of a width point of `st` at
     /// `at` on subpath `sp` when the width runs on across the start: one at the start moves just
-    /// inside it, or onto a width point already there ([`WidthProfile::place_off_seam`]), to the
-    /// point of the path there.
-    fn off_seam(st: &StrokeLayer, sp: &SubPath, at: (f64, Point, Vec2)) -> (f64, Point, Vec2) {
-        let t = st.profile.as_ref().map_or_else(|| WidthProfile::off_seam(at.0), |pr| pr.place_off_seam(at.0));
+    /// inside it, or onto a width point `profile` already has there
+    /// ([`WidthProfile::place_off_seam`]), to the point of the path there.
+    fn off_seam(st: &StrokeLayer, profile: Option<&WidthProfile>, sp: &SubPath, at: (f64, Point, Vec2)) -> (f64, Point, Vec2) {
+        let t = profile.map_or_else(|| WidthProfile::off_seam(at.0), |pr| pr.place_off_seam(at.0));
         if t == at.0 {
             return at;
         }
@@ -1342,10 +1347,10 @@ impl WidthTool {
 
     /// Stop the slid point at the profile limits.
     fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
-        if d.smooth
+        if let Some(profile) = &d.round
             && let Some(st) = stroke_of(cx.doc, d.spot.owner)
         {
-            (next_t, nq, nn) = Self::off_seam(st, sp, (next_t, nq, nn));
+            (next_t, nq, nn) = Self::off_seam(st, Some(profile), sp, (next_t, nq, nn));
         }
         if d.mode == Mode::Move
             && let Some(g) = &d.group
@@ -1546,7 +1551,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed,
                             live_alt,
-                            smooth: runs_round(cx.doc, spot.owner),
+                            round: round_profile(cx.doc, spot.owner),
                         }
                     }
                     None => {
@@ -1573,7 +1578,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed: false,
                             live_alt: false,
-                            smooth: runs_round(cx.doc, spot.owner),
+                            round: round_profile(cx.doc, spot.owner),
                         }
                     }
                 };
@@ -2027,6 +2032,32 @@ mod tests {
         let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.0, 100.0));
         let t = preview(&actions).1["t"].as_f64().unwrap();
         assert!(t == WidthProfile::SEAM_INSET || t == 1.0 - WidthProfile::SEAM_INSET, "{t}");
+    }
+
+    /// A width point nearer the start than a new one can be, dragged away and back, returns to its
+    /// own place, whether or not the stroke shows each preview.
+    #[test]
+    fn a_point_dragged_back_next_to_a_smooth_start_returns_to_its_place() {
+        let round = |mut points: Vec<(f64, f64, f64)>| {
+            WidthProfile::snap_seam(&mut points);
+            points
+        };
+        for immediate in [true, false] {
+            let (mut d, id) = doc_square(round(vec![(0.0, 1.0, 1.0), (5e-5, 2.0, 2.0), (0.25, 1.0, 1.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]));
+            let (s, p) = (Selection::default(), paint());
+            let mut tool = WidthTool::default();
+            tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 100.04, 100.0));
+            let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 200.0, 300.0));
+            let (command, params) = preview(&actions);
+            assert_eq!(command, "stroke.widthPoint.set");
+            assert!((params["t"].as_f64().unwrap() - 0.625).abs() < 1e-9, "{params}");
+            if immediate {
+                let points = round(vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.625, 2.0, 2.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]);
+                d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+            }
+            let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.04, 100.0));
+            assert_eq!(preview(&actions).1["t"], 5e-5, "immediate={immediate}");
+        }
     }
 
     /// A seam as wide as every other point keeps its handle on a path that starts at a corner, and

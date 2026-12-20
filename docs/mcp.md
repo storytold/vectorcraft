@@ -14700,11 +14700,12 @@ every one left has the stroke's weight leaves a uniform stroke. A point next to 
 changes once.
 A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
 the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. An `index` edit that
-also moves a seam point to another `t` moves that point alone: the other keeps its place and its widths, and the two
-are no longer a seam. Adding a width point to an open path, a closed path that starts at a corner, a built-in
-profile, or a stroke whose ends were set before does not automatically smooth the seam. A profile
-whose ends already lie on the closed curve through its other points is read as smooth on any path, except that
-editing one whose points all have the same widths keeps the seam smooth only where every subpath starts at a smooth anchor.
+also moves a seam point to another `t` moves that point alone: the other keeps its place, and the two are no longer
+a seam. If they had the same widths, the other keeps its widths too, also with `adjustAdjoining`.
+Adding a width point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose
+ends were set before does not automatically smooth the seam. A profile whose ends already lie on the
+closed curve through its other points is read as smooth on any path, except that editing one whose points all have
+the same widths keeps the seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
 adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
