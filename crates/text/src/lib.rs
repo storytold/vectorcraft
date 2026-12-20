@@ -48,7 +48,7 @@ pub use features::{
 };
 pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, MAX_MERGED_NAMES, build_file_font, build_merged_file_font};
 pub use fontdb::{
-    CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, UnavailableFonts, for_each_text, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts,
     MAX_FILE_FACES, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution,
     SubstitutionKind, UnloadedFile, WantedFont, WantedFonts, app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,

@@ -34,6 +34,7 @@ mod names;
 mod scan;
 mod stylistic_sets;
 mod traits;
+mod unavailable;
 mod wanted;
 
 #[cfg(test)]
@@ -80,6 +81,7 @@ use traits::{Alias, FaceKeys, face_names};
 pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, is_generic_family};
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
+pub use unavailable::{CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, UnavailableFonts, for_each_text};
 pub use wanted::{WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
