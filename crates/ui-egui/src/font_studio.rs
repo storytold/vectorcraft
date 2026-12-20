@@ -2742,9 +2742,16 @@ mod tests {
         harness.run();
         harness.get_by_label("A  U+0041 Go to glyph artboard");
         harness.get_by_label("B  U+0042 Go to glyph artboard");
-        harness.get_by_label("Filter glyph artboards").click();
+        harness.get_by_label("Filter glyph artboards").focus();
         harness.run();
-        harness.get_by_label("Custom metrics").click();
+        assert!(harness.get_by_label("Filter glyph artboards").is_focused());
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        for _ in 0..5 {
+            harness.key_press(egui::Key::ArrowDown);
+            harness.run();
+        }
+        harness.key_press(egui::Key::Enter);
         harness.run();
         assert!(harness.query_by_label("A  U+0041 Go to glyph artboard").is_none());
         harness.get_by_label("B  U+0042 Go to glyph artboard");
