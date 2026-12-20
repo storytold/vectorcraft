@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New…",
             ["File"],
             None,
-            "{preset?: a name from file.newPresets (start from it; the other params change it), presetCategory?: a category of file.newPresets (preset names a preset of that category; default: a saved preset first, then the built-in ones; an unknown category, or one without preset, is an error), name?|title?: document name (default Untitled-N), width?: pt=612|\"210 mm\", height?: pt=792 (each more than 0 and at most 3,999,856 pt, as artboard.new takes them), units?: \"Pixels\"|\"Points\"|\"Picas\"|\"Inches\"|\"Millimeters\"|\"Centimeters\"|\"Feet\"|\"Yards\"|\"Meters\"|\"Feet & Inches\" (default: prefs unitsGeneral, as print presets; screen presets: Pixels), orientation?: \"portrait\"|\"landscape\" (swaps width and height to match), artboards?: n (a whole number, 1–1000), artboardLayout?: {layout?: \"gridByRow\"|\"gridByColumn\"|\"row\"|\"column\", columns?: n (a whole number, 1–1000; default: all in one row), rows?: n (a whole number, 1–1000; gridByColumn only, an error with another layout: that many rows, in place of columns; a preset keeps them until columns without rows or another layout is given), spacing?: pt=20, rightToLeft?: bool}, bleed?: pt|[top, bottom, left, right]|{top?, …} (0–72 pt), backgroundContents?: \"transparent\"|\"white\" (a white artboard background, not an object), colorMode?: \"rgb\"|\"cmyk\" (a CMYK document starts with CMYK swatches and stores the colours applied to it as CMYK), rasterEffectsPpi?: 72|150|300 (1–2400), previewMode?: \"default\"|\"pixel\"|\"overprint\" (overprint turns Overprint Preview on, pixel Pixel Preview in the app; default leaves both), alignNewObjectsToPixelGrid?: bool (Advanced Options › Align New Objects to Pixel Grid: paths drawn in the document are pixel-aligned; default on for the Mobile and Web presets, else off; document.setup changes it later), profile?: a category of file.newPresets|null (the New Document profile the document starts from, see file.newProfiles; default: a built-in preset's category, kept by the saved and Recent presets made from it; null or no preset: the defaults), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches), size?: a preset's size label (a preset file.newPresets lists can be passed back; ignored)} → {index, previewMode, profile?: the profile applied, warnings?: [text] (a color profile the profile's file carries that can't be used), profileError?: {profile, reason} (its file is a link or a folder, could not be read, was larger than 64 MiB or is not a native document, or the request may not read the profiles folder, a reason that leaves out the folder's path: the document has the defaults)}; the size is remembered in file.newPresets' Recent",
+            "{preset?: a name from file.newPresets (start from it; the other params change it), presetCategory?: a category of file.newPresets (preset names a preset of that category; default: a saved preset first, then the built-in ones; an unknown category, or one without preset, is an error), name?|title?: document name (default Untitled-N), width?: pt=612|\"210 mm\", height?: pt=792 (each more than 0 and at most 3,999,856 pt, as artboard.new takes them), units?: \"Pixels\"|\"Points\"|\"Picas\"|\"Inches\"|\"Millimeters\"|\"Centimeters\"|\"Feet\"|\"Yards\"|\"Meters\"|\"Feet & Inches\" (default: prefs unitsGeneral, as print presets; screen presets: Pixels), orientation?: \"portrait\"|\"landscape\" (swaps width and height to match), artboards?: n (a whole number, 1–1000), artboardLayout?: {layout?: \"gridByRow\"|\"gridByColumn\"|\"row\"|\"column\", columns?: n (a whole number, 1–1000; default: all in one row), rows?: n (a whole number, 1–1000; gridByColumn only, an error with another layout: that many rows, in place of columns; a preset keeps them until columns without rows or another layout is given), spacing?: pt=20, rightToLeft?: bool}, bleed?: pt|[top, bottom, left, right]|{top?, …} (0–72 pt), backgroundContents?: \"transparent\"|\"white\" (a white artboard background, not an object), colorMode?: \"rgb\"|\"cmyk\" (a CMYK document starts with CMYK swatches and stores the colours applied to it as CMYK), canvas?: \"standard\"|\"infinite\" (default: the preset's canvas, or standard without a preset; any other value is an error; an infinite canvas holds art up to 1,000,000,000 pt from the origin instead of 4,000,000 pt and zooms from 0.0001% to 10,000,000% instead of 3.13% to 64,000%; it keeps its artboards, whose sizes have the same limits; files of version 6 and later hold it; document.setup changes it later), rasterEffectsPpi?: 72|150|300 (1–2400), previewMode?: \"default\"|\"pixel\"|\"overprint\" (overprint turns Overprint Preview on, pixel Pixel Preview in the app; default leaves both), alignNewObjectsToPixelGrid?: bool (Advanced Options › Align New Objects to Pixel Grid: paths drawn in the document are pixel-aligned; default on for the Mobile and Web presets, else off; document.setup changes it later), profile?: a category of file.newPresets|null (the New Document profile the document starts from, see file.newProfiles; default: a built-in preset's category, kept by the saved and Recent presets made from it; null or no preset: the defaults), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches), size?: a preset's size label (a preset file.newPresets lists can be passed back; ignored)} → {index, previewMode, profile?: the profile applied, warnings?: [text] (a color profile the profile's file carries that can't be used), profileError?: {profile, reason} (its file is a link or a folder, could not be read, was larger than 64 MiB or is not a native document, or the request may not read the profiles folder, a reason that leaves out the folder's path: the document has the defaults)}; the size is remembered in file.newPresets' Recent",
             always,
             super::newdoc::file_new
         ),
@@ -506,29 +506,12 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
     let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
-    // As a PNG export: linked images and placed documents drawn from their files, not the
-    // previews saved for them.
-    let (full, linked) = super::place::document::full_documents(doc);
-    let _reads = full.use_prepared_placed_reads();
-    let failed = vectorcraft_render::decode_failures();
-    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
+    // As a PNG export draws it (linked images and placed documents from their files, not the
+    // previews saved for them), with the notes it gives.
+    let (rendered, warnings) =
+        super::rasterfx::with_png_export_warnings(doc, region, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
-    // As a PNG export says, in its order: type on the artboard that doesn't fit its frame, an image
-    // the renderer couldn't decode (missing from the render), type in a missing font or style (drawn
-    // in another one), and linked files drawn from their previews.
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
-    if let Some(w) = super::rasterfx::undecoded_warning(failed) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::fonts::substitution_warning(&full) {
-        warnings.push(w);
-    }
-    warnings.extend(linked);
     let rendered = rendered.to_straight();
     let flat = |px: &[u8; 4]| {
         let a = u32::from(px[3]);
@@ -666,7 +649,8 @@ fn change_ruler_origin(s: &mut Session, index: usize, origin: Option<Point>, lab
     let global = d.rulers == RulerMode::Global;
     let corner = d.artboards.get(index).map(|ab| Point::new(ab.rect.x0, ab.rect.y0));
     let target = origin.or(corner).unwrap_or(Point::ZERO);
-    if !target.is_finite() || target.x.abs() > crate::MAX_COORD || target.y.abs() > crate::MAX_COORD {
+    let limit = d.coord_limit();
+    if !target.is_finite() || target.x.abs() > limit || target.y.abs() > limit {
         return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
     }
     if global {
@@ -970,7 +954,9 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
+    let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
@@ -992,8 +978,9 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let previous_next_id = turned.doc.peek_next_id();
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
-    st.history.redo.push(turned);
-    st.history.trim();
+    st.history.push_redo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -1044,7 +1031,9 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
+    let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
@@ -1069,8 +1058,9 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     st.svg_source_targets.extend(e.svg_source_targets);
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
-    st.history.undo.push(turned);
-    st.history.trim();
+    st.history.push_undo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -1107,16 +1097,17 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc_mut()?;
     let cleared = st.history.undo.len() + st.history.redo.len();
-    st.history.undo.clear();
-    st.history.redo.clear();
+    st.history.clear_steps();
     if let Some(last) = &mut st.last_selection_cmd {
         last.undone_target = None;
     }
     if let Some(group) = &mut st.undo_group {
         group.redo.clear();
         group.earlier_redo.clear();
+        group.symbol_edit_return = Default::default();
         group.undone_target = None;
     }
+    st.prune_bookmarks();
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }

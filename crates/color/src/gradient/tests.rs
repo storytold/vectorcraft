@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::in_prophoto;
 
 #[test]
 fn sample_endpoints_and_mid() {
@@ -361,6 +362,64 @@ fn close(a: Point, b: Point) -> bool {
 
 fn linear(start: (f64, f64), end: (f64, f64)) -> GradientGeom {
     GradientGeom { start: start.into(), end: end.into(), aspect: 1.0, focal: None }
+}
+
+#[test]
+fn refit_moves_a_placement_as_the_fit_moves() {
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(200.0, 0.0, 500.0, 50.0));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Diamond] {
+        let mut g = GradientGeom::fit(kind, from, 45.0);
+        g.refit(kind, from, to);
+        let fitted = GradientGeom::fit(kind, to, 45.0);
+        assert!(g.start.distance(fitted.start) < 1e-6 && g.end.distance(fitted.end) < 1e-6, "{kind:?}: {g:?} {fitted:?}");
+    }
+    // A box without size has no length to compare with: the vector keeps its own.
+    let mut g = linear((0.0, 0.0), (10.0, 0.0));
+    g.refit(GradientKind::Linear, Rect::new(5.0, 0.0, 5.0, 0.0), Rect::new(20.0, 20.0, 30.0, 30.0));
+    assert!(close(g.start, Point::new(20.0, 25.0)) && close(g.end, Point::new(30.0, 25.0)), "{g:?}");
+}
+
+#[test]
+fn placements_interpolate_by_middle_angle_and_length() {
+    // A vector without length takes the other's direction.
+    let g = linear((50.0, 0.0), (50.0, 0.0)).lerp(&linear((100.0, 0.0), (100.0, 40.0)), GradientKind::Linear, 0.5);
+    assert!(close(g.start, Point::new(75.0, 0.0)) && close(g.end, Point::new(75.0, 20.0)), "{g:?}");
+    // A focal point keeps its place in the extent while the vector turns.
+    let focal = GradientGeom { focal: Some(Point::new(5.0, 0.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
+    let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
+    assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between a conic and its mirror image the sweep turns over without going flat.
+    for magnitude in [1.0_f64, 0.0] {
+        let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
+        let mirrored = GradientGeom { aspect: -magnitude, ..original };
+        for (from, to) in [(original, mirrored), (mirrored, original)] {
+            let aspect = |t: f64| from.lerp(&to, GradientKind::Conic, t).aspect;
+            assert_eq!(aspect(0.4).to_bits(), from.aspect.to_bits());
+            assert_eq!(aspect(0.5).to_bits(), to.aspect.to_bits());
+            assert_eq!(aspect(0.6).to_bits(), to.aspect.to_bits());
+        }
+    }
+    let from = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let to = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (0.0, 10.0)) };
+    assert_eq!(from.lerp(&to, GradientKind::Conic, 0.5).aspect.to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn colors_at_reads_the_gradient_where_each_point_is() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let points = [Point::new(75.0, 10.0), Point::new(25.0, 90.0)];
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let reds = |p: &GradientPaint| p.colors_at(bounds, &points).map(|c| c.iter().map(|(c, _)| c.to_rgb()[0]).collect::<Vec<_>>());
+    assert!(reds(&paint).is_some_and(|r| (r[0] - 0.75).abs() < 1e-4 && (r[1] - 0.25).abs() < 1e-4));
+    // Repeated twice, both points are halfway through a run.
+    (paint.gradient.spread, paint.gradient.repeats) = (GradientSpread::Repeat, 2);
+    assert!(reds(&paint).is_some_and(|r| r.iter().all(|r| (r - 0.5).abs() < 1e-4)));
+    paint.gradient.kind = GradientKind::Contour;
+    assert_eq!(reds(&paint), None);
+    paint.gradient = Gradient::new(GradientKind::Linear, vec![]);
+    assert_eq!(reds(&paint), None);
 }
 
 #[test]
@@ -763,13 +822,6 @@ fn hue_methods_turn_one_way_around_the_wheel() {
     assert_eq!(back.sample(0.5).0.to_hex(), "#00ff00");
     // A position that is not a number gives the first color.
     assert_eq!(hue_mix(&red, &blue, f32::NAN, true).to_hex(), "#ff0000");
-}
-
-/// `f` with ProPhoto RGB as the working RGB space.
-fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
-    use crate::cms::{Cms, ColorSettings, PROPHOTO_RGB, with_active};
-    let settings = ColorSettings { rgb: PROPHOTO_RGB.into(), ..Default::default() };
-    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), f)
 }
 
 /// Every channel of two display colors within half a color level.

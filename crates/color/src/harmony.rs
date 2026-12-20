@@ -7,8 +7,8 @@ use craft_color_ui::harmony as rules;
 pub use craft_color_ui::harmony::{GuideOptions, Harmony, THEME_SIZE, Variation};
 use craft_theme::Srgba;
 
+use crate::Color;
 use crate::recolor::Palette;
-use crate::{Color, keep_model};
 
 /// The framework's colour for `c` (display sRGB).
 fn srgba(c: Color) -> Srgba {
@@ -16,9 +16,10 @@ fn srgba(c: Color) -> Srgba {
     Srgba::rgb(r, g, b)
 }
 
-/// `c` in the model of `orig`: how [`move_on_wheel`] writes a moved colour.
+/// The display color `c` in the model of `orig` ([`Color::from_display_rgb_in`]): how
+/// [`move_on_wheel`] writes a moved colour.
 pub fn in_model_of(orig: Color, c: Srgba) -> Color {
-    keep_model(orig, Color::rgb(c.r, c.g, c.b))
+    Color::from_display_rgb_in([c.r, c.g, c.b], orig.model())
 }
 
 /// The rule's name as the interface shows it.
@@ -287,6 +288,28 @@ mod tests {
         }
         // Five-colour rules are themes as they are.
         assert_eq!(theme(Harmony::Pentagram, red), apply(Harmony::Pentagram, red));
+    }
+
+    /// Under a working RGB space other than sRGB, a harmony color and a moved color show as the
+    /// display color the rule or the wheel gives, in every model that holds it.
+    #[test]
+    fn harmony_colors_show_as_the_rule_gives_them_under_a_wide_working_space() {
+        crate::tests::in_prophoto(|| {
+            let shows = |c: Color, want: [f32; 3]| {
+                let got = c.to_rgb();
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{c:?} shows {got:?}, not {want:?}");
+            };
+            for base in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
+                let want = Harmony::Triad.apply(srgba(base));
+                for (c, w) in apply(Harmony::Triad, base).into_iter().zip(want) {
+                    assert_eq!(c.model(), base.model());
+                    shows(c, [w.r, w.g, w.b]);
+                }
+                let mut moved = [base];
+                move_on_wheel(&mut moved, 0, [200.0, 0.4, 0.6], false);
+                shows(moved[0], crate::hsb_to_rgb([200.0, 0.4, 0.6]));
+            }
+        });
     }
 
     #[test]

@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use vectorcraft_doc::color::{Color, Paint, keep_model};
+use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
 
@@ -140,7 +140,7 @@ impl ColorMap {
                 let rgb = c.to_rgb();
                 let out = apply_rgb(run, rgb);
                 if !out.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-6) {
-                    *c = keep_model(*c, Color::rgb(out[0], out[1], out[2]));
+                    *c = Color::from_display_rgb_in(out, c.model());
                     *link = None;
                     *tint = 1.0;
                     changed = true;
@@ -574,6 +574,22 @@ mod tests {
         }
         let cmyk = Color::cmyk(0.1, 0.2, 0.3, 0.4);
         assert_eq!(map("adjust.levels", json!({})).apply(cmyk), cmyk, "an untouched colour keeps its exact values");
+    }
+
+    /// Under a working RGB space other than sRGB, an adjusted color shows as the adjustment of the
+    /// color it showed.
+    #[test]
+    fn an_adjusted_color_shows_as_worked_out_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let m = map("adjust.brightnessContrast", json!({"brightness": 20}));
+            for c in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
+                let (got, want) = (m.apply(c), m.apply_rgb(c.to_rgb()));
+                assert_eq!(got.model(), c.model());
+                assert!(close(got.to_rgb(), want), "{c:?}: {:?}, not {want:?}", got.to_rgb());
+            }
+        });
     }
 
     #[test]

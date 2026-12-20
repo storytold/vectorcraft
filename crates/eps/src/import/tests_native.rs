@@ -275,19 +275,28 @@ fn type_in_the_legacy_format_is_the_layers_own_and_the_page_has_text() {
 
 /// The warning about fonts that aren't available names the fonts of the type the document keeps,
 /// wherever it came from: type the editing copy sets in a font that isn't available is named
-/// though the page sets it in one that is, and type only the page sets in such a font is not.
+/// though the page sets it in one that is, and type only the page sets in such a font is not. A
+/// style that an available family lacks is named with its family (#12937).
 #[test]
 fn the_missing_fonts_warning_names_the_fonts_of_the_documents_type() {
     let page = |font: &str| format!("{}\n0 0 0 1 setcmykcolor /{font} findfont 12 scalefont setfont 10 50 moveto (Hi) show", page_square(10, 10));
     // `legacy_text` in `font`.
     let words = |font: &str| format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n0 0 0 1 k\n/_{font} 12 Tf\n(Hi) Tx\nTO");
-    for (on_page, in_copy, named) in [("Inter-Regular", "Nowhere-Bold", Some("Nowhere")), ("Nowhere-Bold", "Inter-Regular", None)] {
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Epsgap Sans", "Regular", "1.0", "EpsgapSans-Regular")).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let cases = [
+        ("Inter-Regular", "Nowhere-Bold", Some((vectorcraft_text::MISSING_FONTS_NOTE, "Nowhere"))),
+        ("Nowhere-Bold", "Inter-Regular", None),
+        ("EpsgapSans-Regular", "EpsgapSans-BlackCondensed", Some((vectorcraft_text::MISSING_STYLES_NOTE, "Epsgap Sans Black Condensed"))),
+        ("EpsgapSans-BlackCondensed", "EpsgapSans-Regular", None),
+    ];
+    for (on_page, in_copy, named) in cases {
         let art = native(&(layer("Art", true, &square(10, 10)) + &layer("Words", true, &words(in_copy))));
         let r = import(&eps(&page(on_page), &art)).unwrap();
         assert_eq!(names(&r.document), ["Art", "Words"], "{:?}", r.warnings);
         assert_eq!(text_of(&r.document.layers[1]).len(), 1, "{:?}", r.warnings);
-        let notes: Vec<&String> = r.warnings.iter().filter(|w| w.starts_with(super::MISSING_FONTS_NOTE)).collect();
-        let want: Vec<String> = named.iter().map(|f| format!("{}: {f}", super::MISSING_FONTS_NOTE)).collect();
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| vectorcraft_text::UnavailableFonts::is_note(w)).collect();
+        let want: Vec<String> = named.iter().map(|(note, font)| format!("{note}: {font}")).collect();
         assert_eq!(notes, want.iter().collect::<Vec<_>>(), "page {on_page}, editing copy {in_copy}: {:?}", r.warnings);
     }
 }
@@ -6924,6 +6933,54 @@ fn unread_group_holding_a_blank_threaded_frame_is_replaced() {
         assert!(read, "removed frame {removed}: {notes:?}");
         assert!(doc.text_threads.is_empty(), "removed frame {removed}: {:?} {notes:?}", doc.text_threads);
         assert_eq!(text_kinds(&doc), [("".to_string(), "area")], "removed frame {removed}: {notes:?}");
+    }
+}
+
+/// Type "TOP" on a path level from (10, 70) to (60, 70), then down to (70, 58), its frame's matrix
+/// `m` (its scales and slants, about the path's start): the layers and text document of a file.
+fn type_on_a_path_with_matrix(m: [f64; 4]) -> String {
+    let (a, b, c) = (canvas(10.0, 70.0), canvas(60.0, 70.0), canvas(70.0, 58.0));
+    let [xx, yx, xy, yy] = m;
+    let (dx, dy) = (a.0 - (xx * a.0 + xy * a.1), a.1 - (yx * a.0 + yy * a.1));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /2 [ {xx} {yx} {xy} {yy} {dx} {dy} ] /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let doc = document_of(&[path], &[story("TOP\\r", &[0], "/0 0", "/0 0 /1 24.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    native_with_text(&layer("Art", true, &(square(10, 10) + &text_object(0))), &doc)
+}
+
+/// A file without a page keeps type on a path that its frame stretches or slants, however little:
+/// nothing else draws it.
+#[test]
+fn stretched_type_on_a_path_comes_in_without_a_page() {
+    for m in [[1.0, 0.0, 0.0, 1.0], [0.99999, 0.0, 0.0, 1.0], [1.2, 0.0, 0.0, 1.0], [1.0, 0.0, 0.4, 1.0]] {
+        let (d, notes) = crate::ai_alone(&private(&type_on_a_path_with_matrix(m))).unwrap();
+        assert_eq!(text_kinds(&d), [("TOP".to_string(), "path")], "{m:?}: {notes:?}");
+        assert!(!notes.iter().any(|n| crate::is_loss(n)), "{m:?}: {notes:?}");
+        // The path is where the matrix carries it, and the type is stretched with it.
+        let t = text_of(&d.layers[0])[0];
+        let [xx, _, xy, yy] = m;
+        let b = t.bounds().unwrap();
+        let (width, height) = ((xx * 50.0).max(xx * 60.0 + xy * 12.0), yy * 12.0);
+        assert!((b.width() - width).abs() < 1e-6 && (b.height() - height).abs() < 1e-6, "{m:?}: {b:?}");
+        let [a, _, c, e, ..] = t.xf.as_coeffs();
+        assert!((a / e - xx / yy).abs() < 1e-3 && (c / e - xy / yy).abs() < 1e-3, "{m:?}: {:?}", t.xf);
+    }
+}
+
+/// With a page, stretched or slanted type on a path comes in as type that draws as the page does:
+/// the page's own type is taken for it, and the layers are kept.
+#[test]
+fn stretched_type_on_a_path_draws_as_its_page_does() {
+    // The canvas is y down and the page y up, so a slant changes sign.
+    for (m, font) in [([1.2, 0.0, 0.0, 1.0], "28.8 0 0 24"), ([1.0, 0.0, 0.4, 1.0], "24 0 -9.6 24")] {
+        let page =
+            format!("{}\n0 0 0 setrgbcolor /SourceSans3-Regular findfont [{font} 0 0] makefont setfont 10 70 moveto (TOP) show", page_square(10, 10));
+        let r = import(&eps(&page, &type_on_a_path_with_matrix(m))).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "{m:?}: {:?}", r.warnings);
+        assert_eq!(text_kinds(&r.document), [("TOP".to_string(), "path")], "{m:?}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{m:?}: {:?}", r.warnings);
     }
 }
 

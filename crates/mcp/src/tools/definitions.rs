@@ -137,7 +137,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "render_preview",
             "Render a preview",
-            "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096. The text block's `warnings`, when present, say an image couldn't be decoded or a Rasterize image was made at the resolution of the drawing around it, as a PNG export says.",
+            "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096. Linked images and placed documents are drawn from their files. The text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview.",
             obj(
                 json!({"max_side":{"type":"integer","minimum":1,"maximum":4096},"artboard":{"type":"integer","minimum":0,"description":"0-based artboard (default 0)"},"traceViews":{"type":"boolean","description":TRACE_VIEWS}}),
                 &[],
@@ -352,7 +352,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`); the text block's `warnings`, when present, say an image couldn't be decoded or a Rasterize image was made at the resolution of the drawing around it, as a PNG export says. With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
+            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`), with linked images and placed documents drawn from their files; the text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview. With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
             obj(
                 json!({
                     "path": string("Also write the PNG here"),
@@ -395,7 +395,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 json!({
                     "path": string("Destination; its extension picks the format (default: the document's own file)"),
                     "compress": {"type": "boolean", "description": "Native files: gzip the file (default: the useCompression preference)"},
-                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: the current one; 1 and 2 are never compressed)"},
+                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas; 1 and 2 are never compressed)"},
                     "preview": {"type": "boolean", "description": "Native files: embed a PNG of the first artboard, at most 1024 px (default: as last saved, else true; false leaves it out)"},
                     "precision": {"type": "integer", "minimum": 0, "maximum": vectorcraft_format::MAX_PRECISION, "description": "Native files: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact (default: exact)"},
                     "options": {"type": "object", "description": "The format's save options, passed through (see run_command document.formats); default: as last saved"},

@@ -50,6 +50,7 @@ pub mod rendered;
 
 pub(crate) mod material;
 pub use material::MATERIAL;
+mod material_textures;
 
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";
@@ -3341,6 +3342,8 @@ pub struct SolidMesh {
     /// The surface's Roughness and Metallic ([`MATERIAL`]); [`vectorcraft_three_d::Material::DEFAULT`]
     /// for the 3D (Classic) effects.
     pub material: vectorcraft_three_d::Material,
+    /// The applied library surface, with its texture keys and mapping.
+    pub surface: Option<Arc<vectorcraft_doc::SurfaceMaterial>>,
     /// The projection that takes the mesh's points to where the effect draws them on the page;
     /// `None` when it is not known.
     pub projection: Option<vectorcraft_three_d::MeshProjection>,
@@ -3352,7 +3355,15 @@ impl SolidMesh {
     /// A mesh painted `color` in Normal blending, with no graphics, in the default material, with no
     /// projection.
     pub fn plain(mesh: Mesh, color: [f32; 4]) -> Self {
-        Self { mesh, color, graphics: None, material: vectorcraft_three_d::Material::DEFAULT, projection: None, blend: BlendMode::Normal }
+        Self {
+            mesh,
+            color,
+            graphics: None,
+            material: vectorcraft_three_d::Material::DEFAULT,
+            surface: None,
+            projection: None,
+            blend: BlendMode::Normal,
+        }
     }
 }
 
@@ -3455,6 +3466,7 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
     let p = crate::merged_params(&fx.id, &fx.params);
     let view = view_options(&p);
     let material = material::of(&fx.id, &p);
+    let surface = material::surface(&fx.id, &p).map(Arc::new);
     let mut out = vec![];
     // A solid's parts with and without graphics count together against the limit.
     let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): (Mesh, _), (paint, opacity, blend): (&Paint, f32, BlendMode), bounds: Rect| {
@@ -3463,7 +3475,7 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
         }
         split_graphics(&fx.id, &p, bounds, mesh, (mesh_color(paint, opacity), opacity))
             .into_iter()
-            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, projection, blend, ..part }, limit))
+            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, surface: surface.clone(), projection, blend, ..part }, limit))
     };
     if is_plane(&fx.id) {
         for s in shapes {

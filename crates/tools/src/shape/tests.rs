@@ -1519,6 +1519,27 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
     assert!((a - on_a).hypot() < 0.15 && (b - on_b).hypot() < 0.15, "{a:?} {b:?}, want {on_a:?} {on_b:?}");
 }
 
+/// The common tangent of a circle and an ellipse that a blend draws turned touches the ellipse where
+/// it is drawn, whichever of the two the line starts on.
+#[test]
+fn a_line_takes_the_tangent_of_a_turned_blend_key_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = doc_with_paths(vec![circle(Point::new(300.0, 100.0), 40.0)]);
+    // Stored 80 wide and 40 high about (100, 100), drawn 40 wide and 80 high.
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(60.0, 80.0, 140.0, 120.0));
+    let key = Node::path(d.alloc_id(), ellipse, Appearance::default_art());
+    add_turned_blend_key(&mut d, key);
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (on_ellipse, on_circle) = (Point::new(100.0, 60.0), Point::new(300.0, 60.0));
+    // 30° round from the top of each.
+    let (from_ellipse, from_circle) = (Point::new(110.0, 100.0 - 20.0 * 3f64.sqrt()), Point::new(280.0, 100.0 - 20.0 * 3f64.sqrt()));
+    for (press, start, end) in [(from_ellipse, on_ellipse, on_circle), (from_circle, on_circle, on_ellipse)] {
+        let ((a, b), _) = line_drag(&c, press, Point::new(200.0, 50.0), end + Vec2::new(0.4, 0.4), Mods::default());
+        assert!((a - start).hypot() < 0.05 && (b - end).hypot() < 0.05, "{a:?} {b:?}, want {start:?} {end:?}");
+    }
+}
+
 /// No tangent snap when the second path bends inward somewhere (a crescent), or when the press
 /// snapped to an anchor of other art lying beside the first circle: the start stays where the
 /// press put it.

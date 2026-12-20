@@ -306,7 +306,8 @@ pub(in crate::ai_editing) fn unbaked_blends(doc: &Document) -> HashSet<NodeId> {
 /// Whether blend `spec` of `keys` matches its closed contours as a blend without stored matches
 /// would ([`BlendSpec::matches`]).
 fn keeps_fresh_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
-    blend_matches(keys, spec) == blend_matches(keys, &BlendSpec { matches: vec![], ..spec.clone() })
+    let (kept, fresh) = (blend_matches(keys, spec), blend_matches(keys, &BlendSpec { matches: vec![], ..spec.clone() }));
+    kept.len() == fresh.len() && kept.iter().zip(&fresh).all(|(k, f)| k.same_steps(f))
 }
 
 /// Does the reader read stroke `s`'s dashes back as they are (`read/ops.rs`' `d`): at most 64

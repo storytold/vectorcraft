@@ -880,6 +880,23 @@ fn set_bounds_sizes_the_box_a_shadow_reaches() {
 }
 
 #[test]
+fn set_bounds_sizes_the_box_a_shadow_in_symbol_art_reaches() {
+    let mut s = session();
+    let square = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(10.0, 10.0, 5.0), None);
+    run(&mut s, "select.set", json!({"ids": [square.0]}));
+    let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Shadowed"}))["id"].as_u64().unwrap());
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 215.0, 215.0));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0}));
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert!(near(v, Rect::new(100.0, 100.0, 300.0, 215.0), 1e-6), "{v:?}");
+    // The shadow keeps its 10 pt offset and 5 pt blur.
+    let width = geometric(&s, id).width();
+    assert!((width - 185.0).abs() < 1e-6, "{width}");
+}
+
+#[test]
 fn the_rotated_box_takes_in_the_turned_shadow() {
     let mut s = session();
     let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(0.0, 0.0, 6.0), None);
