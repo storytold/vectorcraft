@@ -223,13 +223,14 @@ impl KeptKey {
     }
 }
 
-/// Art boxes, nesting depths and the name index measured by boxes made by
+/// Art boxes, nesting depths, outlined layers and the name index measured by boxes made by
 /// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
 struct Kept {
     key: KeptKey,
     names: Option<Arc<SymbolNames>>,
     measured: HashMap<String, Option<ArtBox>>,
     depths: HashMap<String, Option<usize>>,
+    outlined_layers: HashMap<String, bool>,
 }
 
 /// How many sets of symbols [`Document::kept_symbol_boxes`] keeps measurements for on each thread:
@@ -280,6 +281,7 @@ impl Drop for KeptBoxes<'_> {
         let b = &self.boxes;
         let mut measured = b.measured.take();
         let mut depths = b.depths.take();
+        let mut outlined_layers = b.outlined_layers.take();
         if let Some(other) = self.also {
             for (name, a) in other.measured.borrow().iter() {
                 measured.entry(name.clone()).or_insert(*a);
@@ -287,9 +289,12 @@ impl Drop for KeptBoxes<'_> {
             for (name, d) in other.depths.borrow().iter() {
                 depths.entry(name.clone()).or_insert(*d);
             }
+            for (name, o) in other.outlined_layers.borrow().iter() {
+                outlined_layers.entry(name.clone()).or_insert(*o);
+            }
         }
         measured.retain(|_, a| a.is_none_or(|a| !a.sliced));
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths };
+        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -301,6 +306,9 @@ impl Drop for KeptBoxes<'_> {
                     }
                     for (name, d) in other.depths {
                         kept.depths.entry(name).or_insert(d);
+                    }
+                    for (name, o) in other.outlined_layers {
+                        kept.outlined_layers.entry(name).or_insert(o);
                     }
                 }
                 k.insert(0, kept);
@@ -370,7 +378,13 @@ impl Document {
                 if copy {
                     let e = k.get(i)?;
                     let key = KeptKey { symbols: e.key.symbols.clone(), guides: e.key.guides.clone(), inputs };
-                    Some(Kept { key, names: e.names.clone(), measured: e.measured.clone(), depths: e.depths.clone() })
+                    Some(Kept {
+                        key,
+                        names: e.names.clone(),
+                        measured: e.measured.clone(),
+                        depths: e.depths.clone(),
+                        outlined_layers: e.outlined_layers.clone(),
+                    })
                 } else {
                     Some(k.remove(i))
                 }
@@ -385,6 +399,7 @@ impl Document {
                 }
                 *boxes.measured.get_mut() = e.measured;
                 *boxes.depths.get_mut() = e.depths;
+                *boxes.outlined_layers.get_mut() = e.outlined_layers;
                 e.key
             }
             None => KeptKey::of(self, inputs),
@@ -411,6 +426,8 @@ thread_local! {
     pub(crate) static SYMBOLS_READ: Cell<usize> = const { Cell::new(0) };
     /// How many art boxes [`SymbolBoxes::art`] has measured on this thread.
     static ART_BOXES_MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// How many symbols' art [`SymbolBoxes::outlines_a_layer`] has walked on this thread.
+    static OUTLINED_LAYERS_SOUGHT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// How many symbol entries name indexing and inline graph validation have read on this thread
@@ -993,6 +1010,8 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(known) = self.outlined_layers.borrow().get(name) {
             return *known;
         }
+        #[cfg(test)]
+        OUTLINED_LAYERS_SOUGHT.with(|c| c.set(c.get() + 1));
         let holds = self.symbol_art(name).is_some_and(|art| {
             art.try_walk(&mut |n| {
                 let outlined = match &n.kind {
@@ -2530,6 +2549,32 @@ mod tests {
         let first = art_boxes_measured(clicks);
         assert_eq!(first, 10, "each symbol's art box measured once");
         assert_eq!(art_boxes_measured(clicks), 0, "art boxes measured again");
+    }
+
+    /// Hovers look for a layer whose Preview is off in each symbol's art once, and again when the
+    /// art changes.
+    #[test]
+    fn hit_tests_look_for_outlined_layers_once_while_the_symbols_stay_the_same() {
+        use crate::hit::{self, HitOptions};
+        let mut d = ten_symbols();
+        let sought = |d: &Document| {
+            let before = OUTLINED_LAYERS_SOUGHT.with(Cell::get);
+            for i in 0..10 {
+                assert!(hit::hit_test(d, Point::new(40.0 * f64::from(i) + 20.0, 20.0), HitOptions::default()).is_some(), "instance {i} is hit");
+            }
+            OUTLINED_LAYERS_SOUGHT.with(Cell::get) - before
+        };
+        assert_eq!(sought(&d), 10, "each symbol's art walked once");
+        assert_eq!(sought(&d), 0, "art walked again");
+        assert!(!d.kept_symbol_boxes().outlines_a_layer("S 1"));
+        let mut layer = Node::layer(d.alloc_id(), "Off", crate::LayerColor::Preset(2));
+        if let NodeKind::Layer { children, preview, .. } = &mut layer.kind {
+            children.push(d.symbols[1].art.clone());
+            *preview = false;
+        }
+        d.symbols[1].art = Arc::new(layer);
+        assert!(d.kept_symbol_boxes().outlines_a_layer("S 1"), "the changed art is walked again");
+        assert!(!d.kept_symbol_boxes().outlines_a_layer("S 2"));
     }
 
     #[test]
