@@ -3346,6 +3346,30 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn reserved_named_glyphs_are_rejected_by_save_and_outline_audit() -> crate::Result<()> {
+        let doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
+        for name in ["uni0041", "space", "uni0020"] {
+            let mut doc = doc.clone();
+            doc.artboards[1].name = format!("glyph:{name}").into();
+            let features = Features {
+                variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some(name.into()) }],
+                ..Default::default()
+            };
+            assert!(outline_audit(&doc, "", 800, false, 50, &features).is_err(), "{name}");
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            let result = session.execute("document.setFontSettings", &json!({"family":"Variation Test", "features":features}));
+            assert!(result.is_err(), "{name}");
+            assert!(!session.doc()?.doc.unknown.contains_key(KEY));
+        }
+        let mut doc = doc;
+        doc.artboards[1].name = "glyph:uni0042".into();
+        assert!(named_glyph_artboards(&doc).is_ok(), "An unused nominal-style name can identify an alternate");
+        Ok(())
+    }
+
     #[test]
     fn saved_unicode_variation_sequences_drive_native_font_export() -> crate::Result<()> {
         let mut doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
