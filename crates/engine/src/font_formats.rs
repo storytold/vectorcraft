@@ -7,6 +7,9 @@ use write_fonts::tables::glyf::Bbox;
 impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         self.plan.anchors.validate_export()?;
+        if !self.named_glyphs.is_empty() {
+            return Err("Named glyph export requires an explicit OpenType variation mapping.".into());
+        }
         match format {
             "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),

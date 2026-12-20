@@ -171,7 +171,8 @@ pub fn outline_audit(
         }
     };
     let glyphs = advances.into_iter().map(|(ch, advance)| (ch, (BezPath::new(), advance))).collect();
-    let mut letters = Letters { baseline: baseline as i16, glyphs, plan: Default::default(), fitted_offsets: Default::default() };
+    let mut letters =
+        Letters { baseline: baseline as i16, glyphs, named_glyphs: Default::default(), plan: Default::default(), fitted_offsets: Default::default() };
     build_glyphs(&mut letters, shapes, &composed, auto_space, margin, features, &mut issues);
     // Export gives glyphs with custom metrics their advance before it builds components.
     let mut metric_error = None;
@@ -203,6 +204,7 @@ pub fn outline_audit(
     .then(|| Letters {
         baseline: letters.baseline,
         glyphs: letters.glyphs.clone(),
+        named_glyphs: Default::default(),
         plan: Default::default(),
         fitted_offsets: letters.fitted_offsets.clone(),
     });
@@ -502,6 +504,7 @@ fn failing_recipes(letters: &Letters, features: &Features, remaining: &[(char, S
             plan: Default::default(),
             baseline: letters.baseline,
             glyphs: letters.glyphs.clone(),
+            named_glyphs: Default::default(),
             fitted_offsets: letters.fitted_offsets.clone(),
         };
         crate::font_components::apply(&mut copy, text, &features.base_anchors, &features.mark_anchors, None, true, placement).err()

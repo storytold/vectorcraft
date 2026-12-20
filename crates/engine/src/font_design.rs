@@ -4,6 +4,7 @@ pub struct Letters {
     pub(crate) plan: crate::font_opentype::Plan,
     pub(crate) baseline: i16,
     pub(crate) glyphs: BTreeMap<char, (BezPath, u16)>,
+    pub(crate) named_glyphs: BTreeMap<String, (BezPath, u16)>,
     pub(crate) fitted_offsets: BTreeMap<char, f64>,
 }
 
@@ -17,7 +18,7 @@ impl std::ops::Deref for Letters {
 #[cfg(test)]
 impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     fn from(entries: [(char, (BezPath, u16)); N]) -> Self {
-        Self { baseline: 800, glyphs: entries.into(), plan: Default::default(), fitted_offsets: BTreeMap::new() }
+        Self { baseline: 800, glyphs: entries.into(), named_glyphs: BTreeMap::new(), plan: Default::default(), fitted_offsets: BTreeMap::new() }
     }
 }
 
