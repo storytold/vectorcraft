@@ -1292,6 +1292,8 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         warichu_gap: _,
         warichu_scale: _,
         warichu_align: _,
+        warichu_chars_before: _,
+        warichu_chars_after: _,
         digits,
         // A mark glyph moves by its own run's values ([`shape_segment`]), so a mark keeps its
         // letter whatever they are.
@@ -1364,7 +1366,9 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
             || (a.warichu_lines == b.warichu_lines
                 && a.warichu_gap == b.warichu_gap
                 && a.warichu_scale == b.warichu_scale
-                && a.warichu_align == b.warichu_align))
+                && a.warichu_align == b.warichu_align
+                && a.warichu_chars_before == b.warichu_chars_before
+                && a.warichu_chars_after == b.warichu_chars_after))
 }
 
 /// Do text runs in styles `a` and `b` shape alike, so that they are shaped as one piece of text?
@@ -1437,6 +1441,8 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         warichu_gap: _,
         warichu_scale: _,
         warichu_align: _,
+        warichu_chars_before: _,
+        warichu_chars_after: _,
         digits,
         diacritic_horizontal: _,
         diacritic_vertical: _,

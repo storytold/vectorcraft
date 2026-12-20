@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, Dash, LineCap, Node};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Dash, LineCap, Node};
 
 use crate::*;
 
@@ -142,6 +142,33 @@ fn a_graphic_style_clicked_with_nothing_selected_styles_the_next_object() {
     let q = run(&mut s, "appearance.newArt", json!({}));
     assert_eq!((q["appearance"]["items"].as_array().unwrap().len(), q["graphicStyle"].clone()), (6, Value::Null));
     assert!(s.execute("graphicStyle.apply", &json!({"name": name, "ids": []})).is_err(), "explicit ids that match nothing");
+}
+
+/// A style added (Alt-click) with nothing selected goes on top of the fill and stroke new art has.
+#[test]
+fn a_style_added_to_new_art_keeps_the_paints_under_it_and_its_own() {
+    let mut s = session();
+    painted(&mut s, 0.0, "#ff8800", "#0000ff", 3.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Orange"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 7}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Orange", "add": true}));
+    let id = rect(&mut s, 120.0);
+    let ap = &node(&s, id).appearance;
+    let paints = |fill: bool| ap.items.iter().filter(|it| it.is_fill() == fill).map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+    assert_eq!(paints(true), [solid("#00ff00"), solid("#ff8800")]);
+    assert_eq!(paints(false), [solid("#ff0000"), solid("#0000ff")]);
+    let widths: Vec<f64> = ap.items.iter().filter_map(|it| if let AppearanceItem::Stroke(st) = it { Some(st.width) } else { None }).collect();
+    assert_eq!(widths, [7.0, 3.0]);
+
+    // An `add` that is not true or false is refused, not read as false.
+    run(&mut s, "select.none", json!({}));
+    let before = run(&mut s, "appearance.newArt", json!({}));
+    assert!(s.execute("graphicStyle.apply", &json!({"name": "Orange", "add": "true"})).is_err());
+    assert_eq!(run(&mut s, "appearance.newArt", json!({})), before);
 }
 
 /// A rectangle with this fill, stroke and weight, selected.
@@ -890,6 +917,54 @@ fn switching_documents_keeps_the_earlier_patterns_for_undo() {
     assert!(is_pattern(&s.paint.fill, "Polka Dots"));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.paint.fill, white);
+}
+
+/// Document Color Mode converts the stand-in fill and rows without choosing another paint.
+#[test]
+fn converting_the_color_mode_of_a_document_without_the_pattern_keeps_it_for_its_own_document() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    let look = s.new_art();
+    s.paint.appearance = Some(look);
+    s.set_active(1);
+    let red = s.paint.fill.clone();
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    let converted = s.paint.fill.clone();
+    assert_ne!(converted, red, "the stand-in is converted");
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    assert_eq!(s.paint.fill, converted, "in a third document without the pattern");
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    assert!(is_pattern(&s.paint.appearance.as_ref().unwrap().fill_paint(), "Polka Dots"));
+
+    // Undo of the conversion leaves the pattern for the return too.
+    s.set_active(1);
+    run(&mut s, "edit.undo", json!({}));
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+}
+
+/// Conversion and its undo preserve the paint kept behind a live pattern.
+#[test]
+fn color_mode_conversion_and_undo_preserve_the_paint_kept_behind_the_pattern() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let red = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, red);
+    s.set_active(0);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, red);
 }
 
 #[test]

@@ -506,29 +506,12 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
     let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
-    // As a PNG export: linked images and placed documents drawn from their files, not the
-    // previews saved for them.
-    let (full, linked) = super::place::document::full_documents(doc);
-    let _reads = full.use_prepared_placed_reads();
-    let failed = vectorcraft_render::decode_failures();
-    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
+    // As a PNG export draws it (linked images and placed documents from their files, not the
+    // previews saved for them), with the notes it gives.
+    let (rendered, warnings) =
+        super::rasterfx::with_png_export_warnings(doc, region, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
-    // As a PNG export says, in its order: type on the artboard that doesn't fit its frame, an image
-    // the renderer couldn't decode (missing from the render), type in a missing font or style (drawn
-    // in another one), and linked files drawn from their previews.
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
-    if let Some(w) = super::rasterfx::undecoded_warning(failed) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::fonts::substitution_warning(&full) {
-        warnings.push(w);
-    }
-    warnings.extend(linked);
     let rendered = rendered.to_straight();
     let flat = |px: &[u8; 4]| {
         let a = u32::from(px[3]);
@@ -970,7 +953,9 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
+    let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
@@ -992,8 +977,9 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let previous_next_id = turned.doc.peek_next_id();
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
-    st.history.redo.push(turned);
-    st.history.trim();
+    st.history.push_redo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -1044,7 +1030,9 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
+    let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
@@ -1069,8 +1057,9 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     st.svg_source_targets.extend(e.svg_source_targets);
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
-    st.history.undo.push(turned);
-    st.history.trim();
+    st.history.push_undo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -1107,16 +1096,17 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc_mut()?;
     let cleared = st.history.undo.len() + st.history.redo.len();
-    st.history.undo.clear();
-    st.history.redo.clear();
+    st.history.clear_steps();
     if let Some(last) = &mut st.last_selection_cmd {
         last.undone_target = None;
     }
     if let Some(group) = &mut st.undo_group {
         group.redo.clear();
         group.earlier_redo.clear();
+        group.symbol_edit_return = Default::default();
         group.undone_target = None;
     }
+    st.prune_bookmarks();
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }

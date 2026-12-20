@@ -639,7 +639,8 @@ impl FontFace {
     /// delta for it. A font without `VVAR` takes the advance delta from the `gvar` deltas of the
     /// glyph's top and bottom phantom points, and a font whose `VVAR` has no top side bearing deltas
     /// takes the origin from the top phantom point: the default top plus the top side bearing, moved
-    /// by its delta
+    /// by its delta. A font with neither top side bearing deltas nor phantom points (`CFF2`
+    /// outlines) takes the glyph's top at the location plus its top side bearing
     /// (<https://learn.microsoft.com/en-us/typography/opentype/spec/vvar>,
     /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gvar>).
     /// `None` when the font has no vertical metrics (`vhea`/`vmtx`), or they make no sense.

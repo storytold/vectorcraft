@@ -728,7 +728,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         Some(se) => se.back_isolation,
         None => s.doc()?.isolation,
     };
-    let id = s.edit("Redefine Symbol", |d, sel| {
+    let id = crate::cmd::symboledit::edit_out(s, editing, "Redefine Symbol", |d, sel| {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
@@ -800,7 +800,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.end_text_edit();
     }
     let label = if names.len() == 1 { "Delete Symbol" } else { "Delete Symbols" };
-    s.edit(label, |d, sel| {
+    crate::cmd::symboledit::edit_out(s, editing, label, |d, sel| {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
