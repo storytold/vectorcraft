@@ -683,7 +683,7 @@ fn outlining_type_in_perspective_keeps_inline_graphics_below_own_stroke() {
     assert!(before.iter().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })));
 }
 
-/// Type in perspective that clips is outlined flat, as it clips on the canvas.
+/// Type in perspective that clips is outlined on its plane, where it clips on the canvas.
 #[test]
 fn outlining_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
     use vectorcraft_render::effects::clip_outline;
