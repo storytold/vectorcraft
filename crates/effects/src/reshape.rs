@@ -993,7 +993,7 @@ fn try_paint_type_piece<E>(
 
 /// Does `xf` keep angles and scale every direction alike (a move, a rotation, a uniform scale or a
 /// reflection), without flattening?
-fn is_similarity(xf: Affine) -> bool {
+pub(crate) fn is_similarity(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     let (x, y) = (a.hypot(b), c.hypot(d));
     let tol = 1e-9 * x.max(y);
@@ -1467,7 +1467,7 @@ fn separate_clip_with<E>(
 }
 
 /// Remove clipping type's paint while keeping its glyphs and object effects.
-fn clear_clipping_text_paint(n: &mut Node) {
+pub(crate) fn clear_clipping_text_paint(n: &mut Node) {
     if let NodeKind::Text(t) = &mut n.kind {
         t.type_path_paint = None;
         for r in &mut t.runs {

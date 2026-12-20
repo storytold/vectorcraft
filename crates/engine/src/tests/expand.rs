@@ -2199,6 +2199,38 @@ fn outlining_painted_clipping_type_keeps_its_paint() {
     }
 }
 
+/// Clipping type's stroke stays outside its glyph region after geometry effects.
+#[test]
+fn outlining_uneven_clipping_type_with_offset_keeps_its_region() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let (art, t) = (backdrop(&mut s), type_at(&mut s, 120.0, "HI"));
+    let g = clip(&mut s, t, art);
+    apply(&mut s, t, OFFSET);
+    s.edit("Scale and stroke the type", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+        t.xf *= craft_geom::Affine::scale_non_uniform(1.25, 0.8);
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 12.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut unstroked = node(&s, g);
+    let first = std::sync::Arc::make_mut(&mut unstroked.children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut first.kind else { panic!("type") };
+    for r in &mut t.runs {
+        r.style.stroke = Paint::None;
+    }
+    let want = region(&unstroked);
+    assert_same_region("live stroked type", region(&node(&s, g)), want);
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "type.createOutlines", json!({}));
+    let outlined = first_clip(&node(&s, g)).unwrap();
+    assert_same_region("outlined stroked type", region(&outlined), want);
+}
+
 /// Hidden type that clips paints nothing, and its outlines paint nothing either.
 #[test]
 fn outlining_hidden_clipping_type_paints_nothing() {
