@@ -1915,6 +1915,205 @@ fn the_task_bar_shows_a_stroke_chip_beside_fill() {
     }
 }
 
+/// An opted-in Task Bar opens the floating palette for the chosen proxy and leaves a closed Swatches panel closed.
+#[test]
+fn the_task_bar_paint_palette_opens_at_its_chip_when_enabled() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [r], "color": "#334455"})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [r], "color": "#2244cc"})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("window.panel.close", json!({"panel": "swatches"})).unwrap();
+    let old: vectorcraft_engine::Prefs = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(serde_json::to_value(old).unwrap()["taskBarPaintPopover"], json!(false));
+    let old_file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 2}}).to_string();
+    app.run("prefs.import", json!({"data": old_file})).unwrap();
+    assert_eq!(app.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap(), json!(2.0));
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarPaintPopover"})).unwrap(), json!(false));
+    let saved = app.run("prefs.export", json!({})).unwrap()["data"].clone();
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    app.run("prefs.import", json!({"data": saved})).unwrap();
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarPaintPopover"})).unwrap(), json!(false));
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    let restored: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::to_value(&app.session.prefs).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap()["taskBarPaintPopover"], json!(true));
+    on_canvas(&mut app, |rig| {
+        rig.click("Stroke");
+        assert!(!rig.app().session.fill_active);
+        assert!(rig.app().ui.paint_popover.is_some());
+        assert!(!crate::panel_docking::showing(&rig.app().ui, "swatches"));
+        rig.click("Stroke");
+        assert!(rig.app().ui.paint_popover.is_none(), "a second click closes the same palette");
+        rig.click("Fill");
+        assert!(rig.app().session.fill_active);
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.click("Red, #ed1c24");
+        let (fill, stroke) = crate::panels::current_paints(&rig.app());
+        assert_eq!(fill.color().unwrap().to_hex(), "#ed1c24", "the palette recolors the Fill");
+        assert_eq!(stroke.color().unwrap().to_hex(), "#2244cc", "the other proxy is unchanged");
+    });
+}
+
+/// Gradient and Shift-click use the same views as the other Fill and Stroke chips.
+#[test]
+fn the_task_bar_paint_palette_follows_gradient_and_mixer_choices() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+    app.run("paint.setFill", json!({"ids": [r], "gradient": gradient})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.target("Color stop 1 of 2").is_some(), "the gradient's stop editor opens");
+        rig.click_with("Fill", Modifiers::SHIFT);
+        assert!(rig.app().ui.paint_popover.is_some(), "the palette stays open in the mixer");
+        assert!(rig.target("Color stop 1 of 2").is_none(), "the mixer replaces the stop editor");
+        let mixer = rig.target("Color Mixer (Shift-click the chip)").expect("the mixer toggle is shown");
+        assert_eq!(rig.fx.tree().toggled_of(mixer.node), Some(craft::behavior::Mixed::Same(true)), "the Color Mixer is selected");
+        rig.click("Fill");
+        assert!(rig.target("Color stop 1 of 2").is_some(), "a plain click returns to the gradient");
+    });
+}
+
+/// The floating palette changes the selected characters, keeping both the Type edit and the other characters' color.
+#[test]
+fn the_task_bar_paint_palette_recolors_only_the_edited_characters() {
+    let mut app = app();
+    let t = edited_type(&mut app, "type");
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 5}));
+    let NodeKind::Text(before) = kind(&app, t) else { panic!("text expected") };
+    let before = before.runs[0].style.fill.clone();
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        rig.click("Red, #ed1c24");
+    });
+    assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(t), 2, 5)));
+    let NodeKind::Text(after) = kind(&app, t) else { panic!("text expected") };
+    assert_eq!(after.runs.len(), 2);
+    assert_eq!(after.runs[0].text, "He");
+    assert_eq!(after.runs[0].style.fill, before);
+    assert_eq!(after.runs[1].text, "llo");
+    assert_eq!(after.runs[1].style.fill.color().unwrap().to_hex(), "#ed1c24");
+}
+
+/// Hiding the bar or turning its palette preference off dismisses an open palette instead of reopening it later.
+#[test]
+fn the_task_bar_paint_palette_closes_when_its_host_goes_away() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("window.taskBar", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.app().run("window.taskBar", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "showing the bar does not reopen its palette");
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("app.home", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "Home dismisses the palette");
+        rig.app().ui.home = None;
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "returning to the document does not reopen its palette");
+        rig.click("Stroke");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("window.taskBar.actions", json!({"action": "stroke", "visible": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "hiding a chip dismisses its own palette");
+        rig.app().run("window.taskBar.actions", json!({"action": "stroke", "visible": true})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.click("Stroke");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("prefs.set", json!({"key": "taskBarPaintPopover", "value": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.app().run("window.panel.close", json!({"panel": "swatches"})).unwrap();
+        rig.click("Stroke");
+        assert!(crate::panel_docking::showing(&rig.app().ui, "swatches"), "the normal docked route returns");
+    });
+}
+
+/// Another document with a visible bar has no palette carried over from the previous document.
+#[test]
+fn the_task_bar_paint_palette_does_not_follow_other_documents() {
+    let mut app = app();
+    for index in 0..2 {
+        if index != 0 {
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        }
+        let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+        app.select_tool("selection");
+        select(&mut app, &[r]);
+    }
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("document.activate", json!({"index": 0})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the other document has a visible bar");
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.app().run("document.activate", json!({"index": 1})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the original bar returns");
+        assert!(rig.app().ui.paint_popover.is_none());
+    });
+}
+
+/// A second view of the same document has its own bar. Its chip must not inherit the first view's open palette.
+#[test]
+fn the_task_bar_paint_palette_stays_with_its_originating_view() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        let first = crate::doc_windows::current(&rig.app()).unwrap();
+        rig.app().run("window.newWindow", json!({})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the second view has a bar");
+        assert!(rig.app().ui.paint_popover.is_none());
+        crate::doc_windows::show_window(&mut rig.app(), first);
+        assert!(rig.target("Fill").is_some(), "the first view's bar returns");
+        assert!(rig.app().ui.paint_popover.is_none(), "its old palette stays closed");
+    });
+}
+
+/// A command that changes the active proxy dismisses a palette hanging from the previous proxy.
+#[test]
+fn the_task_bar_paint_palette_dismisses_when_the_active_proxy_changes() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [r], "color": "#334455"})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [r], "color": "#2244cc"})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("paint.toggleActive", json!({"fill": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "a Fill palette must not edit Stroke");
+        rig.click("Stroke");
+        rig.click("Red, #ed1c24");
+        let (fill, stroke) = crate::panels::current_paints(&rig.app());
+        assert_eq!(fill.color().unwrap().to_hex(), "#334455");
+        assert_eq!(stroke.color().unwrap().to_hex(), "#ed1c24");
+    });
+}
+
 /// The Fill and Stroke chips show the paints the proxies show: a group's painted art, and "?" where
 /// the selected objects' paints differ. A click on a chip shows Swatches wherever it is, closed included.
 #[test]

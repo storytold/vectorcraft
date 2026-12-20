@@ -452,7 +452,7 @@ pub(super) fn preflight_context<'a>(
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
-fn areas(pv: &PrintPreview) -> Vec<Rect> {
+pub(super) fn areas(pv: &PrintPreview) -> Vec<Rect> {
     printed_areas_with_transforms(pv).into_iter().map(|(area, _)| area).collect()
 }
 
@@ -687,9 +687,17 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let tile_images =
         postscript && !bitmap && flattener.is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
-    let mut notes = super::printadvanced::PrepareNotes::default();
-    let prepared =
-        super::printadvanced::prepare_noting(PRINT, doc, &set, &s.prefs.flattener_presets, s.prefs.black_output == "rich", postscript, &mut notes)?;
+    let mut prepared_notes = super::printadvanced::PreparedNotes::default();
+    let prepared = super::printadvanced::prepare_noting(
+        PRINT,
+        doc,
+        &set,
+        &s.prefs.flattener_presets,
+        s.prefs.black_output == "rich",
+        postscript,
+        &mut prepared_notes,
+    )?;
+    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: prepared_losses } = prepared_notes;
     let path = str_param(p, "path");
     // The type is read before raster effects and Print as Bitmap turn it into images.
     let which = set.print_layers;
@@ -712,14 +720,18 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         }
         let r = vectorcraft_pdf::print(printed, &PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), ..Default::default() })
             .map_err(|e| pdf_error(PRINT, e))?;
-        // What the job loses comes first, then the notes on the options.
-        notes.losses.retain(|w| !r.warnings.contains(w));
-        warnings.extend(notes.losses);
-        warnings.extend(r.warnings);
+        // What the job loses comes first, then the notes on the options. Preparing the art and the
+        // PDF writer can both report the same loss.
+        for w in &prepared_losses {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
-        warnings.extend(notes.settings);
+        warnings.extend(bitmap_notes);
         let mut reply = json!({ "pages": r.pages, "format": "pdf", "warnings": warnings });
         if let Some((copies, collate)) = copies {
             reply["pages"] = json!(laid_out.pages);
@@ -733,7 +745,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         return write_or_return(path, &r.bytes, reply);
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
-    let mut setting_notes = notes.settings;
+    let mut setting_notes = bitmap_notes;
     let data = data.unwrap_or(match set.graphics.data_format {
         PrintDataFormat::Ascii => DataFormat::Ascii,
         PrintDataFormat::Binary => DataFormat::Binary,
@@ -790,7 +802,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
-    for w in notes.losses.iter().chain(&plan.warnings).chain(&out.warnings) {
+    for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }

@@ -694,16 +694,21 @@ fn blend_cost(keys: &[Arc<Node>], spec: &crate::BlendSpec) -> usize {
         .fold(keys_cost, |total, (pair, steps)| total.saturating_add(steps.saturating_mul(blend_step_cost(&pair[0], &pair[1]))))
 }
 
+/// Bound the objects held by one step using the same member pairs as interpolation.
 fn blend_step_cost(a: &Node, b: &Node) -> usize {
+    if let Some(pairs) = crate::blend::member_pairs_of(a, b) {
+        return pairs.into_iter().fold(1usize, |total, (a, b)| {
+            let cost = match (a, b) {
+                (Some(x), Some(y)) => blend_step_cost(x, y),
+                // An unmatched member interpolates against its collapsed copy, so it can expand as a
+                // pair of itself does (a compound split into one member per contour).
+                (Some(n), None) | (None, Some(n)) => blend_step_cost(n, n).max(n.count_with_masks()),
+                (None, None) => 0,
+            };
+            total.saturating_add(cost)
+        });
+    }
     match (&a.kind, &b.kind) {
-        // Paired groups may retain members from both keys.
-        (NodeKind::Group { children: a, clip: ac }, NodeKind::Group { children: b, clip: bc }) if ac == bc && (!ac || a.len() == b.len()) => {
-            let paired = a.iter().zip(b).map(|(a, b)| blend_step_cost(a, b)).sum::<usize>();
-            // An unmatched member interpolates against its collapsed copy, so it can expand as a
-            // pair of itself does (a compound split into one member per contour).
-            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| blend_step_cost(n, n).max(n.count_with_masks())).sum::<usize>();
-            1 + paired + rest
-        }
         // Compound interpolation can split the contours into individual members.
         (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
             let contours = |nodes: &[Arc<Node>]| nodes.iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
