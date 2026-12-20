@@ -406,8 +406,8 @@ fn shaper_sources_are_no_targets() {
     assert!(!gives_corner(&Targets::for_handle(&d, face)));
     assert!(!object_boxes(&d, &[face], false).contains(&Rect::new(0.0, 300.0, 150.0, 400.0)), "the source shapes' bounds");
     let near = Rect::new(146.0, 296.0, 154.0, 304.0);
-    assert!(!gives_corner(&Targets::points_near(&d, &[g], near)));
-    assert!(gives_corner(&Targets::points_near(&d, &[b], near)));
+    assert!(!gives_corner(&Targets::near(&d, &[g], near, true, false, false)));
+    assert!(gives_corner(&Targets::near(&d, &[b], near, true, false, false)));
 }
 
 /// Art inside a hidden group or layer is no target, even while its own visibility is on: not
@@ -420,6 +420,7 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
+    let square_id = square.id;
     let mut inner = Node::group(d.alloc_id(), vec![Arc::new(square)]);
     inner.visible = false;
     let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
@@ -434,7 +435,10 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     assert!(!gives(&Targets::collect(&d, &[], None), corner));
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None), corner));
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), corner));
-    assert!(!gives(&Targets::points_near(&d, &[g], Rect::new(296.0, 296.0, 304.0, 304.0)), corner));
+    // From the shown group around it, and from the square itself, still selected.
+    for root in [g, square_id] {
+        assert!(!gives(&Targets::near(&d, &[root], Rect::new(296.0, 296.0, 304.0, 304.0), true, false, false), corner));
+    }
     // The shown rectangle on the same layer still is one, until the layer is hidden.
     let shown = Point::new(100.0, 100.0);
     assert!(gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), shown));

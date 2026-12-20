@@ -85,8 +85,9 @@ pub struct Targets {
     pub(super) xs: Vec<(f64, Point, Kind)>,
     pub(super) ys: Vec<(f64, Point, Kind)>,
     /// Path segments and their control bounds, which a point lands on ("path"): gathered only for
-    /// dragged anchors ([`Self::for_anchor_drag`]) and selections moved by an anchor
-    /// ([`Self::for_move_by_anchor`]).
+    /// dragged anchors ([`Self::for_anchor_drag`]), drawn points ([`Self::for_drawing`]), selections
+    /// moved by an anchor ([`Self::for_move_by_anchor`]) and a transform tool's reference point
+    /// ([`Self::near`], [`Self::for_reference_point`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
     /// Artwork lines for angle guides, retaining whether each is a guide path.
     pub(super) angle_segments: Vec<(Line, bool)>,
@@ -510,6 +511,14 @@ fn glyph_box(g: &vectorcraft_text::PositionedGlyph, bb: &Rect) -> [Point; 4] {
     corners(local).map(|p| g.xf * p)
 }
 
+/// Segment `seg` of `sp` as a target ([`Targets::segments`]): its control bounds, and a straight
+/// one as a line, so a point lands on it exactly.
+fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
+    let c = sp.segment(seg);
+    let bounds = Rect::from_points(c.p0, c.p1).union_pt(c.p2).union_pt(c.p3);
+    (bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) })
+}
+
 impl Targets {
     pub fn collect(doc: &Document, exclude: &[NodeId], visible: Option<Rect>) -> Self {
         Self::collect_inner(doc, exclude, None, visible, Gather::Bounds, HitOptions::default())
@@ -912,10 +921,7 @@ impl Targets {
             if moving(seg) || moving((seg + 1) % n) {
                 continue;
             }
-            let c = sp.segment(seg);
-            let bounds = Rect::from_points(c.p0, c.p1).union_pt(c.p2).union_pt(c.p3);
-            // A straight one as a line, so the point lands on it exactly.
-            self.segments.push((bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) }));
+            self.segments.push(segment_target(sp, seg));
             *budget -= 1;
         }
     }
@@ -1144,24 +1150,56 @@ impl Targets {
         t.index()
     }
 
+    /// Targets for a transform tool's dragged reference point: all the art, the selection included
+    /// (it stays where it is), its path segments too, and the ruler guides. Guide objects count
+    /// unless the guides are hidden, and art on template layers unless the templates are hidden.
+    pub(crate) fn for_reference_point(cx: &ToolContext) -> Self {
+        let mut hidden = vec![];
+        if cx.hide_templates || !cx.guides_visible {
+            let left_out = |n: &Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
+            walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| hidden.extend(left_out(n).then_some(n.id)));
+        }
+        Self::collect_inner(cx.doc, &hidden, None, None, Gather::Segments, HitOptions::default()).with_rulers(cx)
+    }
+
     /// Anchors and centres of the visible leaves under `roots` (the roots included) whose bounds
-    /// reach into `near`. Nothing inside a hidden group or layer counts.
-    pub(super) fn points_near(doc: &Document, roots: &[NodeId], near: Rect) -> Self {
+    /// reach into `near`, and with `segments` the path segments that may reach into it. A leaf
+    /// under two of the roots counts once, so its segments do not cross themselves. Nothing inside
+    /// a hidden group or layer counts, nor with `skip_guides` the guide objects, nor with
+    /// `skip_templates` anything on a template layer.
+    pub(super) fn near(doc: &Document, roots: &[NodeId], near: Rect, segments: bool, skip_guides: bool, skip_templates: bool) -> Self {
+        let mut templates = HashSet::new();
+        let mut layers: Vec<_> = if skip_templates { doc.layers.iter().collect() } else { vec![] };
+        while let Some(l) = layers.pop() {
+            if l.is_template() {
+                templates.insert(l.id);
+            } else {
+                layers.extend(l.children().into_iter().flatten().filter(|c| c.is_layer()));
+            }
+        }
+        let on_template = |id: NodeId| !templates.is_empty() && doc.ancestry(id).is_some_and(|a| a.iter().any(|l| templates.contains(l)));
         let mut t = Targets::default();
+        let mut seen = HashSet::new();
+        let reaches = |b: &Rect| b.x0 <= near.x1 && b.x1 >= near.x0 && b.y0 <= near.y1 && b.y1 >= near.y0;
         let mut push = |c: &Node| {
-            if c.is_container() {
+            if c.is_container() || (skip_guides && c.is_guide()) || !seen.insert(c.id) {
                 return;
             }
             let Some(b) = c.geometric_bounds() else { return };
-            if b.x0 > near.x1 || b.x1 < near.x0 || b.y0 > near.y1 || b.y1 < near.y0 {
+            if !reaches(&b) {
                 return;
             }
             if let NodeKind::Path { path, .. } = &c.kind {
                 t.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)));
+                if segments {
+                    for sp in &path.subpaths {
+                        t.segments.extend((0..sp.segment_count()).map(|seg| segment_target(sp, seg)).filter(|(b, _)| reaches(b)));
+                    }
+                }
             }
             t.points.push((b.center(), Kind::Center));
         };
-        for n in roots.iter().filter_map(|id| doc.node(*id)).filter(|n| n.visible) {
+        for n in roots.iter().filter(|id| doc.is_visible(**id) && !on_template(**id)).filter_map(|id| doc.node(*id)) {
             let m = drawn_transform(doc, n.id);
             let root = if m == Affine::IDENTITY {
                 Cow::Borrowed(n)
@@ -1171,7 +1209,7 @@ impl Targets {
                 Cow::Owned(root)
             };
             push(&root);
-            with_drawn_children(&root, |ch| walk_but(ch, &HashSet::new(), &mut push));
+            with_drawn_children(&root, |ch| walk_but(ch, &templates, &mut push));
         }
         t.index()
     }

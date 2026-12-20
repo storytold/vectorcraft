@@ -91,19 +91,6 @@ pub(crate) fn app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, ra
     })
 }
 
-/// [`app_frame`], failing the test when the app panicked in it. The app catches a panic in its work or its UI (the
-/// replay audit's report of a difference among them) and shows it in the status bar. The status is read right after
-/// each of the two, before a command the frame fired can write another one.
-pub(crate) fn sound_app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, raw: egui::RawInput) -> egui::FullOutput {
-    let unpanicked = |app: &crate::VectorcraftApp| assert!(!app.ui.status.starts_with("Internal error:"), "{}", app.ui.status);
-    part_frame(app, ctx, raw, |app, ui| {
-        app.tick(ui.ctx());
-        unpanicked(app);
-        app.ui(ui);
-        unpanicked(app);
-    })
-}
-
 /// [`app_frame`] with `draw` showing part of the window in place of the whole app.
 pub(crate) fn part_frame(
     app: &mut crate::VectorcraftApp,
@@ -130,6 +117,14 @@ pub(crate) fn part_frame_uploads(
     let out = ctx.run_ui(raw, |ui| draw(app, ui));
     run_fired(app, ctx);
     out
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+/// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
+/// report of a difference (`craft::ui::testing::audit_replays`) included.
+#[track_caller]
+pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
+    panic!("the app caught a panic: {msg}")
 }
 
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the
