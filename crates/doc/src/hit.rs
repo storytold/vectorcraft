@@ -146,6 +146,15 @@ pub fn set_image_paint(f: ImagePaint) {
     let _ = IMAGE_PAINT.set(f);
 }
 
+/// Converts text into its painted glyph paths for hits beyond its geometric box.
+/// Text shaping and outlining are supplied by the effects crate.
+static TEXT_OUTLINE: OnceLock<fn(&Node) -> Option<Node>> = OnceLock::new();
+
+/// Register the text outliner used to test character strokes outside a symbol's box.
+pub fn set_text_outline(f: fn(&Node) -> Option<Node>) {
+    let _ = TEXT_OUTLINE.set(f);
+}
+
 /// Adds the geometry and raster effects of a symbol instance's active fill and stroke to the fills
 /// and strokes that paint in the art it is given, the instance's art in the symbol's coordinates,
 /// as the canvas adds them to the art it draws. Every object keeps its place in the art, so the
@@ -2852,7 +2861,18 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                     return Some(hit);
                 }
             }
-            n.geometric_bounds_with(symbols).filter(|b| b.inflate(opt.tol, opt.tol).contains(p))?;
+            if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+                // In a symbol's art, the character strokes can paint beyond the text's box.
+                // Test the painted glyph paths there rather than accepting the whole reach box.
+                if ArtOnly::on() && !opt.outline && !opt.fill_only
+                    && let NodeKind::Text(t) = &n.kind
+                    && t.char_stroke_reach() > 0.0
+                    && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(n))
+                {
+                    return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
+                }
+                return None;
+            }
             match &n.kind {
                 NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
                 NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
