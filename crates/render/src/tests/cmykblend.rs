@@ -1417,8 +1417,8 @@ fn display_inks_matches_canvas_between_table_nodes() {
 #[test]
 fn transparent_bitmap_pattern_source_preserves_white_overprint() {
     use vectorcraft_color::cms::ProofSetup;
-    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::AppearanceItem;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
 
     for discard_white in [false, true] {
         let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
@@ -1430,7 +1430,8 @@ fn transparent_bitmap_pattern_source_preserves_white_overprint() {
         let mut pattern = PatternDef::new("Overprint tile", vec![Arc::new(black), Arc::new(white)]);
         pattern.tile = area;
         document.patterns.push(pattern);
-        let mut owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Overprint tile"), Paint::None, 0.0));
+        let mut owner =
+            Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Overprint tile"), Paint::None, 0.0));
         let AppearanceItem::Fill(fill) = &mut owner.appearance.items[0] else { panic!("pattern fill") };
         fill.effects.push(transparent_bitmap());
         add(&mut document, owner);

@@ -38,10 +38,18 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
-/// Rasterize banding and coverage opacity settings, document raster effects PPI, plate tables,
+/// Rasterize banding, coverage opacity and overprint preview settings, document raster effects PPI, plate tables,
 /// neutral mark reference and visibility probe.
-type TileKey =
-    (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool, bool, bool, bool, u64), Option<u64>, (bool, u8), Option<(u8, bool)>);
+type TileKey = (
+    String,
+    u64,
+    Ink,
+    std::mem::Discriminant<ColorMode>,
+    (bool, bool, bool, bool, bool, bool, bool, u64),
+    Option<u64>,
+    (bool, u8),
+    Option<(u8, bool)>,
+);
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
 /// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
