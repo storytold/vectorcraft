@@ -82,10 +82,10 @@ fn page(content: &str) -> Vec<u8> {
     vectorcraft_testkit::pdf::pdf(&[PdfPage { resources: HELVETICA.into(), ..PdfPage::new(100.0, 100.0, content) }], None)
 }
 
-/// The outline of glyph `c` drawn at 24 pt from (x, 50), in PDF operators (y up), stroked.
-fn outline(c: char, x: f64) -> String {
+/// The outline of glyph `c` drawn at 24 pt from (x, y), in PDF operators (y up), stroked.
+fn outline(c: char, x: f64, y: f64) -> String {
     let opts = ImportOptions { text_as: TextAs::Outlines, ..Default::default() };
-    let d = import_with_report(&page(&format!("BT /F1 24 Tf {x} 50 Td ({c}) Tj ET")), &opts).unwrap().document;
+    let d = import_with_report(&page(&format!("BT /F1 24 Tf {x} {y} Td ({c}) Tj ET")), &opts).unwrap().document;
     let mut p: Option<BezPath> = None;
     d.walk(|n| {
         if let NodeKind::Path { path, .. } = &n.kind {
@@ -111,7 +111,7 @@ fn outline(c: char, x: f64) -> String {
 #[test]
 fn a_stroke_written_as_stroked_glyph_outlines_is_the_types_stroke() {
     // "Hi": the H is 722 units wide in Helvetica.
-    let strokes = format!("0 0 1 RG 0.5 w {}{}", outline('H', 10.0), outline('i', 10.0 + 0.722 * 24.0));
+    let strokes = format!("0 0 1 RG 0.5 w {}{}", outline('H', 10.0, 50.0), outline('i', 10.0 + 0.722 * 24.0, 50.0));
     let text = "BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET ";
     for (content, below) in [(format!("{text}{strokes}"), false), (format!("{strokes}{text}"), true)] {
         let d = import(&page(&content)).unwrap();
@@ -127,7 +127,7 @@ fn a_stroke_written_as_stroked_glyph_outlines_is_the_types_stroke() {
         assert_eq!(ap.contents_at(), usize::from(below), "a stroke drawn first paints below the characters");
     }
     // A stroke that isn't on the glyphs stays a path.
-    let d = import(&page(&format!("{text}0 0 1 RG 0.5 w {}", outline('H', 40.0)))).unwrap();
+    let d = import(&page(&format!("{text}0 0 1 RG 0.5 w {}", outline('H', 40.0, 50.0)))).unwrap();
     assert_eq!(d.layers[0].children().unwrap().len(), 2);
 }
 
@@ -138,8 +138,8 @@ fn a_stroke_on_the_type_of_a_moved_ai_page_is_still_the_types_stroke() {
     let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
     let content = format!(
         "0 g -70 10 80 20 re f BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET 0 0 1 RG 0.5 w {}{}",
-        outline('H', 10.0),
-        outline('i', 10.0 + 0.722 * 24.0)
+        outline('H', 10.0, 50.0),
+        outline('i', 10.0 + 0.722 * 24.0, 50.0)
     );
     let pages = [("0 g 10 10 20 20 re f", String::new()), (content.as_str(), HELVETICA.to_string())].map(|(c, resources)| PdfPage {
         entries: ai.into(),
@@ -157,7 +157,7 @@ fn a_stroke_on_the_type_of_a_moved_ai_page_is_still_the_types_stroke() {
 fn glyphs_each_followed_by_their_stroked_outline_stay_one_object() {
     // Type on a path is written glyph by glyph: each glyph, then its outline stroked in the same
     // colour (a shadow under the type).
-    let glyph = |c: char, x: f64, stroke: &str| format!("BT 0 0 1 rg /F1 24 Tf {x} 50 Td ({c}) Tj ET {stroke} 0.5 w {}", outline(c, x));
+    let glyph = |c: char, x: f64, stroke: &str| format!("BT 0 0 1 rg /F1 24 Tf {x} 50 Td ({c}) Tj ET {stroke} 0.5 w {}", outline(c, x, 50.0));
     let i_at = 10.0 + 0.722 * 24.0;
     let d = import(&page(&(glyph('H', 10.0, "0 0 1 RG") + &glyph('i', i_at, "0 0 1 RG")))).unwrap();
     let art = d.layers[0].children().unwrap();
@@ -404,7 +404,9 @@ fn each_joined_line_keeps_its_own_spacing() {
     let t = texts(&import(&bytes).unwrap());
     assert_eq!(plain(&t), ["Hooks\nopen"]);
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
-    for (g, want) in laid.glyphs.iter().filter(|g| g.byte > 5).zip(&lines[1..]) {
+    let glyphs: Vec<_> = laid.glyphs.iter().filter(|g| g.byte > 5).collect();
+    assert_eq!(glyphs.len(), 4);
+    for (g, want) in glyphs.iter().zip(&lines[1..]) {
         let at = (t[0].xf * g.origin).x;
         assert!((at - f64::from(want.0)).abs() < 0.05, "a glyph is at {at}, not {}", want.0);
     }
@@ -477,7 +479,7 @@ const SOURCE_SANS_H: &str = "/Font << /F1 << /Type /Font /Subtype /TrueType /Bas
 
 #[test]
 fn lines_join_where_one_object_draws_what_they_did() {
-    let fade = "/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> >> /Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 \
+    let fade = "/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> /G1 << /BM /Multiply >> >> /Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 \
                 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >> ";
     for (what, state, step, want) in [
         ("opaque lines apart", "", 12, 1),
@@ -485,6 +487,8 @@ fn lines_join_where_one_object_draws_what_they_did() {
         ("see-through lines apart", "/G0 gs", 12, 1),
         // Each line shows through the other where they overlap; one object fades as a whole.
         ("see-through lines drawn over each other", "/G0 gs", 6, 2),
+        ("blended lines apart", "/G1 gs", 12, 1),
+        ("blended lines drawn over each other", "/G1 gs", 6, 2),
         ("stroked lines apart", "0 0 1 RG 0.5 w 2 Tr", 12, 1),
         // The second line's letters cover the first one's stroke.
         ("stroked lines drawn over each other", "0 0 1 RG 0.5 w 2 Tr", 6, 2),
@@ -503,6 +507,57 @@ fn lines_join_where_one_object_draws_what_they_did() {
     let content = "BT /F1 10 Tf /Pattern cs /P0 scn 20 80 Td (Tackle) Tj 0 g 0 -12 Td (Hooks) Tj 0 -12 Td (Swivels) Tj 0 -12 Td (Leads) Tj ET";
     let page = PdfPage { resources: format!("{fade}{HELVETICA}"), ..PdfPage::new(100.0, 100.0, content) };
     assert_eq!(plain(&texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap())), ["Tackle", "Hooks\nSwivels\nLeads"]);
+}
+
+#[test]
+fn lines_filled_with_a_tiling_pattern_stay_lines() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (H) Tj 0 -12 Td (H) Tj ET";
+    let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap());
+    assert_eq!(plain(&t), ["H", "H"]);
+    assert_eq!(t.iter().filter(|t| matches!(t.first_style().fill, Paint::Pattern { .. })).count(), 2);
+}
+
+#[test]
+fn unwrapped_lines_stay_lines_when_unpainted_or_painted_in_different_ways() {
+    for (first, second) in [(3, 3), (0, 1)] {
+        let content = format!("BT /F1 10 Tf {first} Tr 20 60 Td (HHH) Tj {second} Tr 0 -12 Td (HHH) Tj ET");
+        let page = PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 100.0, &content) };
+        let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+        assert_eq!(plain(&t), ["HHH", "HHH"], "{first} Tr, {second} Tr");
+    }
+}
+
+#[test]
+fn lines_with_a_stroke_on_their_glyph_outlines_join_only_with_plain_paint() {
+    let gradient = "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                    /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >> >>";
+    // Each line is followed by its glyphs' outlines, stroked alike.
+    for (stroke, expected) in [("/Pattern CS /P0 SCN", vec!["Hi", "Hi"]), ("0 0 1 RG", vec!["Hi\nHi"])] {
+        let line = |y| {
+            format!("BT 1 0 0 rg /F1 24 Tf 10 {y} Td (Hi) Tj ET {stroke} 0.5 w {}{}", outline('H', 10.0, y), outline('i', 10.0 + 0.722 * 24.0, y))
+        };
+        let content = line(50.0) + &line(20.0);
+        let page = PdfPage { resources: format!("{gradient} {HELVETICA}"), ..PdfPage::new(100.0, 100.0, &content) };
+        let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+        let art = d.layers[0].children().unwrap();
+        assert_eq!(art.len(), expected.len(), "{stroke}: {art:?}");
+        assert_eq!(plain(&texts(&d)), expected);
+        for n in art {
+            let [AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { panic!("{:?}", n.appearance) };
+            if stroke.starts_with("/Pattern") {
+                assert!(matches!(st.paint, Paint::Gradient(_)));
+            } else {
+                assert_eq!(st.paint.color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+            }
+            assert!((st.width - 0.5).abs() < 1e-6);
+        }
+    }
 }
 
 #[test]
