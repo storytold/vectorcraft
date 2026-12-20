@@ -18,9 +18,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Font Outlines",
             [],
             None,
-            "{path, characters} or {name, dataBase64, characters} opens an editable drawing with the selected characters from one TTF, OTF, WOFF 1.0, or WOFF2 font. WOFF and WOFF2 data may expand to at most 32 MiB; a WOFF2 font collection is rejected. Enter 1 to 256 distinct characters with outlines. The drawing saves the normalized advances and left bearings. A TrueType composite with inherited metrics saves its inherited advance and the positioned outline's left bearing. Inline data records no source path. Export to a different file to preserve the original font.",
+            "{path, characters, faceIndex?, collectionSha256?} or {name, dataBase64, characters, faceIndex?, collectionSha256?} opens an editable drawing with selected characters from one TTF, OTF, WOFF 1.0, or WOFF2 font, or a physical face in a TTC or OTC collection. A collection requires faceIndex from document.fontCollectionFaces; collectionSha256, when supplied, must match the collection's current bytes. WOFF and WOFF2 data may expand to at most 32 MiB; a WOFF2 font collection is rejected. Enter 1 to 256 distinct characters with outlines. The drawing saves the normalized advances and left bearings. A TrueType composite with inherited metrics saves its inherited advance and the positioned outline's left bearing. Inline data records no source path. Export to a different file to preserve the original font.",
             always,
             crate::font_import::command
+        ),
+        cmd!(
+            query "document.fontCollectionFaces",
+            "Font Collection Faces",
+            [],
+            None,
+            "{path} or {name, dataBase64} lists the physical faces of a TTC or OTC up to 32 MiB in collection order, without creating a drawing or installing fonts. Returns {collection: true, sha256, faces: [{index, family: text|null, style: text|null, namesPartial: bool, format: ttf|otf|null}]} or {collection: false} for a standalone file. Use index and sha256 as faceIndex and collectionSha256 when importing. Format is the indicated supported outline kind, not a guarantee of valid glyph outlines.",
+            always,
+            crate::font_import::list_faces
         ),
         cmd!(
             query "document.groupKerning",
