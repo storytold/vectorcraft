@@ -1224,6 +1224,64 @@ fn an_ordinary_batch_read_follows_the_font_reflow_range() {
     assert_eq!([a, b, c].map(|id| text(&s, id).plain_text()).concat(), story);
 }
 
+#[test]
+fn a_failed_history_first_batch_restores_the_font_reflow_range() {
+    check_failed_history_first_batch("Relayout Failed History Batch Sans", false);
+}
+
+#[test]
+fn a_failed_history_first_batch_warns_when_the_font_reflow_range_is_locked() {
+    check_failed_history_first_batch("Relayout Failed History Locked Sans", true);
+}
+
+fn check_failed_history_first_batch(family: &str, locked: bool) {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
+    let p = json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
+    if locked {
+        s.execute("object.lock", &json!({"ids": [c]})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let middle = text(&s, b).plain_text();
+    let selected = middle.split_whitespace().last().unwrap();
+    let start = middle.rfind(selected).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": start + selected.len()}));
+    assert_eq!(s.tool_options()["editing"], json!(b));
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, family);
+    let error = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "edit.undo", "params": {}},
+            {"command": "select.set", "params": {"ids": [999999]}}
+        ]}),
+    );
+    assert!(error.is_err(), "the later step must fail: {error:?}");
+    assert_eq!(s.doc().unwrap().uid, uid);
+    assert_eq!([a, b, c].map(|id| text(&s, id).plain_text()).concat(), story);
+    let options = s.tool_options();
+    if locked {
+        assert_eq!(options["editing"], Value::Null);
+        assert!(s.doc().unwrap().selection.is_empty());
+        assert_eq!(s.poll_fonts_with_warning().1, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
+    } else {
+        assert_eq!(options["editing"], json!(c), "the original selected word moved into the last frame");
+        let start = options["start"].as_u64().unwrap() as usize;
+        let end = options["end"].as_u64().unwrap() as usize;
+        assert_eq!(&text(&s, c).plain_text()[start..end], selected);
+        assert_eq!(s.poll_fonts_with_warning().1, None);
+    }
+}
+
 /// Select All in threaded type selects the whole story; type flowing again in the fonts now leaves
 /// it selected.
 #[test]
