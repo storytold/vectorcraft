@@ -799,6 +799,12 @@ impl<'a> SymbolBoxes<'a> {
         self.geometric_work_limit_hit() || self.preview_work_limited.get()
     }
 
+    /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
+    /// work they allow once that limit was hit, and the objects placed through 9-slice guides.
+    pub fn bounds_work_used(&self) -> u64 {
+        (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get())
+    }
+
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
     pub(crate) fn charge_repeat_measurement(&self, work: u64) -> Option<()> {
         if self.exact_geometry { self.charge_geometric_work(work) } else { Some(()) }
