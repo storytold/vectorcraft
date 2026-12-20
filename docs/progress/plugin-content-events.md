@@ -1,17 +1,22 @@
 # Plug-in document content events (#2188, item 20452)
 
-Source implementation adds the additive `document.changed` generic event and
-`document` panel subscription at the existing API level. The detector uses
-`DocState::same_content` and the existing bounded delivery queue. Panel
-refreshes keep independent content and selection baselines and share the
-existing quarter-second budget. Automatic document answers cannot run commands.
+The additive `document.changed` generic event and `document` panel subscription
+use the existing API level and bounded dispatcher. Content detection uses
+`DocState::same_content`. Panel refreshes retain independent content and selection
+baselines and share the existing quarter-second budget. Automatic document
+answers cannot run commands.
 
-Behavioral coverage uses repository-generated synthetic WAT fixtures and
-controlled egui time. Tests cover settled artwork and resource edits, undo and
-redo, canceled and committed previews, non-content changes, refresh scheduling,
-document switches and command refusal.
+Repository-generated WAT fixtures and controlled egui time cover settled artwork
+and resource edits, undo and redo, canceled and committed previews, non-content
+changes, refresh scheduling, document switches and command refusal. Separate
+counterfactuals demonstrate missing delivery, coalescing, read-only enforcement
+and subscription admission before checking the implemented behavior.
 
-Verification pending on the build host. No tests or builds ran in this
-source-only worktree. Baseline acceptance, detector and read-only guard
-counterfactuals, exact red/green runs and peer merge-tree verification remain
-pending.
+On the Linux build host, all 313 plug-in package tests and 23,776 engine/UI library
+tests passed. The latter run reported 17 skipped tests and one leaky PSD-reading
+case counted as passed. Native application and platform accessibility checks were
+not run. Document lifecycle and theme notifications remain separate work.
+
+Strict Clippy with warnings denied, workspace test compilation, formatting and
+the repository test-lint, brand, layer, asset, shard and UI-command checks passed
+on the build host. No builds or tests ran in the source worktree.
