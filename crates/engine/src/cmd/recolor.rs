@@ -2537,12 +2537,21 @@ mod tests {
         });
     }
 
+    /// These direct image-read fixtures use exact sRGB ColorKeys. Scope the conversion so
+    /// concurrent document-profile tests cannot change the working space underneath them.
+    fn read_images_in_srgb(theme: &mut Theme) -> usize {
+        use vectorcraft_color::cms;
+
+        let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || theme.read_images())
+    }
+
     fn read_one_image_clip_budget() {
         let d = Document::new(100.0, 100.0);
         let red = blob([255, 0, 0, 255], 64);
         let mut t = Theme::new(&d);
         t.images = (0..3).map(|_| clipped(&red, 64.0, 3000)).collect();
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested > 0 && tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, RED));
     }
@@ -2596,7 +2605,7 @@ mod tests {
         let whole = ImageRead { clip: None, ..clipped(&corner, 64.0, 4) };
         // The red read leaves 6,400 elements of work; 3,200 elements a pixel leave two pixels.
         t.images = vec![clipped(&red, 64.0, 3900), whole, clipped(&corner, 64.0, 3200)];
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, BLUE), "the read outside clip groups samples the whole image");
     }
@@ -2610,7 +2619,7 @@ mod tests {
         let (red, blue) = (blob([255, 0, 0, 255], 64), blob([0, 0, 255, 255], 64));
         let mut t = Theme::new(&d);
         t.images = vec![clipped(&red, 64.0, 3900), clipped(&blue, 64.0, 5000), clipped(&blue, 64.0, 2000)];
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, BLUE), "the read that fits is read");
     }
@@ -2624,7 +2633,7 @@ mod tests {
         let (red, blue) = (blob([255, 0, 0, 255], 64), blob([0, 0, 255, 255], 64));
         let mut t = Theme::new(&d);
         t.images = vec![clipped(&red, 64.0, 3900), clipped(&blue, 64.0, 100_000)];
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, RED));
         assert!(!has(&t, BLUE), "the blue image is past the limit");
