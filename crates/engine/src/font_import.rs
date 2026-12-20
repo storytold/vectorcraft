@@ -87,8 +87,9 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
             let index = face_index.ok_or("Choose a face from the font collection.")?;
             // Direct imports and the face chooser accept the same bounded collection directories.
             let faces = craft_font_store::list_collection_faces(bytes).map_err(|error| error.to_string())?;
-            if faces.get(index as usize).is_none() {
-                return Err("The font file has no face at that index.".into());
+            let face = faces.get(index as usize).ok_or("The font file has no face at that index.")?;
+            if face.sfnt_format.is_none() {
+                return Err("The selected face has no supported TrueType or OpenType outlines.".into());
             }
             index
         }
@@ -380,6 +381,36 @@ mod tests {
             assert!(session.execute(CMD, &json!({"name": "Family.ttc", "dataBase64": data, "characters": "A", "faceIndex": 0})).is_err());
             assert_eq!(session.documents().len(), before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_collection_import_rejects_a_face_disabled_by_the_chooser() -> Result<(), String> {
+        use write_fonts::{FontBuilder, types::Tag};
+
+        let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
+        let font = FontRef::new(&source).map_err(|error| error.to_string())?;
+        let mut builder = FontBuilder::new();
+        for record in font.table_directory().table_records() {
+            let tag = record.tag();
+            if tag != Tag::new(b"loca") {
+                let table = font.table_data(tag).ok_or("Missing fixture table")?;
+                builder.add_raw(tag, table.as_bytes().to_vec());
+            }
+        }
+        let unsupported = builder.build();
+        let packed = craft_font_store::encode_font_collection(&[&source, &unsupported], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let data = vectorcraft_format::base64_encode(&packed);
+        let mut session = crate::Session::new();
+        let listed = session.execute(LIST_CMD, &json!({"name":"Family.ttc","dataBase64":data})).map_err(|error| error.to_string())?;
+        assert_eq!(listed["faces"][0]["format"], "ttf");
+        assert!(listed["faces"][1]["format"].is_null());
+        let before = session.documents().len();
+        let error = session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":1})).expect_err("Unsupported face");
+        assert!(error.to_string().contains("The selected face has no supported TrueType or OpenType outlines."));
+        assert_eq!(session.documents().len(), before);
+        session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":0})).map_err(|error| error.to_string())?;
+        assert_eq!(session.documents().len(), before + 1);
         Ok(())
     }
 

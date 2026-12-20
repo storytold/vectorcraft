@@ -436,8 +436,9 @@ file names in `files`.
 
 Open **Type > Create Font** with or without a drawing. Under
 **Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a standalone TTF, OTF, WOFF 1.0, or WOFF2 file. The
-editor creates a new drawing with a separate artboard for each character
+then choose a TTF, OTF, WOFF 1.0, WOFF2, TTC, or OTC file. For a collection,
+choose a supported face before importing. The editor creates a new drawing
+with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
@@ -453,6 +454,13 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+For TTC or OTC, call `document.fontCollectionFaces` with the same file
+input. The result has `collection`, and for a collection, `sha256` and
+`faces` with each face's index, family, style, format and partial-name
+indicator. A face with a null format cannot be imported. Pass the chosen
+zero-based `faceIndex` to `document.importFontOutlines` and optionally
+`collectionSha256` from the listing to reject a changed collection.
+Standalone fonts accept only index zero or an omitted index.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
 and the most bytes the rebuilt font can take, which is checked before the
@@ -461,7 +469,7 @@ font collection is rejected, and so is a WOFF2 file that lists a table twice
 or gives a table a transform version the format does not define. A
 transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
 glyph bounds, and a font with short `loca` offsets keeps them.
-In the web build, **Choose TTF, OTF, WOFF, or WOFF2** checks the chosen
+In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC** checks the chosen
 file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
