@@ -633,7 +633,8 @@ impl Studio {
                     "components": self.features.components,
                     "baseAnchors": self.features.base_anchors,
                     "markAnchors": self.features.mark_anchors,
-                    "trueTypeBearings": self.features.true_type_bearings
+                    "trueTypeBearings": self.features.true_type_bearings,
+                    "variationSequences": self.features.variation_sequences
                 }
             });
             let result = app.session.execute("document.auditFontOutlines", &params).map_err(|e| match e {

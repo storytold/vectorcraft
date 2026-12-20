@@ -906,11 +906,11 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         Some(Value::Object(features)) => {
             if features.keys().any(|key| {
                 !TEXT_FEATURES.iter().any(|(name, _)| name == key)
-                    && !matches!(key.as_str(), "intermediateMasters" | "glyphMetrics" | "trueTypeBearings")
+                    && !matches!(key.as_str(), "intermediateMasters" | "glyphMetrics" | "trueTypeBearings" | "variationSequences")
             }) {
                 return Err(bad(
                     CMD,
-                    "The audit accepts only weightMasters, intermediateMasters, glyphMetrics, components, baseAnchors, markAnchors and trueTypeBearings as features.",
+                    "The audit accepts only weightMasters, intermediateMasters, glyphMetrics, components, baseAnchors, markAnchors, trueTypeBearings and variationSequences as features.",
                 ));
             }
             Some(features)
@@ -959,6 +959,10 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         if let Some(value) = source.get("glyphMetrics") {
             features.glyph_metrics =
                 serde_json::from_value(value.clone()).map_err(|_| bad(CMD, "glyphMetrics must map characters to an advance and a left bearing."))?;
+        }
+        if let Some(value) = source.get("variationSequences") {
+            features.variation_sequences = serde_json::from_value(value.clone())
+                .map_err(|_| bad(CMD, "variationSequences must be a list of base, selector and optional glyph mappings."))?;
         }
         features.true_type_bearings = match source.get("trueTypeBearings") {
             None | Some(Value::Null) => None,
