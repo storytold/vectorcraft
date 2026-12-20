@@ -367,6 +367,39 @@ mod filter_tests {
     use super::*;
 
     #[test]
+    fn downscaled_map_edges_follow_each_repeat_axis() {
+        let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(4, 4, |x, y| {
+            image::Rgba([if x == 3 { 255 } else { 0 }, if y == 3 { 255 } else { 0 }, 0, 255])
+        }));
+        for u in [MaterialWrap::Repeat, MaterialWrap::Clamp, MaterialWrap::Mirror] {
+            for v in [MaterialWrap::Repeat, MaterialWrap::Clamp, MaterialWrap::Mirror] {
+                let surface = SurfaceMaterial { wrap: [u, v], ..Default::default() };
+                let filtered = surface.filtered_map(&source, MaterialMapRole::Normal, true, [2, 2]).unwrap();
+                let first = filtered.get_pixel(0, 0).0;
+                let last = filtered.get_pixel(1, 1).0;
+                let first_expected = [u, v].map(|wrap| if wrap == MaterialWrap::Repeat { 0.125 } else { 0.0 });
+                let last_expected = [u, v].map(|wrap| if wrap == MaterialWrap::Repeat { 0.375 } else { 3.0 / 7.0 });
+                assert!(first[..2].iter().zip(first_expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{u:?}, {v:?}: {first:?}");
+                assert!(last[..2].iter().zip(last_expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{u:?}, {v:?}: {last:?}");
+            }
+        }
+
+        // Non-integral reduction with the filter's temporary axes exchanged in the wide case.
+        for [w, h] in [[5, 1], [1, 5]] {
+            let axis = usize::from(w == 1);
+            let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([if [x, y][axis] == 4 { 255 } else { 0 }, 0, 0, 255])
+            }));
+            let mut wrap = [MaterialWrap::Clamp; 2];
+            wrap[axis] = MaterialWrap::Repeat;
+            let surface = SurfaceMaterial { wrap, ..Default::default() };
+            let target = if axis == 0 { [2, 1] } else { [1, 2] };
+            let filtered = surface.filtered_map(&source, MaterialMapRole::Roughness, true, target).unwrap();
+            assert!((filtered.get_pixel(0, 0).0[0] - 0.12).abs() < 0.00001, "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn filter_axis_order_bounds_crossed_aspect_intermediates() {
         assert_eq!(filter_transpose([16384, 1], [4096, 4096]), Some(true));
         assert_eq!(filter_transpose([1, 16384], [4096, 4096]), Some(false));
