@@ -1059,13 +1059,14 @@ fn zipped_photocraft_content_opens_as_a_document() {
     .unwrap();
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
     assert_eq!(fileio::detect("art.zip", &bytes).unwrap().id, "pcraft");
-    open_bytes(&mut app, "art.zip", &bytes, None).unwrap();
+    let opened = open_bytes(&mut app, "art.zip", &bytes, None).unwrap();
     assert_eq!(app.session.documents().len(), 1);
-    assert_eq!(app.session.active().unwrap().format, "pcraft");
+    assert_eq!(opened["format"], "pcraft");
     let services = crate::Services { read: Some(Box::new(move |_| Ok(bytes.clone()))), ..Default::default() };
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
-    open_path(&mut app, "art.zip").unwrap();
-    assert_eq!(app.session.active().unwrap().format, "pcraft");
+    let opened = open_path(&mut app, "art.zip").unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(opened["format"], "pcraft");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
