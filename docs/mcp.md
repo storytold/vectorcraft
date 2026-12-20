@@ -6906,8 +6906,8 @@ are kept, and selecting an ancestor together with its descendants deletes that s
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
 Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove, by default
 those picked with the active tool on a selected envelope (a saved step without `points` deletes the envelope whole);
-the envelope keeps its other anchors and stays selected, except that a smaller subpath of its outline left with one
-anchor is removed with that anchor, while the rest of the selection is deleted in the same undo step. `points`
+the envelope keeps its other anchors and stays selected, while the rest of the selection is deleted in the same undo
+step. Another subpath than the outline's largest is removed too when one anchor is left of it. `points`
 together with `ids` is an error, and so is an envelope in `points` that is inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
