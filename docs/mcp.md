@@ -1748,7 +1748,7 @@ the active Appearance row in each editable object's stack. When both a group and
 row edit uses the group's stack.
 When a targeted layer's own row is active, the proxies and annotator show that row, which the edits change.
 Without an active row, a selected compound member shows the gradient that draws it, and a selected plain
-group, layer or Live Paint group shows no handles of its own gradient.
+group, layer, blend or Live Paint group shows no handles of its own gradient.
 
 The vector and freeform annotators read the selected type path's gradient. The Gradient tool's freeform point and
 line edits use the paint shown by the annotator. A frame edit requires a freeform gradient on the frame and leaves
@@ -1965,9 +1965,10 @@ for a grayscale or 1-bit image's drawing color creates no fill row, so an opacit
 appearance after any command, its opacity included (the compound's, when that object is in a compound path or
 compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
 of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
-keeps and never draws. A selected group with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
+keeps and never draws. With a blend selected, the paint and stroke commands change its key objects, as they change the objects in a
+group, and its steps follow. A selected group or blend with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
 `stroke.weightDown` and `stroke.setAdvanced` (without `brush`) on that row, which the Stroke panel shows; with
-`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. A stroke option of the wrong
+`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group or blend. A stroke option of the wrong
 type, such as `"cap": false` or `"flipProfile": 42`, is refused with an error that names it, in `stroke.set`,
 `stroke.setAdvanced` and the `strokeOptions` of `text.setRangeStyle`, and nothing changes; `null` is a value only for
 `dash`, `startArrow`, `endArrow` and the `brush` of `stroke.setAdvanced`. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
@@ -2238,9 +2239,16 @@ designs, pattern tiles, graphic styles and the art of brushes). A replacement co
 `paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it;
 `swatch.delete {names, unlink?}` deletes
 swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked).
-`swatch.new {color?, mode?, spot?, global?, group?}` saves a colour (into a colour group with `group`), gradient
+`swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
-the swatch its gradient came from, and a pattern swatch holds the pattern untransformed); `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
+the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
+own `color`, `colors`, `swatch` (with `tint`), `gradient` or `pattern`, or from a `paint` like the one `swatch.edit`
+takes; giving both is an error, as is a `paint` that gives no paint, and with neither it saves the current fill (at
+`tint`, when that fill links to a global or spot swatch). A current fill of None is an error. `paint: {swatch, tint}`,
+where `swatch` names a global or spot swatch (a process color takes no tint), saves a tint swatch below 100% in
+`swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`. Both refuse `paint`
+next to another param that names a paint, and a `tint` in a `paint` that names no swatch. In both
+commands a `keepModel` inside `paint` goes before the command's own; `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
 art's colours (by default as global swatches the art links to).
 `swatch.move {names, to?, group?}` reorders swatches or moves them into or out of a colour group (as dragging
 them in the Swatches panel does); give colour group names instead to reorder the groups. Dropping a swatch on art
@@ -10015,7 +10023,9 @@ fills and strokes above it paint over the members (characters), those below unde
 `contents` to say where the row ends up in the same undo step; `document.node` shows the slot as
 `appearance.contents_index`. The `appearance.*`, `effect.*` and `graphicStyle.apply` commands edit the selected
 objects themselves (a group's own stack; layers through `ids`) or, with `target: "contents"`, the objects inside the
-groups and layers. A directly selected or named compound member keeps its own stack for a Contents edit.
+groups, layers and blends. A Contents edit of a directly selected or named compound member changes the objects inside
+it when it is a plain group or a blend, and its own stack when it is any other object, such as a path or a compound
+shape; the enclosing compound's stack stays as it is.
 In a Live Paint group the Contents targets are its faces and edges. Hidden source paths are skipped.
 `appearance.addFill` adds a fill to the faces only, and `appearance.addStroke` adds a stroke to the edges only. On a
 selected group left with only its hidden source paths, either command changes nothing. A
@@ -11207,8 +11217,14 @@ and those of a path's, group's or layer's upper fill or stroke over the art it p
 glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
-members are expanded too. A symbol instance whose topmost fill or topmost stroke is visible, has an opacity above 0
-and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
+members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
+geometry effects are baked into that region (on type, fill and stroke effects reshape only their paint). What it paints
+becomes art beside it, with its raster effects, the fill under the clipped art and the stroke over it. A clipping path
+that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
+that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
+effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
+shape the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
+fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke
 draws on the filled or stroked shapes of the art, and expanding makes it an image as for other objects: a shadow or
@@ -14721,17 +14737,32 @@ discontinuous point among them, Incoming and Outgoing edit its two halves and bo
 Malformed or out-of-range `indices`, or more than one of `index`, `indices` and `t`, are errors that open no dialog. OK
 and Delete on existing points are refused when those points changed since the dialog opened (their place, their widths,
 or which of them pair as a discontinuous point) or another document is active.
-A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1).
+A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1),
+except on a closed path that starts smoothly (below).
 On a stroke whose subpaths are all closed, a point alone at `t` 0 and one alone at `t` 1 sit at one place, the seam.
-While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1, or
-an `adjustAdjoining` change to either sets the widths of both, and `stroke.widthPoint.remove` of either sets both
-back to the stroke's weight. The Width tool shows them as one point, which keeps its place, and does not show them
-while both have the stroke's weight.
+While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1
+(unless the seam is smooth), or an `adjustAdjoining` change to either sets the widths of both, and
+`stroke.widthPoint.remove` of either sets both back to the stroke's weight. When a deletion leaves only these two, at
+the stroke's weight, the stroke is uniform again. The Width tool shows them as one point,
+which keeps its place, and does not show them while both have the stroke's weight or the seam is smooth.
+On a stroke whose subpaths are all closed and start at smooth anchors, the first width point also adds a point at
+the stroke's weight half a turn away (`(t + 0.5) mod 1`, scaled with the new point if `adjustAdjoining` is true),
+and the seam is smooth: both seam points take the width that the curve through the other points has at the start,
+and the width and its slope run on across the start. Later edits, copies and deletions keep the seam smooth.
+A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjustAdjoining` takes the nearest point
+on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
+uniform stroke. A point next to both halves of a discontinuous point changes once.
+A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
+the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Adding a width
+point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose ends were set
+before does not automatically smooth the seam. A profile whose ends already lie on the closed curve through its
+other points is read as smooth on any path, except that editing one whose points all have the same widths keeps the
+seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
-adjusts its neighboring matched seam once. The command and Width Point Edit reject an adjustment that produces a
-non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes matched or unmatched while
-the dialog is open.
+adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
+adjustment that produces a non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes
+matched or unmatched while the dialog is open.
 `document.inspect` reports a path's `strokeOptions.widthPoints` (`[t, left, right]`, factors of half the weight; null
 for a uniform stroke) and `strokeOptions.profileStart` (`0..1`, where the width profile starts on closed subpaths; `0`
 when uniform). `stroke.widthPoint.remove {id, index | indices}` deletes points; `stroke.widthProfile.set {ids,
@@ -18861,6 +18892,10 @@ geometry effects applied too. Its inline graphics become symbol instances drawn 
 them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
 type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
+Type without glyphs or frame paint is removed, except type that clips a group or layer. Clipping type without glyphs
+becomes an empty clipping path and goes on hiding the art. What clipping type paints becomes separate outlines: its fills
+under the clipped art, its strokes over the clip group and its frame under the clip group. The frame is a path, or a
+group of that path with the type's effects when the type has any. The outlines that clip paint nothing.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
@@ -21909,7 +21944,19 @@ gradient against a front key's stroke with no paint is not drawn on the steps, s
 removes it. When the keys' fills and strokes do not line up row by row, only each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from
 the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
-steps. A pattern fill or stroke against no paint switches halfway through the color transition too. When one of two
+steps. A pattern fill or stroke against no paint switches halfway through the color transition too. Gradients of
+one kind, and a solid color against a gradient, interpolate their colors with the color transition and their placement
+with the step's shape. A gradient placed on a key (with the Gradient tool, or by reflecting or rotating the key) keeps
+its offset from the key's center on the step, its angle turns the shorter way round and its length lies between
+the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Two
+freeform gradients with the same number of points interpolate each point's place, color, opacity and spread, and a
+solid color against a freeform gradient is sampled at its points, as is a linear, radial, conic or diamond gradient
+against a freeform one when neither gradient has linked stops or plates, so every step is freeform. When exactly one gradient is
+freeform, the pair switches halfway if either has a stop linked to a swatch or carrying plates, preserving their inks. Other pairs of gradient kinds,
+a contour gradient or one along or across a stroke against a freeform one, and freeform gradients with different
+numbers of points when either key has its own points also switch halfway through the color transition. The copied
+gradient moves onto the step. Freeform gradients whose points were never edited keep laying them out on each
+step when their numbers differ or a stop is linked to a swatch, their colors interpolating. These gradient rules are VectorCraft's own. When one of two
 path keys is a single point, the point takes the other key's fills and strokes first (see below), whichever key is
 in front. Where both keys paint a stroke, the point keeps its own, and the two strokes blend as those of any other
 pair of keys do (a pattern still switches halfway through the color transition); a point with no painted stroke shows the other key's stroke on every step. A filled point adds no fill to
@@ -23229,8 +23276,9 @@ The ranges are VectorCraft's own:
 |---|---|---|
 | `width`, `height` | `rectangle`, `ellipse`, `box3d` | pt, 0 or more |
 | `radius` | `polygon`, `spiral` | pt, 0 or more |
-| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); `configure` fits a larger radius to half each rectangle's shorter side |
-| `radii` | `rectangle`, `configure` | four numbers, 0 or more: `[tl, tr, br, bl]` |
+| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); in `configure` a document length, also for a sheared rectangle or one with relative radii, and a larger one is fitted to what leaves the neighboring corners as much room, half the shorter side at a right angle (a corner keeps a radius it already has) |
+| `corners` | `configure` | the corners that `radius` sets, as a list of 0 (tl), 1 (tr), 2 (br) and 3 (bl) (all four); the others keep their radius, or become square with `reset: true`, which clears every radius first; an error without `radius` or with `radii` |
+| `radii` | `rectangle`, `configure` | four numbers, each as `radius`: `[tl, tr, br, bl]` |
 | `radius1` | `star` | pt, 0 or more |
 | `radius2` | `star` | 0.01 to 1 times `radius1` (half of it) |
 | `sides`, `points` | `polygon`, `star`, `configure` (`sides`) | a whole number from 3 to 1000 (6 sides, 5 points) |
