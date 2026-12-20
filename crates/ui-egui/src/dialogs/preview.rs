@@ -859,6 +859,107 @@ mod tests {
         assert_eq!(plain(&app, id), "Hello");
     }
 
+    /// Opens the dialog `command` on type being edited, sets `fields` so that its preview shows, and types with no press
+    /// before it: first the selected character again, which leaves the preview on show, and then text at the caret. The
+    /// typed text takes none of the previewed formatting and is one undo step, which Cancel keeps. OK keeps the typing as
+    /// well: it then applies the dialog's values as a step of their own, or is refused (`ok_refused`) when the dialog's
+    /// range no longer holds the text it opened on.
+    fn typing_takes_no_previewed_formatting(command: &str, params: Value, fields: &[(&str, Value)], ok_refused: bool) {
+        let open = |app: &crate::VectorcraftApp| app.dialogs().expect("a window").with(|h| h.open_dialogs().last().map(|d| d.id));
+        let text = |app: &crate::VectorcraftApp, id: u64| app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        let editing = || {
+            let mut app = crate::testing::windowed(crate::VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let area = json!({"x": 10, "y": 10, "text": "One\nTwo", "size": 20, "area": {"width": 200, "height": 100}});
+            let id = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+            app.run("charStyle.new", json!({"name": "Body", "attrs": {"size": 20}})).unwrap();
+            app.run("charStyle.apply", json!({"name": "Body", "id": id})).unwrap();
+            app.session.select_tool("type", ViewInfo::default()).unwrap();
+            app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+            (app, id)
+        };
+        let type_at_caret = |app: &mut crate::VectorcraftApp, text: &str| drop(app.session.tool_text(text, ViewInfo::default()).unwrap());
+        let (mut plain_app, plain_id) = editing();
+        plain_app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+        type_at_caret(&mut plain_app, "ab");
+        let typed = text(&plain_app, plain_id);
+
+        for ok in [false, true] {
+            let case = format!("{command}, {}", if ok { "OK" } else { "Cancel" });
+            let (mut app, id) = editing();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let (before, steps) = (text(&app, id), app.session.doc().unwrap().history.undo.len());
+            app.run(command, params.clone()).unwrap();
+            let dialog = open(&app).expect("the dialog is open");
+            for (field, value) in fields {
+                app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value.clone())).unwrap();
+            }
+            crate::dialogs::host::pump(&mut app, &ctx);
+            let shown = text(&app, id);
+            assert_ne!(shown, before, "{case}: the preview shows");
+
+            // Retyping the selected character edits nothing and leaves the caret after it.
+            app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+            type_at_caret(&mut app, "O");
+            assert!(!app.session.dialog_preview_suspended(), "{case}: the same character leaves the preview on show");
+            assert_eq!(text(&app, id), shown, "{case}: the same character leaves the preview on show");
+            crate::dialogs::host::pump(&mut app, &ctx);
+            for input in ["a", "b"] {
+                type_at_caret(&mut app, input);
+                crate::dialogs::host::pump(&mut app, &ctx);
+            }
+            assert_eq!(text(&app, id), typed, "{case}: the typing takes none of the preview");
+            if ok {
+                app.keep_typing().unwrap();
+                crate::dialogs::host::pump(&mut app, &ctx);
+                let confirmed = app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+                if !confirmed {
+                    crate::dialogs::host::pump(&mut app, &ctx);
+                    app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+                }
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert_eq!(open(&app).is_some(), ok_refused, "{case}");
+                if !ok_refused {
+                    assert_ne!(text(&app, id), typed, "{case}: the dialog's values are applied");
+                    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 2, "{case}");
+                    app.run("edit.undo", json!({})).unwrap();
+                }
+            } else {
+                app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, dialog));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert!(open(&app).is_none(), "{case}");
+                app.keep_typing().unwrap();
+            }
+            assert!(!app.session.in_interaction(), "{case}");
+            assert_eq!(text(&app, id), typed, "{case}: the typing is kept");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "{case}: the typing is one step");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(text(&app, id), before, "{case}: Undo takes back the typing alone");
+        }
+    }
+
+    #[test]
+    fn typing_during_a_justification_preview_takes_none_of_it() {
+        typing_takes_no_previewed_formatting("ui.justification", json!({}), &[("preview", json!(true)), ("wordMax", json!(150))], false);
+    }
+
+    #[test]
+    fn typing_during_a_bullets_and_numbering_preview_takes_none_of_it() {
+        let fields = [("list", json!("bullet")), ("bullet", json!("square")), ("leftIndent", json!(20))];
+        typing_takes_no_previewed_formatting("ui.bulletsAndNumbering", json!({}), &fields, false);
+    }
+
+    #[test]
+    fn typing_during_a_character_style_preview_takes_none_of_it() {
+        typing_takes_no_previewed_formatting("ui.charStyleOptions", json!({"name": "Body"}), &[("size", json!(31))], false);
+    }
+
+    /// The typing is inside the characters the dialog opened on, so OK is refused.
+    #[test]
+    fn typing_during_a_warichu_preview_takes_none_of_it() {
+        typing_takes_no_previewed_formatting("ui.warichuSettings", json!({}), &[("preview", json!(true)), ("warichuLines", json!(4))], true);
+    }
+
     /// The font menus end the typing session before their preview: the typing Real-time Drawing
     /// off left unapplied is kept as a step of its own.
     #[test]
