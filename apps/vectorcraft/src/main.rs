@@ -738,14 +738,8 @@ fn finish_pending_update(nightly: bool) {
 
 /// Present startup recovery and shared-selector notices without changing their order.
 #[cfg(feature = "wgpu")]
-fn graphics_startup_status(
-    app: &mut VectorcraftApp,
-    summary: &str,
-    chosen_gpu: bool,
-    left_out: &gpu::LeftOut,
-    startup: &gpu::Startup,
-    gpu_pref: &craft_gpu_device::Preference,
-) {
+fn graphics_startup_status(app: &mut VectorcraftApp, summary: &str, left_out: &gpu::LeftOut, startup: &gpu::Startup) {
+    let selection = startup.selection_status();
     // An explicit renderer restart on macOS can still use the GPU.
     if gpu::software_start() && !cfg!(target_os = "macos") {
         // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
@@ -755,7 +749,7 @@ fn graphics_startup_status(
         ));
     } else if !gpu::skipped().is_empty() {
         // A processor chosen in Settings can be the one that can't show the window.
-        if chosen_gpu {
+        if selection.saved_preference {
             app.status(format!(
                 "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
             ));
@@ -779,14 +773,12 @@ fn graphics_startup_status(
             }
         });
     }
-    for notice in startup.notices() {
+    for notice in selection.notices {
         let message = match notice {
-            craft_gpu_device::Notice::AdapterMissing(key) if matches!(gpu_pref, craft_gpu_device::Preference::Adapter(saved) if saved == &key) => {
-                Some(
-                    vectorcraft_ui_egui::tl!("The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice.")
-                        .replace("{adapter}", &key.to_string()),
-                )
-            }
+            craft_gpu_device::Notice::AdapterMissing(key) => Some(
+                vectorcraft_ui_egui::tl!("The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice.")
+                    .replace("{adapter}", &key.to_string()),
+            ),
             craft_gpu_device::Notice::NoSoftwareAdapter => {
                 Some(vectorcraft_ui_egui::tl!("No software graphics adapter is available; VectorCraft is using its automatic choice.").to_string())
             }
@@ -960,8 +952,6 @@ fn main() -> std::process::ExitCode {
     let compositor = gpu::preferred_compositor(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
     let uses_display_context = gpu::uses_display_context(&gpu_pref, power_env);
-    #[cfg(feature = "wgpu")]
-    let chosen_gpu = power_env.is_some() || !matches!(&gpu_pref, craft_gpu_device::Preference::Auto);
     #[cfg(feature = "wgpu")]
     if uses_display_context {
         let listed: Vec<String> = displays.iter().map(ToString::to_string).collect();
@@ -1277,7 +1267,7 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    graphics_startup_status(&mut app, &summary, chosen_gpu, &left_out, &window_startup, &gpu_pref);
+                    graphics_startup_status(&mut app, &summary, &left_out, &window_startup);
                     app.graphics_adapter = Some(summary);
                     app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
                 }

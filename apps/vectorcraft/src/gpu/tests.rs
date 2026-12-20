@@ -124,14 +124,10 @@ fn selected_with(
     skip: &[String],
     crashed: &[String],
 ) -> (Option<usize>, Vec<Notice>, bool) {
-    let inputs = selection_inputs(candidates, preference, debug, displays, compositor, skip, crashed);
-    let eligible: Vec<Candidate> = inputs.indices.iter().map(|&i| candidates[i].clone()).collect();
-    match craft_gpu_device::select(&eligible, &inputs.preference) {
-        Some(selection) => {
-            (inputs.indices.get(selection.index).copied(), inputs.notice.into_iter().chain(selection.notices).collect(), inputs.retried)
-        }
-        None => (None, Vec::new(), inputs.retried),
-    }
+    let mut candidates = candidates.to_vec();
+    apply_shared_eligibility(&mut candidates);
+    select_startup_adapter(&candidates, preference, debug, displays, compositor, skip, crashed)
+        .map_or((None, Vec::new(), false), |selection| (Some(selection.index), selection.status.notices, selection.retried))
 }
 
 const NVIDIA_3090: (u32, u32) = (0x10de, 0x2204);
@@ -380,6 +376,49 @@ fn shared_preferences_and_missing_choices_keep_the_shared_fallback_notices() {
     assert!(notices.contains(&Notice::NoSoftwareAdapter));
 }
 
+#[test]
+fn startup_recovery_keeps_adapter_identity_and_saved_notices_on_the_selected_attempt() {
+    let mut candidates = ryzen_desktop();
+    apply_shared_eligibility(&mut candidates);
+    let saved_key = AdapterKey::of(&candidates[0]);
+    let saved = Preference::Adapter(saved_key.clone());
+    let display = [primary(AMD_IGPU)];
+    let crashed = [key(&candidates[0])];
+    let only_saved = &candidates[..1];
+    let retry = select_startup_adapter(only_saved, &saved, (None, None), &display, None, &[], &crashed).unwrap();
+    assert!(retry.retried);
+    assert_eq!(retry.index, 0);
+    assert_eq!(retry.key, saved_key);
+    assert!(retry.status.saved_preference);
+    assert!(retry.status.notices.is_empty(), "the failed first attempt does not leak a missing adapter notice");
+    assert!(select_startup_adapter(only_saved, &saved, (None, None), &display, None, &crashed, &crashed).is_none());
+
+    let fallback = select_startup_adapter(&candidates, &saved, (None, None), &display, None, &crashed, &[]).unwrap();
+    assert_eq!(fallback.index, 1);
+    assert_eq!(fallback.key, AdapterKey::of(&candidates[1]));
+    assert!(fallback.status.saved_preference);
+    assert_eq!(fallback.status.notices, [Notice::AdapterMissing(saved_key)]);
+    assert!(!fallback.retried);
+
+    let name = candidates[1].name.as_str();
+    let overridden = select_startup_adapter(&candidates, &saved, (None, Some(name)), &display, None, &crashed, &[]).unwrap();
+    assert_eq!(overridden.index, 1);
+    assert_eq!(overridden.key, AdapterKey::of(&candidates[1]));
+    assert!(!overridden.status.saved_preference, "changing Preferences cannot supersede a matched name override");
+    assert!(overridden.status.notices.is_empty(), "the named override does not fall back from a saved adapter");
+
+    let low = (Some(PowerPreference::LowPower), Some("no such adapter"));
+    let power_override = select_startup_adapter(&candidates, &saved, low, &display, None, &[], &[]).unwrap();
+    assert_eq!(power_override.index, 1);
+    assert!(!power_override.status.saved_preference, "changing Preferences cannot supersede a power override");
+    assert!(power_override.status.notices.is_empty());
+
+    let unmatched = (None, Some("no such adapter"));
+    let retained = select_startup_adapter(&candidates, &saved, unmatched, &display, None, &[], &[]).unwrap();
+    assert_eq!(retained.index, 0);
+    assert!(retained.status.saved_preference, "an unmatched name leaves the saved preference in use");
+}
+
 /// A dual-GPU Mac reports both GPUs under Metal with no PCI ids (#651): their keys still
 /// differ, so when the integrated GPU fails, the restart renders on the discrete one.
 #[test]
@@ -512,13 +551,13 @@ fn windows_lists_opengl_without_a_dx12_gpu_or_with_an_adapter_named() {
 fn power_preference_follows_the_environment_then_the_preference() {
     let c = ryzen_desktop();
     assert_eq!(
-        effective_preference(&c, &Preference::Software, Some(PowerPreference::LowPower), &[primary(NVIDIA_3090)], None, None),
-        (Preference::LowPower, None)
+        effective_preference(&c, &Preference::Software, Some(PowerPreference::LowPower), &[primary(NVIDIA_3090)], None, None).0,
+        Preference::LowPower
     );
     for env in [PowerPreference::None, PowerPreference::HighPerformance] {
-        assert_eq!(effective_preference(&c, &Preference::LowPower, Some(env), &[primary(AMD_IGPU)], None, None), (Preference::Auto, None));
+        assert_eq!(effective_preference(&c, &Preference::LowPower, Some(env), &[primary(AMD_IGPU)], None, None).0, Preference::Auto);
     }
-    assert_eq!(effective_preference(&c, &Preference::Software, None, &[], None, None), (Preference::Software, None));
+    assert_eq!(effective_preference(&c, &Preference::Software, None, &[], None, None).0, Preference::Software);
 }
 
 /// The preference the engine saves is the one the app reads back before the window opens.
@@ -1059,16 +1098,15 @@ fn excluding_a_corrected_driver_never_resurrects_its_stale_sibling() {
     let dx12 = Candidate { backend: Backend::Dx12, ..newer.clone() };
     let other_driver = Candidate { driver: "Mesa alternate".into(), ..newer.clone() };
     let all = [old.clone(), newer.clone(), dx12, other_driver];
-    let policy = eligible_inventory(&all);
+    let mut policy = all.clone();
+    apply_shared_eligibility(&mut policy);
     assert_eq!(policy.iter().map(|c| c.usable).collect::<Vec<_>>(), [false, true, true, true]);
     assert_ne!(key(&old), key(&newer), "a missing bus and a reported bus are different crash identities");
-    let clean = selection_inputs(&all, &Preference::Auto, (None, None), &[], None, &[], &[]);
-    assert!(clean.indices.contains(&1));
-    assert!(!clean.indices.contains(&0));
+    assert_eq!(selected(&all, &Preference::Adapter(AdapterKey::of(&newer)), &[], None, None, &[]), Some(1));
     for (skip, crashed) in [(vec![key(&newer)], vec![]), (vec![], vec![key(&newer)])] {
-        let inputs = selection_inputs(&all, &Preference::Auto, (None, None), &[], None, &skip, &crashed);
-        assert_eq!(inputs.indices, [2, 3], "neither exclusion route resurrects stale Vulkan");
-        assert!(!inputs.retried, "the other backend and independent driver remain available");
+        let (index, _, retried) = selected_with(&all, &Preference::Auto, (None, None), &[], None, &skip, &crashed);
+        assert!(matches!(index, Some(2 | 3)), "neither exclusion route resurrects stale Vulkan");
+        assert!(!retried, "the other backend and independent driver remain available");
     }
     let only_duplicates = [old, newer.clone()];
     let (_, _, retried) = selected_with(&only_duplicates, &Preference::Auto, (None, None), &[], None, &[], &[key(&newer)]);
@@ -1084,7 +1122,8 @@ fn preferences_inventory_marks_shared_unsafe_and_unpresentable_entries_unavailab
     let valid = ryzen_desktop()[0].clone();
     let hidden = Candidate { usable: false, ..valid.clone() };
     for all in [vec![unsafe_vulkan.clone(), valid.clone()], vec![unsafe_vulkan, dx12, valid, hidden]] {
-        let policy = eligible_inventory(&all);
+        let mut policy = all.clone();
+        apply_shared_eligibility(&mut policy);
         assert!(!policy[0].usable, "surface support alone does not make unsafe Intel Vulkan eligible");
         assert!(policy[1].usable);
         for (actual, shown) in all.iter().zip(&policy) {

@@ -328,20 +328,14 @@ fn recorded_name(name: &str) -> String {
 
 /// The SDK must see all duplicates before exclusions: removing the corrected adapter must not
 /// resurrect its stale sibling. The same policy eligibility is exposed to Preferences.
-fn eligible_inventory(candidates: &[Candidate]) -> Vec<Candidate> {
+fn apply_shared_eligibility(candidates: &mut [Candidate]) {
     let mut eligible = vec![false; candidates.len()];
     for index in craft_gpu_device::ranked(candidates, &Preference::Auto) {
         eligible[index] = true;
     }
-    candidates
-        .iter()
-        .zip(eligible)
-        .map(|(candidate, eligible)| {
-            let mut candidate = candidate.clone();
-            candidate.usable &= eligible;
-            candidate
-        })
-        .collect()
+    for (candidate, eligible) in candidates.iter_mut().zip(eligible) {
+        candidate.usable &= eligible;
+    }
 }
 
 /// The old restart format lacked bus and driver identity. It may exclude an adapter only when
@@ -355,6 +349,9 @@ fn legacy_key(candidate: &Candidate) -> String {
 }
 
 fn excluded(candidates: &[Candidate], index: usize, skip: &[String]) -> bool {
+    if skip.is_empty() {
+        return false;
+    }
     let Some(candidate) = candidates.get(index) else { return true };
     let actual = AdapterKey::of(candidate);
     let fingerprint = adapter_fingerprint(&actual);
@@ -402,6 +399,13 @@ fn automatic_preference(candidates: &[Candidate], displays: &[DisplayGpu], compo
         .map_or(Preference::Auto, |c| Preference::Adapter(AdapterKey::of(c)))
 }
 
+/// Startup feedback from the preference and adapter actually used on this attempt.
+#[derive(Clone, Default)]
+pub struct SelectionStatus {
+    pub saved_preference: bool,
+    pub notices: Vec<Notice>,
+}
+
 fn effective_preference(
     candidates: &[Candidate],
     saved: &Preference,
@@ -409,34 +413,39 @@ fn effective_preference(
     displays: &[DisplayGpu],
     compositor: Option<(u32, u32)>,
     named: Option<&str>,
-) -> (Preference, Option<Notice>) {
+) -> (Preference, SelectionStatus) {
     if let Some(name) = named.map(str::to_lowercase).filter(|n| !n.is_empty())
         && let Some(candidate) = candidates.iter().find(|c| c.usable && c.name.to_lowercase().contains(&name))
     {
-        return (Preference::Adapter(AdapterKey::of(candidate)), None);
+        return (Preference::Adapter(AdapterKey::of(candidate)), SelectionStatus::default());
     }
     if let Some(power) = env_power {
         let preference = if power == PowerPreference::LowPower { Preference::LowPower } else { Preference::Auto };
-        return (preference, None);
+        return (preference, SelectionStatus::default());
     }
-    let notice = match saved {
-        Preference::Auto => None,
-        Preference::Adapter(key) if !candidates.iter().any(|c| c.usable && key.matches(c)) => Some(Notice::AdapterMissing(key.clone())),
-        _ => return (saved.clone(), None),
-    };
-    (automatic_preference(candidates, displays, compositor, AUTOMATIC), notice)
+    let mut status = SelectionStatus { saved_preference: !matches!(saved, Preference::Auto), ..Default::default() };
+    match saved {
+        Preference::Auto => {}
+        Preference::Adapter(key) if !candidates.iter().any(|c| c.usable && key.matches(c)) => {
+            status.notices.push(Notice::AdapterMissing(key.clone()));
+        }
+        _ => return (saved.clone(), status),
+    }
+    (automatic_preference(candidates, displays, compositor, AUTOMATIC), status)
 }
 
-struct SelectionInputs {
-    indices: Vec<usize>,
+struct StartupSelection {
+    index: usize,
+    key: AdapterKey,
     preference: Preference,
-    notice: Option<Notice>,
+    status: SelectionStatus,
     retried: bool,
 }
 
-/// Keep the restart-chain exclusions even for explicit debug choices. A historical crash is
-/// retried only when it leaves no usable shared selection, matching the previous recovery rule.
-fn selection_inputs(
+/// Select with the shared policy from the already qualified inventory. The index stays in the
+/// original enumeration. Retry earlier crashes only if no other adapter can draw, keeping the
+/// current restart's exclusions in both attempts.
+fn select_startup_adapter(
     candidates: &[Candidate],
     saved: &Preference,
     debug: (Option<PowerPreference>, Option<&str>),
@@ -444,31 +453,31 @@ fn selection_inputs(
     compositor: Option<(u32, u32)>,
     skip: &[String],
     crashed: &[String],
-) -> SelectionInputs {
-    let eligible = eligible_inventory(candidates);
-    let inputs = |left_out: &[String]| {
-        let indices: Vec<usize> = (0..candidates.len()).filter(|&i| eligible[i].usable && !excluded(candidates, i, left_out)).collect();
-        let filtered: Vec<Candidate> = indices.iter().map(|&i| candidates[i].clone()).collect();
-        let (preference, notice) = effective_preference(&filtered, saved, debug.0, displays, compositor, debug.1);
-        if let Preference::Adapter(key) = &preference {
-            // The SDK tolerates unknown fields when comparing keys. Keep an exact eligible
-            // match ahead of that fallback so a different driver cannot displace it.
-            let (exact_indices, exact): (Vec<_>, Vec<_>) =
-                indices.iter().copied().zip(&filtered).filter(|(_, c)| AdapterKey::of(c) == *key).map(|(i, c)| (i, c.clone())).unzip();
-            if craft_gpu_device::select(&exact, &preference).is_some() {
-                return (exact_indices, exact, preference, notice);
+) -> Option<StartupSelection> {
+    let mut available = candidates.to_vec();
+    let mut select = |earlier_crashes: &[String], retried| {
+        for (index, candidate) in available.iter_mut().enumerate() {
+            candidate.usable = candidates[index].usable && !excluded(candidates, index, skip) && !excluded(candidates, index, earlier_crashes);
+        }
+        let (preference, mut status) = effective_preference(&available, saved, debug.0, displays, compositor, debug.1);
+        if let Preference::Adapter(key) = &preference
+            && available.iter().any(|c| c.usable && AdapterKey::of(c) == *key)
+        {
+            // Shared driver eligibility has already been applied. Keep an exact eligible key
+            // ahead of tolerant matches, without asking the SDK to select a second time.
+            for candidate in &mut available {
+                candidate.usable &= AdapterKey::of(candidate) == *key;
             }
         }
-        (indices, filtered, preference, notice)
+        let selection = craft_gpu_device::select(&available, &preference)?;
+        let chosen = available.get(selection.index)?;
+        // Only effective_preference can report a missing saved choice. A temporary key for
+        // the display, compositor or a debug override is never a saved preference.
+        status.notices.extend(selection.notices.into_iter().filter(|notice| !matches!(notice, Notice::AdapterMissing(_))));
+        Some(StartupSelection { index: selection.index, key: AdapterKey::of(chosen), preference, status, retried })
     };
-    let left_out: Vec<String> = skip.iter().chain(crashed).cloned().collect();
-    let (indices, filtered, preference, notice) = inputs(&left_out);
-    if craft_gpu_device::select(&filtered, &preference).is_some() || crashed.is_empty() {
-        return SelectionInputs { indices, preference, notice, retried: false };
-    }
-    let (indices, filtered, preference, notice) = inputs(skip);
-    let retried = craft_gpu_device::select(&filtered, &preference).is_some();
-    SelectionInputs { indices, preference, notice, retried }
+    let selected = select(crashed, false);
+    if selected.is_some() || crashed.is_empty() { selected } else { select(&[], true) }
 }
 
 /// The adapters [`SKIP_ENV`] lists.
@@ -780,8 +789,8 @@ pub struct Startup {
     /// [`START_FILE`] while the start runs ([`Self::track`]).
     start: Mutex<Option<StartFile>>,
     recovering_dx12: AtomicBool,
-    /// Shared selection notices for translated app UI after eframe has picked its adapter.
-    notices: Mutex<Vec<Notice>>,
+    /// Feedback for the UI after eframe has picked its adapter.
+    selection_status: Mutex<SelectionStatus>,
 }
 
 impl Startup {
@@ -845,9 +854,9 @@ impl Startup {
         left_out
     }
 
-    /// Notices from the actual shared selection, retained for translated UI rather than just logs.
-    pub fn notices(&self) -> Vec<Notice> {
-        self.notices.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    /// The saved-choice hint and notices from the adapter actually selected.
+    pub fn selection_status(&self) -> SelectionStatus {
+        self.selection_status.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// [`selector`] picked the adapter with this full key and name; `native` when the listing found
@@ -999,27 +1008,30 @@ pub fn selector(
                 candidate.usable &= !candidate.is_software();
             }
         }
-        *inventory.lock().unwrap_or_else(PoisonError::into_inner) = eligible_inventory(&candidates);
-        let inputs = selection_inputs(&candidates, &preference, (debug.0, debug.1.as_deref()), &displays, compositor, &skip, &crashed);
-        if inputs.retried {
-            log::warn!("every usable graphics adapter crashed an earlier start: trying those again, keeping this restart's exclusions");
+        apply_shared_eligibility(&mut candidates);
+        let selection = select_startup_adapter(&candidates, &preference, (debug.0, debug.1.as_deref()), &displays, compositor, &skip, &crashed);
+        let native = candidates.iter().any(|c| c.backend != Backend::Gl);
+        for candidate in &candidates {
+            log::info!("graphics adapter: {candidate}");
         }
-        let eligible: Vec<wgpu::Adapter> = inputs.indices.iter().filter_map(|&i| adapters.get(i).cloned()).collect();
-        let (adapter, selection) = match craft_gpu_device::pick(&eligible, surface, &inputs.preference) {
-            Ok(picked) => picked,
-            Err(error) => {
-                startup.none_left();
-                return Err(error.to_string());
-            }
+        *inventory.lock().unwrap_or_else(PoisonError::into_inner) = candidates;
+        let Some(selection) = selection else {
+            startup.none_left();
+            return Err(craft_gpu_device::OpenError::NoAdapter.to_string());
         };
-        let Some(chosen) = inputs.indices.get(selection.index).and_then(|&i| candidates.get(i)) else {
+        let Some(adapter) = adapters.get(selection.index).cloned() else {
             startup.none_left();
             return Err("the shared graphics selection is not in the enumerated adapters".to_string());
         };
-        *startup.notices.lock().unwrap_or_else(PoisonError::into_inner) = inputs.notice.into_iter().chain(selection.notices).collect();
-        let actual_key = AdapterKey::of(chosen);
-        log::info!("drawing on {actual_key}; saved preference {preference:?}, effective preference {:?}", inputs.preference);
-        startup.picked(&actual_key, &chosen.name, candidates.iter().any(|c| c.backend != Backend::Gl));
+        if selection.retried {
+            log::warn!("every usable graphics adapter crashed an earlier start: trying those again, keeping this restart's exclusions");
+        }
+        for notice in &selection.status.notices {
+            log::warn!("{notice}");
+        }
+        log::info!("drawing on {}; saved preference {preference:?}, effective preference {:?}", selection.key, selection.preference);
+        startup.picked(&selection.key, &selection.key.name, native);
+        *startup.selection_status.lock().unwrap_or_else(PoisonError::into_inner) = selection.status;
         Ok(adapter)
     })
 }
