@@ -369,6 +369,9 @@ impl Session {
         }
         self.journal.remove(&gone);
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+            for scope in &mut g.joined_scopes {
+                scope.journal -= below(scope.journal);
+            }
             g.journal.retain(|(n, _)| gone.binary_search(n).is_err());
             for (n, _) in &mut g.journal {
                 *n -= below(*n);
@@ -484,7 +487,7 @@ impl Session {
         let mut id = Arc::new(());
         let (outer_scopes, moved_states) = st.undo_group.as_mut().map_or((vec![], 0), |g| {
             let outer = g.joined_scopes.clone();
-            g.joined_scopes.push(JoinedScope { id: id.clone(), kept: cmd::Unrecorded::of(&st.doc) });
+            g.joined_scopes.push(JoinedScope { id: id.clone(), journal, kept: cmd::Unrecorded::of(&st.doc) });
             (outer, g.moved_states.len())
         });
         if joined.is_none() {
@@ -525,7 +528,7 @@ impl Session {
     /// Returns true after every replay is accepted; false leaves the original scope open.
     pub fn replay_paint_scope(
         &mut self,
-        scope: UndoScope,
+        mut scope: UndoScope,
         entries: &[crate::journal::JournalEntry],
         mut accept: impl FnMut(usize, &Document, &Document) -> bool,
     ) -> bool {
@@ -547,15 +550,14 @@ impl Session {
         }
         // A paint split needs the whole tail removed. An undo group can own only some steps
         // of a batch even when its journal lists the batch entry.
-        if scope.joined.is_some()
-            && self
-                .docs
-                .iter()
-                .find(|st| st.uid == scope.uid)
-                .and_then(|st| st.undo_group.as_ref())
-                .is_none_or(|group| !self.undo_group_owns_tail(group, scope.journal))
-        {
-            return false;
+        if scope.joined.is_some() {
+            let group = self.docs.iter().find(|st| st.uid == scope.uid).and_then(|st| st.undo_group.as_ref());
+            let own = group.and_then(|g| g.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &scope.id)));
+            let (Some(group), Some(own)) = (group, own) else { return false };
+            if !self.undo_group_owns_tail(group, own.journal) {
+                return false;
+            }
+            scope.journal = own.journal;
         }
         if entries.is_empty() {
             self.end_undo_scope(scope, true);
@@ -636,6 +638,7 @@ impl Session {
         };
         let Some(own) = group.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id)) else { return };
         let kept = own.kept.clone();
+        scope.journal = own.journal;
         self.end_joined_scope(scope, joined, kept, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
             g.joined_scopes.retain(|j| !Arc::ptr_eq(&j.id, &id));
