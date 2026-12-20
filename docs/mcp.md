@@ -23159,7 +23159,7 @@ Commands:
   or `all` (default). With `centerline: true` it also adds the line joining the two centers: an ellipse's center, or
   a path's center of area. Each tangent of paths that do not touch runs from where it touches the lower path to
   where it touches the upper one; where a straight side of a path lies along the line, the line covers the whole
-  side. A live ellipse with 4 anchors or more, moved, turned or scaled, is measured as an exact ellipse. Any
+  side. A live ellipse with 4 anchors, moved, turned or scaled, is measured as an exact ellipse. Any
   other path must be closed, have one outline, bend the same way all around and have at most 10,000 segments; an open
   path, a path that bends inward, a path without area (other than a point, described below), a group, a compound
   path or type is refused, and so are two paths whose outlines are the same to within the touching tolerance given
