@@ -11886,7 +11886,8 @@ Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goe
 and do not keep the key's turn. With anchor points selected, `object.align`, `object.distribute` and
 `object.distributeSpacing` use the places where the canvas draws the points, the key anchor and the key object, and the
 other points of a turned key stay where they are drawn. When the edit changes the direction of the spine at the key, the
-key turns with the spine and its points end up off the line.
+key turns with the spine and its points end up off the line. A pixel-aligned path is snapped to the pixel grid after the
+edit, which can move its other points when a segment becomes horizontal or vertical.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
