@@ -252,7 +252,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear",
             ["Edit"],
             Some("Delete"),
-            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: anchors of top object envelopes' outlines to remove, numbered as in object.mesh.movePoint; default: those picked with the active tool on a selected envelope, unless all of its anchors are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; a top object envelope with anchors in `points` loses those anchors, its neighbors joined, and stays selected; at least 3 must be left in its outline); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected",
+            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: anchors of top object envelopes' outlines to remove, numbered as in object.mesh.movePoint; default: those picked with the active tool on a selected envelope, unless all of its anchors are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; a top object envelope with anchors in `points` loses those anchors, its neighbors joined, and stays selected; at least 3 must be left in its outline, and an envelope inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected",
             has_selection_or_guides,
             clear
         ),
@@ -1571,6 +1571,17 @@ pub(super) fn release_empty_clips(d: &mut Document, ids: BTreeSet<NodeId>) {
 /// ([`vectorcraft_doc::live::outline_anchor`]).
 pub(super) type OutlinePicks = (NodeId, BTreeSet<usize>);
 
+/// A proper selected ancestor that Clear deletes with its contents.
+fn inside_selected_object(st: &crate::doc_state::DocState, id: NodeId) -> bool {
+    st.doc
+        .ancestry(id)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .skip(1)
+        .any(|a| st.selection.objects.contains(a) && st.doc.node(*a).is_some_and(|n| !n.is_layer()))
+}
+
 /// The anchors of top object envelopes' outlines that Clear removes, leaving the envelopes: its
 /// `points`, else those picked with the active tool on selected, editable envelopes. An envelope
 /// with every anchor picked is not among them, so Clear deletes it whole. When any selected
@@ -1581,6 +1592,10 @@ fn outline_picks(s: &mut Session, p: &Value) -> Result<Vec<OutlinePicks>> {
         let picks = super::live::mesh_point_items(&json!({"items": p["points"]}), "edit.clear")?;
         if picks.iter().any(|(_, v)| v.is_empty()) {
             return Err(bad("edit.clear", "`points` names an envelope without an anchor"));
+        }
+        let st = s.doc()?;
+        if picks.iter().any(|(id, _)| inside_selected_object(st, *id)) {
+            return Err(bad("edit.clear", "`points` names an envelope inside a selected object"));
         }
         return Ok(picks);
     }
@@ -1593,7 +1608,7 @@ fn outline_picks(s: &mut Session, p: &Value) -> Result<Vec<OutlinePicks>> {
         let Some(picked) = picked else { continue };
         let count = outline.anchor_count();
         let points: BTreeSet<usize> = picked.range((id, 0)..(id, count)).map(|(_, i)| *i).collect();
-        if !points.is_empty() && points.len() < count && st.doc.is_editable(id) {
+        if !points.is_empty() && points.len() < count && st.doc.is_editable(id) && !inside_selected_object(st, id) {
             picks.push((id, points));
         }
     }

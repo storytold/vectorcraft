@@ -133,6 +133,19 @@ fn mesh_envelopes_refuse_an_index_or_count_that_is_not_a_whole_number() {
 }
 
 #[test]
+fn envelope_point_edits_refuse_non_boolean_independent() {
+    let mut s = session();
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let (_, w) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "arch", "bend": 50}));
+    for (id, cmd) in [(e, "object.mesh.movePoint"), (e, "object.envelope.setMeshPoint"), (w, "object.envelope.setMeshPoint")] {
+        let before = (node(&s, id), undo_len(&s));
+        let err = s.execute(cmd, &json!({"id": id.0, "index": 0, "x": 150, "y": 120, "handle": 0, "independent": "yes"})).unwrap_err();
+        assert!(err.to_string().contains("`independent`"), "{cmd}: {err}");
+        assert_eq!((node(&s, id), undo_len(&s)), before);
+    }
+}
+
+#[test]
 fn mesh_handles_turn_with_the_envelope_and_round_trip() {
     let mut s = session();
     let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
@@ -432,9 +445,18 @@ fn unselected_interior_mesh_points_cannot_move_past_the_canvas() {
     s.execute("select.none", &json!({})).unwrap();
     for id in [e, a] {
         let (before, n) = (node(&s, id), undo_len(&s));
-        let err = s.execute("object.mesh.movePoint", &json!({"id": id.0, "index": 4, "x": -2.0 * MAX_COORD, "y": 150})).unwrap_err();
-        assert!(err.to_string().contains("coordinate out of range"), "{err}");
-        assert_eq!((node(&s, id), undo_len(&s)), (before, n));
+        for (cmd, handle) in [("object.mesh.movePoint", None), ("object.mesh.movePoint", Some(0)), ("object.envelope.setMeshPoint", Some(0))] {
+            if id == a && cmd == "object.envelope.setMeshPoint" {
+                continue;
+            }
+            let mut params = json!({"id": id.0, "index": 4, "x": -2.0 * MAX_COORD, "y": 150});
+            if let Some(h) = handle {
+                params["handle"] = json!(h);
+            }
+            let err = s.execute(cmd, &params).unwrap_err();
+            assert!(err.to_string().contains("coordinate out of range"), "{cmd}: {err}");
+            assert_eq!((node(&s, id), undo_len(&s)), (before.clone(), n));
+        }
     }
 }
 
@@ -687,6 +709,19 @@ fn delete_removes_the_picked_anchors_of_a_top_object() {
     assert!(s.tool_mesh_points().is_some_and(|p| p.contains(&(e, 0))));
     s.execute(&cmd, &params).unwrap();
     assert!(s.doc().unwrap().doc.node(e).is_none());
+}
+
+#[test]
+fn delete_refuses_outline_picks_inside_a_selected_group() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap());
+    s.execute("select.set", &json!({"ids": [e.0, a.0]})).unwrap();
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let before = (node(&s, g), undo_len(&s));
+    let err = s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 1}]})).unwrap_err();
+    assert!(err.to_string().contains("`points` names an envelope inside a selected object"), "{err}");
+    assert_eq!((node(&s, g), undo_len(&s)), before);
 }
 
 /// An index past one envelope's outline fails the whole removal, the other envelope's included.

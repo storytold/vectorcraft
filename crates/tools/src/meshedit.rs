@@ -57,7 +57,9 @@ pub fn may_have_grid(n: &Node) -> bool {
 /// ([`grid_of`]), or the anchors of a top object envelope's outline
 /// ([`vectorcraft_doc::live::outline_anchor`]).
 pub enum EditPoints<'a> {
+    /// The points of a gradient mesh or an envelope's grid.
     Grid(Cow<'a, GradientMesh>),
+    /// The anchors of a top object envelope's outline.
     Outline(&'a PathData),
 }
 
@@ -210,6 +212,8 @@ fn move_params(items: &[(NodeId, Vec<usize>)], d: Vec2) -> Value {
 pub struct MeshEdit {
     /// The point last clicked: its handles show and can be dragged.
     focus: Option<(NodeId, usize)>,
+    /// The focused point dropped by a change to the picks.
+    lost_focus: Option<(NodeId, usize)>,
     /// The picked points (the focused one among them).
     picked: MeshPointSelection,
     drag: Option<ActiveDrag>,
@@ -278,6 +282,7 @@ impl MeshEdit {
     /// all of them are picked (no drag), else adds them; without it they are picked alone unless
     /// all of them already are. A drag then moves every picked point.
     pub fn press_points(&mut self, cx: &ToolContext, ids: &[NodeId], id: NodeId, points: &[usize], p: Point, shift: bool) -> Vec<Action> {
+        self.lost_focus = None;
         let keys: Vec<(NodeId, usize)> = points.iter().map(|i| (id, *i)).collect();
         let all = keys.iter().all(|k| self.picked.contains(k));
         self.click = None;
@@ -368,7 +373,7 @@ impl MeshEdit {
 
     /// Forget the focused and the picked points.
     pub fn unfocus(&mut self) {
-        (self.focus, self.click) = (None, None);
+        (self.focus, self.lost_focus, self.click) = (None, None, None);
         if !self.picked.is_empty() {
             self.picked = Arc::default();
         }
@@ -378,6 +383,7 @@ impl MeshEdit {
     /// taken away and the others added). Returns each mesh with points inside and whether any of
     /// its points are picked now.
     pub fn marquee(&mut self, inside: &[(NodeId, usize)], toggle: bool) -> Vec<(NodeId, bool)> {
+        self.lost_focus = None;
         if !toggle {
             self.picked = Arc::new(inside.iter().copied().collect());
         } else if !inside.is_empty() {
@@ -398,6 +404,7 @@ impl MeshEdit {
     /// (`add`), or taken away from them (`sub`). Returns each mesh with points inside and whether
     /// any of its points are picked now.
     pub fn lasso(&mut self, inside: &[(NodeId, usize)], add: bool, sub: bool) -> Vec<(NodeId, bool)> {
+        self.lost_focus = None;
         if !add && !sub {
             return self.marquee(inside, false);
         }
@@ -453,13 +460,19 @@ impl MeshEdit {
             return;
         }
         self.picked = Arc::new(points_of(value).into_iter().collect());
-        (self.focus, self.click) = (None, None);
+        (self.focus, self.lost_focus, self.click) = (None, None, None);
     }
 
     /// Pick the points `picked` alone, during a drag too. The focused point and a click that waits
-    /// for its release stay when their points are among them.
+    /// for its release stay when their points are among them. A dropped focus comes back when
+    /// the picks grow to include it again and no other point is focused.
     pub fn keep(&mut self, picked: MeshPointSelection) {
-        self.focus = self.focus.filter(|point| picked.contains(point));
+        if self.focus.is_some_and(|point| !picked.contains(&point)) {
+            self.lost_focus = self.focus.take();
+        }
+        if picked.len() > self.picked.len() && self.focus.is_none() && self.lost_focus.is_some_and(|point| picked.contains(&point)) {
+            self.focus = self.lost_focus.take();
+        }
         self.click = self.click.take().filter(|(id, points)| points.iter().all(|i| picked.contains(&(*id, *i))));
         self.picked = picked;
     }
@@ -507,6 +520,20 @@ mod tests {
     use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
+
+    #[test]
+    fn keep_restores_focus_when_picks_come_back() {
+        let point = (NodeId(1), 2);
+        let mut edit = MeshEdit::default();
+        edit.marquee(&[point], false);
+        let picked = edit.selection().clone();
+        assert_eq!(edit.focus, Some(point));
+        edit.keep(Arc::default());
+        assert_eq!(edit.focus, None);
+        edit.keep(picked);
+        assert_eq!(edit.focus, Some(point));
+        assert_eq!(edit.lost_focus, None);
+    }
 
     /// The rectangle of [`doc_with_rect`] (100..200 square) in a 1×1 mesh envelope.
     fn doc_with_envelope() -> (Document, NodeId) {

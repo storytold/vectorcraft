@@ -1001,15 +1001,17 @@ fn image_mesh_samples(
     Ok((samples, warning.into_iter().chain(bpc_skipped.then_some(CMYK_BPC_WARNING)).collect()))
 }
 
-/// Fail an edit of points of the objects `ids` if their bounds or any grid point lie outside
-/// the canvas's coordinate range or are not finite. The bounds can miss interior grid points.
+/// Fail an edit of points of the objects `ids` if their bounds or any grid point or handle end
+/// lie outside the canvas's coordinate range or are not finite. The bounds can miss interior grid points.
 /// `Session::edit` checks the selected objects alone, and a command can name others.
 pub(super) fn check_edited_mesh_bounds(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
     let in_range = |p: Point| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD;
     let grids_in_range = ids.iter().filter_map(|id| d.node(*id)).all(|n| match &n.kind {
-        NodeKind::Mesh(m) => m.points.iter().all(|q| in_range(q.p)),
+        NodeKind::Mesh(m) => m.points.iter().all(|q| in_range(q.p) && q.handles.iter().all(|h| in_range(q.p + *h))),
         NodeKind::Envelope { kind, .. } => match &**kind {
-            EnvelopeKind::Mesh { points, .. } => points.iter().copied().all(in_range),
+            EnvelopeKind::Mesh { points, handles, .. } => {
+                points.iter().copied().all(in_range) && points.iter().zip(handles).all(|(p, hs)| hs.iter().all(|h| in_range(*p + *h)))
+            }
             _ => true,
         },
         _ => true,
