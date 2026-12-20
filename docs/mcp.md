@@ -13781,7 +13781,9 @@ image also moves that outline. Each Transform copy is measured with the effects 
 layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
 with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
-reach. Raster effects in a symbol's art and in a repeat's source art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
+when the instance is scaled. Raster effects in the source art of a repeat, blend or envelope are not measured.
+Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
@@ -13789,8 +13791,9 @@ a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur dis
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
 are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
 of the path. In one object, the art of at
-most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
-without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
+most 4,096 symbol instances is measured with its geometry, 3D or raster effects, and the other instances are measured
+without them. Instances of a symbol without geometry effects that have the same scale and angle count once for its
+shadows, glows and blurs. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
 
 ```json
