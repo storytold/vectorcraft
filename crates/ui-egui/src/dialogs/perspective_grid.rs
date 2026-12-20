@@ -68,9 +68,13 @@ const TYPES: [&str; 3] = ["One Point Perspective", "Two Point Perspective", "Thr
 /// The least and greatest custom scale part, as `GridDefinition::validate` takes them.
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = f64::from_bits(1)..=1.0e6;
 
-/// Show the scale part's shortest decimal value without hiding small positive parts.
+/// Add decimal places only where the ordinary precision would hide a small positive part.
 fn scale_decimals(value: f64) -> usize {
-    value.to_string().split_once('.').map_or(3, |(_, fraction)| fraction.len().max(3))
+    if value < 0.001 {
+        value.to_string().split_once('.').map_or(3, |(_, fraction)| fraction.len().max(3))
+    } else {
+        3
+    }
 }
 
 /// The translated English string `s` as a label.
