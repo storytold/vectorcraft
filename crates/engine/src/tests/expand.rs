@@ -1886,8 +1886,7 @@ fn a_painted_clipping_piece_selected_on_its_own_keeps_its_paint() {
     }
 }
 
-/// A clipping path with a stroke too complex for its live Outline Stroke effect stays as it is, and
-/// the command reports it.
+/// A failed clipping path outline stays live, and the clipped art still expands with its group.
 #[test]
 fn a_clipping_path_with_a_failed_outline_stays_live() {
     for whole in [true, false] {
@@ -1912,12 +1911,21 @@ fn a_clipping_path_with_a_failed_outline_stays_live() {
         assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
         assert_eq!(node(&s, group), before);
 
+        let mask_before = node(&s, mask);
+        apply(&mut s, art, OFFSET);
+        let art_before = node(&s, art);
         let other = small_square(&mut s, 70.0);
         apply(&mut s, other, OFFSET);
         let out = run(&mut s, "effect.expandAppearance", json!({"ids": [target.0, other.0]}));
         assert_eq!(out["warning"], json!("Expand Appearance left some objects as they were because a stroke is too complex to outline"));
-        assert_eq!(out["ids"], json!([other.0]));
-        assert_eq!(node(&s, group), before);
+        assert_eq!(node(&s, mask), mask_before);
+        if whole {
+            assert_eq!(out["ids"], json!([art.0, other.0]));
+            assert!(node(&s, art).appearance.effects.is_empty());
+        } else {
+            assert_eq!(out["ids"], json!([other.0]));
+            assert_eq!(node(&s, art), art_before);
+        }
     }
 }
 
@@ -2102,10 +2110,13 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
                 Ok(())
             })
             .unwrap();
+            if command == "type.createOutlines" {
+                apply(&mut s, t, OFFSET);
+            }
             let before = render(&s);
             let want = (text != " ").then(|| region(&node(&s, g)));
             run(&mut s, "select.set", json!({"ids": [g.0]}));
-            run(&mut s, command, if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) });
+            let result = run(&mut s, command, if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) });
             let n = node(&s, g);
             let inner = first_clip(&n).unwrap();
             let children = inner.children().unwrap();
@@ -2113,6 +2124,17 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
                 assert_same_region("outlined area type", region(&inner), want);
             } else {
                 assert!(children[0].path_data().is_some_and(|p| p.is_empty()));
+            }
+            if command == "type.createOutlines" {
+                assert!(children[0].appearance.effects.iter().any(|e| e.id == OFFSET && e.visible));
+                let ids = result["ids"].as_array().unwrap();
+                assert!(ids.iter().any(|id| id.as_u64() == Some(children[0].id.0)));
+                if painted {
+                    assert!(ids.iter().any(|id| id.as_u64() == Some(n.children().unwrap()[0].id.0)));
+                }
+                let mut seen = std::collections::HashSet::new();
+                n.walk(&mut |part| assert!(seen.insert(part.id)));
+                assert_eq!(s.doc().unwrap().selection.objects, vec![g]);
             }
             assert!(children.iter().any(|c| c.id == art));
             assert!(children.iter().any(|c| c.id == other));
@@ -2122,6 +2144,42 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
             }
             assert!(differing(&before, &render(&s), 8) < 10);
         }
+    }
+}
+
+/// The outlines of clipping type with a fill and a stroke go on painting them: the fill under the
+/// clipped art, the stroke over it.
+#[test]
+fn outlining_painted_clipping_type_keeps_its_paint() {
+    use vectorcraft_color::{Color, Paint};
+
+    for frame in [false, true] {
+        let mut s = session();
+        let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 85, "width": 200, "height": 20}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        let t = if frame {
+            let area = json!({"x": 10, "y": 30, "area": {"width": 180, "height": 160}, "text": "HI", "size": 72});
+            NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap())
+        } else {
+            type_at(&mut s, 120.0, "HI")
+        };
+        clip(&mut s, t, art);
+        s.edit("Paint the type", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+            for r in &mut t.runs {
+                r.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+                (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 3.0);
+            }
+            if frame {
+                t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "type.createOutlines", json!({}));
+        assert!(s.doc().unwrap().doc.node(t).is_none(), "frame {frame}: the type has glyphs");
+        assert!(differing(&before, &render(&s), 8) < 10, "frame {frame}");
     }
 }
 

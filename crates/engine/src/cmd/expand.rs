@@ -24,7 +24,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, Tex
 
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
-use super::effectcmd::{PATTERN_NESTING_LIMIT, PATTERNS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT};
+use super::effectcmd::{PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT};
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency, with_trim_param};
@@ -650,6 +650,9 @@ impl AppearanceExpansion {
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == PATTERN_NESTING_LIMIT) => {
                 Ok(Self::Skipped { error, warning: PATTERNS_LEFT })
+            }
+            Err(error) if matches!(&error, EngineError::Other(message) if message == RASTER_EFFECTS_LEFT) => {
+                Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT })
             }
             // Expand still refuses to leave a process color on a grayscale image with transparency.
             Err(e) if super::paint::is_colorize_refusal(&e) => Err(e),

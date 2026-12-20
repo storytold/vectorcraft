@@ -1450,15 +1450,30 @@ fn separate_clip_with<E>(
         }
         return Ok(Some(m));
     }
-    let guides = members.split_off(Node::guide_run_start(&members));
     reserve(1)?;
+    Ok(Some(wrap_clip(n, m, members, background, stroke)))
+}
+
+/// Separate the frame from clipping type, leaving the type and its effects live.
+pub fn separate_clipping_text_frame(n: &Node) -> Option<Node> {
+    let mut members = n.children().filter(|_| n.clips())?.to_vec();
+    let first = Arc::make_mut(members.first_mut()?);
+    let background = first.clip_paint().background?;
+    let NodeKind::Text(t) = &mut first.kind else { return None };
+    t.type_path_paint = None;
+    Some(wrap_clip(n, n.clone(), members, Some(Arc::new(background)), None))
+}
+
+/// Place the clipping members inside a wrapper with their outside paint.
+fn wrap_clip(n: &Node, mut m: Node, mut members: Vec<Arc<Node>>, background: Option<Arc<Node>>, stroke: Option<Arc<Node>>) -> Node {
+    let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
     move_clip_appearance(n, &mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
-    Ok(Some(m))
+    m
 }
 
 /// Move the original clip group's appearance and release behavior to the inner clip group.

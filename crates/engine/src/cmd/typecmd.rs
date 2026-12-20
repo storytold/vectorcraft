@@ -753,7 +753,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
         let mut new_sel: Vec<NodeId> = roots.iter().copied().filter(|r| !texts.contains(r)).collect();
         let mut out = vec![];
         let threaded = super::threads::frames(d);
-        let mut selected_texts: std::collections::HashSet<_> = roots.iter().copied().collect();
+        let selected_texts: std::collections::HashSet<_> = roots.iter().copied().collect();
         let mut texts = std::collections::VecDeque::from(texts);
         while let Some(tid) = texts.pop_front() {
             let Some(n) = d.node(tid).cloned() else { continue };
@@ -763,31 +763,20 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             let clips = idx == 0 && par.and_then(|id| d.node(id)).is_some_and(Node::clips);
             if clips
-                && n.clip_paint().background.is_some()
                 && let Some(parent) = par
-                && let Some(mut separated) = d.node(parent).and_then(vectorcraft_render::effects::expand_clipping)
+                && let Some(mut separated) = d.node(parent).and_then(vectorcraft_render::effects::separate_clipping_text_frame)
             {
-                // Keep the frame outside the glyph clip and outline the character paint in place.
-                let mut pieces = vec![tid];
-                vectorcraft_render::effects::fresh_ids_with(d, &mut separated, &mut Default::default(), None, &mut |old, new| {
-                    if old == tid {
-                        pieces.push(new);
-                    }
-                });
+                // Give the frame fresh ids and outline the original text inside the clip.
+                let frame = separated.children_mut().and_then(|children| children.first_mut()).ok_or(EngineError::NoNode(tid))?;
+                *frame = Arc::new(d.reid(frame));
+                let frame_id = frame.id;
+                vectorcraft_render::effects::fresh_ids(d, &mut separated, &mut Default::default());
                 *d.node_mut(parent).ok_or(EngineError::NoNode(parent))? = separated;
-                for id in pieces {
-                    if d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
-                        texts.push_back(id);
-                        if selected_texts.contains(&tid) {
-                            selected_texts.insert(id);
-                        }
-                    } else {
-                        out.push(id);
-                        if selected_texts.contains(&tid) {
-                            new_sel.push(id);
-                        }
-                    }
+                out.push(frame_id);
+                if selected_texts.contains(&tid) {
+                    new_sel.push(frame_id);
                 }
+                texts.push_front(tid);
                 continue;
             }
             let mut children = vec![];
@@ -880,6 +869,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
                     let mut empty = Node::path(tid, PathData::default(), Appearance::default());
                     empty.set_clipping_path(true);
                     (empty.name, empty.visible) = (n.name.clone(), n.visible);
+                    empty.appearance.effects = n.appearance.effects.clone();
                     d.insert(par, idx, empty)?;
                     out.push(tid);
                     if selected_texts.contains(&tid) {
@@ -895,6 +885,10 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             let gid = d.alloc_id();
             let mut g = super::flatten::carry(&n, Node::group(gid, children));
             g.extras_mut().type_outlines = true;
+            // Clipping type that paints goes on painting as the clipping path.
+            if clips && vectorcraft_render::effects::clip_paints(&n) {
+                g.extras_mut().clip_pieces = true;
+            }
             d.insert(par, idx, g)?;
             out.push(gid);
             if selected_texts.contains(&tid) {

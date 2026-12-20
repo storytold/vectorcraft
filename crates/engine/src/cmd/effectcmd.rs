@@ -1998,7 +1998,14 @@ fn expanded_node(
     if skip.contains(&id) || !expandable(&n) {
         return None;
     }
-    if let Some((group, clip)) = raster.try_complete(|_| separate_expandable_parts(&n, skip))? {
+    let Some(parts) = raster.try_complete(|_| separate_expandable_parts(&n, skip)) else {
+        let clip = n.children().filter(|_| n.clips())?.first()?.id;
+        skip.other.insert(clip);
+        let result = expanded_node(d, n, brushes, skip, out, raster);
+        skip.other.remove(&clip);
+        return result;
+    };
+    if let Some((group, clip)) = parts {
         let before = out.len();
         let painted = clip.is_some() && n.children()?.first().is_some_and(|c| effects::clip_paints(c));
         let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
@@ -2060,10 +2067,8 @@ fn expanded_node(
             None if clip.is_some() && (raster.left_counts() == left || n.appearance.items.is_empty() && n.appearance.effects.is_empty()) => group,
             None => return None,
         };
-        // The clipping path is listed with the art made of what it paints.
-        if let Some(clip) = clip
-            && !out[before..].iter().any(|(id, _)| *id == clip)
-        {
+        // The clipping path is listed with the art made of what it paints, which has its id so far.
+        if let Some(clip) = clip {
             let (mut at, mut found) = (0, None);
             group.walk(&mut |c| {
                 if found.is_none() && c.id == clip {
@@ -2072,7 +2077,11 @@ fn expanded_node(
                 at += 1;
             });
             // An image can have taken the place of the whole group.
-            out.extend(found.map(|at| (clip, at)));
+            if let Some(at) = found
+                && !out[before..].iter().any(|(_, listed)| *listed == at)
+            {
+                out.push((clip, at));
+            }
         }
         // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
         if raster.left_counts() != left && has_seeded_frame(&group) {
@@ -2420,27 +2429,34 @@ fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<Strin
         Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::children).and_then(|ch| ch.first()).is_some_and(|clip| {
             !keep.contains(&group) && clip_expandable(clip, &|id| keep.contains(id)) && clip_holds_plugin_effect(d, clip, seen, keep)
         }),
-        Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, seen, keep),
+        Some(ClipPlace::Inside) => {
+            let items = !d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
+            clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, items, seen, keep)
+        }
         None => holds_plugin_effect(d, n, false, seen, keep),
     })
 }
 
-/// Painted clipping paths expand as ordinary art, including hidden members.
+/// Check the clipping region and any paint expanded as ordinary art.
 fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
-    if effects::clip_paints(clip) {
-        return holds_plugin_effect(d, clip, true, seen, keep);
-    }
-    clip_region_holds_plugin_effect(d, clip, seen, keep)
+    clip_region_holds_plugin_effect(d, clip, true, seen, keep) || (effects::clip_paints(clip) && holds_plugin_effect(d, clip, true, seen, keep))
 }
 
 /// Does a clipping region hold a plug-in effect? Everything in a group or layer with a geometry
 /// effect counts, the art that a clip group in it clips included, as that effect is baked into each
-/// member. A group that clips by the overlap of its members has the overlap reshaped instead.
-fn clip_region_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
-    if is_container(clip) && effects::has_geometry(&clip.appearance.effects) && !clip.clips_by_overlap() {
-        return holds_plugin_effect(d, clip, true, seen, keep);
-    }
-    has_own_plugin_effect(clip) || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, seen, keep))
+/// member. A group that clips by the overlap of its members has the overlap reshaped instead. The
+/// effects of a path's or compound path's fills and strokes shape the region, shown or hidden; with
+/// `items` unset (the paths of a compound path) they do not, nor do those of type.
+fn clip_region_holds_plugin_effect(d: &Document, clip: &Node, items: bool, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
+    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
+    let compound = matches!(clip.kind, NodeKind::Compound { .. });
+    clip.appearance.effects.iter().any(plugin)
+        || (items && (compound || matches!(clip.kind, NodeKind::Path { .. })) && clip.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
+        || (is_container(clip)
+            && effects::has_geometry(&clip.appearance.effects)
+            && !clip.clips_by_overlap()
+            && holds_plugin_effect(d, clip, true, seen, keep))
+        || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, seen, keep))
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?

@@ -11126,12 +11126,13 @@ glow replaces the object with the image). Type with a geometry effect (Outline O
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
 members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
-geometry effects are baked into that region, and what it paints becomes art beside it, with its raster effects, the fill
-under the clipped art and the stroke over it. A clipping path that paints nothing, as after Make Clipping Mask, loses its
-raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
-that is the clipping path itself keeps its effects; a path in a group or compound path that clips has them baked into
-the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost fill or topmost stroke is visible, has an opacity above 0 and
-has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
+geometry effects are baked into that region (on type, fill and stroke effects reshape only their paint). What it paints
+becomes art beside it, with its raster effects, the fill under the clipped art and the stroke over it. A clipping path
+that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
+that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
+effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
+shape the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
+fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke
 draws on the filled or stroked shapes of the art, and expanding makes it an image as for other objects: a shadow or
@@ -18660,8 +18661,9 @@ hidden state and stay live on the group; none of them is copied onto the glyph p
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
 glyph.
 Type without glyphs or frame paint is removed, except type that clips a group or layer. Clipping type without glyphs
-becomes an empty clipping path and goes on hiding the art. The painted frame of type that clips becomes a path beside the clip group, under it, and is not part
-of the clip.
+becomes an empty clipping path and goes on hiding the art. The painted frame of type that clips becomes a path beside
+the clip group, under it, and is not part of the clip. The outlines go on clipping, and paint what the type painted: its
+fills under the clipped art and its strokes over it.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of

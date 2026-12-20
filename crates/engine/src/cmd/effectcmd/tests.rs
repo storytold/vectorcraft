@@ -1524,6 +1524,26 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
         super::target_holds_plugin_effect(&d, id, &mut Default::default(), &Default::default())
     };
 
+    // Hidden paint can reshape a clipping region, but hidden effects cannot.
+    for fill in [true, false] {
+        let mut hidden_paint = Node::path(NodeId(103), shape(), Appearance::default_art());
+        hidden_paint.appearance.items.retain(|i| i.is_fill() == fill);
+        let item = &mut hidden_paint.appearance.items[0];
+        match item {
+            vectorcraft_doc::appearance::AppearanceItem::Fill(f) => f.visible = false,
+            vectorcraft_doc::appearance::AppearanceItem::Stroke(s) => s.visible = false,
+        }
+        item.effects_mut().extend(path.appearance.effects.clone());
+        assert!(!holds(&hidden_paint));
+        assert!(target_holds(hidden_paint.clone()));
+        assert!(holds(&clipped_by(hidden_paint.clone())));
+        // The fills and strokes of a compound path's members do not shape the region.
+        let member = Arc::new(hidden_paint.clone());
+        assert!(!target_holds(Node::new(NodeId(107), NodeKind::Compound { children: vec![member], rule: Default::default() })));
+        hidden_paint.appearance.items[0].effects_mut()[0].visible = false;
+        assert!(!target_holds(hidden_paint));
+    }
+
     // A clip group that clips another, or a group around it that does, targeted on its own: the
     // effect of its clipping path counts, and that of the art it clips only when an effect of
     // either group reshapes that art as well.
