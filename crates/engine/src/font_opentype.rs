@@ -2803,15 +2803,22 @@ mod tests {
         }
         features.weight_masters = "A=B".into();
         features.apply(&mut glyphs)?;
-        assert!(export(&glyphs, "Sample", "", "otf").is_err());
-        let bytes = export(&glyphs, "Sample", "", "ttf")?;
-        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-        let id = face.glyph_index('A').ok_or("Missing A")?;
-        let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
-        assert_ne!(head[17] & 2, 0);
-        for (w, x) in [(400., 300), (650., 400), (900., 500)] {
-            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), w).ok_or("Missing weight axis")?;
-            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(x));
+        for kind in ["ttf", "otf"] {
+            let bytes = export(&glyphs, "Sample", "", kind)?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            assert!(face.tables().gsub.is_some());
+            assert!(face.is_color_glyph(id));
+            if kind == "otf" {
+                assert!(face.tables().cff2.is_some());
+                assert!(face.tables().hvar.is_some());
+            }
+            let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
+            assert_ne!(head[17] & 2, 0);
+            for (w, x) in [(400., 300), (650., 400), (900., 500)] {
+                face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), w).ok_or("Missing weight axis")?;
+                assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(x));
+            }
         }
         Ok(())
     }
