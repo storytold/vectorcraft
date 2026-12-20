@@ -231,6 +231,13 @@ fn selection_key(app: &VectorcraftApp) -> u64 {
     h.finish()
 }
 
+/// What an edit held in a panel's slider is for: the selection ([`selection_key`]) and the active
+/// artboard, which the app gives the commands that act on one.
+fn edit_target(app: &VectorcraftApp) -> (u64, usize) {
+    let artboards = app.session.active().map_or(0, |d| d.doc.artboards.len());
+    (selection_key(app), super::artboards::selected(app, artboards))
+}
+
 /// Panel plug-in `id`, which asks for selection events, while its panel shows: sent one when the
 /// selection changed since its last event ([`selection_key`]). Not while a drag or typing goes on
 /// (once it ends), and at most every [`SELECTION_INTERVAL`] seconds: a change within that is sent
@@ -404,7 +411,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     let mut pick = None;
     let mut budget = MAX_ITEMS;
     let can_pick = file_asks::can(app, PickKind::Open);
-    let target = selection_key(app);
+    let target = edit_target(app);
     // Items taller than the panel scroll, the error under them included.
     Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
@@ -517,8 +524,8 @@ struct Fields<'a> {
     panel: &'a str,
     /// The installation of the plug-in drawn ([`Plugin::serial`]).
     serial: u64,
-    /// The document and selection a local numeric draft belongs to.
-    target: u64,
+    /// What an edit held in a slider is for ([`edit_target`]).
+    target: (u64, usize),
     values: &'a mut Map<String, Value>,
     groups: &'a mut BTreeMap<String, bool>,
     events: &'a mut Vec<Value>,

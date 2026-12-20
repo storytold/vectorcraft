@@ -77,10 +77,12 @@ fn a_plain_panel_number_keeps_typed_precision_independent_of_its_step() {
     typed_fraction(false);
 }
 
-/// A panel remains open across documents; a held draft must never become an edit of the next document.
-#[test]
-fn a_panel_slider_does_not_send_a_held_value_to_a_new_document() {
+/// `change` moves what the plug-in's commands act on while the slider is held: the held value is dropped.
+fn drops_held_value_after(change: impl FnOnce(&mut VectorcraftApp)) {
     let mut app = app_with_rect();
+    app.run("artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200})).unwrap();
+    crate::panels::artboards::select(&mut app, 0);
+    app.run("select.all", json!({})).unwrap();
     let initial = json!({"panel": {"items": [{"type": "number", "id": "amount", "label": "Amount", "widget": "slider",
         "min": 0.25, "max": 7.25, "value": 2.25, "step": 0.25}]}});
     let received = json!({"panel": {"items": [{"type": "text", "text": "Stale change received"}]},
@@ -96,15 +98,44 @@ fn a_panel_slider_does_not_send_a_held_value_to_a_new_document() {
         ),
     );
     app.run("window.pluginPanel", json!({"id": SLIDERS})).unwrap();
-    let original = app.session.active().unwrap().uid;
     let mut panel = Panel::new(app, draw_sliders);
     let rect = panel.rect_role("Amount", Role::SLIDER);
     panel.drag_hold_between(rect.center(), egui::pos2(rect.right() + 40.0, rect.center().y));
-    panel.app().run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    assert_ne!(panel.app().session.active().unwrap().uid, original, "the active document really changed during the held gesture");
+    change(&mut panel.app());
     let before = paths(&mut panel.app());
     panel.frame();
     panel.release();
-    assert_eq!(paths(&mut panel.app()), before, "a held slider must not execute its document action in the next document");
-    assert!(!panel.shows("Stale change received"), "the panel must not receive a stale committed change after its document changes");
+    assert_eq!(paths(&mut panel.app()), before, "a held slider must not execute its document action on another target");
+    assert!(!panel.shows("Stale change received"), "the panel must not receive a stale committed change after its target changes");
+}
+
+/// A panel remains open across documents; a held draft must never become an edit of the next document.
+#[test]
+fn a_panel_slider_does_not_send_a_held_value_to_a_new_document() {
+    drops_held_value_after(|app| {
+        let original = app.session.active().unwrap().uid;
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        assert_ne!(app.session.active().unwrap().uid, original, "the active document really changed during the held gesture");
+    });
+}
+
+/// The plug-in's commands act on the selection, so a held draft does not outlive a change of it.
+#[test]
+fn a_panel_slider_does_not_send_a_held_value_to_another_selection() {
+    drops_held_value_after(|app| {
+        assert_eq!(app.session.active().unwrap().selection.objects.len(), 1);
+        app.run("select.none", json!({})).unwrap();
+        assert!(app.session.active().unwrap().selection.objects.is_empty());
+    });
+}
+
+/// Commands such as Select All on Active Artboard act on the view's artboard, which can change with the selection kept.
+#[test]
+fn a_panel_slider_does_not_send_a_held_value_to_another_artboard() {
+    drops_held_value_after(|app| {
+        let before = app.session.active().unwrap().selection.objects.clone();
+        crate::panels::artboards::select(app, 1);
+        assert_eq!(crate::panels::artboards::selected(app, 2), 1, "the second artboard is the active one");
+        assert_eq!(app.session.active().unwrap().selection.objects, before, "the selection is kept");
+    });
 }

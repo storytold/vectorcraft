@@ -395,7 +395,8 @@ Numeric panel sliders were added at API level 6. A panel that requires them decl
 refuse it rather than silently showing a number field alone. They use the shared native slider and number field,
 with the same name and unit. Typing keeps up to 12 decimal places independently of the slider's step; integers stay
 whole. A held slider does not run the plug-in's action: its committed value sends one `change` event through the
-existing panel transaction path. Number-only rows keep their previous behavior.
+existing panel transaction path. A change of the document, the selection or the active artboard discards a held
+value. Number-only rows keep their previous behavior.
 
 An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
 UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
