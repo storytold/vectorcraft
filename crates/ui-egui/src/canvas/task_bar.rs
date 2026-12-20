@@ -505,6 +505,13 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let mut local = app.ui.task_bar_place.for_key(key);
     let before = local;
     let paints = chip_paints(app, ui.ctx());
+    let paint_popover = app.session.prefs.task_bar_paint_popover;
+    crate::panels::retain_task_bar_paint_popover(
+        app,
+        ui,
+        paint_popover && offer.chips.contains(&Chip::Fill),
+        paint_popover && offer.chips.contains(&Chip::Stroke),
+    );
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.
@@ -552,6 +559,10 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
                     Chip::Fill | Chip::Stroke => {
                         let stroke = *chip == Chip::Stroke;
                         let (paint, mixed) = if stroke { (&paints.1, paints.3) } else { (&paints.0, paints.2) };
+                        if paint_popover {
+                            crate::panels::paint_chip_for(app, ui, stroke, paint, mixed, true);
+                            continue;
+                        }
                         let display = crate::panels::color::indicator_paint(app, paint);
                         let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(&display, &|_| None)) };
                         // The fallback is unused: without the popover a click never switches the paint to Solid.

@@ -1908,6 +1908,37 @@ fn keys_on_a_replaced_spine_are_hit_where_they_are_drawn() {
     }
 }
 
+/// The objects of a blend as the canvas shows them: a turned key, what a key holds, and the whole
+/// blend with its keys turned. Objects no blend moves come as they are stored.
+#[test]
+fn objects_of_a_blend_are_given_where_they_are_drawn() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let (blend, key, inside, last, plain, lead_id) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), lead.id);
+    let keys = vec![lead, Arc::new(Node::group(key, vec![bar(inside, 30.0)])), bar(last, 230.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    d.insert(Some(l), 0, (*bar(plain, 100.0)).clone()).unwrap();
+    let is_at = |n: &Node, r: Rect| {
+        let b = n.geometric_bounds().unwrap();
+        assert!([b.x0 - r.x0, b.y0 - r.y0, b.x1 - r.x1, b.y1 - r.y1].iter().all(|off| off.abs() < 1e-6), "{b:?}, not {r:?}");
+    };
+    let first = Rect::new(5.0, 10.0, 15.0, 50.0);
+    is_at(&drawn_object(&d, key).unwrap(), first);
+    is_at(&drawn_object(&d, inside).unwrap(), first);
+    is_at(&drawn_object(&d, last).unwrap(), Rect::new(5.0, 210.0, 15.0, 250.0));
+    let whole = drawn_object(&d, blend).unwrap();
+    is_at(&whole.children().unwrap()[1], first);
+    for id in [plain, lead_id, l] {
+        assert_eq!(drawn_object(&d, id).unwrap().id, id);
+    }
+    assert!(matches!(drawn_object(&d, plain), Some(std::borrow::Cow::Borrowed(_))), "no copy of an object no blend moves");
+    assert!(drawn_object(&d, NodeId(9999)).is_none());
+    assert!(HeldKeys::of(&d, [plain, lead_id, blend]).is_empty(), "only turned keys are held");
+    assert!(!HeldKeys::of(&d, [inside]).is_empty());
+}
+
 /// Hit tests and transform lookups reuse the placement of turned keys until the blend changes.
 #[test]
 fn moving_over_a_blend_with_turned_keys_places_them_once_until_it_changes() {

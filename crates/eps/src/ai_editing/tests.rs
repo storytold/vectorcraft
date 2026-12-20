@@ -9174,6 +9174,37 @@ fn read_one(make: impl FnOnce(&mut Document) -> Node) -> (Arc<Node>, Vec<String>
     (back.layers[0].children().unwrap()[0].clone(), out.warnings, shown(&out.program))
 }
 
+/// Stroke widths that run on across the start of a closed path still do when the file is reopened,
+/// with width points a short way from the start too. Ends with a width of their own keep it, as
+/// near the curve through the other points as they may be.
+#[test]
+fn a_smooth_width_across_a_closed_paths_start_is_read_back_smooth() {
+    let reopened = |profile: &vectorcraft_doc::WidthProfile, start: f64| {
+        let (n, _, _) = read_one(|doc| {
+            let mut stroke = StrokeLayer::new(black_fill(), 4.0);
+            (stroke.profile, stroke.profile_start) = (Some(profile.clone()), start);
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects: vec![drop_shadow()], contents_index: None };
+            Node::path(doc.alloc_id(), shapes::ellipse(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+        });
+        n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile")
+    };
+    let wide = [(0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0)];
+    let steep = [(0.000149, 6.0, 6.0), (0.9999, 1.0, 1.0)];
+    for (inner, start) in [(wide, 0.0), (wide, 0.3), (steep, 0.0)] {
+        let mut points = vec![(0.0, 1.0, 1.0), inner[0], inner[1], (1.0, 1.0, 1.0)];
+        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
+        let smooth = vectorcraft_doc::WidthProfile { points };
+        let back = reopened(&smooth, start);
+        assert!(back.smooth_seam(), "{start}: {back:?}");
+        assert_eq!(back, smooth.shifted_by(start), "{start}");
+    }
+    for (end, a, b) in [(3.53, 0.0001, 0.9999), (3.50004, 0.25, 0.75)] {
+        let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, end, end), (a, 6.0, 6.0), (b, 1.0, 1.0), (1.0, end, end)] };
+        assert_eq!(reopened(&own, 0.0), own);
+        assert!(!own.smooth_seam(), "{own:?}");
+    }
+}
+
 /// A filled path or compound path with live effects that fills by the even-odd rule is written as its
 /// drawn look with a warning, since a style's fill fills by the non-zero rule. A stroke-only object
 /// keeps its style and its own fill rule. A filled even-odd object linked to a graphic style isn't
@@ -16161,6 +16192,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             winding: None,
             fold: None,
             parts: vec![],
+            splits: Default::default(),
         }];
         vec![vectorcraft_doc::BlendPairMatches { keys: [vectorcraft_doc::NodeId(0); 2], layout: vec![[4, 4]], members: vec![], contours }]
     }

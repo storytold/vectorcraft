@@ -75,7 +75,7 @@ pub(super) fn refresh_repeater_dependents(
     before: &Document,
     placed_backdrops: &HashSet<NodeId>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
-    fonts_changed: bool,
+    inputs: Option<cmd::repeater::RenderInputs>,
 ) -> Result<()> {
     let same_symbol_editor = doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
     let mut previous = None;
@@ -85,7 +85,7 @@ pub(super) fn refresh_repeater_dependents(
         let baseline = previous.as_deref().unwrap_or(before);
         // Sampling needs the earlier artwork to detect invalidation. Layout has already
         // caught up and only needs to follow changes made by this pass.
-        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, fonts_changed)? {
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, inputs)? {
             Some(doc) => doc,
             None if previous.is_some() => doc.clone(),
             None => return Ok(()),
@@ -422,7 +422,7 @@ fn refresh_after_edit(
     }
     synced_art?;
     let before_samples = doc.clone();
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, false)?;
+    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
@@ -709,6 +709,8 @@ impl Session {
         if std::mem::take(&mut self.checking_before_edit) {
             return Err(EngineError::Cancelled);
         }
+        // Taken before the typing settles, whose own edit would use them up.
+        let held_keys = self.held_keys.take();
         // An edit made while typing (the Transform panel) is a step of its own: inside the typing
         // session, the next keystroke's preview would start again from before it (#1881).
         if !self.previewing && cmd::typing_in_progress(self) {
@@ -741,6 +743,9 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
+            // The whole key moves, with the objects in it that the edit did not name. A clipping
+            // group measures as its mask, so each object inside the key is checked on its own.
+            let held_ids = held_keys.as_ref().map(|keys| keys.hold(doc)).unwrap_or_default();
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;
@@ -751,6 +756,7 @@ impl Session {
             spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
             if !doc_sane(&st.doc, &st.selection)
                 || !objects_in_range(&st.doc, &spread.edited)
+                || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
             {
@@ -1655,6 +1661,11 @@ impl Session {
         r.map(|()| settled)
     }
 
+    /// Whether the active document has typing in progress that [`Session::keep_typing`] keeps.
+    pub fn typing_in_progress(&self) -> bool {
+        cmd::typing_in_progress(self)
+    }
+
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -2042,6 +2053,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
@@ -2102,7 +2114,7 @@ impl Session {
             // selected): Transform Again moves the selected anchors and the objects selected whole
             // by the same distance. A drag that ends where it began leaves the last transform.
             let mut options = serde_json::json!({ "copy": false });
-            for key in ["patterns", "interpolate"] {
+            for key in ["patterns", "interpolate", "drawn"] {
                 if let Some(v) = preview.1.get(key) {
                     options[key] = v.clone();
                 }

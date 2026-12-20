@@ -133,8 +133,8 @@ pub use graph::{
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
 pub use live::{
-    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh,
-    MeshPoint,
+    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
+    GradientMesh, MeshPoint,
 };
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
@@ -178,6 +178,8 @@ mod artboard;
 mod canvas_range;
 mod document;
 mod document_ext;
+mod materials;
+pub use materials::{MaterialAlpha, MaterialMap, MaterialMapPixels, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
 mod document_guides;
 mod graphic_style;
 mod guides;
@@ -200,7 +202,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 /// The emitted identifier for a native object after an SVG Source ID edit.
@@ -316,6 +318,9 @@ pub struct Document {
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
+    /// Materials available in this document. Applied surfaces are copied into the 3D effect.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "materials::read_materials")]
+    pub materials: Shared<Vec<MaterialPreset>>,
     /// Character styles (besides the built-in [Normal Character Style], which may be redefined here).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
     pub char_styles: Shared<Vec<TextStyleDef>>,
@@ -479,6 +484,12 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
+    /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
+    /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo
+    /// history's included. Never saved.
+    #[serde(skip)]
+    pub plugins_evaluated: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.

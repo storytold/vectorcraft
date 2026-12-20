@@ -353,6 +353,54 @@ fn guides_selected_alone_align_to_artboard() {
 }
 
 #[test]
+fn vertical_and_horizontal_guides_selected_alone_align_on_their_own_axis() {
+    // The horizontal guides give no x and the vertical ones no y. Without a key, an omitted `to` is
+    // the selection.
+    for to in [Some("selection"), Some("auto"), None] {
+        for (axis, value, aligned) in [
+            ("horizontal", "left", [100.0, 100.0, 50.0, 300.0]),
+            ("horizontal", "center", [250.0, 250.0, 50.0, 300.0]),
+            ("horizontal", "right", [400.0, 400.0, 50.0, 300.0]),
+            ("vertical", "top", [100.0, 400.0, 50.0, 50.0]),
+            ("vertical", "center", [100.0, 400.0, 175.0, 175.0]),
+            ("vertical", "bottom", [100.0, 400.0, 300.0, 300.0]),
+        ] {
+            let mut s = guides_alone(&[100.0, 400.0], &[50.0, 300.0]);
+            let mut params = json!({});
+            params[axis] = json!(value);
+            if let Some(to) = to {
+                params["to"] = json!(to);
+            }
+            s.execute("object.align", &params).unwrap();
+            assert_eq!(positions(&s), aligned, "{params}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(positions(&s), [100.0, 400.0, 50.0, 300.0], "{params}: one undo step");
+        }
+    }
+    // Guides left of and above the origin: their right and bottom edges are theirs, not 0.
+    let mut s = guides_alone(&[-400.0, -100.0], &[-300.0, -50.0]);
+    s.execute("object.align", &json!({"horizontal": "right", "vertical": "bottom", "to": "selection"})).unwrap();
+    assert_eq!(positions(&s), [-100.0, -100.0, -50.0, -50.0]);
+}
+
+#[test]
+fn guides_selected_alone_go_to_the_artboard_under_their_center() {
+    // The vertical guides' center (900) and the horizontal one (50) are on the second artboard.
+    let mut s = guides_alone(&[880.0, 920.0], &[50.0]);
+    s.execute("artboard.new", &json!({"x": 820, "y": 0, "width": 200, "height": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0, 1, 2]})).unwrap();
+    for (command, params, placed) in [
+        ("object.align", json!({"horizontal": "left", "to": "artboard"}), [820.0, 820.0, 50.0]),
+        ("object.distribute", json!({"horizontal": "center", "to": "artboard"}), [820.0, 1020.0, 50.0]),
+        ("object.distributeSpacing", json!({"axis": "horizontal", "to": "artboard"}), [820.0, 1020.0, 50.0]),
+    ] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(positions(&s), placed, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
 fn distribute_spaces_guides_selected_without_objects() {
     let mut s = guides_alone(&[100.0, 150.0, 500.0], &[50.0, 60.0, 400.0]);
     // A guide has no width: the three options of an axis give the same result, and only the

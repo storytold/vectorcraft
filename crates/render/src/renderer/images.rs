@@ -185,9 +185,16 @@ impl Renderer {
         // fine dither shows its tone instead of aliasing. The key of the full pixels drawn, and
         // the pixels when this frame decoded them: a frame that draws only kept pixels uses the
         // answer an earlier frame found ([`Self::image_bilevel`]). In a stack, the stack decides.
-        // An opaque colorized image is an image in one ink, not a mask: it is smoothed, as PDF
-        // export lets viewers smooth it.
-        let mask = tint.as_ref().is_some_and(|t| t.paper.is_none());
+        // An ordinary opaque colorized image is an image in one ink: it is smoothed. A stencil
+        // made opaque by Flatten Transparency with Preserve Overprints keeps the original binary
+        // coverage in the canvas's Overprint and Separations previews, if it is still a stencil.
+        let preserved_stencil = !f.opts.skip_templates
+            && proof::overprints(f.opts)
+            && extras.colorize_opaque
+            && extras.colorize_overprint
+            && extras.colorize_clear_on_screen
+            && tint.as_ref().is_some_and(|t| t.paper.is_some());
+        let mask = tint.as_ref().is_some_and(|t| t.paper.is_none()) || preserved_stencil;
         let magnified = mask && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
         let shown = if let Some(pm) = stacked {
@@ -257,7 +264,7 @@ impl Renderer {
                 Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
             })
         };
-        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref()));
+        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
             crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
@@ -431,12 +438,15 @@ impl Renderer {
     /// store, where every renderer reads it. Without `pm` (a frame
     /// that draws only kept pixels, as the canvas's quick fill does on its own renderer) only a
     /// kept answer is given, else `false`. The pixels are scanned outside the store's lock.
-    fn image_bilevel(key: images::ImageKey, pm: Option<&Pixmap>) -> bool {
+    fn image_bilevel(mut key: images::ImageKey, pm: Option<&Pixmap>, preserved_stencil: bool) -> bool {
+        if preserved_stencil {
+            key.tint = Some(images::Tint::OPAQUE);
+        }
         if let Some(b) = images::store().kept_bilevel(&key) {
             return b;
         }
         let Some(pm) = pm else { return false };
-        let b = images::bilevel(pm, false);
+        let b = if preserved_stencil { images::opaque_stencil_bilevel(pm) } else { images::bilevel(pm, false) };
         images::store().keep_bilevel(key, b);
         b
     }

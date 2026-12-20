@@ -706,7 +706,7 @@ pub(crate) struct Tint {
 }
 
 impl Tint {
-    /// Coverage-only marker in stack keys, independent of the image's displayed color.
+    /// Coverage-only marker in classification keys, independent of the image's displayed color.
     pub(crate) const OPAQUE: Self =
         Self { rgb: [0; 3], conversion: None, direct: false, plates: None, paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
 
@@ -763,7 +763,17 @@ fn coverage(px: PremulRgba8) -> f32 {
 /// white, within rounding of the luma). With `opaque`, source alpha must also be binary:
 /// a partly transparent white pixel paints paper, even though its darkness is zero.
 pub(crate) fn bilevel(pm: &Pixmap, opaque: bool) -> bool {
-    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)) && (!opaque || px.a == 0 || px.a == 255))
+    pm.data().iter().all(|px| bilevel_pixel(*px) && (!opaque || px.a == 0 || px.a == 255))
+}
+
+/// A stencil made opaque by Flatten Transparency originally had no source alpha. Keep hard
+/// sampling only while these samples are still fully opaque and binary.
+pub(crate) fn opaque_stencil_bilevel(pm: &Pixmap) -> bool {
+    pm.data().iter().all(|px| px.a == 255 && bilevel_pixel(*px))
+}
+
+fn bilevel_pixel(px: PremulRgba8) -> bool {
+    !(0.5..=254.5).contains(&coverage(px))
 }
 
 #[cfg(test)]

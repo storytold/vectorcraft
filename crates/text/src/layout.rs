@@ -332,7 +332,7 @@ impl Ctx<'_> {
         // tate-chu-yoko and the upright cells have set the glyphs' lengths along it. Type on a path
         // sets them as they are.
         if !self.on_path {
-            warichu::warichu(v, (self.vertical, self.system_layout || !self.fractional_widths), |g| warichu::WariStyle::of(style(g)));
+            warichu::warichu(v, self.text, (self.vertical, self.system_layout || !self.fractional_widths), |g| warichu::WariStyle::of(style(g)));
         }
         // System Layout or Fractional Widths off: whole-point advances, after tate-chu-yoko and the
         // upright cell have set the widths the line breaker will use. A zero advance stays zero.

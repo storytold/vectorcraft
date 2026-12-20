@@ -184,3 +184,51 @@ fn repeat_release_keeps_the_transparency() {
     assert_eq!(g.opacity, 0.5);
     assert_eq!(g.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), art);
 }
+
+/// A rotated outer Repeat containing a grid must preserve the same placement
+/// when Object Expand expands both levels as when Repeat Expand is staged.
+#[test]
+fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
+    fn repeats_under(n: &Node, out: &mut Vec<NodeId>) {
+        if matches!(n.kind, NodeKind::Repeat(_)) {
+            out.push(n.id);
+        } else if let Some(children) = n.children() {
+            for child in children {
+                repeats_under(child, out);
+            }
+        }
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
+    s.execute("text.create", &json!({"x": 25, "y": 65, "text": "Hi", "size": 38})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+    s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 16, "vSpacing": 12})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let outer = id_of(&s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 35})).unwrap());
+    let draw = |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 340, 290, Affine::IDENTITY, &Default::default());
+    let before = draw(&s);
+    let steps = undo_steps(&s);
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    let direct = draw(&s);
+    let mut live = vec![];
+    repeats_under(node(&s, outer), &mut live);
+    assert_eq!(live, [], "Object Expand expands both Repeat levels");
+    assert!(apart(&before, &direct) <= 1, "Object Expand preserves the original placement");
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(apart(&before, &draw(&s)), 0);
+
+    select(&mut s, &[outer]);
+    s.execute("object.repeat.expand", &json!({})).unwrap();
+    let mut grids = vec![];
+    repeats_under(node(&s, outer), &mut grids);
+    assert_eq!(grids.len(), 3);
+    select(&mut s, &grids);
+    s.execute("object.repeat.expand", &json!({})).unwrap();
+    assert_eq!(apart(&before, &draw(&s)), 0, "staged Repeat Expand preserves placement");
+    select(&mut s, &[outer]);
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    let staged = draw(&s);
+    assert!(apart(&before, &staged) <= 1, "Object Expand after staged Repeat Expand preserves the original placement");
+    assert!(apart(&direct, &staged) <= 1, "Object Expand must match the staged placement");
+}

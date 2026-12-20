@@ -1953,6 +1953,20 @@ fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
     }
 }
 
+/// A blend shows the appearance mark once it has a stroke of its own, as a group does.
+#[test]
+fn a_blend_with_its_own_stroke_shows_the_appearance_mark() {
+    let (mut app, _, [a, b]) = two_rects();
+    let made = app.session.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(made["id"].as_u64().unwrap());
+    // A new blend has Knockout Group on, which shows the mark by itself.
+    app.session.execute("transparency.set", &json!({"ids": [blend.0], "knockout": "neutral"})).unwrap();
+    let styled = |app: &VectorcraftApp| super::rows::has_styled_target(app.session.active().unwrap().doc.node(blend).unwrap());
+    assert!(!styled(&app), "the blend has no appearance of its own");
+    app.session.execute("appearance.addStroke", &json!({"ids": [blend.0]})).unwrap();
+    assert!(styled(&app));
+}
+
 /// Hover and accessibility explain the mark without replacing the contextual row name; the same
 /// native cell still targets its art, while selecting other art leaves its own appearance intact.
 #[test]

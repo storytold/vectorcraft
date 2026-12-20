@@ -1346,7 +1346,8 @@ impl GradientMesh {
     /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
     /// contributing corner must either share that swatch and color model or be unlinked paper
     /// white. Paper white counts as a 0% tint in the swatch's model. Without a swatch mix, all-CMYK
-    /// or all-gray corners mix in their own model, and the remaining cases mix in RGB.
+    /// or all-gray corners mix in their own model, and corners of one RGB color give that color. The
+    /// remaining cases mix in display RGB, converted to the working RGB space.
     pub fn color_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Color, f32) {
         let (color, opacity, _) = self.sample_at(r, c, u, v);
         (color, opacity)
@@ -1388,13 +1389,20 @@ impl GradientMesh {
         if let Some(ks) = grey {
             return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, op, None);
         }
+        // Corners of one RGB color show it as it is, also where the display can't.
+        let mut corners = q.iter().zip(w).filter(|(_, w)| *w > 0.0).map(|(p, _)| p.color);
+        if let Some(color @ Color::Rgb { .. }) = corners.next()
+            && corners.all(|c| c == color)
+        {
+            return (color, op, None);
+        }
         let mut rgb = [0.0f32; 3];
         for (p, w) in q.iter().zip(w) {
             for (ch, x) in rgb.iter_mut().zip(p.color.to_rgb()) {
                 *ch += x * w as f32;
             }
         }
-        (Color::rgb(rgb[0], rgb[1], rgb[2]), op, None)
+        (Color::from_display_rgb(rgb), op, None)
     }
 
     fn linked_mix(q: [&MeshPoint; 4], w: [f64; 4]) -> Option<(&str, Color, f32)> {
