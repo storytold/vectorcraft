@@ -175,6 +175,7 @@ impl Expandable {
         let mut e = Self::default();
         for n in roots.iter().filter_map(|r| d.node(*r)) {
             e.add(d, n);
+            e.effects |= super::effectcmd::clipping_expandable_at(d, n.id);
         }
         let own = [e.fill, e.stroke, e.gradient];
         // The Fill and Stroke options also reach the art of the symbol instances that Object
@@ -646,7 +647,7 @@ impl AppearanceExpansion {
     /// Run the step. Effects that Expand Appearance can't expand are left as they are. `linked`
     /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies.
     fn run(s: &mut Session, linked: &mut Vec<NodeId>) -> Result<Self> {
-        match super::effectcmd::expand_appearance_except(s, &json!({}), linked) {
+        match super::effectcmd::expand_appearance_except(s, &json!({}), linked, true) {
             Ok(result) => Ok(result.get("warning").cloned().map_or(Self::NoWarning, Self::Warning)),
             Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
                 Ok(Self::Skipped { error, warning: STROKES_LEFT })

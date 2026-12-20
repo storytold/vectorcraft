@@ -5,7 +5,7 @@
 //! own stacks, groups and layers included (layers through `ids`), or with `target: "contents"`
 //! the objects inside them (see `appearance`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
@@ -1374,6 +1374,11 @@ pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
     })
 }
 
+/// Does a directly targeted clipping path have an expandable appearance?
+pub(super) fn clipping_expandable_at(d: &Document, id: NodeId) -> bool {
+    clip_place(d, id).is_some() && expandable_at(d, id, &[])
+}
+
 fn can_expand(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     let ids = appearance_targets(s, &Value::Null).map_err(|e| e.to_string())?;
@@ -1537,6 +1542,8 @@ struct AppearanceSkip {
     sampled_copies: Vec<NodeId>,
     /// Is this a trial of a clipping path's paint alone, which is undone?
     clip_trial: bool,
+    /// Raster capacity reserved for clipping paint while its clipped members expand.
+    clip_reservations: HashMap<NodeId, (u32, u64)>,
 }
 
 impl AppearanceSkip {
@@ -1835,7 +1842,10 @@ fn expanded_clip_alone(
 ) -> Option<Node> {
     let mut g = d.node(group)?.clone();
     let appearance = std::mem::take(&mut g.appearance);
-    let clipped: Vec<NodeId> = g.children()?.iter().skip(1).map(|c| c.id).filter(|id| !skip.other.contains(id)).collect();
+    let members: HashSet<_> = g.children()?.iter().skip(1).map(|c| c.id).collect();
+    let painted = g.children()?.first().is_some_and(|c| effects::clip_paints(c));
+    let clipped: Vec<NodeId> = members.iter().copied().filter(|id| !skip.other.contains(id)).collect();
+    let before = out.len();
     skip.other.extend(&clipped);
     let m = expanded_node(d, g, brushes, skip, out, raster);
     for id in &clipped {
@@ -1843,6 +1853,25 @@ fn expanded_clip_alone(
     }
     let mut m = m?;
     m.appearance = appearance;
+    if painted {
+        // List the separated paint pieces, including those with basic appearances.
+        let inner = if m.clips() { Some(&m) } else { m.children()?.iter().find(|c| c.clips()).map(Arc::as_ref) };
+        let mut pieces = HashSet::new();
+        if let Some(inner) = inner {
+            pieces.extend(inner.children()?.iter().map(|c| c.id));
+        }
+        if !m.clips() {
+            pieces.extend(m.children()?.iter().filter(|c| inner.is_none_or(|g| g.id != c.id)).map(|c| c.id));
+        }
+        pieces.retain(|id| !members.contains(id));
+        let mut at = 0;
+        m.walk(&mut |c| {
+            if pieces.contains(&c.id) && !out[before..].iter().any(|(id, _)| *id == c.id) {
+                out.push((c.id, at));
+            }
+            at += 1;
+        });
+    }
     if !m.clips()
         && !m.appearance.items.is_empty()
         && let Some(i) = m.children().and_then(|ch| ch.iter().position(|c| c.clips()))
@@ -1936,6 +1965,16 @@ fn expanded_node(
     raster: &mut RasterBudget,
 ) -> Option<Node> {
     let id = n.id;
+    if let Some((images, pixels)) = skip.clip_reservations.remove(&id) {
+        let reserved = (images.min(raster.images), pixels.min(raster.pixels));
+        raster.images -= reserved.0;
+        raster.pixels -= reserved.1;
+        let result = expanded_node(d, n, brushes, skip, out, raster);
+        raster.images += reserved.0;
+        raster.pixels += reserved.1;
+        skip.clip_reservations.insert(id, (images, pixels));
+        return result;
+    }
     if skip.contains(&id) || !expandable(&n) {
         return None;
     }
@@ -1952,6 +1991,7 @@ fn expanded_node(
             }
             (raster.images, raster.pixels) = budget;
         };
+        let mut reserved = vec![];
         if let Some(clip) = clip
             && painted
             && !skip.clip_trial
@@ -1968,6 +2008,7 @@ fn expanded_node(
                 Arc::make_mut(inner).appearance = Default::default();
             }
             let _ = expanded_node(d, trial, brushes, skip, out, raster);
+            let used = (budget.0 - raster.images, budget.1 - raster.pixels);
             restore(d, out, raster);
             *skip = saved;
             if raster.left_counts() != left {
@@ -1977,8 +2018,18 @@ fn expanded_node(
                 skip.other.remove(&clip);
                 return result;
             }
+            for c in n.children()?.iter().skip(1) {
+                let previous = skip.clip_reservations.insert(c.id, used);
+                reserved.push((c.id, previous));
+            }
         }
         let expanded = expanded_node(d, group.clone(), brushes, skip, out, raster);
+        for (id, previous) in reserved {
+            skip.clip_reservations.remove(&id);
+            if let Some(previous) = previous {
+                skip.clip_reservations.insert(id, previous);
+            }
+        }
         let mut group = match expanded {
             Some(group) => group,
             // Keep the baked clipping region even when only the clipped art failed.
@@ -2417,21 +2468,21 @@ fn draws_plugin_effect(d: &Document, n: &Node, seen: &mut std::collections::Hash
 }
 
 fn expand_appearance(s: &mut Session, p: &Value) -> Result<Value> {
-    expand_appearance_except(s, p, &mut Vec::new())
+    expand_appearance_except(s, p, &mut Vec::new(), false)
 }
 
 /// Object Expand keeps sampled copies with projection or visible row effects linked.
-pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut Vec<NodeId>) -> Result<Value> {
+pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
     with_trim_param(s, p, C, |s| {
         let roots = edit_targets(s, p, C)?;
-        expand_appearance_of(s, roots, linked)
+        expand_appearance_of(s, roots, linked, select_paint)
     })
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked.
-fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>) -> Result<Value> {
+fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
     let keep: HashSet<_> = linked.iter().copied().collect();
     // In Safe Mode a plug-in effect draws nothing: expanding it would drop the effect and keep the
     // geometry it hasn't changed.
@@ -2468,7 +2519,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let mut raster = RasterBudget::new();
-    let (ids, copies) = s.edit("Expand Appearance", |d, _| {
+    let (ids, copies) = s.edit("Expand Appearance", |d, sel| {
         let before = d.clone();
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
@@ -2483,8 +2534,17 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         let brushes = vectorcraft_brush::library(d);
         let mut out = vec![];
         let threaded = super::threads::frames(d);
+        let mut selected = sel.objects.clone();
         for id in &roots {
+            let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
+            let from = out.len();
             expand_node_except(d, *id, &brushes, &mut skip, &mut out, &mut raster);
+            if direct_clip {
+                selected.extend_from_slice(&out[from..]);
+            }
+        }
+        if selected != sel.objects {
+            sel.set(selected);
         }
         super::dimension::put_back(d, lifted);
         // A dimension whose source was replaced stays where it was, no longer linked.

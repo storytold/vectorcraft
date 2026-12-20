@@ -1629,13 +1629,15 @@ fn clipping_paint_over_budget_stays_live() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Node};
 
-    for (clip_fails, alone, painted) in [(true, false, true), (true, true, true), (false, false, true), (false, false, false)] {
+    for (clip_fails, alone, painted, compete) in
+        [(true, false, true, false), (true, true, true, false), (false, false, true, false), (false, false, false, false), (false, false, true, true)]
+    {
         let mut d = Document::new(100.0, 100.0);
         let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 50.0));
         let mut mask = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
         let mut art = Node::path(d.alloc_id(), shape, Appearance::default_art());
-        mask.appearance.items.retain(|item| painted && item.is_fill());
-        for (n, fails) in [(&mut mask, clip_fails), (&mut art, !clip_fails)] {
+        mask.appearance.items.retain(|item| painted && item.is_fill() != compete);
+        for (n, fails) in [(&mut mask, clip_fails || compete), (&mut art, !clip_fails)] {
             let effect = if fails { "stylize.dropShadow" } else { "path.offsetPath" };
             n.appearance.effects.push(effects::new_effect(effect, &json!({})).unwrap());
         }
@@ -1645,7 +1647,7 @@ fn clipping_paint_over_budget_stays_live() {
             .unwrap()
             .push(Arc::new(Node::new(group, NodeKind::Group { children: vec![Arc::new(mask.clone()), Arc::new(art.clone())], clip: true })));
         let before = d.node(group).unwrap().clone();
-        let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
+        let mut raster = super::RasterBudget { images: u32::from(compete), pixels: u64::MAX, ..super::RasterBudget::new() };
         let mut out = vec![];
         super::expand_node(&mut d, if alone { mask.id } else { group }, &[], &mut out, &mut raster);
         assert_eq!(raster.left, 1);
@@ -1661,9 +1663,22 @@ fn clipping_paint_over_budget_stays_live() {
         } else {
             assert_eq!(d.node(art.id), Some(&art));
             assert!(d.node(mask.id).unwrap().appearance.effects.is_empty());
-            assert!(out.contains(&mask.id));
+            if !compete {
+                assert!(out.contains(&mask.id));
+            }
         }
-        assert!(d.images.is_empty());
+        if compete {
+            assert_eq!(d.images.len(), 1);
+            assert_eq!(raster.images, 0);
+            d.node(group).unwrap().walk(&mut |n| {
+                if n.id != art.id {
+                    assert!(n.appearance.effects.is_empty(), "clipping paint must expand");
+                    assert!(n.appearance.items.iter().all(|item| item.effects().is_empty()));
+                }
+            });
+        } else {
+            assert!(d.images.is_empty());
+        }
     }
 }
 
