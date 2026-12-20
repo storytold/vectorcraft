@@ -1122,10 +1122,9 @@ fn printing_notes_a_damaged_opacity_mask_whose_shadow_falls_inside_the_clipping_
     assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
 }
 
-/// A masked rectangle on tiles 2 and 4 casts a shadow on all four, in a placed document. Tile 1
-/// shows only the shadow and gets the warning.
-#[test]
-fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of_its_art() {
+/// The damaged-image warnings of tile 1 for a masked rectangle on tiles 2 and 4 of a placed
+/// document, with a shadow at each of the offsets `shadows`.
+fn warnings_beside_a_shadowed_mask(shadows: &[(i32, i32)]) -> usize {
     const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
     let mut source = session(1);
     let board = source.doc().unwrap().doc.artboards[0].rect;
@@ -1139,7 +1138,9 @@ fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of
     let mask = source.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
     source.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
     let shadowed = source.execute("object.group", &json!({"ids": [art]})).unwrap()["id"].clone();
-    source.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [shadowed], "params": {"x": -20, "y": 0, "blur": 0}})).unwrap();
+    for (x, y) in shadows {
+        source.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [shadowed], "params": {"x": x, "y": y, "blur": 0}})).unwrap();
+    }
     let dir = crate::tests_links::Folder::new("print-placed-shadow-alone");
     let path = dir.file("shadowed.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
@@ -1152,7 +1153,23 @@ fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of
     let p = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 3200}, "media": "custom",
         "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "1"}});
     let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+    warnings(&v).iter().filter(|w| *w == NOTE).count()
+}
+
+/// Tile 1 gets the warning when it shows only the shadow of the masked art, and none when the
+/// shadow falls away from it.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of_its_art() {
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(-20, 0)]), 1);
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(20, 0)]), 0);
+}
+
+/// The second shadow is cast by the first one too, so the two together paint 4 pt to the left.
+/// Tile 1 ends 3 pt to the left of the masked art, where neither shadow of the art alone falls.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of_its_shadow() {
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(-2, 2), (-2, -2)]), 1);
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(-1, 2), (-1, -2)]), 0);
 }
 
 /// With artboards ignored, the sheets follow the art: a damaged image the flattener or Print as

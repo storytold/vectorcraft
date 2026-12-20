@@ -5,7 +5,7 @@ use vectorcraft_doc::coverage;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    OutlineOutput, Scratch, effects_outset, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
+    OutlineOutput, Scratch, effects_source, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
     outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
@@ -1574,11 +1574,11 @@ impl ClippedPage {
         Self { bounds: self.bounds.intersect(bounds), ..self.clone() }
     }
 
-    /// Where art in a container can lie whose effects, which paint up to `outset` beyond it, show
-    /// on this part of the page. Effects can paint outside the clipping paths inside the container
+    /// `source` ([`effects_source`]), where art can lie that a container with effects paints on
+    /// this part of the page. Effects can paint outside the clipping paths inside the container
     /// and carry its art into the clipping paths around it.
-    fn under_effects(&self, outset: f64) -> Self {
-        Self { bounds: self.bounds.inflate(outset, outset), outline: None, effects: true }
+    fn under_effects(source: Rect) -> Self {
+        Self { bounds: source, outline: None, effects: true }
     }
 
     /// Clipped by `path`: by its bounding box when effects can paint outside it, or when the
@@ -1653,7 +1653,8 @@ pub(crate) fn mask_drops_on<'a>(
             return Continue(());
         }
         if has_effects(n) {
-            clip = clip.under_effects(n.visual_bounds_with(symbols).filter(finite).map_or(0.0, |bounds| effects_outset(n, bounds)));
+            let bounds = n.visual_bounds_with(symbols).filter(finite);
+            clip = ClippedPage::under_effects(bounds.map_or(clip.bounds, |bounds| effects_source(n, clip.bounds, bounds)));
         }
         let placed = matches!(n.kind, NodeKind::PlacedDocument(_));
         let inline = matches!(n.kind, NodeKind::Text(_));
