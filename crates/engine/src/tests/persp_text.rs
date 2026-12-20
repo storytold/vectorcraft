@@ -485,23 +485,13 @@ fn outlining_warped_bitmap_glyphs_in_perspective_keeps_their_pixels() {
 /// options moves the fill as the canvas draws it, and Offset Path stays live on the projected path.
 #[test]
 fn outlining_type_in_perspective_keeps_the_effects_of_its_own_fills_as_drawn() {
-    for (effect, params, live) in [
-        ("distort.transform", json!({"moveH": 40, "random": true, "patterns": true}), false),
-        ("distort.transform", json!({"moveH": 40, "random": 1, "patterns": true}), false),
-        ("path.offsetPath", json!({"offset": 3}), true),
-    ] {
+    let transform = json!({"moveH": 40, "random": true, "patterns": true});
+    for (effect, params, live) in [("distort.transform", transform, false), ("path.offsetPath", json!({"offset": 3}), true)] {
         let (mut s, _) = persp_session();
         let id = persp_text(&mut s);
         s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
         let item = node(&s, id).appearance.items.len() - 1;
-        if params["random"].is_number() {
-            // Stored effects can use numeric flags, as accepted by the evaluator.
-            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-            let effects = doc.node_mut(id).unwrap().appearance.items[item].effects_mut();
-            effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
-        } else {
-            s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": item})).unwrap();
-        }
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": item})).unwrap();
         assert!(vectorcraft_render::effects::has_geometry(node(&s, id).appearance.items[item].effects()), "the fill has {effect}");
         let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
         let mut stays = false;
@@ -510,24 +500,28 @@ fn outlining_type_in_perspective_keeps_the_effects_of_its_own_fills_as_drawn() {
     }
 }
 
-/// A random Transform that only moves the fill of type in perspective moves it by the type's id.
+/// A random Transform that only moves the fill of type in perspective moves it by the type's id,
+/// with its flag stored as a boolean or as a number.
 #[test]
 fn outlining_type_in_perspective_keeps_where_a_random_transform_moved_its_fill() {
     use vectorcraft_render::effects::preview::bounds_of;
 
-    let (mut s, _) = persp_session();
-    let id = persp_text(&mut s);
-    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
-    let item = node(&s, id).appearance.items.len() - 1;
-    let params = json!({"moveH": 400, "moveV": 400, "random": true});
-    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": params, "item": item})).unwrap();
-    let drawn = bounds_of(&s.doc().unwrap().doc, &[id], true).unwrap();
-    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    let r = s.execute("type.createOutlines", &json!({})).unwrap();
-    let out = NodeId(r["ids"][0].as_u64().unwrap());
-    let got = bounds_of(&s.doc().unwrap().doc, &[out], true).unwrap();
-    let off = (got.origin() - drawn.origin()).hypot() + (got.size() - drawn.size()).to_vec2().hypot();
-    assert!(off < 0.01, "{got:?}, drawn {drawn:?}");
+    for random in [json!(true), json!(1)] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let params = json!({"moveH": 400, "moveV": 400, "random": random});
+        let fill = doc.node_mut(id).unwrap().appearance.items.last_mut().unwrap();
+        fill.effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let drawn = bounds_of(&s.doc().unwrap().doc, &[id], true).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = NodeId(r["ids"][0].as_u64().unwrap());
+        let got = bounds_of(&s.doc().unwrap().doc, &[out], true).unwrap();
+        let off = (got.origin() - drawn.origin()).hypot() + (got.size() - drawn.size()).to_vec2().hypot();
+        assert!(off < 0.01, "random {random}: {got:?}, drawn {drawn:?}");
+    }
 }
 
 /// An inline graphic in type in perspective becomes an instance of its symbol drawn on the plane.
