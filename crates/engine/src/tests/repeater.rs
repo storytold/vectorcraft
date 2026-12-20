@@ -460,6 +460,68 @@ fn stored_backdrop_samples_propagate_through_patterns_before_visible_consumers()
 }
 
 #[test]
+fn a_repeater_stored_only_in_a_brush_refreshes_when_its_boundary_pattern_changes() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("paint.setStroke", &json!({"ids": [square.0, boundary.0], "none": true})).unwrap();
+    let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+    s.execute("paint.setStroke", &json!({"ids": [tile.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#ff0000"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+    select(&mut s, &[boundary, square]);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Sampled Brush", "ids": [repeater.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [repeater.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(repeater).is_none(), "the Repeater exists only in the brush library now");
+    let unknown_brush = json!({"name": "Future Brush", "type": "futureBrush", "data": 17});
+    let unknown_field = json!({"version": 2, "value": 11});
+    {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let entries = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+        let brush = entries.iter_mut().find(|entry| entry["name"] == "Sampled Brush").unwrap();
+        brush["futureField"] = unknown_field.clone();
+        entries.push(unknown_brush.clone());
+    }
+
+    let pixels = |s: &Session| {
+        let brushes = vectorcraft_brush::library(&s.doc().unwrap().doc);
+        let brush = brushes.iter().find(|brush| brush.name == "Sampled Brush").unwrap();
+        let mut sample = None;
+        for art in brush.art() {
+            art.walk(&mut |node| {
+                if let NodeKind::Repeat(spec) = &node.kind
+                    && let RepeatKind::Repeater(grid) = &spec.kind
+                {
+                    sample = grid.backdrop.sample.clone();
+                }
+            });
+        }
+        let sample = serde_json::to_value(sample.expect("the stored live Repeater has a sample")).unwrap();
+        sample["pixels"].as_array().unwrap().clone()
+    };
+    let count = |pixels: &[serde_json::Value], channel: usize, other: usize| {
+        pixels.iter().filter(|pixel| pixel[channel].as_u64().unwrap() > 220 && pixel[other].as_u64().unwrap() < 50).count()
+    };
+    let before = pixels(&s);
+    assert!(count(&before, 0, 2) > before.len() / 2, "the stored brush starts with a red backdrop");
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#0000ff"})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute("object.pattern.replaceArt", &json!({"ids": [tile.0], "name": "Backdrop"})).unwrap();
+    let after = pixels(&s);
+    assert!(count(&after, 2, 0) > after.len() / 2, "the brush's stored Repeater uses the changed blue backdrop");
+    let entries = s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap();
+    let brush = entries.iter().find(|entry| entry["name"] == "Sampled Brush").unwrap();
+    assert_eq!(brush["futureField"], unknown_field, "refresh preserves fields outside the changed artwork");
+    assert!(entries.contains(&unknown_brush), "refresh preserves unrecognized brush entries");
+    assert_eq!(undo_steps(&s), steps + 1, "the brush refresh belongs to the pattern edit");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(pixels(&s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(pixels(&s), after);
+}
+
+#[test]
 fn the_other_repeat_commands_leave_a_repeater_alone() {
     let mut s = session();
     shapes(&mut s);

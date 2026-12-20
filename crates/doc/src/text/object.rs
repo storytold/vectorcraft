@@ -476,6 +476,20 @@ impl TextObject {
     pub fn char_paint_outset(&self) -> f64 {
         self.char_stroke_outset().max(self.char_fill_paint_outset())
     }
+    /// The radius, in document space, of a circle around each point of the glyphs that holds the
+    /// margins the visual bounds take for the character paint, drawn through `h` for type in
+    /// perspective. Placing the type by a further transform grows those margins at most by this
+    /// radius times the transform's largest stretch ([`crate::image_quad::max_stretch`]).
+    pub(crate) fn char_paint_radius(&self, h: Option<&craft_geom::Homography>) -> f64 {
+        use std::f64::consts::SQRT_2;
+        // Contour fill margins are measured for a square rather than a circle.
+        let fill = self.char_fill_outset() * SQRT_2;
+        let stretch = crate::image_quad::max_stretch(self.xf);
+        match h {
+            Some(h) => self.projected_char_stroke_outsets(h).hypot().max(fill * stretch.max(1.0)),
+            None => self.runs.iter().map(|r| r.style.stroke_outset()).fold(fill, f64::max) * stretch,
+        }
+    }
     /// Character stroke caps, joins and outward gradient fills in the text's local space.
     pub fn char_paint_reach_local(&self) -> f64 {
         self.char_stroke_reach_local().max(self.char_fill_outset())

@@ -689,7 +689,7 @@ impl Node {
                 let art = symbols.and_then(|s| Some((s, s.art(symbol)?)));
                 let rebuilt = art.and_then(|(s, art)| {
                     let scaled = s.art_strokes() && crate::symbol_overrides::scales_art_strokes(self);
-                    if scaled { Some(s.stroke_scaled_visual(self, symbol, *xf, art)) } else { s.rebuilt_visual(symbol, *xf, art) }
+                    if scaled { Some(s.stroke_scaled_visual(self, symbol, *xf, art, Affine::IDENTITY)) } else { s.rebuilt_visual(symbol, *xf, art) }
                 });
                 let b = rebuilt.unwrap_or_else(|| match art {
                     Some((s, art)) if !s.art_strokes() => xf.transform_rect_bbox(art.geometric),
@@ -698,17 +698,11 @@ impl Node {
                         xf.transform_rect_bbox(art.visual)
                     }
                     Some((s, art)) => {
-                        let placed = xf.transform_rect_bbox(art.geometric);
                         let visual =
                             (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
                         match visual {
-                            Some(v) => v.union(placed),
-                            // Art placed through 9-slice guides can draw outside `placed`.
-                            None => s
-                                .document()
-                                .symbol_slice_map_of(symbol, art.geometric, *xf)
-                                .map_or(placed, |m| m.placement_bounds(art.geometric).union(placed))
-                                .inflate(art.reach, art.reach),
+                            Some(v) => v.union(xf.transform_rect_bbox(art.geometric)),
+                            None => s.placement_bounds_estimate(symbol, art, *xf, Affine::IDENTITY, Some(1.0)),
                         }
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
@@ -798,6 +792,23 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
+    /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
+    fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling) {
+        for c in children.iter_mut() {
+            Arc::make_mut(c).transform_scaled(a, sc);
+        }
+        if let Some(s) = &mut spec.spine {
+            s.transform(a);
+        }
+        if a.determinant() < 0.0 {
+            // A reflection changes both drawn windings without moving their starts.
+            for contour in spec.matches.iter_mut().flat_map(|pair| &mut pair.contours) {
+                // Keep malformed signs invalid, including i8::MIN.
+                contour.winding = contour.winding.map(|signs| signs.map(i8::wrapping_neg));
+            }
+        }
+    }
+
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         self.transform_port_frame(a);
@@ -872,14 +883,7 @@ impl Node {
             NodeKind::Image(im) => im.xf = a * im.xf,
             NodeKind::PlacedDocument(p) => p.xf = a * p.xf,
             NodeKind::SymbolInstance { xf, .. } => *xf = a * *xf,
-            NodeKind::Blend { children, spec } => {
-                for c in children.iter_mut() {
-                    Arc::make_mut(c).transform_scaled(a, sc);
-                }
-                if let Some(s) = &mut spec.spine {
-                    s.transform(a);
-                }
-            }
+            NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc),
             NodeKind::Envelope { content, kind, frame, .. } => {
                 for c in content.iter_mut() {
                     Arc::make_mut(c).transform_scaled(a, sc);

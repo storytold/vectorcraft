@@ -32,7 +32,7 @@ mod shape;
 mod spans;
 mod transform;
 
-pub(crate) use align::choice;
+pub(crate) use align::{align_direction, align_shift, choice};
 pub(crate) use arrange::group_nodes;
 pub use arrange::selection_has_ungroup_target;
 pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};

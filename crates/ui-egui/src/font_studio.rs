@@ -3117,7 +3117,7 @@ mod tests {
             let old_placement = place_glyph_in_copy(&app.session.active().unwrap().doc).unwrap().rect;
             crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("W".repeat(48))]);
             assert_eq!(app.session.tool_options()["typing"], json!(true));
-            assert_eq!(artwork(&app), short, "the text preview is still unapplied");
+            assert!(artwork(&app).width() > short.width(), "the type grows as it is typed");
 
             add_glyph_artboard(&mut app, 'B', false).unwrap();
             let grown = artwork(&app);

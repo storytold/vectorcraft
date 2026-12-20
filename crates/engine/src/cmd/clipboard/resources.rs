@@ -949,15 +949,18 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
 /// compares equal to art drawn the same way, whatever ids each drawing gave it.
 fn without_ids(n: &Node) -> Node {
     let mut n = n.clone();
+    n.resolve_blend_matches();
     n.id = vectorcraft_doc::NodeId(0);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
         mask.art = Arc::new(without_ids(&mask.art));
     }
-    if let Some(children) = n.children_mut() {
-        for c in children.iter_mut() {
-            *c = Arc::new(without_ids(c));
+    n.remap_blend_child_ids(|n| {
+        if let Some(children) = n.children_mut() {
+            for c in children.iter_mut() {
+                *c = Arc::new(without_ids(c));
+            }
         }
-    }
+    });
     n
 }
 
@@ -2238,6 +2241,79 @@ fn add_swatch(
     };
     d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
     (Placed::added(&w.name, name), over_copy || skipped || passed_over)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_ids_distinguishes_stale_blend_matches() {
+        use vectorcraft_doc::blend::{blend_expand, blend_matches};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId, NodeKind};
+
+        let group = |id: u64, x: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            let children = (1..=2).map(|i| Arc::new(Node::path(NodeId(id + i), path.clone(), Appearance::default_art()))).collect();
+            Arc::new(Node::group(NodeId(id), children))
+        };
+        let keys = vec![group(1, 0.0), group(4, 20.0)];
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for contour in &mut spec.matches[0].contours {
+            contour.start = (contour.start + 1) % contour.anchors[1];
+        }
+        assert_eq!(blend_matches(&keys, &spec), spec.matches);
+
+        // The members have identical art but distinct IDs, so swapping them changes match
+        // validity while leaving the ID-normalized keys equal.
+        let mut edited = keys.clone();
+        Arc::make_mut(&mut edited[1]).children_mut().unwrap().swap(0, 1);
+        assert_eq!(without_ids(&keys[1]), without_ids(&edited[1]));
+        assert_eq!(blend_matches(&edited, &spec), blend_matches(&edited, &plain));
+        let original_steps = blend_expand(&keys, &spec);
+        let edited_steps = blend_expand(&edited, &spec);
+        assert_ne!(without_ids(&original_steps[1]), without_ids(&edited_steps[1]));
+
+        let original = Node::new(NodeId(7), NodeKind::Blend { children: keys, spec: Box::new(spec.clone()) });
+        let edited = Node::new(NodeId(7), NodeKind::Blend { children: edited, spec: Box::new(spec) });
+        assert_ne!(without_ids(&original), without_ids(&edited));
+    }
+
+    #[test]
+    fn without_ids_normalizes_stored_blend_matches() {
+        use vectorcraft_doc::{Appearance, BlendSpec, NodeId, NodeKind};
+
+        let art = |offset: u64| {
+            let children = [0_u64, 1]
+                .into_iter()
+                .map(|i| {
+                    let x = i as f64 * 20.0;
+                    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+                    let member = Arc::new(Node::path(NodeId(offset + 2 * i), path, Appearance::default_art()));
+                    Arc::new(Node::group(NodeId(offset + 2 * i + 1), vec![member]))
+                })
+                .collect::<Vec<_>>();
+            let mut spec = BlendSpec::default();
+            spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
+            assert!(!spec.matches[0].members.is_empty());
+            Node::new(NodeId(offset + 4), NodeKind::Blend { children, spec: Box::new(spec) })
+        };
+        let a = art(1);
+        let b = art(10);
+        assert_eq!(without_ids(&a), without_ids(&b));
+        let normalized = without_ids(&a);
+        let NodeKind::Blend { spec, .. } = &normalized.kind else { panic!("expected a blend") };
+        let NodeKind::Blend { spec: original, .. } = &a.kind else { panic!("expected a blend") };
+        let mut expected = original.matches.clone();
+        for pair in &mut expected {
+            pair.keys = [NodeId(0); 2];
+            for id in pair.members.iter_mut().flatten().flatten() {
+                *id = NodeId(0);
+            }
+        }
+        assert_eq!(spec.matches, expected);
+    }
 }
 
 #[cfg(test)]

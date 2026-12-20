@@ -402,8 +402,8 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 /// where the new text has the same value.
 pub(crate) fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
-    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
-    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // The range [`text_editing`] clamps to the stored text, or, while typing isn't in the document
+    // yet, the Type tool's own offsets, which can reach into that typing, clamped to
     // the length the text has with it ([`pending_text_len`]). The same characters key the same
     // whether a drag or Select All, whose end lies past the text, selected them.
     let o = app.session.tool_options();
@@ -647,7 +647,7 @@ pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value,
     if let Some(st) = app.session.active().filter(|st| gesture_base(st).is_some()) {
         toggled_face(text_style_in(app, st, &st.doc), face)?;
     }
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     let name = toggled_face(text_style(app), face)?;
     style(app, json!({ "style": name }));
@@ -732,7 +732,7 @@ pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value,
 /// `type.underline` (Cmd+Shift+U): what the Underline button does, on the text the panels act on.
 /// Returns whether the text is now underlined: off only when every character was underlined.
 pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let on = shared(app, |s| s.underline) != Some(true);
@@ -744,7 +744,7 @@ pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String
 /// or Subscript button does, on the text the panels act on. Returns the position the text now
 /// has: `"normal"` only when every character had `position`, else `position`.
 pub(crate) fn toggle_position(app: &mut VectorcraftApp, position: &str) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let change = position_toggle(shared_position(app), position);
@@ -986,7 +986,7 @@ pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, 
 /// starts from again (`Session::preview`), else the document. A preview reflows a threaded story, so a
 /// frame can hold fewer characters while it shows. The Type tool's own typing interaction is not one a
 /// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
-/// first, which keeps the typing in the document, Real-time Drawing off included.
+/// first, which keeps the typing in the document.
 pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
     Some(preview_base_with_selection(app.session.active()?).0)
 }
@@ -1198,8 +1198,8 @@ fn story_style(app: &mut VectorcraftApp, first: NodeId, mut p: Value) -> Result<
     app.run("text.setRangeStyle", p)
 }
 
-/// Close the Type tool's typing session (one undo step) before another command edits the text. The
-/// typing Real-time Drawing off left unapplied is applied first; when it can't be kept, the error
+/// Close the Type tool's typing session (one undo step) before another command edits the text.
+/// Typing that isn't in the document yet is applied first; when it can't be kept, the error
 /// shows and the session goes on.
 pub(crate) fn end_typing(app: &mut VectorcraftApp) {
     try_end_typing(app).ok();
@@ -1276,10 +1276,20 @@ pub(crate) fn text_key(app: &mut VectorcraftApp, k: ToolKey, m: Mods) {
     }
 }
 
-pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) {
+/// Pastes `s`, or with `None` the clipboard's text, into the type being edited. While another app holds the clipboard
+/// open, pastes nothing and returns the message the status bar shows.
+pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<(), String> {
     let s = match s {
         Some(text) => text,
-        None if app.clipboard.readable_any_time() => app.written_clipboard_text().unwrap_or_default(),
+        None if app.clipboard.readable_any_time() => {
+            let text = app.field_paste_text();
+            let busy = text.is_err();
+            let text = app.text_or_paste_error(text);
+            if busy {
+                return Err(app.ui.status.clone());
+            }
+            text.unwrap_or_default()
+        }
         // The native menu can't read the system clipboard.
         None => app.session.clipboard.text().unwrap_or_default(),
     };
@@ -1299,6 +1309,7 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
     }
+    Ok(())
 }
 
 /// Edit-menu commands while the Type tool edits text act on the text (Cut/Copy/Paste/Clear;
@@ -1316,8 +1327,11 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
                 text_key(app, ToolKey::Delete, Mods::default());
             }
         }
-        "edit.paste" => text_paste(app, None, false),
-        "edit.pasteWithoutFormatting" => text_paste(app, None, true),
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
+                return Some(Err(e));
+            }
+        }
         "edit.clear" => text_key(app, ToolKey::Delete, Mods::default()),
         _ => return None,
     }
@@ -1690,6 +1704,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
+        .properties(true)
         .sets(&sets)
         .scripts(&FontScript::ALL)
         .filter_layout(FilterLayout::Toolbar);
@@ -1856,8 +1871,8 @@ fn paragraph_index(parts: &[&[u8]], at: usize) -> usize {
         .sum()
 }
 
-/// Whether the Type tool's typing is not applied yet: Real-time Drawing off previews it, so the
-/// tool's offsets can reach past the stored text.
+/// Whether the Type tool's typing is not in the document yet, so the tool's offsets can reach past
+/// the stored text.
 fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
     app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
         && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && Arc::ptr_eq(&it.doc, &st.doc))
@@ -2017,8 +2032,8 @@ fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64,
 /// content (after which a node id can name another object), and the paragraphs the changes go to
 /// ([`format_target`]): the first and last paragraph the Type tool's selection or caret touches,
 /// counted from the start of the story across frame breaks, the story after Select All, else the
-/// selected stories. While Real-time Drawing off leaves typing unapplied, the paragraphs are read
-/// in the frame's text with that typing ([`preview_parts`]).
+/// selected stories. While typing isn't in the document yet, the paragraphs are read in the frame's
+/// text with that typing ([`preview_parts`]).
 /// A hash of the story's text from its start through the last targeted paragraph's terminating
 /// `\n`, read across frame breaks, is a separate part of the target. Reflow that only moves text
 /// between frames leaves it unchanged; an edit to the text before or in the targeted paragraphs

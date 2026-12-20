@@ -1819,6 +1819,95 @@ fn split_into_grid_cells() {
     assert!(s.execute("object.path.splitIntoGrid", &json!({"rows": 0})).is_err());
 }
 
+/// Synthetic fractional origins must not turn zero requested cell sizes into positive cells.
+#[test]
+fn split_into_grid_refuses_zero_cells_before_adding_fractional_origin() {
+    for params in [
+        json!({"rows": 2, "columns": 1, "rowGutter": 12, "totalHeight": 12}),
+        json!({"rows": 2, "columns": 1, "rowGutter": 12, "height": 0}),
+        json!({"rows": 1, "columns": 2, "columnGutter": 12, "totalWidth": 12}),
+        json!({"rows": 1, "columns": 2, "columnGutter": 12, "width": 0}),
+    ] {
+        let mut s = session();
+        let original = rect(&mut s, 4.1, 4.1, 100.0, 100.0);
+        let before = history(&s);
+        let selected = s.doc().unwrap().selection.objects.clone();
+        let result = s.execute("object.path.splitIntoGrid", &params);
+        assert!(result.is_err(), "zero-sized grid unexpectedly accepted: {params}: {result:?}");
+        assert!(s.doc().unwrap().doc.node(original).is_some());
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+        assert_eq!(history(&s), before);
+        assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
+    }
+}
+
+/// Split Into Grid with the same numbers for the rows, then for the columns, on a 100 pt square at
+/// `origin`: each session and what the command gave.
+fn grid_each_way(origin: f64, n: u32, gutter: f64, key: &str, value: f64) -> [(Session, NodeId, Value, Result<Value>); 2] {
+    let (across, down) = if key == "size" { ("width", "height") } else { ("totalWidth", "totalHeight") };
+    let mut rows = json!({"rows": n, "columns": 1, "gutter": gutter});
+    rows[down] = json!(value);
+    let mut columns = json!({"rows": 1, "columns": n, "gutter": gutter});
+    columns[across] = json!(value);
+    [rows, columns].map(|params| {
+        let mut s = session();
+        let original = rect(&mut s, origin, origin, 100.0, 100.0);
+        let result = s.execute("object.path.splitIntoGrid", &params);
+        (s, original, params, result)
+    })
+}
+
+/// Cells with no room but what rounding leaves are refused, and so are cells smaller than the
+/// rounding of the coordinates they lie at, whose edges would meet.
+#[test]
+fn split_into_grid_refuses_cells_lost_to_rounding() {
+    for (origin, n, gutter, key, value) in [
+        // 3 * 0.3 rounds below 0.9, which leaves the four cells a size of about 3e-17.
+        (4.1, 4, 0.3, "total", 0.9),
+        (0.0, 4, 0.3, "total", 0.9),
+        (-0.45, 4, 0.3, "total", 0.9),
+        (-4.1, 4, 0.3, "total", 0.9),
+        (4.1, 2, 12.0, "size", 1e-15),
+        // The first cell has a size at 0, and the last has none at 588.
+        (0.0, 50, 12.0, "total", 588.0000000000012),
+        // Coordinates near 3e6, which the canvas holds, are about 4.7e-10 pt apart.
+        (3e6, 4, 12.0, "size", 1.5e-10),
+        (-3e6, 4, 12.0, "size", 1.5e-10),
+    ] {
+        for (s, original, params, result) in grid_each_way(origin, n, gutter, key, value) {
+            assert!(result.is_err(), "cells with no size at {origin}: {params}: {result:?}");
+            let st = s.doc().unwrap();
+            assert!(st.doc.node(original).is_some() && st.selection.objects == [original], "{origin}: {params}");
+        }
+    }
+}
+
+/// Small cells that the coordinates can hold are made, each with a size.
+#[test]
+fn split_into_grid_keeps_small_cells() {
+    for (origin, n, gutter, key, value) in [
+        (4.1, 2, 12.0, "size", 1e-9),
+        (-4.1, 2, 12.0, "size", 1e-9),
+        (0.0, 4, 0.3, "total", 0.900000001),
+        (4.1, 4, 0.3, "total", 0.900000001),
+        (-0.45, 500, 0.0, "total", 1e-9),
+        (3e6, 2, 12.0, "size", 1e-6),
+        (-3e6, 2, 12.0, "size", 1e-6),
+        // Cells far smaller than their gutter, by their size and by the total it makes.
+        (-2e6, 2, 4e6, "size", 1e-9),
+        (-2e6, 2, 4e6, "total", 4000000.000000002),
+    ] {
+        for (s, _, params, result) in grid_each_way(origin, n, gutter, key, value) {
+            let cells = ids(&result.unwrap_or_else(|e| panic!("{origin}: {params}: {e}")));
+            assert_eq!(cells.len(), n as usize, "{origin}: {params}");
+            for id in cells {
+                let b = bounds(&s, id);
+                assert!(b.x1 > b.x0 && b.y1 > b.y0, "{origin}: {params}: {b:?}");
+            }
+        }
+    }
+}
+
 /// Split Into Grid's documented options: a gutter for the rows and one for the columns, the size
 /// of each row and column or of the whole grid, and guides along the row and column edges. Several
 /// selected paths give one grid over them all, painted as the topmost one, where it was.

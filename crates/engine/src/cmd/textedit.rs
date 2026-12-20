@@ -1954,7 +1954,7 @@ enum Step {
 }
 
 /// The Type tool's selected text while it edits (its typing session ends first: one undo step,
-/// with typing that Real-time Drawing off left unapplied applied first).
+/// with typing that isn't in the document yet applied first).
 pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, usize)>> {
     let Some(range) = selected_range(s) else { return Ok(None) };
     if super::edit::typing_in_progress(s) {

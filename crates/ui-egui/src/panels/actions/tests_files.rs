@@ -329,8 +329,40 @@ fn save_actions_and_load_actions_round_trip_a_set() {
     // Action names are unique in the list, so the loaded actions take free names; the steps are the same.
     let steps = |set: usize| set_actions(&app, set).into_iter().map(|a| a.steps).collect::<Vec<_>>();
     assert_eq!(steps(3), steps(1), "the same actions and steps");
+    assert_eq!(action_names(&app, 3), ["Nudge 2", "Nudge Again 2"]);
     let r = app.run(LOAD_SET, json!({"data": text})).unwrap();
     assert_eq!(r, json!({"set": 4, "name": "Mine 3", "actions": 2}));
+    assert_eq!(action_names(&app, 4), ["Nudge 3", "Nudge Again 3"]);
+}
+
+/// A recording into an action of a set loaded twice goes into that action, and the action it was
+/// loaded beside keeps its steps.
+#[test]
+fn a_recording_goes_into_the_action_of_the_set_loaded_twice() {
+    let mut app = app_with_sets();
+    let text = set_file(&app, 1);
+    app.run(LOAD_SET, json!({"data": text})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run(START_RECORDING, json!({"set": 3, "action": 0})).unwrap();
+    app.run("object.move", json!({"dx": 8, "dy": 0})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert_eq!(step_names(&app, 3, 0), ["object.move 1", "object.move 8"], "the recorded step is in the loaded action");
+    assert_eq!(step_names(&app, 1, 0), ["object.move 1"], "the action of the first set stays");
+}
+
+/// Load Actions… and Replace Actions… number the action names a file repeats, and every name that
+/// is free in the file and the list stays.
+#[test]
+fn load_and_replace_number_the_action_names_a_file_repeats() {
+    let mut app = app_with_sets();
+    let actions = ["A", "A", "A 2", "Nudge", "A"].map(|name| json!({"name": name, "steps": []}));
+    let data = json!({"format": "vcactions", "version": 1, "name": "Again", "actions": actions}).to_string();
+    app.run(LOAD_SET, json!({"data": data})).unwrap();
+    assert_eq!(action_names(&app, 3), ["A", "A 3", "A 2", "Nudge 2", "A 4"]);
+    app.run(REPLACE_SET, json!({"data": data})).unwrap();
+    assert_eq!(action_names(&app, 0), ["A", "A 3", "A 2", "Nudge", "A 4"], "the replaced sets hold no name");
+    assert_eq!(app.run(REPLACE_SET, json!({"data": data})).unwrap()["changed"], false, "the same file again changes nothing");
 }
 
 /// `ui.actionSet.save` saves the set at `set`, else the current one, and `ui.actionSet.load` of
