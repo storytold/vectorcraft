@@ -1715,6 +1715,96 @@ fn pasted_brushes_are_not_matched_to_brushes_that_use_another_style() {
     assert_eq!(v["added"], 0, "{v}");
 }
 
+/// Paste `ids` into a document, save it, open the saved file and paste again. The document's own
+/// objects hold the ids of the pasted definitions' art, so opening the file gives that art new
+/// ids. Returns what the second paste gave.
+fn pasted_again_after_reopening(s: &mut Session, ids: &[NodeId]) -> Value {
+    let held = |s: &Session| {
+        let mut held = std::collections::BTreeSet::new();
+        doc(s).visit_stored(|n, place| {
+            if !place.in_layers() {
+                held.insert(n.id);
+            }
+        });
+        held
+    };
+    let last = held(s).last().unwrap().0;
+    copy(s, ids);
+    new_doc(s);
+    while rect(s, 350.0, 250.0, 5.0, 5.0).0 <= last {}
+    s.execute("edit.paste", &json!({})).unwrap();
+    let before = held(s);
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(doc(s)));
+    s.execute("document.open", &json!({"name": "again.vectorcraft", "dataBase64": saved})).unwrap();
+    assert!(held(s).is_disjoint(&before), "opening the file gives the art new ids");
+    s.execute("edit.paste", &json!({})).unwrap()
+}
+
+/// [`pasted_again_after_reopening`] for an instance of a symbol "Mark" made from `art`: the second
+/// paste uses the symbol the first one added.
+fn symbol_is_added_once(s: &mut Session, art: &[NodeId]) {
+    sel(s, art);
+    let mark = id_of(&s.execute("symbol.new", &json!({"name": "Mark"})).unwrap());
+    let v = pasted_again_after_reopening(s, &[mark]);
+    let names: Vec<&str> = doc(s).symbols.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!((names, renamed(&v)), (vec!["Mark"], vec![]), "{v}");
+}
+
+#[test]
+fn a_symbol_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 50.0, 50.0), rect(&mut s, 40.0, 20.0, 50.0, 50.0));
+    symbol_is_added_once(&mut s, &[a, b]);
+}
+
+#[test]
+fn a_symbol_of_type_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ink"})).unwrap());
+    symbol_is_added_once(&mut s, &[t]);
+}
+
+#[test]
+fn a_symbol_of_objects_on_a_path_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let path = ellipse(&mut s);
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 40.0, 20.0, 10.0, 10.0));
+    let group = id_of(&s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [a.0, b.0]})).unwrap());
+    symbol_is_added_once(&mut s, &[group]);
+}
+
+#[test]
+fn a_symbol_of_a_tracing_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 40.0, 20.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let tracing = doc_mut(&mut s).node_mut(group).unwrap();
+    tracing.extras_mut().trace = Some(Box::new(json!({"preset": "default", "params": {}})));
+    tracing.set_trace_made(&vectorcraft_doc::TraceMade::of([b]));
+    symbol_is_added_once(&mut s, &[group]);
+}
+
+#[test]
+fn a_symbol_of_a_connector_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 90.0, 20.0, 10.0, 10.0));
+    let link = json!({"start": {"object": a.0, "port": "right"}, "end": {"object": b.0, "port": "left"}});
+    let wire = id_of(&s.execute("connector.create", &link).unwrap());
+    symbol_is_added_once(&mut s, &[a, b, wire]);
+}
+
+#[test]
+fn a_pattern_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    dots(&mut s, 10.0, "#ff0000");
+    let r = rect(&mut s, 20.0, 20.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Dots"})).unwrap();
+    let v = pasted_again_after_reopening(&mut s, &[r]);
+    let names: Vec<&str> = doc(&s).patterns.iter().map(|p| p.name.as_str()).filter(|n| n.starts_with("Dots")).collect();
+    assert_eq!((names, renamed(&v)), (vec!["Dots"], vec![]), "{v}");
+}
+
 #[test]
 fn brushes_travel_with_their_strokes() {
     let mut s = session();

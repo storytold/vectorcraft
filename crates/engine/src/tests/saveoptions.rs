@@ -227,7 +227,7 @@ fn native_template_saves_keep_the_document_pdf_preference() {
     assert!(vectorcraft_format::pdf_content(&bytes).is_none());
     assert_eq!(
         vectorcraft_format::load_file(&bytes).unwrap().info.version,
-        vectorcraft_format::VERSION,
+        vectorcraft_format::LIVE_STAR_SINCE,
         "unrelated format options are not carried over"
     );
     let r = s.execute("file.saveAsTemplate", &json!({"format": "template", "pdfCompatible": true})).unwrap();
@@ -678,7 +678,8 @@ fn precision_is_not_remembered_for_new_documents() {
 #[test]
 fn a_new_document_starts_at_the_current_native_version() {
     let dir = Folder::new("version-preferences");
-    let current = json!(vectorcraft_format::VERSION);
+    // The version a standard canvas is saved in.
+    let current = json!(vectorcraft_format::LIVE_STAR_SINCE);
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let path = dir.file("old.vectorcraft");

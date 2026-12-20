@@ -12,6 +12,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, ImageObject, Node, NodeId};
 use vectorcraft_trace as tr;
 
+use super::super::colormgmt::ImageSampleSpace;
 use super::super::{EngineError, Result, bad};
 use super::Piece;
 
@@ -74,7 +75,7 @@ pub(super) fn letters(
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
     // An image over the tracer's size is traced scaled down; the shapes are scaled back.
-    let raster = tr::Raster::decode_to_fit(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    let (raster, profile, layout) = tr::Raster::decode_to_fit_with_profile(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
     let params = tr::TraceParams {
         mode: tr::Mode::BlackAndWhite,
         threshold,
@@ -110,7 +111,10 @@ pub(super) fn letters(
     let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
     appearance.set_fill(match colorize {
         Some(paint) => paint.clone(),
-        None => Paint::solid(ink_color(&raster, threshold, &letters)?),
+        None => {
+            let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+            Paint::solid(profiled_ink_color(&raster, threshold, &letters, &profile)?)
+        }
     });
     let parent = d.parent_of(n.id);
     let mut out = vec![];
@@ -138,9 +142,23 @@ pub(super) fn letters(
 /// The mean color of the retained letters' opaque ink, preferring samples darker than half
 /// `threshold` to exclude pale edges. Discarded noise and omitted rows supply no samples.
 /// Black when the retained paths contain no ink sample.
+#[cfg(test)]
 pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath]) -> Result<Color> {
+    profiled_ink_color(raster, threshold, letters, &vectorcraft_doc::source_icc::SampleProfile::resolve(None, true))
+}
+
+fn profiled_ink_color(
+    raster: &tr::Raster,
+    threshold: u8,
+    letters: &[BezPath],
+    profile: &vectorcraft_doc::source_icc::SampleProfile,
+) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
+    let profiled = profile.needs_conversion();
+    const RUN: usize = 4096;
+    let mut pending = if profiled { Vec::with_capacity(RUN) } else { Vec::new() };
+    let mut scratch = vectorcraft_doc::source_icc::Scratch::default();
     for path in letters {
         vectorcraft_doc::cancel::check()?;
         let b = path.bounding_box();
@@ -161,26 +179,57 @@ pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath])
                     if a < 128 || luma >= u32::from(threshold) {
                         continue;
                     }
-                    let add = |s: &mut [u64; 4]| {
-                        s[0] += u64::from(r);
-                        s[1] += u64::from(g);
-                        s[2] += u64::from(b);
-                        s[3] += 1;
-                    };
-                    add(&mut all);
-                    if luma < u32::from(threshold) / 2 {
-                        add(&mut solid);
+                    // The raw threshold still decides which pixels are ink and which are solid.
+                    // The fourth slot now records that solid flag, which ICC conversion preserves.
+                    let ink = [r, g, b, u8::from(luma < u32::from(threshold) / 2)];
+                    if profiled {
+                        pending.push(ink);
+                        if pending.len() == RUN {
+                            flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
+                        }
+                    } else {
+                        add_ink(ink, &mut all, &mut solid);
                     }
                 }
             }
         }
+    }
+    if !pending.is_empty() {
+        flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
     }
     let [r, g, b, count] = if solid[3] > 0 { solid } else { all };
     if count == 0 {
         return Ok(Color::rgb8(0, 0, 0));
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
-    Ok(Color::rgb8(mean(r), mean(g), mean(b)))
+    let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
+    Ok(space.color([mean(r), mean(g), mean(b)].map(|v| f32::from(v) / 255.0)))
+}
+
+fn add_ink([r, g, b, is_solid]: [u8; 4], all: &mut [u64; 4], solid: &mut [u64; 4]) {
+    let add = |s: &mut [u64; 4]| {
+        s[0] += u64::from(r);
+        s[1] += u64::from(g);
+        s[2] += u64::from(b);
+        s[3] += 1;
+    };
+    add(all);
+    if is_solid != 0 {
+        add(solid);
+    }
+}
+
+fn flush_profiled_ink(
+    profile: &vectorcraft_doc::source_icc::SampleProfile,
+    scratch: &mut vectorcraft_doc::source_icc::Scratch,
+    pending: &mut Vec<[u8; 4]>,
+    all: &mut [u64; 4],
+    solid: &mut [u64; 4],
+) {
+    profile.convert_rgba(pending, scratch);
+    for ink in pending.drain(..) {
+        add_ink(ink, all, solid);
+    }
 }
 
 /// Edges ordered by their first scan row, with only crossing edges kept active.

@@ -4,9 +4,10 @@
 //! target); a drag transforms about it with a live preview (Shift constrains to 45° / uniform, Alt
 //! at release makes a copy: Alt-drag). Alt-click (the release of a click made with Alt) sets the
 //! point and opens the tool's dialog; double-click or Return opens the dialog too. A clicked or
-//! Alt-clicked point snaps to the nearest anchor or centre (Snap to Point / Smart Guides), labelled
-//! while hovering, so transforms pivot exactly on a corner. A drag starts from the point it grabbed
-//! snapped the same way, and the pointer snaps as a drawn point does (Smart Guides: the other
+//! Alt-clicked point snaps to the nearest anchor or centre (Snap to Point / Smart Guides), else to a
+//! ruler guide or, with Smart Guides, a path (#12859), labelled while hovering, so transforms pivot
+//! exactly on a corner or an edge. A drag starts from the point it grabbed snapped to an anchor or
+//! centre, and the pointer snaps as a drawn point does (Smart Guides: the other
 //! objects' anchors, centres and edges; or the grid, pixels, Snap to Point), so a corner dragged
 //! onto another object's anchor scales exactly onto it. Scale stretches along the bounding box's
 //! own width and height, turned with rotated objects until Reset Bounding Box; Reflect's default
@@ -19,8 +20,8 @@
 //!
 //! A drag that starts on the reference point moves the point instead of transforming the
 //! selection (#11020): the pointer shows a move cursor over it, the dragged point snaps as a drawn
-//! point does (the selection's own anchors and center included), and the release sets the point
-//! there without changing the document.
+//! point does (the selection's own anchors, center and paths, and the ruler guides, included), and
+//! the release sets the point there without changing the document.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,9 +32,9 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{PointSnap, Targets, snap_pick};
+use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
 use crate::select::{matrix_json, selection_bounds, selection_box};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Readout, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Readout, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransformKind {
@@ -75,9 +76,11 @@ impl TransformKind {
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     start: Point,
-    /// The pressed point snapped to an anchor or centre: the reference point on a click, where a
-    /// drag starts from.
+    /// The pressed point snapped to an anchor or centre ([`snap_pick`]): where a drag starts from.
     pick: Point,
+    /// The pressed point snapped as the hover shows it ([`snap_reference_point`]), to a path or a
+    /// ruler guide too: the reference point, or a Reflect axis's second point, on a click.
+    point: Point,
     origin: Point,
     began: bool,
     /// Alt was down at the press: a click opens the dialog, a drag transforms a copy.
@@ -178,10 +181,27 @@ pub struct TransformTool {
     measure: Option<(Point, String)>,
     /// What the Info panel shows for the drag in progress.
     readout: Option<Readout>,
-    /// Snap feedback while hovering ("anchor" / "center" label), and for the dragged pointer.
+    /// Snap feedback while hovering (an "anchor", "center", "path" or guide label), and for the
+    /// dragged pointer.
     hover: Vec<Overlay>,
     /// What the dragged pointer snaps to, gathered when the drag begins.
     snap: Option<PointSnap>,
+    /// What the dragged reference point snaps to, and the options it was gathered for
+    /// ([`TransformTool::snap_dragged_point`]).
+    point_snap: Option<(PointSnapOptions, PointSnap)>,
+}
+
+/// The options a dragged reference point's targets are gathered with
+/// ([`TransformTool::snap_dragged_point`]).
+#[derive(Clone, Copy, PartialEq)]
+struct PointSnapOptions {
+    /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides unlocked and shown, and
+    /// the templates hidden.
+    view: [bool; 7],
+    /// The Smart Guides and the Snap to Point distance.
+    tolerances: [f64; 2],
+    /// How the lines and labels that show where it lands are drawn.
+    style: GuideStyle,
 }
 
 /// The selected objects and ruler guides, which a reference point set by a click belongs to.
@@ -223,7 +243,19 @@ fn axis_vector(angle: f64, v: Vec2, shift: bool) -> Vec2 {
 
 impl TransformTool {
     pub fn new(kind: TransformKind) -> Self {
-        Self { kind, origin: None, axis: None, axis_to: None, drag: None, guide: None, measure: None, readout: None, hover: vec![], snap: None }
+        Self {
+            kind,
+            origin: None,
+            axis: None,
+            axis_to: None,
+            drag: None,
+            guide: None,
+            measure: None,
+            readout: None,
+            hover: vec![],
+            snap: None,
+            point_snap: None,
+        }
     }
 
     /// The first point of the Reflect axis waiting for its second point, when it was set for the
@@ -432,8 +464,26 @@ impl TransformTool {
         self.measure = None;
         self.readout = None;
         self.snap = None;
+        self.point_snap = None;
         self.hover.clear();
         self.drag.take()
+    }
+
+    /// Where the reference point dragged to `p` goes, and the guides showing why. The selection
+    /// stays where it is, so its own anchors, center and paths are targets too. They are gathered
+    /// once for the drag, and again when a snapping option or distance is changed, the guides are
+    /// hidden, shown, locked or unlocked, or the templates are hidden or shown, during it.
+    fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
+        let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
+        let options = PointSnapOptions {
+            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible, cx.hide_templates],
+            tolerances: [cx.snapping_tolerance, cx.snap_tolerance],
+            style: GuideStyle::of(cx),
+        };
+        if self.point_snap.as_ref().is_none_or(|(o, _)| *o != options) {
+            self.point_snap = Some((options, PointSnap::reference_point(cx)));
+        }
+        self.point_snap.as_ref().map_or((p, vec![]), |(_, s)| s.snap(cx, p))
     }
 
     fn dialog(&self, o: Point) -> Action {
@@ -465,7 +515,7 @@ impl Tool for TransformTool {
             PointerKind::Down => {
                 let Some(bounds) = self.bounds(cx) else { return vec![] };
                 self.hover.clear();
-                let (pick, _) = snap_pick(cx, p);
+                let ((pick, _), (point, _)) = (snap_pick(cx, p), snap_reference_point(cx, p));
                 // Alt: decided on release. A click sets the point and opens the dialog; a drag
                 // transforms a copy about the reference point as it was. With a Reflect axis waiting
                 // for its second point, a drag draws the axis from its first point.
@@ -475,6 +525,7 @@ impl Tool for TransformTool {
                 self.drag = Some(Drag {
                     start: p,
                     pick,
+                    point,
                     origin,
                     began: false,
                     alt: ev.mods.alt,
@@ -504,11 +555,7 @@ impl Tool for TransformTool {
                         return out;
                     }
                     d.began = true;
-                    if d.pivot {
-                        // The selection stays where it is, so its own anchors and center are
-                        // targets for the point too.
-                        self.snap = Some(PointSnap::new(cx, || Targets::collect(cx.doc, &[], None)));
-                    } else {
+                    if !d.pivot {
                         // The selection moves, so only the other objects are targets. The Scale tool's
                         // drag scales; the others move the art about the reference point.
                         let targets = || Targets::collect(cx.doc, &cx.selection.objects, None);
@@ -519,7 +566,7 @@ impl Tool for TransformTool {
                 }
                 if d.pivot {
                     // Dragging the reference point moves it and records nothing in the document.
-                    let (p, guides) = self.snap.as_ref().map_or((p, vec![]), |s| s.snap(cx, p));
+                    let (p, guides) = self.snap_dragged_point(cx, p);
                     self.hover = guides;
                     d.pointer = p;
                     self.drag = Some(d);
@@ -546,7 +593,7 @@ impl Tool for TransformTool {
                 // A dragged reference point lands where the pointer is released, snapped as during
                 // the drag, so the release position is snapped before the drag's snap state ends.
                 let released = match self.drag {
-                    Some(d) if d.began && d.pivot => Some(self.snap.as_ref().map_or(p, |s| s.snap(cx, p).0)),
+                    Some(d) if d.began && d.pivot => Some(self.snap_dragged_point(cx, p).0),
                     _ => None,
                 };
                 let Some(d) = self.end_drag() else { return vec![] };
@@ -585,7 +632,7 @@ impl Tool for TransformTool {
                     // for a drag, a copy) reflects across the line through both points, as one undo
                     // step. A click on the first point does not define a line, so the axis keeps
                     // waiting.
-                    if d.pick.distance(first) < cx.tol(3.0) {
+                    if d.point.distance(first) < cx.tol(3.0) {
                         return vec![];
                     }
                     self.drop_axis();
@@ -593,20 +640,20 @@ impl Tool for TransformTool {
                     let (m, _, _) = self.solve(
                         d.axes.angle_for(copy, ev.backquote),
                         first,
-                        SolveDrag { start: first, p: d.pick, moved: d.pick - first, shift: ev.mods.shift, bounds: d.bounds, ticks: TickSnap::NONE },
+                        SolveDrag { start: first, p: d.point, moved: d.point - first, shift: ev.mods.shift, bounds: d.bounds, ticks: TickSnap::NONE },
                     );
                     vec![Action::Begin(self.kind.label().into()), preview(m, copy, ev.backquote), Action::Commit]
                 } else {
                     // A click sets the reference point; with Alt, it opens the dialog too. With the
                     // Reflect tool, a plain click also sets the first point of an axis.
-                    self.origin = Some((d.pick, selected_ids(cx)));
+                    self.origin = Some((d.point, selected_ids(cx)));
                     self.drop_axis();
                     if d.alt {
-                        vec![self.dialog(d.pick)]
+                        vec![self.dialog(d.point)]
                     } else {
                         if self.kind == TransformKind::Reflect {
                             self.axis = Some(Axis {
-                                first: d.pick,
+                                first: d.point,
                                 objects: cx.selection.objects.clone(),
                                 anchors: cx.selection.anchors.clone(),
                                 revision: cx.revision,
@@ -627,12 +674,12 @@ impl Tool for TransformTool {
             PointerKind::TripleClick => vec![],
             PointerKind::Move => {
                 if self.drag.is_none() {
-                    let (pick, hover) = if self.has_target(cx) { snap_pick(cx, p) } else { (p, vec![]) };
+                    let (point, hover) = if self.has_target(cx) { snap_reference_point(cx, p) } else { (p, vec![]) };
                     self.hover = hover;
                     // The line shown is the one a click here reflects across.
                     self.axis_to = self.axis_first(cx).map(|first| {
                         let angle = if ev.mods.shift { BoxAxes::of(cx).angle_for(ev.mods.alt, ev.backquote) } else { 0.0 };
-                        first + axis_vector(angle, pick - first, ev.mods.shift)
+                        first + axis_vector(angle, point - first, ev.mods.shift)
                     });
                 }
                 vec![]
@@ -1264,6 +1311,350 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Down, 102.0, 98.0).with_mods(alt()));
         let a = t.pointer(&c, &ev(PointerKind::Up, 102.0, 98.0).with_mods(alt()));
         assert!(matches!(&a[0], Action::Dialog(_, v) if v["origin"] == json!([102.0, 98.0])));
+    }
+
+    const KINDS: [TransformKind; 4] = [TransformKind::Rotate, TransformKind::Reflect, TransformKind::Scale, TransformKind::Shear];
+
+    /// A selected rectangle and circle, and unselected: a slanted line, a guide object and three
+    /// ruler guides, one upright, one level (across the slanted line) and one at 45°.
+    fn doc_with_paths_and_guides() -> (vectorcraft_doc::Document, Selection) {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, Guide, Node, NodeKind};
+        let (mut d, rect) = doc_with_rect();
+        let l = d.layers[0].id;
+        let mut add = |path, guide: bool| {
+            let id = d.alloc_id();
+            let mut n = Node::path(id, path, Appearance::default_art());
+            if let NodeKind::Path { guide: flag, .. } = &mut n.kind {
+                *flag = guide;
+            }
+            d.insert(Some(l), 0, n).unwrap();
+            id
+        };
+        let circle = add(shapes::ellipse(Rect::new(100.0, 250.0, 200.0, 350.0)), false);
+        add(shapes::line(Point::new(300.0, 100.0), Point::new(400.0, 200.0)), false);
+        add(shapes::line(Point::new(320.0, 470.0), Point::new(430.0, 470.0)), true);
+        d.add_ruler_guide(&Guide::new(true, 450.0));
+        d.add_ruler_guide(&Guide::new(false, 140.0));
+        let mut slanted = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
+        slanted.pos = slanted.normal().dot(Vec2::new(270.0, 430.0));
+        d.add_ruler_guide(&slanted);
+        let mut s = Selection::default();
+        s.add(rect);
+        s.add(circle);
+        (d, s)
+    }
+
+    /// The label texts a tool shows.
+    fn labels(t: &TransformTool, cx: &ToolContext) -> Vec<String> {
+        t.overlays(cx).into_iter().filter_map(|o| if let Overlay::Label { text, .. } = o { Some(text) } else { None }).collect()
+    }
+
+    /// Where a click at `at` with a fresh tool of `kind` puts the reference point.
+    fn clicked(kind: TransformKind, cx: &ToolContext, at: Point) -> Point {
+        let mut t = TransformTool::new(kind);
+        click(&mut t, cx, at.x, at.y, Mods::default());
+        t.reference_point(cx).unwrap()
+    }
+
+    /// Where dragging the reference point of a fresh tool of `kind` to `at` puts it, and the labels
+    /// shown before the release.
+    fn dragged(kind: TransformKind, cx: &ToolContext, at: Point) -> (Point, Vec<String>) {
+        let mut t = TransformTool::new(kind);
+        let from = t.reference_point(cx).unwrap();
+        t.pointer(cx, &ev(PointerKind::Down, from.x, from.y));
+        assert!(t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y)).is_empty(), "{kind:?}");
+        let shown = labels(&t, cx);
+        t.pointer(cx, &ev(PointerKind::Up, at.x, at.y));
+        (t.reference_point(cx).unwrap(), shown)
+    }
+
+    /// #12859: with Smart Guides on, the reference point lands on the paths of the selection and of
+    /// the object under the pointer and on ruler guides, the same way for a hover, a click, an
+    /// Alt-click and a drag of the point, with each of the four tools.
+    #[test]
+    fn the_reference_point_snaps_to_paths_and_ruler_guides() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        // Smart Guides alone, without Snap to Point.
+        let cx = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
+        let center = Point::new(150.0, 300.0);
+        let diagonal = Vec2::from_angle(std::f64::consts::FRAC_PI_4);
+        for (what, at, want, label) in [
+            ("a straight edge of the selection", Point::new(120.0, 102.0), Point::new(120.0, 100.0), "path"),
+            ("a curve of the selection", center + diagonal * 52.0, center + diagonal * 50.0, "path"),
+            ("another object's slanted line", Point::new(331.0, 129.0), Point::new(330.0, 130.0), "path"),
+            ("where a ruler guide crosses that line", Point::new(341.5, 140.5), Point::new(340.0, 140.0), "intersect"),
+            ("a guide object", Point::new(350.0, 472.0), Point::new(350.0, 470.0), "path"),
+            ("an upright ruler guide", Point::new(452.0, 320.0), Point::new(450.0, 320.0), "align"),
+            ("a slanted ruler guide", Point::new(271.0, 431.0), Point::new(270.0, 430.0), "guide"),
+        ] {
+            for kind in KINDS {
+                // The circle's curves are within 0.02 of a true circle of this size.
+                let lands = |q: Point| q.distance(want) < 0.05;
+                let mut t = TransformTool::new(kind);
+                t.pointer(&cx, &ev(PointerKind::Move, at.x, at.y));
+                assert_eq!(labels(&t, &cx), [label], "{what}, {kind:?}");
+                let q = clicked(kind, &cx, at);
+                assert!(lands(q), "{what}, {kind:?}: {q:?}");
+                let dialog = click(&mut t, &cx, at.x, at.y, alt());
+                assert!(matches!(dialog.as_slice(), [Action::Dialog(_, v)] if v["origin"] == json!([q.x, q.y])), "{what}, {kind:?}: {dialog:?}");
+                let (q, shown) = dragged(kind, &cx, at);
+                assert!(lands(q), "{what}, {kind:?}, dragged: {q:?}");
+                assert_eq!(shown, [label], "{what}, {kind:?}, dragged");
+            }
+        }
+        // An anchor in reach wins over the nearer edge it ends.
+        let near_corner = Point::new(103.0, 101.0);
+        assert_eq!(clicked(TransformKind::Rotate, &cx, near_corner), Point::new(100.0, 100.0));
+        assert_eq!(dragged(TransformKind::Rotate, &cx, near_corner).0, Point::new(100.0, 100.0));
+    }
+
+    /// Snap to Point alone pulls the reference point onto ruler guides and not onto paths. Locked
+    /// ruler guides and hidden guides do not pull it, nor does anything with both options off.
+    #[test]
+    fn the_snap_options_and_hidden_guides_decide_what_pulls_the_reference_point() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let smart = cx(&d, &s, &p);
+        let (edge, guide_object) = (Point::new(120.0, 101.0), Point::new(350.0, 471.0));
+        let (upright, slanted) = (Point::new(451.0, 320.0), Point::new(270.5, 430.5));
+        let stays = |cx: &ToolContext, at: Point| {
+            for q in [clicked(TransformKind::Rotate, cx, at), dragged(TransformKind::Rotate, cx, at).0] {
+                assert_eq!(q, at);
+            }
+        };
+        let moves = |cx: &ToolContext, at: Point, to: Point| {
+            for q in [clicked(TransformKind::Rotate, cx, at), dragged(TransformKind::Rotate, cx, at).0] {
+                assert!(q.distance(to) < 1e-6, "{at:?}: {q:?}");
+            }
+        };
+        let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        moves(&points, upright, Point::new(450.0, 320.0));
+        moves(&points, slanted, Point::new(270.0, 430.0));
+        stays(&points, edge);
+        stays(&points, guide_object);
+        let off = ToolContext { snap_to_point: false, ..points };
+        for at in [edge, guide_object, upright, slanted] {
+            stays(&off, at);
+        }
+        let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+        moves(&locked, guide_object, Point::new(350.0, 470.0));
+        stays(&locked, upright);
+        let hidden = ToolContext { guides: false, guides_visible: false, ..smart };
+        for at in [guide_object, upright, slanted] {
+            stays(&hidden, at);
+        }
+        moves(&hidden, edge, Point::new(120.0, 100.0));
+        // A guide object still selected when the guides are hidden.
+        let mut with_guide = s.clone();
+        let guide = d.layers[0].children().into_iter().flatten().find(|n| n.is_guide() && !n.is_ruler_guide()).unwrap();
+        with_guide.add(guide.id);
+        stays(&ToolContext { selection: &with_guide, ..hidden }, guide_object);
+    }
+
+    /// Guides hidden while the reference point is dragged stop pulling it, at the release too, and
+    /// pull it again once shown. Locking the guides then lets go of the ruler guides alone, and
+    /// switching Smart Guides off lets go of the paths.
+    #[test]
+    fn view_options_changed_during_a_reference_point_drag_take_effect() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let shown = cx(&d, &s, &p);
+        let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) };
+        let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+        let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        let (guide_object, ruler) = (Point::new(350.0, 471.0), Point::new(451.0, 320.0));
+        for (at, on_guide, when_locked, when_points) in [
+            (guide_object, Point::new(350.0, 470.0), Point::new(350.0, 470.0), guide_object),
+            (ruler, Point::new(450.0, 320.0), ruler, Point::new(450.0, 320.0)),
+        ] {
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            let from = t.reference_point(&shown).unwrap();
+            t.pointer(&shown, &ev(PointerKind::Down, from.x, from.y));
+            for (cx, want) in
+                [(&shown, on_guide), (&hidden, at), (&shown, on_guide), (&locked, when_locked), (&shown, on_guide), (&points, when_points)]
+            {
+                t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
+                assert_eq!(t.drag.unwrap().pointer, want);
+            }
+            t.pointer(&hidden, &ev(PointerKind::Up, at.x, at.y));
+            assert_eq!(t.reference_point(&hidden), Some(at));
+        }
+        // Begun with the grid or pixels snapping instead, then switched off.
+        let grid = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+        let pixels = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+        for start in [&grid, &pixels] {
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            let from = t.reference_point(start).unwrap();
+            t.pointer(start, &ev(PointerKind::Down, from.x, from.y));
+            t.pointer(start, &ev(PointerKind::Drag, 350.0, 471.0));
+            assert_ne!(t.drag.unwrap().pointer, Point::new(350.0, 470.0));
+            t.pointer(&shown, &ev(PointerKind::Drag, 350.0, 471.0));
+            assert_eq!(t.drag.unwrap().pointer, Point::new(350.0, 470.0));
+        }
+    }
+
+    /// A snapping distance changed while the reference point is dragged counts from the next move on,
+    /// at the release too: the Smart Guides tolerance, and Snap to Point's with Smart Guides off. So
+    /// does Anchor/Path Labels.
+    #[test]
+    fn snapping_preferences_changed_during_a_reference_point_drag_take_effect() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let smart = cx(&d, &s, &p);
+        let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        // 6 px from the upright ruler guide.
+        let (at, on_guide) = (Point::new(456.0, 320.0), Point::new(450.0, 320.0));
+        for (near, far) in [
+            (&smart, &ToolContext { snapping_tolerance: 8.0, ..cx(&d, &s, &p) }),
+            (&points, &ToolContext { smart_guides: false, snap_tolerance: 8.0, ..cx(&d, &s, &p) }),
+        ] {
+            for (last, want) in [(near, at), (far, on_guide)] {
+                let mut t = TransformTool::new(TransformKind::Rotate);
+                let from = t.reference_point(near).unwrap();
+                t.pointer(near, &ev(PointerKind::Down, from.x, from.y));
+                for (cx, want) in [(near, at), (far, on_guide), (near, at), (far, on_guide)] {
+                    t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
+                    assert_eq!(t.drag.unwrap().pointer, want);
+                }
+                t.pointer(last, &ev(PointerKind::Up, at.x, at.y));
+                assert_eq!(t.reference_point(last), Some(want));
+            }
+        }
+        let unlabeled = ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let from = t.reference_point(&smart).unwrap();
+        t.pointer(&smart, &ev(PointerKind::Down, from.x, from.y));
+        for (cx, want) in [(&smart, vec!["path"]), (&unlabeled, vec![]), (&smart, vec!["path"])] {
+            t.pointer(cx, &ev(PointerKind::Drag, 120.0, 102.0));
+            assert_eq!(labels(&t, cx), want);
+        }
+    }
+
+    /// A ruler guide locked on its own, or on a locked layer, still pulls the reference point, as it
+    /// pulls the points of the other tools. Lock Guides is what lets go of the ruler guides.
+    #[test]
+    fn a_ruler_guide_locked_on_its_own_pulls_the_reference_point() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let (at, on_guide) = (Point::new(451.0, 320.0), Point::new(450.0, 320.0));
+        let guide = d.ruler_guides().iter().find(|g| g.vertical).and_then(|g| g.id).unwrap();
+        for id in [guide, d.layers[0].id] {
+            let mut d = d.clone();
+            d.node_mut(id).unwrap().locked = true;
+            assert!(!d.guide_editable(&d.ruler_guide(guide).unwrap()));
+            let cx = cx(&d, &s, &p);
+            assert_eq!(clicked(TransformKind::Rotate, &cx, at), on_guide);
+            assert_eq!(dragged(TransformKind::Rotate, &cx, at).0, on_guide);
+        }
+    }
+
+    /// A click takes a locked object under the pointer as a target, as a drag of the point does: a
+    /// path, a guide object, or one on a locked layer. The object it covers stays a target.
+    #[test]
+    fn the_reference_point_snaps_to_locked_art() {
+        use vectorcraft_doc::{Appearance, Node};
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let (line, guide_object) = ((Point::new(331.0, 129.0), Point::new(330.0, 130.0)), (Point::new(350.0, 471.0), Point::new(350.0, 470.0)));
+        let art: Vec<NodeId> = d.layers[0].children().into_iter().flatten().filter(|n| !n.is_ruler_guide()).map(|n| n.id).collect();
+        for locked in [art, vec![d.layers[0].id]] {
+            let mut d = d.clone();
+            for id in locked {
+                d.node_mut(id).unwrap().locked = true;
+            }
+            let cx = cx(&d, &s, &p);
+            for (at, want) in [line, guide_object] {
+                for q in [clicked(TransformKind::Rotate, &cx, at), dragged(TransformKind::Rotate, &cx, at).0] {
+                    assert!(q.distance(want) < 1e-6, "{at:?}: {q:?}");
+                }
+            }
+        }
+        // A locked rectangle over the line.
+        let mut d = d.clone();
+        let mut cover = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(280.0, 80.0, 420.0, 220.0)), Appearance::default_art());
+        cover.locked = true;
+        d.insert(Some(d.layers[0].id), usize::MAX, cover).unwrap();
+        let cx = cx(&d, &s, &p);
+        assert!(clicked(TransformKind::Rotate, &cx, line.0).distance(line.1) < 1e-6);
+        assert!(clicked(TransformKind::Rotate, &cx, Point::new(281.0, 170.0)).distance(Point::new(280.0, 170.0)) < 1e-6);
+    }
+
+    /// Art on a template layer pulls the reference point while templates are shown, and not while
+    /// View › Hide Template hides them, also when they are hidden during a drag of the point.
+    #[test]
+    fn art_on_a_hidden_template_does_not_pull_the_reference_point() {
+        use vectorcraft_doc::{Appearance, Node, NodeKind};
+        let (mut d, _) = doc_with_paths_and_guides();
+        let p = paint();
+        if let NodeKind::Layer { template, .. } = &mut d.node_mut(d.layers[0].id).unwrap().kind {
+            *template = true;
+        }
+        // The selection is on a layer of its own.
+        let layer = d.add_layer(None);
+        let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(600.0, 600.0, 700.0, 700.0)), Appearance::default_art());
+        let mut s = Selection::default();
+        s.add(square.id);
+        d.insert(Some(layer), 0, square).unwrap();
+        let shown = cx(&d, &s, &p);
+        let hidden = ToolContext { hide_templates: true, ..cx(&d, &s, &p) };
+        let (at, on_line) = (Point::new(331.0, 129.0), Point::new(330.0, 130.0));
+        let lands = |what: &str, q: Point, want: Point| assert!(q.distance(want) < 1e-6, "{what}: {q:?}");
+        for (cx, want) in [(&shown, on_line), (&hidden, at)] {
+            lands("clicked", clicked(TransformKind::Rotate, cx, at), want);
+            lands("dragged", dragged(TransformKind::Rotate, cx, at).0, want);
+        }
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let from = t.reference_point(&shown).unwrap();
+        t.pointer(&shown, &ev(PointerKind::Down, from.x, from.y));
+        for (cx, want) in [(&shown, on_line), (&hidden, at), (&shown, on_line)] {
+            t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
+            lands("switched during a drag", t.drag.unwrap().pointer, want);
+        }
+        // Selected: the art on the template, and a layer with the template as its sublayer.
+        let template = d.remove(d.layers.iter().find(|l| l.is_template()).unwrap().id).unwrap();
+        let line =
+            template.children().into_iter().flatten().find(|n| n.geometric_bounds() == Some(Rect::new(300.0, 100.0, 400.0, 200.0))).unwrap().id;
+        d.insert(Some(layer), 0, (*template).clone()).unwrap();
+        for id in [line, layer] {
+            let mut s = Selection::default();
+            s.add(id);
+            let shown = cx(&d, &s, &p);
+            lands("selected", clicked(TransformKind::Rotate, &shown, at), on_line);
+            lands("selected, hidden", clicked(TransformKind::Rotate, &ToolContext { hide_templates: true, ..shown }, at), at);
+        }
+    }
+
+    /// A transform drag pressed beside an edge or a ruler guide still starts from the pressed
+    /// point: only an anchor or a center takes hold of it.
+    #[test]
+    fn a_transform_drag_does_not_start_from_a_path_or_a_ruler_guide() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        for start in [Point::new(120.0, 102.0), Point::new(452.0, 320.0)] {
+            let mut t = TransformTool::new(TransformKind::Scale);
+            t.pointer(&cx, &ev(PointerKind::Down, start.x, start.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, start.x - 17.0, start.y + 60.0));
+            let to = t.drag.unwrap().pointer;
+            assert!((matrix(&a[1]) * start).distance(to) < 1e-9, "{start:?}: {a:?}");
+        }
+    }
+
+    /// The second point of a Reflect axis lands on a path, where the hovered line shows it.
+    #[test]
+    fn the_second_point_of_a_reflect_axis_snaps_to_a_path() {
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        click(&mut t, &cx, 100.0, 100.0, Mods::default());
+        t.pointer(&cx, &ev(PointerKind::Move, 331.0, 129.0));
+        let on_line = Point::new(330.0, 130.0);
+        assert!(t.axis_to.is_some_and(|q| q.distance(on_line) < 1e-6), "{:?}", t.axis_to);
+        let m = reflected(&click(&mut t, &cx, 331.0, 129.0, Mods::default()), false);
+        assert!((m * on_line).distance(on_line) < 1e-6, "{m:?}");
     }
 
     /// Smart Guides while a transform tool drags (#482): the drag starts from the selection's

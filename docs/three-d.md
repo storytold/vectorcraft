@@ -171,8 +171,8 @@ pages describe it.
   recorded and their assets are selected again.
 - The Lighting tab also holds the Shadows switch and its settings ([Shadows](#shadows)). The Materials tab holds
   the base material's Properties, Roughness and Metallic ([Material properties](#material-properties)), and the
-  Graphics ([Graphics](#graphics)); Adobe Substance materials, adding and deleting materials, and ray-traced
-  rendering are not built (see below). The
+  Graphics ([Graphics](#graphics)), and the [material library](#material-library) for importing, editing, applying,
+  saving and exporting surfaces. Rendered draws textured surfaces with depth and shadow maps. The
   rotation and light rings on the artboard are part of the options dialog only. The panel's Lighting tab has the
   lighting widget instead ([Lighting widget](#lighting-widget)).
 
@@ -652,8 +652,37 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
-- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+- Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
+
+## Material library
+
+Scroll the 3D and Materials panel to reach the library controls when its dock is short or narrow.
+
+The Materials page contains built-in scalar presets and the active drawing's reusable materials. Import a named
+texture set from a ZIP or folder, a single image, a supported MaterialX surface or a glTF/GLB material. File Open
+also accepts the material formats into an active drawing. It selects the imported material in the panel. ZIP
+texture names identify color, roughness or glossiness, metallic, OpenGL/DirectX normal, ambient occlusion,
+height, opacity, emission and ORM maps. A single named set is imported at a time.
+
+Apply copies the surface into the selected modern 3D effects, or adds Extrude & Bevel to a shape without one.
+Textured or explicitly colored library surfaces use Rendered mode, with their maps sampled over the solid's
+existing UV coordinates. Library entries can be renamed, edited, deleted or replaced independently of the
+art that uses them. Clear Material restores the object's default scalar material. Applied surfaces and the
+image resources needed to draw them travel with native files and copied artwork.
+
+The library can save a package in the desktop Materials folder. Add to Document imports its contents as
+a separate editable material. Remove from Library deletes that package after confirmation. Export creates a
+ZIP with original texture files, a MaterialX document and material metadata, or a self-contained glTF or GLB.
+The package preserves source credit, map conventions and the application-specific settings. Its standalone
+MaterialX document combines any base-color image transparency with the opacity map, keeping the original
+maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
+map where necessary. Import and export report unsupported source constructs and representation changes.
+The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
+also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
+textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
+Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
+Wireframe retains the editable effect and shows its edges.
 
 ## Graphics
 

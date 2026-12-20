@@ -226,6 +226,8 @@ pub(crate) struct Plan {
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
+    pub(crate) gradient_sources: BTreeMap<char, vectorcraft_color::GradientPaint>,
+    pub(crate) gradient_layers: BTreeMap<(char, usize), vectorcraft_color::GradientPaint>,
     pub masters: BTreeMap<char, char>,
     pub font_metrics: FontMetrics,
     bearing_placements: BTreeMap<char, BearingPlacement>,
@@ -1246,7 +1248,7 @@ impl Features {
             one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
         self.font_metrics.validate(letters.baseline)?;
-        let mut plan = Plan { font_metrics: self.font_metrics, ..Default::default() };
+        let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
         // shaper finds it for Hebrew text whenever the font positions marks.
@@ -1288,9 +1290,22 @@ impl Features {
             let base = glyph(src)?;
             let mut layers = Vec::new();
             for part in values.split('+') {
-                let invalid = "Enter color layers as A=B#FF0000+C#0044FF.";
-                let (layer, hex) = part.split_once('#').ok_or(invalid)?;
-                layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
+                let invalid = "Enter color layers as A=B#FF0000+C@gradient.";
+                if let Some(source) = part.strip_suffix("@gradient") {
+                    let source = glyph(source)?;
+                    if let Some(paint) = plan.gradient_sources.get(&source) {
+                        let color = crate::font_gradients::colors(paint).next().ok_or("A gradient layer needs color stops.")?;
+                        plan.gradient_layers.insert((base, layers.len()), paint.clone());
+                        layers.push((source, color));
+                    } else if build {
+                        return Err(format!("Draw a gradient on the layer artboard.\n{source}"));
+                    } else {
+                        layers.push((source, [0, 0, 0]));
+                    }
+                } else {
+                    let (layer, hex) = part.split_once('#').ok_or(invalid)?;
+                    layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
+                }
             }
             if plan.layers.insert(base, layers).is_some() {
                 return Err("Enter one color layer list per character.".into());
@@ -1300,11 +1315,19 @@ impl Features {
         if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
             return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
         }
-        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
+        let colors: std::collections::BTreeSet<_> = plan
+            .layers
+            .values()
+            .flatten()
+            .map(|(_, rgb)| *rgb)
+            .chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors))
+            .collect();
         for palette in &self.palettes {
             let mut replacements = BTreeMap::new();
             for (key, &rgb) in palette {
-                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
+                let source = parse_color(key)
+                    .filter(|c| colors.contains(c) || (!build && self.layers.contains("@gradient")))
+                    .ok_or("Use a color from the glyph layers in the palette.")?;
                 if replacements.insert(source, rgb).is_some() {
                     return Err("Enter each source color once per palette.".into());
                 }
@@ -2037,7 +2060,9 @@ pub(crate) fn add_tables(
     }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     add_gsub(font, letters, ids)?;
-    if !plan.layers.is_empty() {
+    if !plan.gradient_layers.is_empty() {
+        crate::font_gradients::add_tables(font, letters, ids)?;
+    } else if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
         let mut records = Vec::new();
