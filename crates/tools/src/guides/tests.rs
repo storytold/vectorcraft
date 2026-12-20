@@ -352,13 +352,45 @@ fn art_in_a_turned_blend_key_is_a_target_where_it_is_drawn() {
     }
     let around = |p: Point| Rect::from_center_size(p, (8.0, 8.0));
     for root in [blend, key_id, right_id] {
-        assert!(gives(&Targets::points_near(&d, &[root], around(drawn)), drawn), "{root:?}");
-        assert!(!gives(&Targets::points_near(&d, &[root], around(stored)), stored), "{root:?}");
+        let t = Targets::near(&d, &[root], around(drawn), true, false, false);
+        assert!(t.points.iter().any(|(p, _)| near(*p, drawn)), "{root:?}: the drawn corner");
+        let sides: Vec<_> = t.segments.iter().flat_map(|(_, s)| [(s.start(), s.end()), (s.end(), s.start())]).collect();
+        for to in [Point::new(110.0, 140.0), Point::new(90.0, 110.0)] {
+            assert!(sides.iter().any(|(a, b)| near(*a, drawn) && near(*b, to)), "{root:?}: the drawn side to {to:?}");
+        }
+        assert!(!gives(&Targets::near(&d, &[root], around(stored), true, false, false), stored), "{root:?}");
     }
     let boxes = object_boxes(&d, &[left_id], false);
     let has = |r: Rect| boxes.iter().any(|b| near(b.origin(), r.origin()) && near(Point::new(b.x1, b.y1), Point::new(r.x1, r.y1)));
     assert!(has(Rect::new(90.0, 110.0, 110.0, 140.0)), "{boxes:?}");
     assert!(!has(Rect::new(110.0, 90.0, 140.0, 110.0)), "{boxes:?}");
+}
+
+/// A blend that holds none of the moved objects gives its spacing box with its keys where it draws
+/// them, on its layer, in a group, and in a group whose guide object is left out.
+#[test]
+fn spacing_boxes_measure_a_turned_blend_key_where_it_is_drawn() {
+    let (mut d, plain) = doc_with_rect();
+    let key = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 90.0, 140.0, 110.0)), Default::default());
+    let key_id = key.id;
+    add_turned_blend_key(&mut d, key);
+    let blend = d.ancestry(key_id).unwrap()[1];
+    // From the first key's left and top to the turned key's right and bottom. The key is stored out
+    // to x 140 and down to y 110.
+    let drawn = Rect::new(-210.0, -110.0, 110.0, 140.0);
+    let check = |d: &Document, skip_guides: bool, at: &str| {
+        let boxes = object_boxes(d, &[plain], skip_guides);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let same = |b: &Rect| near(b.x0, drawn.x0) && near(b.y0, drawn.y0) && near(b.x1, drawn.x1) && near(b.y1, drawn.y1);
+        assert!(matches!(&boxes[..], [b] if same(b)), "{at}: {boxes:?}");
+    };
+    check(&d, false, "on the layer");
+    let guide = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let (guide, blend) = (d.remove(guide).unwrap(), d.remove(blend).unwrap());
+    let (group, l) = (Node::group(d.alloc_id(), vec![guide, blend]), d.layers[0].id);
+    d.insert(Some(l), 0, group).unwrap();
+    check(&d, false, "in a group");
+    check(&d, true, "in a group without its guide");
 }
 
 /// An edge in a clip group that is a turned blend key gives its angle where it is drawn, cut to the

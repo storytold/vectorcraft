@@ -14,7 +14,7 @@ use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
-pub use drawn::{HeldKeys, drawn_object};
+pub use drawn::{HeldKeys, drawn_object, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
