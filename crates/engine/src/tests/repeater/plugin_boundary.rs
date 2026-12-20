@@ -8,11 +8,15 @@ use vectorcraft_doc::repeater::BackdropSample;
 
 use super::*;
 
-/// A live effect `id` that draws a 40 point square whatever it is given.
-fn module(id: &str) -> String {
+/// The module of a live effect `id` that draws a 40 point square whatever it is given.
+fn wasm(id: &str) -> Vec<u8> {
     let output = json!({"objects": [{"path": shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0))}]}).to_string();
-    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning(&vectorcraft_plugins::wat::manifest(id, "effect", "{}"), &output)).unwrap();
-    vectorcraft_format::base64_encode(&wasm)
+    wat::parse_str(vectorcraft_plugins::wat::returning(&vectorcraft_plugins::wat::manifest(id, "effect", "{}"), &output)).unwrap()
+}
+
+/// [`wasm`], as `plugin.install` takes it.
+fn module(id: &str) -> String {
+    vectorcraft_format::base64_encode(&wasm(id))
 }
 
 fn install(s: &mut Session, id: &str) {
@@ -334,13 +338,15 @@ fn a_repeater_stored_only_in_a_brush_follows_the_plugins() {
 #[test]
 fn only_a_plugin_change_visits_documents_and_only_those_with_a_repeater() {
     const ID: &str = "test.engine.repeater.cost";
-    // Other tests' installs wait, so the visits counted are this test's.
+    // Other tests' installs wait, so the visits counted are this test's. A command that installs
+    // would wait for theirs, so this test changes the plug-ins itself.
     let _plugins = vectorcraft_plugins::steady::steady_plugins();
     let visits = crate::cmd::repeater::backdrop_visits;
     let mut s = session();
     rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     let before = visits();
-    install(&mut s, ID);
+    vectorcraft_plugins::registry::install_bytes(&wasm(ID)).unwrap();
+    assert!(!s.poll_plugin_art());
     assert_eq!(visits(), before, "a document with no Repeater is left alone");
 
     let r = sampled(&mut s, Some(ID));
@@ -349,7 +355,8 @@ fn only_a_plugin_change_visits_documents_and_only_those_with_a_repeater() {
     s.execute("object.repeater.info", &json!({"ids": [r.0]})).unwrap();
     assert!(!s.poll_plugin_art());
     assert_eq!(visits(), before, "the plug-ins have not changed");
-    remove(&mut s, ID);
+    assert!(vectorcraft_plugins::registry::remove(ID));
+    assert!(!s.poll_plugin_art());
     assert!(visits() > before);
     assert_eq!(active(&s, r).0, 100.0);
 }
