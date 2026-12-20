@@ -5,7 +5,7 @@ use super::compare::{
 use super::plan::{FlowedPathMatches, StoryReads, made_only, make_slots, plan, readable_all};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
-    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
+    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
@@ -2561,6 +2561,9 @@ fn clip_by_type(
 /// The note for type that clips its group and whose frame's paint has no place.
 const CLIPPING_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame whose type clips its group are left out";
 
+/// The note for type of the page that a group round it and its frame would take past the depth limit.
+const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nested too deep to go behind its type are left out";
+
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.
 enum PlacedFrame {
@@ -2585,6 +2588,13 @@ fn levels(n: &Node) -> usize {
     1 + n.children().into_iter().flatten().chain(mask).map(|c| levels(c)).max().unwrap_or(0)
 }
 
+/// Does [`fill_slots`] put several `parts` of the page in a group to give them what `slot` has: its
+/// transparency, its wrap, or its mask where none of them has one?
+fn parts_grouped(slot: &Node, parts: &[Arc<Node>]) -> bool {
+    let masked = slot.extras().mask.is_some() && parts.iter().all(|p| p.extras().mask.is_none());
+    see_through(slot) || slot.knockout_shape || slot.extras().wrap.is_some() || masked
+}
+
 /// Gives the paint of each text object's frame, which its slot holds, to the type that takes the
 /// slot's place (`content`), as its type path's. Only type made from the text document has a type
 /// path, and made type can be in a taller frame than the file's, to show its lines. Elsewhere the
@@ -2593,7 +2603,8 @@ fn levels(n: &Node) -> usize {
 /// Type that clips its group (`type_clips`) is its one clipping path, so it takes the paint in its
 /// taller frame too, and where it is the page's the paint is left out. Where the page's parts come with
 /// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
-/// them past the depth limit, it is one of them with no group. The frames, by their slot.
+/// them past the depth limit, it is one of them with no group, or its paint is left out where they
+/// would be grouped for the slot's sake. The frames, by their slot.
 fn place_frame_paint(
     doc: &mut Document,
     infos: &[SlotInfo],
@@ -2638,7 +2649,11 @@ fn place_frame_paint(
             && at.len() < vectorcraft_doc::MAX_DEPTH
             && parts.iter().any(|p| at.len() + levels(p) > vectorcraft_doc::MAX_DEPTH)
         {
-            parts.insert(0, Arc::new(frame));
+            if !parts_grouped(slot, parts) {
+                parts.insert(0, Arc::new(frame));
+            } else if !notes.iter().any(|n| n == DEEP_FRAME_UNPAINTED) {
+                notes.push(DEEP_FRAME_UNPAINTED.into());
+            }
             continue;
         }
         let mut group = Node::group(ids[0], vec![]);

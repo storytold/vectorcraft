@@ -8346,6 +8346,31 @@ fn a_masked_framed_text_object_masks_each_of_its_page_parts_once() {
     }
 }
 
+#[test]
+fn a_masked_page_part_of_a_deep_see_through_framed_text_stays() {
+    // GUARDS: the frame beside the page's one part of the type had the two put in a group, which took
+    // the part's mask past the depth limit, so the part went; or it was painted at full opacity.
+    for (object, part) in [(0.5, 1.0), (0.5, 0.25)] {
+        let (art, mut page) = masked_text_object_and_page();
+        let parts = std::sync::Arc::make_mut(&mut page.layers[0]).children_mut().unwrap();
+        parts.truncate(1);
+        std::sync::Arc::make_mut(&mut parts[0]).opacity = part;
+        let groups = vectorcraft_doc::MAX_DEPTH - 3;
+        let framed = framed_object(0, 0, [57.0, 25.0, 98.0, 75.0], RED_FILL, "f");
+        let end = "(AI9_Mask) ,\n%_;\n";
+        let art = art
+            .replace(&text_object(0), &format!("{}0 {object} 0 0 0 Xy\n{framed}", "u\n".repeat(groups)))
+            .replace(end, &format!("{end}{}", "U\n".repeat(groups)));
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{w:?}");
+        let mut out = vec![];
+        d.walk(|n| out.extend(n.children().is_none().then(|| (matches!(n.kind, NodeKind::Text(_)), n.opacity, n.extras().mask.is_some()))));
+        let opacity = if part < 1.0 { part } else { object };
+        assert_eq!(out, [(true, opacity, true)], "{w:?}");
+        assert!(w.iter().any(|n| n.contains("nested too deep")), "{w:?}");
+    }
+}
+
 /// A copy of flipped type on a path takes its own `/Art` path, and that path is the one that flips.
 #[test]
 fn a_copied_flipped_type_on_a_path_flips_its_own_art_path() {
