@@ -61,6 +61,8 @@ pub(crate) struct Open {
     opening: Arc<()>,
     document: (u64, u64),
     color_context: ColorContext,
+    /// The committed palette that the local gradient draft opened on, only for a gradient swatch.
+    gradient_owner: Option<Arc<vectorcraft_doc::Document>>,
     preview_reset: u64,
     /// The interaction baseline the cached parameters last previewed against, including failed previews.
     preview_base: Weak<vectorcraft_doc::Document>,
@@ -365,11 +367,15 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             colour_fields(&mut fields, *color, sw.spot, sw.global);
             launch(app, name, fields, colour_rows(gamut(app)), None)
         }
-        Paint::Gradient(g) => {
-            // The preview keeps the opening document's profiles, as `colour_rows` does.
-            let (gradient, profiles) = (g.clone(), cms::active());
+        Paint::Gradient(_) => {
+            // A previous Swatch Options draft can temporarily recolor this gradient. Capture the
+            // committed drawing beneath that owned preview, which launch will cancel as usual.
+            let owner = gradient_owner_document(app).cloned().ok_or("no drawing")?;
+            let Some(Paint::Gradient(g)) = owner.swatch(name).map(|swatch| &swatch.paint) else {
+                return Err(tl!("The swatch changed. Reopen this dialog to continue.").into());
+            };
+            let (gradient, profiles) = (g.clone(), vectorcraft_engine::cmd::colormgmt::doc_cms(&owner));
             fields.set("gradient", FieldValue::Json(Value::Null));
-            let owner = d.cloned().ok_or("no drawing")?;
             let colors = cms::with_active(profiles.clone(), || GradientSwatchColor::choices(&owner));
             let opening = owner.clone();
             let state = Mutex::new(GradientDraftUi::default());
@@ -715,7 +721,7 @@ fn launch(
     }
     let opening = Arc::new(());
     let cancelled = Arc::clone(&opening);
-    let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
+    let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let open = app.ui.swatch_options.as_ref().ok_or("the Swatch Options dialog is gone")?;
         let Some(active) = app.session.active().filter(|st| st.uid == open.document.0) else {
             return Err(tl!("Return to the original drawing to edit this swatch").into());
@@ -726,8 +732,8 @@ fn launch(
         open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
         let gradient = gradient_draft(&answer.fields)?;
-        if let (Some(owner), Some(draft)) = (&gradient_owner, &gradient) {
-            validate_gradient_links(owner, &active.doc, draft)?;
+        if let (Some(owner), Some(draft)) = (&open.gradient_owner, &gradient) {
+            validate_gradient_links(owner, gradient_owner_document(app).ok_or("no drawing")?, draft)?;
         }
         // A canvas gesture that took the preview off finishes before the swatch changes.
         if app.session.dialog_preview_suspended() {
@@ -760,6 +766,7 @@ fn launch(
         opening,
         document,
         color_context,
+        gradient_owner,
         preview_reset: app.session.tool_resets(),
         preview_base: Weak::new(),
         preview_revision: 0,
@@ -792,6 +799,17 @@ fn owns_preview(app: &VectorcraftApp) -> bool {
     })
 }
 
+/// The gradient dialog's committed drawing beneath its own ordinary Swatch Options preview.
+fn gradient_owner_document(app: &VectorcraftApp) -> Option<&Arc<vectorcraft_doc::Document>> {
+    let active = app.session.active()?;
+    if owns_preview(app)
+        && let Some(interaction) = &active.interaction
+    {
+        return Some(&interaction.doc);
+    }
+    Some(&active.doc)
+}
+
 /// Keeps the canvas preview in sync with the draft and drops it when Preview is off.
 /// Reuses the last attempt only while its parameters and interaction baseline are unchanged.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
@@ -811,6 +829,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         .and_then(|st| st.interaction.as_ref())
         .is_some_and(|it| Weak::ptr_eq(&open.preview_base, &Arc::downgrade(&it.doc)) && open.preview_revision == it.revision);
     let (id, swatch, last) = (open.id, open.swatch.clone(), open.last.clone());
+    let gradient_owner = open.gradient_owner.clone();
     let owns_preview = owns_preview(app);
     correct(app, id);
     let Some((previewing, fields)) = with_dialog(app, id, |d| (d.is_previewing(), d.fields().clone())) else { return };
@@ -821,6 +840,22 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         }
         // A canceled interaction must restart even when the draft is unchanged.
         if want == last && owns_preview && same_base {
+            return;
+        }
+        if let Some(owner) = &gradient_owner
+            && let Err(error) = gradient_draft(&fields).and_then(|draft| match draft {
+                Some(draft) => validate_gradient_links(owner, gradient_owner_document(app).ok_or("no drawing")?, &draft),
+                None => Ok(()),
+            })
+        {
+            // A stale gradient draft must not paint over the current palette. Use this dialog's
+            // existing preview cancellation path, without touching another interaction.
+            if owns_preview {
+                let _ = app.session.cancel_interaction();
+            }
+            if app.ui.status != error {
+                app.status(error);
+            }
             return;
         }
         if !owns_preview && app.session.in_interaction() {
@@ -1124,6 +1159,56 @@ mod tests {
     /// A web colour in Display P3 (#99cc33 there shows as about #89cc00 in sRGB), and one near it.
     fn lime_and_near() -> (Color, Color) {
         (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
+    }
+
+    #[test]
+    fn opening_a_gradient_draft_does_not_capture_a_previous_solid_swatch_preview() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#cc3300", "spot": true})).unwrap();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]}}))
+            .unwrap();
+        let original = app.session.active().unwrap().doc.swatch("Ink").unwrap().paint.clone();
+        open(&mut app, "Ink").unwrap();
+        set(&app, &ctx, &[("color", json!(Color::rgb8(0, 120, 160)))]);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_ne!(app.session.active().unwrap().doc.swatch("Ink").unwrap().paint, original);
+        open(&mut app, "Ramp").unwrap();
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ink").unwrap().paint, original);
+        let Paint::Gradient(mut draft) = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone() else { panic!("gradient swatch") };
+        draft.gradient.stops[0].opacity = 0.4;
+        set(&app, &ctx, &[("preview", json!(false)), ("gradient", json!(draft))]);
+        let id = dialog_id(KIND);
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(with_dialog(&app, id, |_| ()).is_none(), "the previous temporary color was not a committed palette change");
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(draft));
+    }
+
+    #[test]
+    fn a_gradient_swatch_preview_does_not_restore_a_renamed_link() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#cc3300", "spot": true})).unwrap();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]}}))
+            .unwrap();
+        let Paint::Gradient(mut draft) = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone() else { panic!("gradient swatch") };
+        draft.gradient.stops[0].opacity = 0.4;
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("gradient", json!(draft))]);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let current = |app: &VectorcraftApp| {
+            let Paint::Gradient(gradient) = &app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint else { panic!("gradient swatch") };
+            gradient.gradient.stops[0].clone()
+        };
+        assert_eq!(current(&app).opacity, 0.4, "the ordinary Preview shows the draft");
+        app.run("swatch.edit", json!({"name": "Ink", "newName": "Renamed ink"})).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let visible = current(&app);
+        assert_eq!(visible.swatch.as_deref(), Some("Renamed ink"));
+        assert_eq!(visible.opacity, 1.0, "the stale draft is no longer previewed");
+        let id = dialog_id(KIND);
+        app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(current(&app), visible, "cancelling retains the external rename");
     }
 
     #[test]
