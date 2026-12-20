@@ -18798,6 +18798,15 @@ geometry effects applied too. Its inline graphics become symbol instances drawn 
 them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
 type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
+Type that is the clipping path of a group or layer goes on clipping by its letters, with a path per glyph: its underline
+and strikethrough bars, its strokes and its frame do not widen the clip. When such type paints, what it paints becomes
+art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
+group, the fills inside it behind the clipped art, the strokes over it. `ids` then lists those pieces too. Visible
+geometry effects shape the region together with the bars, as on the canvas; such type becomes one path of that region
+when it also paints, when a Transform effect is random, or when it has a 3D effect on a perspective plane. Type in a
+group that clips gives its letters alone, and type in a live object that clips (a repeat) gives a path of the region the
+live object clips to, which takes its place. Clipping type without letters becomes an empty path, so what it clips stays
+hidden. The outlines of clipping type stay hidden or locked as the type was.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
