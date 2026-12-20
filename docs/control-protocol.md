@@ -1052,7 +1052,11 @@ Data Recovery: at launch, the app asks about each copy left behind by a crash in
 instance keeps, so instances started side by side for screenshots don't get it). `ui.inspect` lists each question in
 `dialogs` with key null and one field, `choice`: `recover` (the default) or `discard`. `ui.dialog.confirm` answers for that copy: `recover` restores it (`file.recovery.restore`, opening a
 "<name> [Recovered]" document) and `discard` deletes it (`file.recovery.discard`); the next copy is then asked about.
-`ui.dialog.cancel` keeps that copy and every later one for the next launch. While copies are written in the background `ui.inspect` lists them under `background`
+`ui.dialog.cancel` keeps that copy and every later one for the next launch. A `copyOnly` row instead has key
+`recoveryCopy`: `choice` is `proceed` (Open a Copy, the default), `alternate` (Skip just this copy) or `cancel`
+(keep all remaining copies). It never offers Discard. The original remains in place and may be offered again;
+use Save As for the new document. Recovery commands report any nonfatal cleanup issues under `warnings`.
+While copies are written in the background `ui.inspect` lists them under `background`
 ("Saving recovery data for <name>"). After a restore the status bar shows the count followed by the first of the
 restored documents' notes: each document's lines about its linked files, then its warnings (what reading the copy left
 out first), named with the document's title when more than one was restored. Hovering the message lists them all. The

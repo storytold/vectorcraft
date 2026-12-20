@@ -728,6 +728,11 @@ impl Panel {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
     }
 
+    /// The node of a named control of `role`, for a shared crate's `testing` function that finds a part by it.
+    pub(crate) fn node_role(&self, name: &str, role: Role) -> egui::accesskit::NodeId {
+        self.look_role(name, role).node.into()
+    }
+
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
     pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
         self.find_role_with_value(role, value).unwrap_or_else(|| panic!("no {role:?} with value {value:?}")).rect
