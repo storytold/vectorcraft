@@ -961,8 +961,8 @@ fn image_mesh_samples(
         return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
     }
     if d.color_mode == ColorMode::Rgb {
-        let (grid, profile, model) = blob.grid_samples_rgb8_with_profile(rows, cols).ok_or(UNREADABLE)?;
-        let space = super::super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), model == ProfileKind::Rgb);
+        let (grid, working) = blob.grid_samples_rgb8_for_working(rows, cols).ok_or(UNREADABLE)?;
+        let space = super::super::colormgmt::ImageSampleSpace::from_working(working);
         return Ok((
             grid.into_iter().map(|[r, g, b, alpha]| (space.color([r, g, b].map(unit)), unit(alpha))).collect(),
             recovered.then_some(RECOVERED).into_iter().collect(),

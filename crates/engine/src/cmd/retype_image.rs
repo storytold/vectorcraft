@@ -112,8 +112,8 @@ pub(super) fn letters(
     appearance.set_fill(match colorize {
         Some(paint) => paint.clone(),
         None => {
-            let space = ImageSampleSpace::resolve(profile.as_deref(), !layout.is_gray());
-            Paint::solid(profiled_ink_color(&raster, threshold, &letters, space)?)
+            let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+            Paint::solid(profiled_ink_color(&raster, threshold, &letters, &profile)?)
         }
     });
     let parent = d.parent_of(n.id);
@@ -144,10 +144,10 @@ pub(super) fn letters(
 /// Black when the retained paths contain no ink sample.
 #[cfg(test)]
 pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath]) -> Result<Color> {
-    profiled_ink_color(raster, threshold, letters, ImageSampleSpace::Display)
+    profiled_ink_color(raster, threshold, letters, &vectorcraft_doc::source_icc::SampleProfile::resolve(None, true))
 }
 
-fn profiled_ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath], space: ImageSampleSpace) -> Result<Color> {
+fn profiled_ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath], profile: &vectorcraft_doc::source_icc::SampleProfile) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
     for path in letters {
@@ -189,7 +189,13 @@ fn profiled_ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath], s
         return Ok(Color::rgb8(0, 0, 0));
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
-    Ok(space.color([mean(r), mean(g), mean(b)].map(|v| f32::from(v) / 255.0)))
+    // Keep the tracer's original ink threshold and mean; convert the resulting ink to its
+    // displayed color, without changing which marks are recognized as letters.
+    let mut sample = [[mean(r), mean(g), mean(b), 255]];
+    profile.convert_rgba(&mut sample, &mut Default::default());
+    let [[r, g, b, _]] = sample;
+    let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
+    Ok(space.color([r, g, b].map(|v| f32::from(v) / 255.0)))
 }
 
 /// Edges ordered by their first scan row, with only crossing edges kept active.

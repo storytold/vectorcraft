@@ -325,8 +325,10 @@ impl<'a> Theme<'a> {
                 })
                 .collect();
             let Some((each, profile, model)) = group[0].blob.sample_pixels_with_profile(&picks) else { continue };
-            let space = ImageSampleSpace::resolve(profile.as_deref(), model == vectorcraft_color::cms::ProfileKind::Rgb);
-            for (px, read) in each.into_iter().zip(&group) {
+            let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), model == vectorcraft_color::cms::ProfileKind::Rgb);
+            let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
+            let mut scratch = vectorcraft_doc::source_icc::Scratch::default();
+            for (mut px, read) in each.into_iter().zip(&group) {
                 if let Some(colors) = &read.colorize {
                     // Ink: an opaque pixel darker than white takes the colorize paint.
                     if !colors.is_empty() && px.iter().any(|p| p[3] >= 128 && p[..3].iter().any(|v| *v < 255)) {
@@ -336,6 +338,7 @@ impl<'a> Theme<'a> {
                     }
                     continue;
                 }
+                profile.convert_rgba(&mut px, &mut scratch);
                 let mut cells: HashMap<[u8; 3], ([u64; 3], u64)> = HashMap::new();
                 for [r, g, b, _] in px.into_iter().filter(|p| p[3] >= 128) {
                     let cell = cells.entry([r >> 4, g >> 4, b >> 4]).or_default();
