@@ -1655,6 +1655,11 @@ impl Session {
         r.map(|()| settled)
     }
 
+    /// Whether the active document has typing in progress that [`Session::keep_typing`] keeps.
+    pub fn typing_in_progress(&self) -> bool {
+        cmd::typing_in_progress(self)
+    }
+
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -2042,6 +2047,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
