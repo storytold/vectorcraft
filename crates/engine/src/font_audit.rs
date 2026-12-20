@@ -1067,13 +1067,19 @@ mod tests {
         })?;
         let saved = session.execute("document.auditFontOutlines", &json!({}))?;
         assert!(saved["variationError"].as_str().is_some_and(|error| error.contains("A.alt")));
-        let explicit = session.execute("document.auditFontOutlines", &json!({"features": {
-            "variationSequences": [{"base": "A", "selector": "\u{FE01}", "glyph": "A.renamed"}]
-        }}))?;
+        let explicit = session.execute(
+            "document.auditFontOutlines",
+            &json!({"features": {
+                "variationSequences": [{"base": "A", "selector": "\u{FE01}", "glyph": "A.renamed"}]
+            }}),
+        )?;
         assert!(explicit["variationError"].is_null());
-        let missing_base = session.execute("document.auditFontOutlines", &json!({"features": {
-            "variationSequences": [{"base": "Z", "selector": "\u{FE00}"}]
-        }}))?;
+        let missing_base = session.execute(
+            "document.auditFontOutlines",
+            &json!({"features": {
+                "variationSequences": [{"base": "Z", "selector": "\u{FE00}"}]
+            }}),
+        )?;
         assert!(missing_base["variationError"].is_string());
         assert!(session.execute("document.auditFontOutlines", &json!({"features": {}}))?["variationError"].is_null());
         assert!(session.execute("document.auditFontOutlines", &json!({"features": {"variationSequences": "invalid"}})).is_err());
