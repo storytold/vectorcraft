@@ -87,7 +87,7 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {
-                // Stretched type on a path keeps its path in its own (unstretched) space, and stands
+                // Stretched or mirrored type on a path keeps its path in its own space, and stands
                 // off it by as much as the stretch takes it.
                 *on = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
                 let reach = size * 1.5 * text.xf.spectral_norm();
@@ -99,7 +99,7 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
 }
 
 /// Each of `infos`' slots' type made from the file's text document, once: `None` where the text
-/// document can't make it (no story, a frame of a kind it doesn't read, mirrored type, no text).
+/// document can't make it (no story, a frame of a kind it doesn't read, type with no size, no text).
 pub(super) fn make_slots(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],

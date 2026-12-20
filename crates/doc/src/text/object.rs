@@ -400,10 +400,18 @@ impl TextObject {
         let lead = st.effective_leading();
         Rect::new(0.0, -st.size * 0.8, w.max(1.0), -st.size * 0.8 + lead * lines.len().max(1) as f64)
     }
+    /// The bounds in document space. Area type's frame and type on a path's path, when `xf` turns or
+    /// slants them, are measured as the document has them; otherwise their box is carried by `xf`.
     pub fn bounds(&self) -> Option<Rect> {
         match &self.kind {
-            TextKind::Area { frame } => frame.bounds().map(|b| self.xf.transform_rect_bbox(b)),
-            TextKind::OnPath { path, .. } => path.bounds().map(|b| self.xf.transform_rect_bbox(b)),
+            TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => {
+                let [_, b, c, ..] = self.xf.as_coeffs();
+                if b == 0.0 && c == 0.0 {
+                    path.bounds().map(|bounds| self.xf.transform_rect_bbox(bounds))
+                } else {
+                    path.transformed(self.xf).bounds()
+                }
+            }
             TextKind::Point => Some(self.xf.transform_rect_bbox(self.cached_bounds.unwrap_or_else(|| self.estimate_bounds()))),
         }
     }
