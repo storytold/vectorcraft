@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, if any, as graphicStyle.apply), add?: false (with apply: add its appearance on top, as Alt-click), ids?} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns they paint with come along (a name taken by another pattern or swatch gets a number) → {library, added: [names in the document], existing: [names already there], applied?: name}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns they paint with come along (a name taken by another pattern or swatch gets a number) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn)}",
             has_doc,
             add
         ),
@@ -190,8 +190,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         checked_ids_param(s, p, "ids", C)?;
     }
     if apply {
-        // Objects that can't take a style are refused before any style is added.
-        super::appearance::edit_targets(s, &if ids_given { json!({"ids": p["ids"]}) } else { json!({}) }, C)?;
+        // Objects that can't take a style, and `ids` that name none, are refused before any style is added.
+        let targets = super::appearance::edit_targets(s, &if ids_given { json!({"ids": p["ids"]}) } else { json!({}) }, C)?;
+        if ids_given && super::appearance::rowless_series_marks(&s.doc()?.doc, &targets).is_empty() {
+            return Err(bad(C, "no such objects"));
+        }
     }
     let mut names = names_param(p, C)?;
     names.extend(text_param(p, "name", C)?.map(str::to_string));
@@ -203,6 +206,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|g| seen.insert(g.name.as_str()));
+    if apply && picked.is_empty() {
+        return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
+    }
     let undo_before = s.doc()?.history.undo.len();
     let placed = add_plain(s, &lib, &picked)?;
     let mut out = json!({
@@ -210,18 +216,19 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
         "existing": placed.iter().filter(|(_, added)| !*added).map(|(name, _)| name).collect::<Vec<_>>(),
     });
-    let first = placed.first().map(|(name, _)| name);
-    let ids = p.get("ids").filter(|v| !v.is_null());
-    let targets = ids.is_some() || !super::appearance::appearance_targets(s, &json!({}))?.is_empty();
-    if let Some(name) = first.filter(|_| apply && targets) {
+    if let Some((name, _)) = placed.first().filter(|_| apply) {
         let mut params = json!({"name": name, "add": add});
-        if let Some(ids) = ids {
-            params["ids"] = ids.clone();
+        if ids_given {
+            params["ids"] = p["ids"].clone();
         }
-        s.execute("graphicStyle.apply", &params)?;
-        // Adding and applying undo together.
-        squash(s, undo_before, "Add to Graphic Styles");
-        out["applied"] = json!(name);
+        if s.execute("graphicStyle.apply", &params)?["newArt"] == true {
+            // Nothing selected: the next object drawn takes the style.
+            out["newArt"] = json!(true);
+        } else {
+            // Adding and applying undo together.
+            squash(s, undo_before, "Add to Graphic Styles");
+            out["applied"] = json!(name);
+        }
     }
     Ok(out)
 }
