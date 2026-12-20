@@ -149,8 +149,14 @@ fn radial_encoding(frame: Affine, focal: Point, repeats: u32, off_center: bool) 
     let across = Vec2::new(-toward.y, toward.x);
     let diagonal = std::f64::consts::FRAC_1_SQRT_2;
     let rays = [
-        toward, (toward + across) * diagonal, across, (across - toward) * diagonal,
-        -toward, -(toward + across) * diagonal, -across, (toward - across) * diagonal,
+        toward,
+        (toward + across) * diagonal,
+        across,
+        (across - toward) * diagonal,
+        -toward,
+        -(toward + across) * diagonal,
+        -across,
+        (toward - across) * diagonal,
     ];
     let mut best = None;
     let mut best_error = f64::INFINITY;
