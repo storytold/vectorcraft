@@ -1148,6 +1148,11 @@ fn a_pdf_saved_with_the_editing_data_opens_from_it() {
     let r = open(&mut s, "art.pdf", &file, json!({})).unwrap();
     assert_eq!((&r["format"], &r["warnings"]), (&json!("pdf"), &json!([])), "{r}");
     check_sample(&s);
+    // An explicit page-import choice bypasses the preserved document, as textAs: outlines does.
+    let r = open(&mut s, "art.pdf", &file, json!({"outlineMissingFonts": true})).unwrap();
+    assert_eq!(r["restored"], false, "the explicit conversion option imports the PDF pages: {r}");
+    assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art"], "the saved editing copy is not restored");
+    assert!(s.active().unwrap().opened_from_pdf_content, "the selected conversion comes from the PDF pages");
     // Without it: the PDF part.
     let r = open(&mut s, "art.pdf", &file, json!({"editingData": false})).unwrap();
     let layers = &s.doc().unwrap().doc.layers;
@@ -1276,6 +1281,11 @@ fn a_file_whose_pdf_part_cant_be_read_opens_from_its_editing_data() {
         for p in [json!({"pages": "1"}), json!({"layers": false})] {
             assert_eq!(open(&mut s, name, &file, p.clone()).unwrap_err().to_string(), e, "{name}: {p}");
         }
+        assert_eq!(
+            open(&mut s, name, &file, json!({"outlineMissingFonts": true})).unwrap_err().to_string(),
+            e,
+            "{name}: selective outlining must not silently restore the editing copy"
+        );
     }
     for (name, file) in refused_files(b"%AI12_CompressedData not zlib", ai::page_pdf()) {
         let plain = open(&mut s, name, &file, json!({"editingData": false})).unwrap_err().to_string();
@@ -1574,6 +1584,8 @@ fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
         assert_eq!(r["format"], json!("ai"), "{r}");
         check_sample(&s);
     }
+    let e = open(&mut s, "outlined.ai", &file, json!({"outlineMissingFonts": true})).unwrap_err().to_string();
+    assert!(e.contains("placeholder"), "selective outlining cannot restore art from a placeholder PDF page: {e}");
     // Its editing data damaged: it says so (the placeholder isn't the art).
     let e = open(&mut s, "damaged.ai", &ai::ai(b"%AI12_CompressedData not zlib", PLACEHOLDER), json!({})).unwrap_err().to_string();
     assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
