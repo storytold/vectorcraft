@@ -873,6 +873,7 @@ pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Diff
 pub(super) struct PageComparison<'a> {
     page: vectorcraft_render::Rendered,
     layers: Cow<'a, Document>,
+    layer_renderer: vectorcraft_render::Renderer,
     scale: f64,
     samples: u32,
 }
@@ -885,15 +886,16 @@ impl<'a> PageComparison<'a> {
         #[cfg(test)]
         REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
         let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), visible, page, scale, samples);
-        Self { page: rendered, layers, scale, samples }
+        // The two documents' images can share their keys and have different pixels. Keep a
+        // separate renderer for the same candidate layers across all the boards weighed.
+        #[cfg(test)]
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(count.get() + 1));
+        Self { page: rendered, layers, layer_renderer: vectorcraft_render::Renderer::new(), scale, samples }
     }
 
     /// The share of differing pixels. Choosing an artboard uses the total alone.
-    pub(super) fn difference(&self, board: Rect) -> f64 {
-        // The two documents' images can share their keys and have different pixels.
-        #[cfg(test)]
-        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(count.get() + 1));
-        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), &self.layers, board, self.scale, self.samples);
+    pub(super) fn difference(&mut self, board: Rect) -> f64 {
+        let rendered = comparison_render(&mut self.layer_renderer, &self.layers, board, self.scale, self.samples);
         let Some(pixels) = comparable_pixels(&self.page, &rendered) else { return 1.0 };
         let area = self.page.width as usize * self.page.height as usize;
         let different = pixels.take(area).filter(|(a, b)| differ(a, b)).count();
