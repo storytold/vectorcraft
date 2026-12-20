@@ -420,7 +420,7 @@ pub struct PasteOrigin {
     /// screen.
     pub(crate) document: Option<u64>,
     /// Whether a drawing tool's open value box had the keyboard.
-    pub(crate) value_box: bool,
+    pub value_box: bool,
     /// Whether a modal dialog or a menu had the keys ([`VectorcraftApp::dialog_has_keys`]).
     pub(crate) dialog: bool,
 }
