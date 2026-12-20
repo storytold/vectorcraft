@@ -890,6 +890,21 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
     outline_selected_texts(s, roots, texts)
 }
 
+/// Whether an ancestor of `id` in a clipping path has visible geometry effects, excluding groups
+/// that clip by overlap because their effects reshape the overlap of glyph outlines without bars.
+fn clipping_ancestor_has_geometry(d: &Document, id: NodeId) -> bool {
+    let mut parent = d.parent_of(id);
+    while let Some(ancestor) = parent {
+        if super::flatten::in_clipping_path(d, ancestor)
+            && d.node(ancestor).is_some_and(|n| !n.clips_by_overlap() && vectorcraft_render::effects::has_geometry(&n.appearance.effects))
+        {
+            return true;
+        }
+        parent = d.parent_of(ancestor);
+    }
+    false
+}
+
 /// Outline `texts`, type among the selected `roots` and what they hold, in one undo step. The other
 /// roots stay selected, with the outlines in place of the type.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
@@ -953,9 +968,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
-            // Type clips by its letters alone; when it has geometry effects, by what they make of
-            // its letters and bars.
-            let letters = clipping && !reshaped;
+            // Keep bars when geometry effects reshape them with the letters.
+            let letters = clipping && !reshaped && !clipping_ancestor_has_geometry(d, tid);
             let mut children = vec![];
             // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
             // run, before the runs after it, so its outlines go there too.

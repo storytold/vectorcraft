@@ -686,8 +686,7 @@ fn separate_in_place(
     let first = Arc::make_mut(shown.children_mut()?.first_mut()?);
     // Hidden type gives its frame only while it is shown: the pieces are hidden again below.
     first.visible = true;
-    // Type that its effects leave without a region clips everything away. It is put in pieces
-    // without them.
+    // Retrying without effects always gives a glyph region, empty when there are no letters.
     let region = effects::clip_region_path(text).is_some();
     let frame = first.clip_paint().background;
     if !region {

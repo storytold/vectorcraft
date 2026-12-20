@@ -372,6 +372,53 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The effects of a group that clips by union reshape the bars with the letters.
+#[test]
+fn creating_outlines_of_type_in_a_group_with_geometry_effects_keeps_its_region() {
+    let _fonts = adding_fonts();
+    let clips =
+        |c: &TypeClip| matches!(c.name.as_str(), "bars, in Some(\"group\"), perspective false" | "painted, in Some(\"group\"), perspective false");
+    for TypeClip { name, session: mut s, mask } in type_clips().into_iter().filter(clips) {
+        let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+        s.edit("Clip by union", |d, _| {
+            d.node_mut(group).unwrap().extras_mut().clip_intersect = false;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(
+            "effect.apply",
+            &json!({"ids": [group.0], "effect": "distort.transform", "params": {"moveV": 30.0, "scaleV": 120.0}, "item": null}),
+        )
+        .unwrap();
+        let before = picture(&s.doc().unwrap().doc);
+        create_outlines(&mut s, mask, &name);
+        same_look(&name, &before, &picture(&s.doc().unwrap().doc)).unwrap();
+    }
+}
+
+/// Effects on a group that clips by overlap reshape the glyph outlines without bars.
+#[test]
+fn creating_outlines_of_type_in_an_overlap_group_with_geometry_effects_keeps_its_region() {
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(bars, false, Some("group"), false);
+    let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+    s.edit("Clip by overlap", |d, _| {
+        let path = craft_geom::shapes::rectangle(Rect::new(400.0, 250.0, 700.0, 500.0));
+        let rect = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
+        let n = d.node_mut(group).unwrap();
+        n.children_mut().unwrap().push(Arc::new(rect));
+        n.extras_mut().clip_intersect = true;
+        assert!(n.clips_by_overlap());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [group.0], "effect": "distort.transform", "params": {"moveV": 30.0, "scaleV": 120.0}, "item": null}))
+        .unwrap();
+    let before = picture(&s.doc().unwrap().doc);
+    create_outlines(&mut s, mask, "overlap bars");
+    same_look("overlap bars", &before, &picture(&s.doc().unwrap().doc)).unwrap();
+}
+
 /// The inline graphics of clipping type do not change the region that its effects give it, and stay
 /// as art when it paints.
 #[test]
