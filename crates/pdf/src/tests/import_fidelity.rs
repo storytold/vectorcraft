@@ -1556,7 +1556,9 @@ fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
 
     // The usual representation remains an editable stroke when its original outline misses the page.
     let far = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -10 20 m -10 80 l S Q", "", &[]));
-    assert!(objects(&far).iter().all(|n| n.appearance.fill().is_none()));
+    let far = objects(&far);
+    assert_eq!(far.len(), 1);
+    assert!(far[0].appearance.fill().is_none() && far[0].appearance.stroke().is_some());
 }
 /// A stretched text glyph uses the PDF text matrix to place its outline and the CTM to stretch
 /// its character stroke. Keep the strip of the original stroke that reaches the page.
@@ -1577,9 +1579,12 @@ fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
     let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * ink.x1 - 17.0, 50.0 - 6.0 * ink.center().y]);
     add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf }));
     let imported = roundtrip(&d);
-    assert!(objects(&imported).iter().any(|n| {
-        n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
-    }), "the visible character stroke is retained as painted art");
+    assert!(
+        objects(&imported).iter().any(|n| {
+            n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+        }),
+        "the visible character stroke is retained as painted art"
+    );
 }
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {
