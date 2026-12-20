@@ -1466,7 +1466,8 @@ impl Session {
         // The open undo groups keep naming the same entries.
         for st in &mut self.docs {
             let Some(g) = st.undo_group.as_mut() else { continue };
-            for n in g.journal.iter_mut().map(|(n, _)| n).chain(g.steps.iter_mut().map(|(n, _)| n)) {
+            let moves = g.history_moves.iter_mut().map(|m| &mut m.entry);
+            for n in g.journal.iter_mut().map(|(n, _)| n).chain(g.steps.iter_mut().map(|(n, _)| n)).chain(moves) {
                 if *n >= at {
                     *n += 1;
                 }

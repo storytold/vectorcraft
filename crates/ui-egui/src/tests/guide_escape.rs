@@ -104,8 +104,7 @@ impl GuideDrag {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
             ..Default::default()
         };
-        crate::testing::app_frame(&mut self.app, &self.ctx, raw);
-        assert!(!self.app.ui.status.starts_with("Internal error:"), "{}", self.app.ui.status);
+        crate::testing::sound_app_frame(&mut self.app, &self.ctx, raw);
     }
 
     fn button(&self, pos: Pos2, pressed: bool) -> Event {

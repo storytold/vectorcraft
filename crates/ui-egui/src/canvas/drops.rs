@@ -109,8 +109,8 @@ impl<P: ?Sized, F: Fn(&P) -> Option<Payload>> DropTarget<P> for Target<'_, F> {
     }
 }
 
-/// The catcher of every drop the canvas takes. A pane (`BodyKind::Pane`) takes carried artwork only, as no panel
-/// payload or file ever dropped on a pane.
+/// The catcher of every drop the canvas takes. A pane (`BodyKind::Pane`) takes carried artwork and
+/// OS file drops for its document.
 #[derive(Component, Props)]
 #[component(canvas_control)]
 pub(crate) struct CanvasDrops<'a> {
@@ -136,6 +136,8 @@ pub(crate) struct CanvasDrops<'a> {
     out: &'a RefCell<Option<Dropped>>,
     /// The files from the OS the canvas places, and where their drop goes.
     files: (CanvasFiles<'a>, &'a RefCell<Option<CanvasDrop>>),
+    /// Whether this viewport owns any active OS file hover/drop and may register its `OsFiles` target.
+    accept_os_files: bool,
 }
 
 impl Component for CanvasDrops<'_> {
@@ -197,6 +199,8 @@ impl Component for CanvasDrops<'_> {
             let brush = cx.drop_target::<ListDrag<BrushKey>, _>(&brush);
             let library = cx.drop_target::<ListDrag<LibraryKey>, _>(&library);
             dropped = dropped.or(panel).or(style).or(symbol).or(brush).or(library);
+        }
+        if self.accept_os_files {
             let (files, out) = &self.files;
             *out.borrow_mut() = cx.drop_target::<OsFiles, _>(files);
         }
@@ -235,13 +239,35 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
     });
     let (out, files_out) = (RefCell::new(None), RefCell::new(None));
     let ctx = ui.ctx().clone();
+    let accept_os_files = crate::place::os_drop_for_viewport(app, &ctx);
     let covered = |at: Pos2| crate::panel_docking::os_window_at(app, &ctx, at);
-    let files = (CanvasFiles::new(app, rect, &view), &files_out);
-    let drops =
-        CanvasDrops { common: Common::new(), view, kind, document, reverts, contents, sources, given_up, covered: &covered, out: &out, files };
+    let files = (CanvasFiles::new(app, rect, &view, (kind == BodyKind::Pane).then_some(document)), &files_out);
+    let drops = CanvasDrops {
+        common: Common::new(),
+        view,
+        kind,
+        document,
+        reverts,
+        contents,
+        sources,
+        given_up,
+        covered: &covered,
+        out: &out,
+        files,
+        accept_os_files,
+    };
     drops.id_salt(("canvas-drops", win)).show_at(ui, rect);
     if let Some(files) = files_out.take() {
+        app.canvas.windows.os_drop_viewport = None;
+        if kind == BodyKind::Pane {
+            app.ui.home = None;
+            crate::doc_windows::show_window(app, win);
+        }
         crate::place::canvas_drop(app, ui.ctx(), files);
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            ui.ctx().send_viewport_cmd_to(ui.ctx().viewport_id(), egui::ViewportCommand::Focus);
+        }
+        ui.ctx().request_repaint();
     }
     let Some(drop) = out.take() else { return };
     match kind {

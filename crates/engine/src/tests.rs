@@ -272,6 +272,7 @@ mod transparencygrid;
 mod trap;
 mod turn_direction;
 mod typearea;
+pub(super) mod typeclip;
 mod typeglyphbounds;
 mod typepath;
 mod typescale;

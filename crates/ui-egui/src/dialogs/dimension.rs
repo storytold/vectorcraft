@@ -598,6 +598,7 @@ fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontPickerSetting
         let picked = FontPicker::new(tl!("Font Family"), Bind::bound(&mut o.font_family), catalog)
             .settings(Bind::bound(&mut *font))
             .filters(Bind::bound(&mut *filters))
+            .properties(true)
             .preview_text("123.45")
             .show(ui)
             .picked_style;
