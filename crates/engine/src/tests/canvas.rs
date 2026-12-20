@@ -2,7 +2,7 @@
 //! coordinates past a standard canvas's limit, and a standard one keeps refusing them.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{CanvasKind, MAX_COORD, MAX_COORD_INFINITE};
+use vectorcraft_doc::{CanvasKind, Document, MAX_COORD, MAX_COORD_INFINITE, NodeKind, TextKind};
 
 use crate::*;
 
@@ -104,6 +104,95 @@ fn a_canvas_change_counts_type_the_same_call_makes_wider() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
     assert_eq!(canvas(&s), CanvasKind::Standard);
+}
+
+/// The bounds of area type `id`'s frame in `d`.
+fn frame(d: &Document, id: NodeId) -> craft_geom::Rect {
+    match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => match &t.kind {
+            TextKind::Area { frame } => frame.bounds().unwrap(),
+            k => panic!("not area type: {k:?}"),
+        },
+        k => panic!("not type: {k:?}"),
+    }
+}
+
+/// Auto Size area type in a rectangle drawn at `at` ([x, y, width, height]).
+fn auto_size(s: &mut Session, at: [f64; 4], text: &str, size: f64) -> NodeId {
+    s.execute("shape.rectangle", &json!({"x": at[0], "y": at[1], "width": at[2], "height": at[3]})).unwrap();
+    let path = s.doc().unwrap().selection.objects[0].0;
+    let r = s.execute("text.createInPath", &json!({"path": path, "text": text, "size": size, "fit": "autoHeight"})).unwrap();
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+/// Changing to an infinite canvas and making superscripts larger in one call leaves Auto Size frames
+/// as the two changes one after the other do, past the standard limit: the type with the
+/// superscripts, and type that wraps around it.
+#[test]
+fn a_canvas_change_fits_type_the_same_call_makes_taller() {
+    let setup = |s: &mut Session, p: Value| s.execute("document.setup", &p).unwrap();
+    let larger = json!({"size": 100, "position": 30});
+    for wraps in [false, true] {
+        let mut s = new_doc("standard");
+        setup(&mut s, json!({"superscript": {"size": 10, "position": 30}}));
+        let (id, scripts) = if wraps {
+            let id = auto_size(&mut s, [10.0, MAX_COORD - 80.0, 100.0, 50.0], &"word ".repeat(12), 12.0);
+            let around = s.execute("text.create", &json!({"x": 10, "y": MAX_COORD - 50.0, "text": "MMMM", "size": 40})).unwrap();
+            (id, NodeId(around["id"].as_u64().unwrap()))
+        } else {
+            let id = auto_size(&mut s, [10.0, MAX_COORD - 60.0, 100.0, 50.0], "MMMMMM MMMMMM MMMMMM MMMMMM", 20.0);
+            (id, id)
+        };
+        let end = if wraps { 4 } else { 27 };
+        s.execute("text.setRangeStyle", &json!({"id": scripts.0, "start": 0, "end": end, "position": "superscript"})).unwrap();
+        if wraps {
+            s.execute("select.set", &json!({"ids": [scripts.0]})).unwrap();
+            s.execute("object.textWrap.make", &json!({})).unwrap();
+        }
+        let bottom = |s: &Session| frame(&s.doc().unwrap().doc, id).y1;
+        assert!(bottom(&s) < MAX_COORD, "wraps: {wraps}");
+
+        setup(&mut s, json!({"canvas": "infinite", "superscript": larger}));
+        let together = bottom(&s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        setup(&mut s, json!({"canvas": "infinite"}));
+        setup(&mut s, json!({"superscript": larger}));
+        assert!(bottom(&s) > MAX_COORD, "wraps: {wraps}, {}", bottom(&s));
+        assert_eq!(together, bottom(&s), "wraps: {wraps}");
+    }
+}
+
+/// Type measured outside a command, in a document in front or in the back or in one being opened, is
+/// measured with its own document's limit: an Auto Size frame past the standard limit still fits its
+/// text.
+#[test]
+fn type_measured_outside_a_command_takes_its_own_documents_limit() {
+    for how in ["front", "back", "back type", "opening"] {
+        let mut s = new_doc("infinite");
+        let id = auto_size(&mut s, [2.0 * MAX_COORD, 20.0, 100.0, 300.0], "One line", 12.0);
+        let uid = s.doc().unwrap().uid;
+        let fitted = frame(&s.doc().unwrap().doc, id);
+        assert!(fitted.height() < 100.0, "{fitted:?}");
+        if how != "front" {
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        }
+        // A frame taller than its text, not measured yet.
+        let d = std::sync::Arc::make_mut(&mut s.document_mut(uid).unwrap().doc);
+        d.type_measured.set(u64::MAX);
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("no type object {id:?}") };
+        let tall = craft_geom::Rect::new(fitted.x0, fitted.y0, fitted.x1, fitted.y0 + 300.0);
+        t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&tall, 0.1)) };
+        t.cached_bounds = None;
+        let mut opening = d.clone();
+        match how {
+            "back type" => s.measure_back_type(uid),
+            "opening" => drop(Session::refresh_text_bounds(&mut opening)),
+            _ => assert!(!s.poll_fonts(), "{how}: nothing waits"),
+        }
+        let measured = if how == "opening" { &opening } else { &*s.document_mut(uid).unwrap().doc };
+        assert_eq!(frame(measured, id), fitted, "{how}");
+        assert_eq!(crate::coord_limit(), MAX_COORD, "{how}: the limit is put back");
+    }
 }
 
 #[test]

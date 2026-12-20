@@ -735,6 +735,9 @@ impl Session {
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
+            // An edit that makes the canvas infinite is laid out with its limit; one that makes it
+            // standard keeps the infinite limit, so the checks see what ends past the standard one.
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };

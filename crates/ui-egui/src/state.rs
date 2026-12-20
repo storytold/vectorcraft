@@ -90,8 +90,9 @@ pub struct View {
     /// document opens in Preview.
     #[serde(default)]
     pub outline: bool,
-    /// The document's canvas kind when this view was last drawn, or, for a saved view not drawn yet,
-    /// the kind its zoom was clamped for ([`Self::saved`]).
+    /// The document's canvas kind when this view was last drawn, or, for a view not drawn yet, the
+    /// kind the document had when the view was made ([`Self::of`]) or the one a saved view's zoom was
+    /// clamped for ([`Self::saved`]).
     #[serde(skip)]
     pub(crate) shown_canvas: Option<CanvasKind>,
     /// The density of the display the view was last shown on ([`crate::Services::screen_ppi`]),
@@ -162,7 +163,8 @@ impl View {
     /// else the first.
     pub fn of(st: &vectorcraft_engine::DocState) -> Self {
         let artboard = st.doc.opened_artboard.and_then(|id| st.doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
-        Self { artboard, ..st.view.as_ref().and_then(|v| Self::saved(v, st.doc.canvas)).unwrap_or_default() }
+        let view = st.view.as_ref().and_then(|v| Self::saved(v, st.doc.canvas)).unwrap_or_default();
+        Self { artboard, shown_canvas: Some(st.doc.canvas), ..view }
     }
 
     /// The view `v` saved (the one a document was saved with, or a View → New View… one), within

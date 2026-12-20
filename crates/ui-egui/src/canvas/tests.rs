@@ -5440,6 +5440,24 @@ fn a_saved_infinite_view_is_clamped_when_the_canvas_turns_standard_before_its_fi
     }
 }
 
+/// A zoom set on a new infinite document before its first frame comes into a standard canvas's range
+/// when the canvas is made standard, also before that frame; one already in the range stays.
+#[test]
+fn a_zoom_set_before_the_first_frame_is_clamped_when_the_canvas_turns_standard() {
+    for (percent, shown) in [(500_000, 640.0), (1_200, 12.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+        app.session.execute("file.new", &json!({"width": 200, "height": 100, "canvas": "infinite"})).unwrap();
+        app.run("view.setZoom", json!({"zoom": percent})).unwrap();
+        assert_eq!(app.view().unwrap().zoom, f64::from(percent) / 100.0);
+        app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let zoom = app.view().unwrap().zoom;
+        assert!((zoom - shown).abs() < 1e-9, "set to {percent}%, shown at {zoom}");
+    }
+}
+
 #[test]
 fn an_empty_infinite_canvas_pans_farther_than_a_standard_canvas() {
     let pan_distance = |canvas| {
