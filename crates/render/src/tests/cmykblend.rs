@@ -440,6 +440,65 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
 }
 
 #[test]
+fn overprinting_bitmap_fill_keeps_the_ink_beneath_it_in_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::AppearanceItem;
+
+    let mut document = doc(ColorMode::Cmyk, Some(CYAN), Color::cmyk(0.0, 0.0, 0.0, 1.0), Blend::Normal, 1.0);
+    let layer = document.layers[0].id;
+    let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
+    let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
+    fill.overprint = true;
+    fill.effects.push(transparent_bitmap());
+    let opts = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let draw = |d: &Document| Renderer::new().render(d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    let actual = draw(&document);
+    let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
+    let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
+    fill.overprint = false;
+    let normal = draw(&document);
+    let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
+    let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
+    fill.blend = Blend::Darken;
+    let darkened = draw(&document);
+    assert!(i32::from(darkened[0]) + 5 < i32::from(normal[0]), "Darken retains the stronger Cyan ink: {darkened:?} vs {normal:?}");
+    assert!(near(actual, darkened, 2), "the overprinting Bitmap must keep Darken: {actual:?} vs {darkened:?}");
+}
+
+#[test]
+fn nested_bitmap_subtree_uses_overprinting_source_colors_before_the_cutoff() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    for discard_white in [false, true] {
+        let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        document.setup.discard_white_overprint = discard_white;
+        let black = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mut white = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        *white.appearance.items[0].overprint_mut() = true;
+        let mut inner = Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+        inner.appearance.effects.push(transparent_bitmap());
+        let mut outer = Node::group(document.alloc_id(), vec![Arc::new(inner)]);
+        outer.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            visible: true,
+            params: serde_json::json!({"radius": 0.1}),
+        });
+        add(&mut document, outer);
+        let opts = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+        let draw = |opts: &RenderOptions| Renderer::new().render(&document, 20, 20, Affine::IDENTITY, opts).pixel(10, 10);
+        let expected = if discard_white { 0 } else { 255 };
+        assert_eq!(draw(&opts)[3], expected, "normal overprint preview, discard white={discard_white}");
+        let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
+        assert_eq!(draw(&separated)[3], expected, "Black separation, discard white={discard_white}");
+    }
+}
+
+#[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };
     for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
