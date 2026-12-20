@@ -1048,10 +1048,15 @@ fn oversized_freehand_keeps_the_unsaved_drawing() {
 
 #[test]
 fn zipped_photocraft_content_opens_as_a_document() {
-    let manifest = r#"{"format_version":1,"generator":"test 0.1.0","document":{"id":1,"name":"Test","size":{"width":2,"height":2},"resolution_dpi":72.0,"mode":"Rgb","depth":"U8","icc_profile":null,"layers":[],"channels":[],"guides":{},"selection":null,"metadata":{},"global_light":{}},"thumbnail":null,"composite":"preview.png","full_composite":"preview.png"}"#;
+    let manifest = r#"{"format_version":1,"generator":"test 0.1.0","document":{"id":1,"name":"Test","size":{"width":2,"height":2},"resolution_dpi":72.0,"mode":"Rgb","depth":"U8","icc_profile":null,"layers":[],"channels":[],"guides":{},"selection":null,"metadata":{},"global_light":{}},"thumbnail":null,"composite":"composite/preview.png","full_composite":"composite/full.png"}"#;
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let bytes = fileio::zip::store(&[("manifest.json", manifest.as_bytes()), ("preview.png", png.get_ref().as_slice())]).unwrap();
+    let bytes = fileio::zip::store(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("composite/preview.png", png.get_ref().as_slice()),
+        ("composite/full.png", png.get_ref().as_slice()),
+    ])
+    .unwrap();
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
     assert_eq!(fileio::detect("art.zip", &bytes).unwrap().id, "pcraft");
     open_bytes(&mut app, "art.zip", &bytes, None).unwrap();
