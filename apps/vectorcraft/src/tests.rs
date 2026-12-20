@@ -160,6 +160,49 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
     }
 }
 
+/// Ctrl+X and then Ctrl+V or Ctrl+Alt+V (Paste without Formatting) in one batch with a drawing tool's value box open: the
+/// paste reads the text the Cut published, also when a click earlier in the batch opens the box. With no box open, the
+/// paste keeps the clipboard its key saw.
+#[test]
+fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
+    use std::sync::Arc;
+
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let press = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1]) };
+    let plain = Modifiers { alt: true, ..ctrl };
+    let click = Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl };
+    let cases = [(true, ctrl, 11), (true, plain, 11), (false, ctrl, 10), (false, plain, 10)];
+    for (value_box, modifiers, sequence, clicked) in cases.into_iter().flat_map(|(b, m, s)| [(b, m, s, false), (b, m, s, true)]) {
+        let ctx = egui::Context::default();
+        let show = |open: bool| ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.has-keys"), open));
+        show(value_box && !clicked);
+        let mut route = host_services::WindowsClipboardKeys::default();
+        let mut raw = egui::RawInput { events: vec![press(Key::X, ctrl), press(Key::V, modifiers)], ..Default::default() };
+        if clicked {
+            raw.events.insert(0, click.clone());
+        }
+        route.route(&ctx, &mut raw, |_| false, || Some(Arc::new(stamp(10))), |_| panic!("canvas must not read text"));
+        if clicked {
+            assert_eq!(raw.events, std::slice::from_ref(&click));
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+            show(value_box);
+            raw = egui::RawInput::default();
+            route.route(&ctx, &mut raw, |_| false, || panic!("the presses were seen"), |_| panic!("canvas must not read text"));
+        }
+        assert_eq!(raw.events, [Event::Cut]);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        route.publication_finished(ViewportId::ROOT, Some(stamp(11)));
+
+        let mut raw = egui::RawInput::default();
+        let offer = route.route(&ctx, &mut raw, |_| false, || panic!("the press was seen"), |_| panic!("canvas must not read text"));
+        assert_eq!(offer.map(|offer| offer.sequence), Some(sequence), "value box open: {value_box}, {modifiers:?}, clicked: {clicked}");
+        assert_eq!(raw.events, [press(Key::V, modifiers)]);
+    }
+}
+
 #[test]
 fn windows_paste_replayed_after_a_runtime_click_uses_canvas_focus() {
     use craft::behavior::{Input, Sense};

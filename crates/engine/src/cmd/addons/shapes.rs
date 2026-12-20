@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points and a star's ratio)} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -263,6 +263,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
         kinds: vec![],
         radii_relative: false,
         spoke_ratio: None,
+        star_ratio: None,
         rounded,
         randomized,
         pie,
@@ -293,6 +294,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
         kinds: vec![],
         radii_relative: false,
         spoke_ratio: Some(ratio),
+        star_ratio: None,
         rounded,
         randomized,
         pie,
@@ -560,14 +562,20 @@ fn apply_rect_params(p: &Value, reset: bool, max_r: f64, radii: &mut [f64; 4], p
     changed | apply_arc_params(p, pie, arc_mode)
 }
 
-fn apply_poly_params(p: &Value, reset: bool, sides: &mut u32, spoke_ratio: &mut Option<f64>, rounded: &mut f64, randomized: &mut f64) -> bool {
+fn apply_poly_params(
+    p: &Value,
+    reset: bool,
+    sides: &mut u32,
+    spoke_ratio: &mut Option<f64>,
+    star_ratio: &mut Option<f64>,
+    rounded: &mut f64,
+    randomized: &mut f64,
+) -> bool {
     let mut changed = false;
+    // Reset leaves the sides and a star's ratio as they are.
     if reset {
         *rounded = 0.0;
         *randomized = 0.0;
-        if spoke_ratio.is_some() {
-            *spoke_ratio = Some(0.5);
-        }
         changed = true;
     }
     // `check_configure` has refused values outside their ranges.
@@ -575,13 +583,23 @@ fn apply_poly_params(p: &Value, reset: bool, sides: &mut u32, spoke_ratio: &mut 
         *sides = n_sides as u32;
         changed = true;
     }
+    // A star made a polygon keeps its ratio, and takes it back when it is made a star again.
     if let Some(star) = p.get("isStar").and_then(Value::as_bool) {
-        *spoke_ratio = if star { Some(spoke_ratio.unwrap_or(0.5)) } else { None };
+        if star {
+            // A file can hold any kept ratio; one a star cannot have counts as none.
+            let kept = star_ratio.take().filter(|r| (0.0..=1.0).contains(r));
+            *spoke_ratio = Some(spoke_ratio.or(kept).unwrap_or(0.5));
+        } else if let Some(sr) = spoke_ratio.take() {
+            *star_ratio = Some(sr);
+        }
         changed = true;
     }
     if let Some(sr) = num_param(p, "spokeRatio") {
         *spoke_ratio = Some(sr);
         changed = true;
+    }
+    if spoke_ratio.is_some() {
+        *star_ratio = None;
     }
     if let Some(rnd) = num_param(p, "rounded") {
         *rounded = rnd;
@@ -606,12 +624,12 @@ fn apply_shape_params(cs: &mut CustomShape, p: &Value, reset: bool) -> bool {
             }
             changed | apply_arc_params(p, pie, arc_mode)
         }
-        CustomShape::Polygon { sides, spoke_ratio, rounded, randomized, pie, arc_mode, .. } => {
+        CustomShape::Polygon { sides, spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode, .. } => {
             if reset {
                 *pie = (0.0, 360.0);
                 *arc_mode = shapes::EllipseMode::Whole;
             }
-            apply_poly_params(p, reset, sides, spoke_ratio, rounded, randomized) | apply_arc_params(p, pie, arc_mode)
+            apply_poly_params(p, reset, sides, spoke_ratio, star_ratio, rounded, randomized) | apply_arc_params(p, pie, arc_mode)
         }
         CustomShape::Spiral { turns, divergence, inner_radius, .. } => {
             let mut changed = false;

@@ -1696,18 +1696,30 @@ struct Shaped {
 /// The features that turn the whole-text features `base` into `own` over the clusters `range`, put
 /// after `base` so that they win there: each feature of `own` that `base` lacks or has with
 /// another value, and each of `base` that `own` leaves out, back at the value the shaper has
-/// without it (on for the default features, off for the rest). The range is given with an
-/// inclusive end because harfrust's `Feature::new` takes an exclusive end one cluster short, but
-/// applies it as exclusive: a one-byte character would get an empty range.
+/// without it (on for the default features, off for the rest).
 fn ranged_features(base: &[Feature], own: &[Feature], range: Range<usize>, out: &mut Vec<Feature>) {
     const ON_BY_DEFAULT: [&[u8; 4]; 7] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk"];
     for f in own.iter().filter(|f| !base.iter().any(|b| b.tag == f.tag && b.value == f.value)) {
-        out.push(Feature::new(f.tag, f.value, range.start..=range.end));
+        out.push(feature_over(f.tag, f.value, &range));
     }
     for b in base.iter().filter(|b| !own.iter().any(|f| f.tag == b.tag)) {
         let default = ON_BY_DEFAULT.iter().any(|t| Tag::new(t) == b.tag);
-        out.push(Feature::new(b.tag, u32::from(default), range.start..=range.end));
+        out.push(feature_over(b.tag, u32::from(default), &range));
     }
+}
+
+/// The feature `tag` at `value` over the clusters `range`, its end left out. harfrust's
+/// `Feature::new` stores an exclusive end one cluster short and then applies it as exclusive, so
+/// a range that ends in a one-byte character would miss it: it is given an inclusive end.
+fn feature_over(tag: Tag, value: u32, range: &Range<usize>) -> Feature {
+    Feature::new(tag, value, range.start..=range.end)
+}
+
+/// The font's pair kerning, along the line and down the column, turned off over the clusters
+/// `range`; no features for an empty range.
+fn pair_kerning_off(range: &Range<usize>) -> Vec<Feature> {
+    let tags: &[&[u8; 4]] = if range.is_empty() { &[] } else { &[b"kern", b"apkn", b"vkrn", b"vapk"] };
+    tags.iter().map(|t| feature_over(Tag::new(t), 0, range)).collect()
 }
 
 fn is_mark(c: char) -> bool {
@@ -1897,7 +1909,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 // Tsume measures each glyph on its own width: the same glyphs set without the
                 // font's pair kerning (`kern` and `apkn`) give it.
                 let mut bare = along_features.clone();
-                bare.extend([b"kern", b"apkn"].map(|t| Feature::new(Tag::new(t), 0, range.start..=range.end)));
+                bare.extend([b"kern", b"apkn"].map(|t| feature_over(Tag::new(t), 0, &range)));
                 let bare = shape(&bare, along);
                 if same_glyphs(&bare) {
                     *unkerned = bare.iter().map(|g| g.2).collect();
@@ -1978,12 +1990,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 text.get(start..range.end).and_then(|s| s.chars().next()).map_or(range.end, |c| start + c.len_utf8())
             }
         });
-        let off = optical_off.min(manual_off);
-        let more: Vec<Feature> = [b"kern", b"apkn", b"vkrn", b"vapk"]
-            .into_iter()
-            .filter(|_| off < range.end)
-            .map(|t| Feature::new(Tag::new(t), 0, off..range.end))
-            .collect();
+        let more = pair_kerning_off(&(optical_off.min(manual_off)..range.end));
         shape_in(&CharStyle { kerning: None, ..run_at(range.start).1.clone() }, &more)
     } else if mixed_kerning {
         // A font's kerning pair applies after a character with automatic kerning and not after one
@@ -2000,12 +2007,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             return shape_apart(vec![first], out);
         }
         let off = text.get(first..range.end).and_then(|s| s.chars().next()).map_or(range.end, |c| first + c.len_utf8());
-        let more: Vec<Feature> = [b"kern", b"apkn", b"vkrn", b"vapk"]
-            .into_iter()
-            .filter(|_| off < range.end)
-            .map(|t| Feature::new(Tag::new(t), 0, off..range.end))
-            .collect();
-        shape_in(&CharStyle { kerning: None, ..(*st).clone() }, &more)
+        shape_in(&CharStyle { kerning: None, ..(*st).clone() }, &pair_kerning_off(&(off..range.end)))
     } else {
         // The span's first run may lie outside the segment (a span split by font, case, script
         // or direction): the kerning mode is that of the segment's own runs.
