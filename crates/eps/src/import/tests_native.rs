@@ -1986,7 +1986,7 @@ fn a_file_whose_layers_cant_be_used_keeps_its_graphic_styles() {
 
 /// A symbol named `name` whose art is `art` (in the symbol's space, y down), with the registration
 /// point `registration` (1 to 9 from the top left, row by row), as the editing data defines it.
-fn symbol_def(name: &str, art: &str, registration: u32) -> String {
+pub(super) fn symbol_def(name: &str, art: &str, registration: u32) -> String {
     format!(
         "%AI14_BeginSymbol\n({name})\n0 A\n0 Xw\n0 Ae\nu\n{art}U\n%_/ArtDictionary :\n%_{registration} /Int (AI13PatternRegistrationType) ,\n%_;\n%_\n9 () XW\n%AI10_EndSymbol\n"
     )
@@ -2063,6 +2063,508 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
 fn an_eps_without_layers_keeps_its_symbols() {
     let r = import(&eps(&page_square(50, 50), &symbol_library())).unwrap();
     assert_eq!(symbol_names(&r.document), ["Bar", "Masked", "Dot"], "{:?}", r.warnings);
+}
+
+/// A text object of story `story` in an area frame, the rectangle `x0 y0 x1 y1` of a symbol's space,
+/// its frame's art ending with `An`, which sets no geometry.
+pub(super) fn symbol_area_object(story: u32, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> String {
+    format!(
+        "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{x0} {y0} m\n{x1} {y0} L\n{x1} {y1} L\n{x0} {y1} L\n{x0} {y0} L\nn\n1 An\nX+\n; /ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
+    )
+}
+
+/// The text document of the symbols' type: "Point" (8 pt point type at (5, 12) of the symbol's
+/// space, the canvas's) and "Area type" (in the area frame 10 20 50 40 there). If `with_notes`
+/// is true, the document also holds the layer's "Notes" story.
+fn symbol_text_document(with_notes: bool) -> String {
+    let point = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>".to_string();
+    let corners = [(10.0, 20.0), (10.0, 40.0), (50.0, 40.0), (50.0, 20.0), (10.0, 20.0)];
+    let segments: Vec<String> =
+        corners.windows(2).map(|w| format!("{} {} {} {} {} {} {} {}", w[0].0, w[0].1, w[0].0, w[0].1, w[1].0, w[1].1, w[1].0, w[1].1)).collect();
+    let area = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", segments.join(" "));
+    let mut frames = vec![point, area];
+    let mut stories = vec![story("Point\\r", &[0], "/0 0", "/1 8.0"), story("Area type\\r", &[1], "/0 0", "/1 8.0")];
+    if with_notes {
+        frames.push("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 8200 8180 ] >> >> >>".to_string());
+        stories.push(story("Notes\\r", &[2], "/0 0", "/1 8.0"));
+    }
+    document_of(&frames, &stories)
+}
+
+/// The symbols Tag (a square with point type and area type, [`symbol_text_document`]'s stories 0
+/// and 1) and Outer (a bar with an instance of Tag), and a plain Dot.
+fn typed_symbol_defs() -> String {
+    let tag = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0) + &symbol_area_object(1, (10.0, 20.0, 50.0, 40.0));
+    // In a symbol's art an instance's matrix is written about the canvas point of art space's
+    // origin, (8141.5, 8241.5): this one places Tag as it is.
+    let outer =
+        symbol_square(-6.0, -1.0, 6.0, 1.0) + "/SymbolInstance :\n(Tag) /SymbolRef ,\n1 0 0 -1 -8141.5 8241.5 /RTransformMatrix\n;\n9 () XW\n";
+    let defs = symbol_def("Tag", &tag, 5) + &symbol_def("Outer", &outer, 5) + &symbol_def("Dot", &symbol_square(-2.0, -2.0, 2.0, 2.0), 1);
+    format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n")
+}
+
+/// The text objects in `n`, in order.
+fn symbol_texts(n: &Node, out: &mut Vec<vectorcraft_doc::TextObject>) {
+    if let NodeKind::Text(t) = &n.kind {
+        out.push((**t).clone());
+    }
+    for c in n.children().into_iter().flatten() {
+        symbol_texts(c, out);
+    }
+}
+
+/// Type in a symbol's art comes in as type in the symbol, made from the text document in the
+/// symbol's space: point type where its story puts it, area type in its frame. The symbol and one
+/// that holds an instance of it are kept, and the file comes in from its layers.
+#[test]
+fn type_in_a_symbols_art_comes_in_in_the_symbol() {
+    let layers = layer("Back", true, &square(10, 10))
+        + &layer("Spare", false, "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(false));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert_eq!(symbol_names(&r.document), ["Tag", "Outer", "Dot"], "{:?}", r.warnings);
+    let mut texts = vec![];
+    symbol_texts(&r.document.symbols[0].art, &mut texts);
+    assert_eq!(texts.len(), 2, "{:?}", r.warnings);
+    let (point, area) = (&texts[0], &texts[1]);
+    assert_eq!(point.plain_text(), "Point");
+    assert!(matches!(point.kind, vectorcraft_doc::TextKind::Point));
+    let [.., e, f] = point.xf.as_coeffs();
+    assert!((e - 5.0).abs() < 1e-6 && (f - 12.0).abs() < 1e-6, "{:?}", point.xf);
+    assert_eq!(point.runs[0].style.size, 8.0);
+    assert_eq!(area.plain_text(), "Area type");
+    let vectorcraft_doc::TextKind::Area { frame } = &area.kind else { panic!("area type: {:?}", area.kind) };
+    let b = area.xf.transform_rect_bbox(frame.bounds().unwrap());
+    assert!((b.x0 - 10.0).abs() < 1e-6 && (b.y0 - 20.0).abs() < 1e-6 && (b.x1 - 50.0).abs() < 1e-6 && (b.y1 - 40.0).abs() < 1e-6, "{b:?}");
+    // Outer still shows Tag.
+    let mut outer = vec![];
+    symbol_texts(&r.document.symbols[1].art, &mut outer);
+    assert!(outer.is_empty());
+    assert!(
+        r.document.symbols[1].art.children().unwrap().iter().any(|n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Tag"))
+    );
+    // Without a PDF part, the type is made the same way.
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let mut alone = vec![];
+    symbol_texts(&d.symbols[0].art, &mut alone);
+    assert_eq!(alone.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type"], "{notes:?}");
+    // With type asked for as outlines, only the page has the symbols' type.
+    let (_, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
+    assert!(!read && w.iter().any(|w| w.contains("outlines")), "{w:?}");
+}
+
+/// The name of a text slot in a symbol's art goes on the text made for that slot.
+#[test]
+fn named_text_in_a_symbols_art_keeps_its_name() {
+    let point = text_object(0);
+    let dictionary = "%_/ArtDictionary :\n%_(Point label) /String (AIArtName) ,\n%_;\n";
+    let defs = typed_symbol_defs().replace(&point, &format!("{point}{dictionary}"));
+    let layers = layer("Back", true, &square(10, 10));
+    let art = native_with_text(&format!("{defs}{layers}"), &symbol_text_document(false));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let tag = r.document.symbols.iter().find(|s| s.name == "Tag").unwrap();
+    let point = tag.art.children().unwrap().iter().find(|n| matches!(&n.kind, NodeKind::Text(t) if t.plain_text() == "Point")).unwrap();
+    assert_eq!(point.name.as_deref(), Some("Point label"), "{:?}", r.warnings);
+}
+
+/// A symbol that holds the first frame of a threaded story leaves the layers unread.
+#[test]
+fn a_symbol_holding_the_first_frame_of_a_thread_leaves_the_layers_unread() {
+    let frames = [area_frame(10.0, 20.0, 50.0, 40.0), area_frame(50.0, 60.0, 80.0, 80.0)];
+    let doc = document_of(&frames, &[story("A story in two frames\\r", &[0, 1], "/0 0", "/1 8.0")]);
+    let first = symbol_area_object(0, (10.0, 20.0, 50.0, 40.0));
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &first, 5));
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &frame_object(0, 1));
+    let r = import(&eps(&page_square(10, 10), &native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("symbol holds type")), "{:?}", r.warnings);
+}
+
+/// Shown page text matching a symbol instance lets the file open from its layers, including when
+/// a hidden layer has its own text. Shown page text outside the instance triggers page fallback.
+#[test]
+fn page_type_where_an_instance_shows_its_symbols_type_is_that_type() {
+    // The instance moves the symbol's space by (20, 50) on the page, y down: "Point" to (25, 38) of
+    // the art, y up, and the frame of "Area type" to 30 10 70 30.
+    let layers = layer("Art", true, &(square(10, 10) + "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n"));
+    let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(false));
+    let page = |area_y: f64| {
+        format!(
+            "{} 0 0 0 1 setcmykcolor /Helvetica findfont 8 scalefont setfont 25 38 moveto (Point) show 30 {area_y} moveto (Area type) show",
+            page_square(10, 10)
+        )
+    };
+    let r = import(&eps(&page(23.0), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(all_texts(&r.document).is_empty(), "{:?}", r.warnings);
+    assert_eq!(symbol_names(&r.document), ["Tag", "Outer", "Dot"], "{:?}", r.warnings);
+    let r = import(&eps(&page(80.0), &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+
+    // The PDF part keeps the type of the hidden layer alongside the shown symbol type.
+    let layers = layers + &layer("Spare", false, &text_object(2));
+    let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(true));
+    let mut pdf = import(&eps(&page(23.0), &native(""))).unwrap().document;
+    let spare = pdf.add_layer(Some("Spare"));
+    pdf.node_mut(spare).unwrap().visible = false;
+    let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(58.5, 38.5), "Notes", style);
+    let text = Node::new(pdf.alloc_id(), NodeKind::Text(Box::new(text)));
+    pdf.insert(Some(spare), 0, text).unwrap();
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{warnings:?}");
+    assert_eq!(names(&d), ["Art", "Spare"], "{warnings:?}");
+    assert!(!d.layers[1].visible, "{warnings:?}");
+    assert_eq!(text_of(&d.layers[1]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Notes"], "{warnings:?}");
+}
+
+/// A layer's made type and a symbol instance both account for the text drawn on the page.
+#[test]
+fn page_type_of_a_symbol_instance_is_accounted_for_alongside_made_layer_type() {
+    let instance = "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let layers = layer("Art", true, &(square(10, 10) + instance + &text_object(2)));
+    let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(true));
+    // The Notes anchor at (8200, 8180) on the canvas is (58.5, 61.5) in the art.
+    let page = format!(
+        "{} 0 0 0 1 setcmykcolor /Helvetica findfont 8 scalefont setfont \
+         25 38 moveto (Point) show 30 23 moveto (Area type) show 58.5 61.5 moveto (Notes) show",
+        page_square(10, 10)
+    );
+    let r = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Notes"]);
+    assert!(!r.warnings.iter().any(|w| w.contains("layers weren't read") || w.contains("left out")), "{:?}", r.warnings);
+}
+
+/// The page supplies the type when a shown layer slot has no story in the text document and
+/// a symbol instance also draws type on the page.
+#[test]
+fn page_type_of_a_symbol_instance_leaves_layers_unread_when_layer_type_is_not_made() {
+    let instance = "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let layers = layer("Art", true, &(square(10, 10) + instance + &text_object(9)));
+    let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(false));
+    let page = format!(
+        "{} 0 0 0 1 setcmykcolor /Helvetica findfont 8 scalefont setfont \
+         25 38 moveto (Point) show 30 23 moveto (Area type) show",
+        page_square(10, 10)
+    );
+    let r = import(&eps(&page, &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("share its page")), "{:?}", r.warnings);
+}
+
+/// Hidden page type drawn by a symbol instance can't supply an unmade hidden layer slot, even
+/// when the text document makes every shown slot's type.
+#[test]
+fn hidden_page_type_of_a_symbol_instance_leaves_layers_unread_when_hidden_layer_type_is_not_made() {
+    let instance = "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let spare = layer("Spare", false, &(instance.to_string() + &text_object(9)));
+    let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+    let text = |d: &mut Document, x, y, s| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), s, style.clone());
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+    };
+    // With made shown type, the hidden slot would be filled by the all-made path.
+    for shown_type in [false, true] {
+        let mut shown_art = square(10, 10);
+        let mut pdf = pdf_part(10.0, 86.0);
+        if shown_type {
+            shown_art.push_str(&text_object(2));
+            let front = pdf.layers[0].id;
+            let notes = text(&mut pdf, 58.5, 38.5, "Notes");
+            pdf.insert(Some(front), 1, notes).unwrap();
+        }
+        let hidden = pdf.add_layer(Some("Spare"));
+        pdf.node_mut(hidden).unwrap().visible = false;
+        // The instance puts the area frame at (30, 70) to (70, 90) on the PDF page.
+        let area = text(&mut pdf, 30.0, 77.0, "Area type");
+        pdf.insert(Some(hidden), 0, area).unwrap();
+        let layers = layer("Art", true, &shown_art) + &spare;
+        let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(true));
+        let (_, warnings, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
+        assert!(!read && warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("share its page")), "{warnings:?}");
+    }
+}
+
+/// Each text object of a symbol counts its story's length, before any type is made: a story the
+/// symbols' text objects repeat past the import's limit leaves the layers unread.
+#[test]
+fn symbols_that_repeat_a_story_past_the_limit_leave_the_layers_unread() {
+    let long = "a".repeat(1 << 20);
+    let doc = document_of(&["<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>".to_string()], &[story(&long, &[0], "/0 0", "/1 8.0")]);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Long", &text_object(0).repeat(17), 5));
+    let layers = layer("Spare", false, "/SymbolInstance :\n(Long) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let r = import(&eps(&page_square(10, 10), &native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{:?}", r.warnings);
+}
+
+/// A frame of area type whose path has `segments` segments.
+fn many_segment_frame(segments: usize) -> String {
+    format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {}] >> /2 << /0 1 >> >> >>", "0 0 0 0 9 9 9 9 ".repeat(segments))
+}
+
+/// The stories of a file whose type is too much to import, or doesn't come in, are turned down by
+/// their frames and sizes, before any is decoded: a symbol's story through more than one frame, a
+/// symbol's stories past the text limit by the path segments of their frame, and a layer's story
+/// past it by one frame it names again and again.
+#[test]
+fn type_past_the_limits_is_turned_down_before_its_stories_are_decoded() {
+    let symbol = |objects: &str| format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", objects, 5));
+    let instance = layer("Spare", false, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let again = vec![0; 4096];
+    for (what, why, art, segments, frames) in [
+        ("frames of a symbol's story", "symbol holds type", symbol(&text_object(0)) + &instance, 4, &again[..2]),
+        ("segments of a symbol's stories", "too much text", symbol(&text_object(0).repeat(1025)) + &instance, 1 << 14, &again[..1]),
+        ("segments of a layer's story", "too much text", layer("Art", true, &text_object(0)), 1 << 12, &again[..]),
+    ] {
+        let doc = document_of(&[many_segment_frame(segments)], &[story("Hi\\r", frames, "/0 0", "/1 8.0")]);
+        let file = eps(&page_square(10, 10), &native_with_text(&art, &doc));
+        crate::import::ate::STORIES_DECODED.set(0);
+        let r = import(&file).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains(why)), "{what}: {:?}", r.warnings);
+        assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
+    }
+}
+
+/// Point type has no path, so path data its frame carries doesn't count towards the text limit, in a
+/// symbol's art or on a layer.
+#[test]
+fn path_data_in_a_point_type_frame_does_not_count_towards_the_limit() {
+    let path = "0 0 0 0 9 9 9 9 ".repeat(1 << 14);
+    let point = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {path}] >> /2 << /0 0 /2 [ 1 0 0 1 5 12 ] >> >> >>");
+    let doc = document_of(&[point], &[story("Hi\\r", &[0], "/0 0", "/1 8.0")]);
+    let objects = text_object(0).repeat(1025);
+    let symbol = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", &objects, 5));
+    for (what, art) in [("a symbol", symbol), ("a layer", layer("Spare", false, &objects))] {
+        let art = art + &layer("Back", true, &square(10, 10));
+        let r = import(&eps(&page_square(10, 10), &native_with_text(&art, &doc))).unwrap();
+        assert!(!r.warnings.iter().any(|w| w.contains("too much text")), "{what}: {:?}", r.warnings);
+        let mut texts = vec![];
+        r.document.symbols.iter().map(|s| &s.art).chain(&r.document.layers).for_each(|n| symbol_texts(n, &mut texts));
+        assert_eq!(texts.len(), 1025, "{what}: {:?}", r.warnings);
+        assert!(texts.iter().all(|t| matches!(t.kind, vectorcraft_doc::TextKind::Point)), "{what}");
+    }
+}
+
+/// Area type of one story in two symbols and on a layer keeps the frame of each text object. The
+/// frame of a copy on `%_` lines, left out for the plain copy, goes to none of them.
+#[test]
+fn text_objects_that_share_a_story_keep_their_own_frames() {
+    let (one, two, on_layer) = ((10.0, 20.0, 50.0, 40.0), (100.0, 60.0, 180.0, 90.0), (30.0, 20.0, 90.0, 50.0));
+    let copy: String = symbol_area_object(1, (1.0, 2.0, 73.0, 74.0)).lines().map(|l| format!("%_{l}\n")).collect();
+    let defs = symbol_def("One", &(copy + &symbol_area_object(1, one)), 5) + &symbol_def("Two", &symbol_area_object(1, two), 5);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &symbol_area_object(1, on_layer));
+    let art = native_with_text(&format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{layers}"), &symbol_text_document(false));
+    let file = eps(&page_square(10, 10), &art);
+    crate::import::ate::STORIES_DECODED.set(0);
+    let r = import(&file).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(crate::import::ate::STORIES_DECODED.get(), 1);
+    let frames = |n: &Node| -> Vec<craft_geom::Rect> {
+        let mut texts = vec![];
+        symbol_texts(n, &mut texts);
+        let frame = |t: &vectorcraft_doc::TextObject| {
+            let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+            t.xf.transform_rect_bbox(frame.bounds().unwrap()).round()
+        };
+        texts.iter().map(frame).collect()
+    };
+    let rect = |(x0, y0, x1, y1)| craft_geom::Rect::new(x0, y0, x1, y1);
+    assert_eq!(frames(&r.document.symbols[0].art), [rect(one)], "{:?}", r.warnings);
+    assert_eq!(frames(&r.document.symbols[1].art), [rect(two)]);
+    // The layer's art has y up on a page 100 high.
+    assert_eq!(frames(&r.document.layers[1]), [rect((30.0, 50.0, 90.0, 80.0))]);
+}
+
+/// Area type whose own `/Art` path can't be read keeps the frame the text document gives its story,
+/// not the path of another text object of the same story. One without an `/Art` takes that path.
+#[test]
+fn a_text_object_whose_own_frame_cant_be_read_doesnt_take_anothers() {
+    let readable = symbol_area_object(0, (10.0, 10.0, 40.0, 30.0));
+    let (start, rest) = readable.split_once("X=\n").unwrap();
+    let unreadable = format!("{start}X=\n{}", &rest[rest.find("X+\n").unwrap()..]);
+    let doc = document_of(&[area_frame(30.0, 20.0, 90.0, 50.0)], &[story("Area type\\r", &[0], "/0 0", "/1 8.0")]);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(readable + &unreadable + &frame_object(0, 0)));
+    let r = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let frame = |t: &vectorcraft_doc::TextObject| {
+        let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+        t.xf.transform_rect_bbox(frame.bounds().unwrap()).round()
+    };
+    // The art has y up on a page 100 high.
+    let own = craft_geom::Rect::new(10.0, 70.0, 40.0, 90.0);
+    let frames: Vec<_> = text_of(&r.document.layers[1]).into_iter().map(frame).collect();
+    assert_eq!(frames, [own, craft_geom::Rect::new(30.0, 50.0, 90.0, 80.0), own], "{:?}", r.warnings);
+}
+
+/// A text object without an `/Art` takes the path its story has elsewhere, also when its strings hold
+/// those bytes.
+#[test]
+fn a_string_in_a_text_object_isnt_its_frame() {
+    let copy = text_object(0).replace("2 /TextAntialiasing ,\n", "/StoryDictionary :\n(/Art :) /Note ,\n; /Story ,\n");
+    let doc = document_of(&[area_frame(30.0, 20.0, 90.0, 50.0)], &[story("Area type\\r", &[0], "/0 0", "/1 8.0")]);
+    let objects = symbol_area_object(0, (10.0, 10.0, 40.0, 30.0)) + &copy;
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects);
+    let r = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let frames: Vec<_> = text_of(&r.document.layers[1])
+        .into_iter()
+        .map(|t| {
+            let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+            t.xf.transform_rect_bbox(frame.bounds().unwrap()).round()
+        })
+        .collect();
+    assert_eq!(frames, [craft_geom::Rect::new(10.0, 70.0, 40.0, 90.0); 2], "{:?}", r.warnings);
+}
+
+/// The editing data of a file whose layer shows an instance of the symbol Labels, which holds the
+/// point type `labels`: the text, its style and its frame's matrix in the symbol's space. The
+/// instance moves that by (20, 50) on the page, y down. `more` is art after the instance, and
+/// `layers` are layers after its own.
+fn labels_in_a_symbol(labels: &[(&str, &str, &str)], more: &str, layers: &str) -> String {
+    let frames: Vec<String> = labels.iter().map(|(.., m)| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ {m} ] >> >> >>")).collect();
+    let stories: Vec<String> = labels.iter().enumerate().map(|(i, (text, style, _))| story(&format!("{text}\\r"), &[i], "/0 0", style)).collect();
+    let in_symbol = labels.len() - usize::from(!more.is_empty());
+    let objects: String = (0..in_symbol).map(|i| text_object(i as u32)).collect();
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Labels", &objects, 5));
+    let instance = "/SymbolInstance :\n(Labels) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let mut doc = document_of(&frames, &stories);
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    native_with_text(&format!("{defs}{}{layers}", layer("Art", true, &(square(10, 10) + instance + more))), &doc)
+}
+
+/// Labels of a symbol side by side on one baseline are the symbol's type, where the page draws them
+/// in pieces next to each other or as one piece of type with spaces between them or none. With a word
+/// no label has, they aren't.
+#[test]
+fn labels_side_by_side_in_a_symbol_are_the_pages_type() {
+    let read = |labels: &[(&str, f64)], page: &[(&str, f64)]| {
+        let matrices: Vec<String> = labels.iter().map(|(_, x)| format!("1 0 0 1 {x} 12")).collect();
+        let labels: Vec<_> = labels.iter().zip(&matrices).map(|((text, _), m)| (*text, "/1 8.0", m.as_str())).collect();
+        let mut pdf = pdf_part(10.0, 86.0);
+        let front = pdf.layers[0].id;
+        for (i, (text, x)) in page.iter().enumerate() {
+            let label = page_label(&mut pdf, x + 20.0, 62.0, text);
+            pdf.insert(Some(front), i + 1, label).unwrap();
+        }
+        crate::layered_ai(&private(&labels_in_a_symbol(&labels, "", "")), pdf, vec![], false, false, 1.0).unwrap()
+    };
+    let two = [("Sale", 5.0), ("Today", 25.0)];
+    let three = [two[0], two[1], ("Only", 50.0)];
+    for (labels, page) in [
+        (&two[..], &two[..]),
+        (&two, &[("Sale Today", 5.0)]),
+        (&[("Sale", 5.0), ("Today", 21.5)], &[("SaleToday", 5.0)]),
+        (&three, &three),
+        (&three, &[("Sale Today Only", 5.0)]),
+        (&three, &[("Sale", 5.0), ("Today Only", 25.0)]),
+    ] {
+        let (d, warnings, read) = read(labels, page);
+        assert!(read, "{page:?}: {warnings:?}");
+        assert!(all_texts(&d).is_empty(), "{page:?}");
+    }
+    for page in [&[("Sale", 5.0), ("Later", 25.0)][..], &[("Sale Later", 5.0)]] {
+        let (_, warnings, read) = read(&two, page);
+        assert!(!read, "{page:?}: {warnings:?}");
+    }
+}
+
+/// A page text object at (`x`, `y`) of `d`, 8 points high.
+fn page_label(d: &mut Document, x: f64, y: f64, text: &str) -> Node {
+    let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), text, style);
+    Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+}
+
+/// Where a symbol's label and a layer's are side by side on one baseline, the symbol takes its own
+/// and the rest stays the layer's: none of the page's type is reported as left out.
+#[test]
+fn a_symbols_label_beside_a_layers_leaves_the_layers_type() {
+    // Notes is the layer's: its anchor on the canvas is (45, 38) in the art.
+    let (x, y) = canvas(45.0, 38.0);
+    let notes = format!("1 0 0 1 {x} {y}");
+    let labels = [("Sale", "/1 8.0", "1 0 0 1 5 12"), ("Notes", "/1 8.0", notes.as_str())];
+    let art = labels_in_a_symbol(&labels, &text_object(1), "");
+    let mut pdf = pdf_part(10.0, 86.0);
+    let front = pdf.layers[0].id;
+    for (i, (x, text)) in [(25.0, "Sale"), (45.0, "Notes")].into_iter().enumerate() {
+        let label = page_label(&mut pdf, x, 62.0, text);
+        pdf.insert(Some(front), i + 1, label).unwrap();
+    }
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{warnings:?}");
+    assert_eq!(all_texts(&d), ["Notes"], "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+}
+
+/// A visible instance draws no hidden page type: a hidden text object whose story can't be read takes
+/// the page's hidden type, though an instance that shows draws the same words there.
+#[test]
+fn a_visible_instance_leaves_hidden_page_type_to_a_hidden_text_object() {
+    let art = labels_in_a_symbol(&[("Sale", "/1 8.0", "1 0 0 1 5 12")], "", &layer("Spare", false, &text_object(9)));
+    let mut pdf = pdf_part(10.0, 86.0);
+    let front = pdf.layers[0].id;
+    let shown = page_label(&mut pdf, 25.0, 62.0, "Sale");
+    pdf.insert(Some(front), 1, shown).unwrap();
+    let spare = pdf.add_layer(Some("Spare"));
+    pdf.node_mut(spare).unwrap().visible = false;
+    let hidden = page_label(&mut pdf, 25.0, 62.0, "Sale");
+    pdf.insert(Some(spare), 0, hidden).unwrap();
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{warnings:?}");
+    assert_eq!(text_of(&d.layers[1]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Sale"], "{warnings:?}");
+}
+
+/// Symbol type is matched with the page's where it draws, at the size its frame's matrix gives it, or
+/// its own vertical scale or baseline shift.
+#[test]
+fn scaled_type_in_a_symbol_is_matched_where_it_draws() {
+    for (what, style, matrix, font, y) in [
+        ("a scaled frame", "/1 2.0", "10 0 0 10 5 30", "20 scalefont", 20),
+        ("a vertical scale", "/1 8.0 /7 6.0", "1 0 0 1 5 45", "[ 8 0 0 48 0 0 ] makefont", 5),
+        ("a baseline shift", "/1 8.0 /9 30.0", "1 0 0 1 5 45", "8 scalefont", 35),
+    ] {
+        let page = format!("{} 0 0 0 1 setcmykcolor /Helvetica findfont {font} setfont 25 {y} moveto (Hi) show", page_square(10, 10));
+        let r = import(&eps(&page, &labels_in_a_symbol(&[("Hi", style, matrix)], "", ""))).unwrap();
+        assert!(!r.warnings.iter().any(|w| w.contains("layers weren't read")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// A story that the type of several symbols and of a layer names is decoded once.
+#[test]
+fn a_story_of_several_symbols_and_a_layer_is_decoded_once() {
+    let symbols: String = ["One", "Two", "Three"].map(|name| symbol_def(name, &text_object(0), 5)).concat();
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0));
+    let art = native_with_text(&format!("%AI5_Begin_NonPrinting\n{symbols}%AI5_End_NonPrinting--\n{layers}"), &symbol_text_document(false));
+    let file = eps(&page_square(10, 10), &art);
+    crate::import::ate::STORIES_DECODED.set(0);
+    let r = import(&file).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(crate::import::ate::STORIES_DECODED.get(), 1);
+    assert_eq!(text_of(&r.document.layers[1]).len(), 1);
+    for s in &r.document.symbols {
+        let mut texts = vec![];
+        symbol_texts(&s.art, &mut texts);
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{}", s.name);
+    }
+    assert_eq!(r.document.symbols.len(), 3);
+}
+
+/// A file whose symbols' type its text document doesn't make (here it has none) isn't read from its
+/// layers; one read as its PDF part, and a symbol library, leave out the symbols that hold type and
+/// those that show them.
+#[test]
+fn symbols_whose_type_is_not_made_leave_the_layers_or_the_symbol_out() {
+    let layers = layer("Back", true, &square(10, 10))
+        + &layer("Spare", false, "/SymbolInstance :\n(Tag) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let art = native(&format!("%AI3_TemplateBox: 50 50 50 50\n{}{layers}", typed_symbol_defs()));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("symbol holds type")), "{:?}", r.warnings);
+    assert_eq!(symbol_names(&r.document), ["Dot"], "{:?}", r.warnings);
+    let library = symbol_library().replace(&symbol_defs(), &typed_symbol_defs());
+    let (d, warnings, read) = crate::layered_ai(&private(&library), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
+    assert!(!read, "{warnings:?}");
+    assert_eq!(symbol_names(&d), ["Dot"], "{warnings:?}");
 }
 
 /// The box of the art of `d`'s first symbol (Bar, 12 × 2 about the origin in the editing data).
@@ -3879,11 +4381,10 @@ fn editing_data_resolves_direct_paragraph_sheet_references() {
     assert_eq!(text[1].para.left_indent, 0.0);
 }
 
-/// The file of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one point type
-/// story per `(scale, text)` in `stories`, each story's frame matrix scaled by its scale and its
-/// paragraph linked to Heading (left indent 8, space before 3) with no local attributes. The
-/// document's catalog and the text objects it keeps, in order.
-fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::TextStyleDef>, Vec<vectorcraft_doc::TextObject>) {
+/// The text document of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one
+/// point type story per `(scale, text)` in `stories`, each story's frame matrix scaled by its scale
+/// and its paragraph linked to Heading (left indent 8, space before 3) with no local attributes.
+fn heading_document(stories: &[(f64, &str)]) -> String {
     let scales: Vec<f64> = stories.iter().map(|(s, _)| *s).collect();
     let stories: Vec<Story<'_>> =
         stories.iter().enumerate().map(|(i, (_, text))| (*text, 0, (8200.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
@@ -3904,11 +4405,45 @@ fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::Text
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
         doc.push('\n');
     }
-    let objects: String = (0..scales.len()).map(|i| text_object(i as u32)).collect();
+    doc
+}
+
+/// The file with a text object on a layer for each of `stories` ([`heading_document`]). The
+/// document's catalog and the text objects it keeps, in order.
+fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::TextStyleDef>, Vec<vectorcraft_doc::TextObject>) {
+    let doc = heading_document(stories);
+    let objects: String = (0..stories.len()).map(|i| text_object(i as u32)).collect();
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let result = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&result.document.layers[1]).into_iter().cloned().collect();
     (result.document.para_styles.iter().cloned().collect(), texts)
+}
+
+/// A paragraph style that only type in a symbol's art links is defined at the scale that type has in
+/// the symbol, so the linked paragraph has no overrides. In a large canvas file VectorCraft wrote,
+/// whose symbols are at their own size, the canvas's scale isn't part of it.
+#[test]
+fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", &text_object(0), 5));
+    let layers = layer("Back", true, &square(10, 10))
+        + &layer("Spare", false, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let check = |d: &Document, space: (f64, f64), what: &str| {
+        let mut texts = vec![];
+        symbol_texts(&d.symbols[0].art, &mut texts);
+        assert_eq!(texts.len(), 1, "{what}");
+        let para = &texts[0].para;
+        assert_eq!((para.left_indent, para.space_before), space, "{what}");
+        let heading = d.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+        assert_eq!(heading.attrs, para.style_attrs(), "{what}");
+    };
+    let art = native_with_text(&format!("{defs}{layers}"), &heading_document(&[(2.0, "Styled\r")]));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    check(&r.document, (16.0, 6.0), "a frame at twice its size");
+    let head = format!("%%Creator: {}\n%AI24_LargeCanvasScale: 10\n%%BoundingBox", crate::ai_editing::CREATOR_TEXT);
+    let large = art.replacen("%%BoundingBox", &head, 1);
+    let (d, notes) = crate::ai_alone(&private(&large)).unwrap();
+    assert!(d.artboards[0].rect.width() > 900.0, "the art is at the large canvas scale: {notes:?}");
+    check(&d, (16.0, 6.0), "a large canvas file");
 }
 
 /// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and

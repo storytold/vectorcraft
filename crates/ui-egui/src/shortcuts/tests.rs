@@ -924,6 +924,43 @@ fn cmd_comma_opens_settings_on_a_mac() {
     assert!(!on(mac, |app| bind(app, "select.all", "Cmd+,")), "a shortcut that has it keeps it");
 }
 
+/// On a Mac, Cmd+Shift+] and Cmd+Shift+[ bring the object clicked on the canvas to the front and send it to the back,
+/// whether the press arrives as the curly bracket Shift types or as the plain bracket (#12844).
+#[test]
+fn cmd_shift_brackets_arrange_the_clicked_object_on_a_mac() {
+    let m = craft::keymap::Mods::CMD.to_egui(craft::keymap::Platform::Mac) | Modifiers::SHIFT;
+    for (key, physical, clicked, stacked) in [
+        (Key::CloseCurlyBracket, Key::CloseBracket, 0, [1, 2, 0]),
+        (Key::CloseBracket, Key::CloseBracket, 0, [1, 2, 0]),
+        (Key::OpenCurlyBracket, Key::OpenBracket, 2, [2, 0, 1]),
+        (Key::OpenBracket, Key::OpenBracket, 2, [2, 0, 1]),
+    ] {
+        let mut app = new_app();
+        for x in [10, 70, 130] {
+            app.session.execute("shape.rectangle", &json!({"x": x, "y": 80, "width": 40, "height": 40})).unwrap();
+        }
+        app.session.execute("select.none", &json!({})).unwrap();
+        app.select_tool("selection");
+        let before = ids(&app);
+        let ctx = crate::testing::ui_context();
+        craft::ui::testing::windows::set_os(&ctx, craft::host::target::Os::Mac);
+        idle(&mut app, &ctx, 2);
+
+        let at = app.canvas_view().unwrap().to_screen((30.0 + 60.0 * clicked as f64, 100.0).into());
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        key_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        key_frame(&mut app, &ctx, vec![button(true)]);
+        key_frame(&mut app, &ctx, vec![button(false)]);
+        idle(&mut app, &ctx, 1);
+        assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(before[clicked])], "the click selects the object");
+        assert!(craft::ui::runtime::focus::focused_rec(&ctx).is_some(), "the click gives the canvas the keyboard");
+
+        key_frame(&mut app, &ctx, tap_over(key, physical, m));
+        idle(&mut app, &ctx, 1);
+        assert_eq!(ids(&app), stacked.map(|i| before[i]), "{key:?}: {}", app.ui.status);
+    }
+}
+
 /// Every shortcut the command specs and the UI commands name is a default of the catalogue.
 #[test]
 fn all_registered_shortcuts_parse() {

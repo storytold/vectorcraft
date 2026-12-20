@@ -83,14 +83,14 @@ fn two_rectangles() -> Panel {
 }
 
 /// Sends a pointer event of `kind` at (`x`, `y`) in document space to the active tool.
-fn pointer(panel: &mut Panel, kind: PointerKind, x: f64, y: f64) {
+pub(in crate::panels::properties) fn pointer(panel: &mut Panel, kind: PointerKind, x: f64, y: f64) {
     let mut app = panel.app();
     let view = app.view_info();
     app.session.pointer(&vectorcraft_tools::PointerEvent::new(kind, x, y), view).unwrap();
 }
 
 /// Starts a drag of `tool` at (`x`, `y`) and moves it until the drag previews its edit, then runs two frames.
-fn start_drag(panel: &mut Panel, tool: &str, x: f64, y: f64) {
+pub(in crate::panels::properties) fn start_drag(panel: &mut Panel, tool: &str, x: f64, y: f64) {
     panel.app().select_tool(tool);
     runs_in(panel, 6);
     pointer(panel, PointerKind::Down, x, y);

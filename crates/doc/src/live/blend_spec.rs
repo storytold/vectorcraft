@@ -1,4 +1,8 @@
-use super::{Deserialize, PathData, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::{Deserialize, NodeId, PathData, Serialize};
+use crate::Node;
 
 // =====================================================================================
 // Data
@@ -113,6 +117,176 @@ pub struct BlendSpec {
     /// key centers. Replace Spine gives it one.
     #[serde(default, rename = "noSpine", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
     pub no_spine: bool,
+    /// Per pair of neighboring keys, how their closed contours were matched when the blend was
+    /// made ([`crate::blend::blend_matches`]). A match is used while the pair keeps its contour
+    /// layout and member order, and the match keeps its drawn winding, normalization, and fold.
+    /// Missing or outdated matches are worked out when the blend is drawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_matches")]
+    pub matches: Vec<BlendPairMatches>,
+}
+
+impl BlendSpec {
+    /// Retarget stored matches after a copy assigns fresh IDs to the keys and their descendants.
+    /// For ambiguous old key IDs, use a complete match list by position when the key counts
+    /// agree; otherwise discard the matches. A pair with a member ID that several descendants
+    /// share takes its new member IDs by the contours' positions.
+    pub fn remap_matches(&mut self, before: &[Arc<Node>], after: &[Arc<Node>]) {
+        if self.matches.is_empty() {
+            return;
+        }
+        if crate::blend::ambiguous_ids(before.iter().map(|key| key.id)) {
+            if before.len() != after.len() || self.matches.len() != before.len().saturating_sub(1) {
+                self.matches.clear();
+                return;
+            }
+            self.matches = std::mem::take(&mut self.matches)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, mut pair)| {
+                    if !pair.members.is_empty() {
+                        pair.members = self.members_by_position(before, after, index, &pair)?;
+                    }
+                    pair.keys = [after.get(index)?.id, after.get(index + 1)?.id];
+                    Some(pair)
+                })
+                .collect();
+            return;
+        }
+        // Each key's place and new ID.
+        let keys: HashMap<_, _> = before.iter().zip(after).enumerate().map(|(i, (old, new))| (old.id, (i, new.id))).collect();
+        // Each descendant's new ID, or `None` for an old ID that names several of them.
+        let mut renamed = HashMap::new();
+        if self.matches.iter().any(|pair| !pair.members.is_empty()) {
+            let mut old_ids = Vec::new();
+            let mut new_ids = Vec::new();
+            for (old, new) in before.iter().zip(after) {
+                old.walk(&mut |node| old_ids.push(node.id));
+                new.walk(&mut |node| new_ids.push(node.id));
+            }
+            for (old, new) in old_ids.into_iter().zip(new_ids) {
+                renamed.entry(old).and_modify(|id| *id = None).or_insert(Some(new));
+            }
+        }
+        self.matches = std::mem::take(&mut self.matches)
+            .into_iter()
+            .filter_map(|mut pair| {
+                let [a, b] = pair.keys;
+                let (&(index, a), &(next, b)) = (keys.get(&a)?, keys.get(&b)?);
+                if pair.members.iter().flatten().flatten().any(|id| renamed.get(id) == Some(&None)) {
+                    // Only neighboring keys use their match.
+                    if next != index + 1 {
+                        return None;
+                    }
+                    pair.members = self.members_by_position(before, after, index, &pair)?;
+                } else {
+                    for id in pair.members.iter_mut().flatten().flatten() {
+                        *id = (*renamed.get(id)?)?;
+                    }
+                }
+                pair.keys = [a, b];
+                Some(pair)
+            })
+            .collect();
+    }
+
+    /// The new member IDs of `pair`, the match of the keys at `index` and after it, read from the
+    /// contours' places.
+    fn members_by_position(
+        &self,
+        before: &[Arc<Node>],
+        after: &[Arc<Node>],
+        index: usize,
+        pair: &BlendPairMatches,
+    ) -> Option<Vec<[Option<NodeId>; 2]>> {
+        let old = [before.get(index)?.as_ref(), before.get(index + 1)?.as_ref()];
+        let new = [after.get(index)?.as_ref(), after.get(index + 1)?.as_ref()];
+        crate::blend::remapped_members(old, new, (self.start(index), self.start(index + 1)), pair)
+    }
+}
+
+impl Node {
+    /// Resolve stored blend matches in key order before imports or generated copies normalize IDs.
+    pub fn resolve_blend_matches(&mut self) {
+        if let crate::NodeKind::Blend { children, spec } = &mut self.kind
+            && !spec.matches.is_empty()
+        {
+            spec.matches = crate::blend::blend_matches(children, spec);
+        }
+    }
+
+    /// Update descendant IDs while keeping the blend's stored matches attached to its keys.
+    pub fn remap_blend_child_ids(&mut self, update: impl FnOnce(&mut Self)) {
+        let old_keys = match &self.kind {
+            crate::NodeKind::Blend { children, spec } if !spec.matches.is_empty() => Some(children.clone()),
+            _ => None,
+        };
+        update(self);
+        if let (Some(old_keys), crate::NodeKind::Blend { children, spec }) = (old_keys, &mut self.kind) {
+            spec.remap_matches(&old_keys, children);
+        }
+    }
+}
+
+/// How the closed contours of two neighboring keys were matched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlendPairMatches {
+    /// The two keys, in blend order. These IDs identify the pair when the blend has unique nonzero
+    /// key IDs. Generated copies with ambiguous IDs can use a complete match list in pair order.
+    pub keys: [NodeId; 2],
+    /// The drawn anchor counts of every contour pair in traversal order, including unmatched
+    /// pairs. A missing contour contributes zero anchors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<[u32; 2]>,
+    /// For group and compound path keys, the path member IDs of each contour pair, in layout
+    /// order. A missing contour contributes no ID. Empty for keys that are plain paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<[Option<NodeId>; 2]>,
+    /// One match per pair of closed contours whose start is matched, or that has a picked start
+    /// and gains anchors.
+    pub contours: Vec<BlendMatch>,
+}
+
+/// How one closed contour of a key was matched to the paired contour of the next key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlendMatch {
+    /// Which pair of contours of the two keys this is, counting every pair the keys' contours
+    /// form, in the order they pair.
+    pub contour: u32,
+    /// The anchor of each contour picked as the blend's start ([`BlendSpec::starts`]), counted in
+    /// that contour. A contour pair with a picked start keeps `start` 0, and `parts` lists its
+    /// segments from the picked anchor on.
+    #[serde(default, skip_serializing_if = "none_picked")]
+    pub picked: [Option<u32>; 2],
+    /// The anchor counts after any open contour was folded, before resampling.
+    pub anchors: [u32; 2],
+    /// The anchor of the second contour, counted after it gains anchors to match the first, that
+    /// pairs with the first contour's start.
+    pub start: u32,
+    /// Whether the second contour was reversed to match the first contour's winding.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reversed: bool,
+    /// The sign of each closed contour's drawn area before winding normalization. Zero is used
+    /// for an open contour or zero area. Older files omit this field and keep their stored start
+    /// when the other match checks agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winding: Option<[i8; 2]>,
+    /// Which contour was folded and from which end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold: Option<BlendFold>,
+    /// For the contour with fewer anchors, how many parts each of its segments was split into to
+    /// gain them, in segment order. Empty when the counts are equal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<u32>,
+}
+
+/// Which open contour was folded to pair with a closed contour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlendFold {
+    /// The first contour. True if the fold starts at its last drawn anchor.
+    First(bool),
+    /// The second contour. True if the fold starts at its last drawn anchor.
+    Second(bool),
 }
 
 impl BlendSpec {
@@ -179,6 +353,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn none_picked(v: &[Option<u32>; 2]) -> bool {
+    v.iter().all(Option::is_none)
+}
+
 fn is_auto(v: &BlendSpineMode) -> bool {
     *v == BlendSpineMode::Auto
 }
@@ -187,6 +365,14 @@ fn is_auto(v: &BlendSpineMode) -> bool {
 /// spine.
 fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
+}
+
+/// Reading a native file keeps each valid pair of matches. Invalid pairs are skipped, and a
+/// value that is not a list gives no matches. Missing matches are worked out when drawn.
+fn lenient_matches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BlendPairMatches>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let serde_json::Value::Array(pairs) = value else { return Ok(vec![]) };
+    Ok(pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect())
 }
 
 /// Reading the preferences never fails over an unknown Create Spine value: it becomes Auto.

@@ -323,7 +323,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             app.warichu = Some(open);
             return Err(why);
         }
-        // Typing that Real-time Drawing off left unapplied is kept as its own step, and the text is checked
+        // Typing that isn't in the document yet is kept as its own step, and the text is checked
         // again, so the range's offsets are not applied to characters the typing moved.
         let kept = crate::panels::character::text_editing_kept(app).map(|_| ());
         if let Some(why) = kept.err().or_else(|| refusal(app, &open)) {
@@ -374,8 +374,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let p = params(&fields, &open.initial);
     let wants_preview = previewing && !p.is_empty();
     // Typing in progress is kept as its own step before the story is checked, as the preview would keep it
-    // before it runs; a failure is shown on the status line and nothing previews this frame.
+    // before it runs; a failure is shown on the status line and nothing previews this frame. Typing that took the
+    // preview off is one step, which the preview waits for.
     if wants_preview
+        && !app.session.dialog_preview_suspended()
         && app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
         && crate::panels::character::text_editing_kept(app).is_err()
     {
@@ -979,11 +981,11 @@ mod tests {
         assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [2]);
     }
 
-    /// Typing that Real-time Drawing off left unapplied, typed while the dialog is open, is kept as its own
-    /// step on OK, and OK is then refused instead of setting the range's offsets on the characters the
-    /// typing moved there.
+    /// Typing while the dialog is open whose edit is not in the document yet is kept as its own step on
+    /// OK, and OK is then refused instead of setting the range's offsets on the characters the typing
+    /// moved there.
     #[test]
-    fn warichu_ok_refuses_a_range_changed_by_pending_typing() {
+    fn warichu_ok_refuses_a_range_changed_by_typing() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
@@ -997,9 +999,8 @@ mod tests {
         app.session.set_tool_option("select", &json!({"start": 0, "end": 0}));
         app.session.tool_text("Say ", view).unwrap();
         app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
-        let st = app.session.active().unwrap();
-        assert_eq!(st.doc.story_text(NodeId(id)), "Hello");
-        assert!(app.session.interaction_unapplied());
+        crate::tests::synthetic::unapply_typing(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Hello");
         crate::panels::character::check_format_target(&app, &FormatTarget::Range(NodeId(id), 1, 3)).unwrap();
 
         let dialog = craft::ui::dialog::dialog_id(KIND);
@@ -1013,9 +1014,9 @@ mod tests {
         assert!(!lines.is_empty() && lines.iter().all(|&n| n == 2), "no characters take the Lines: {lines:?}");
     }
 
-    /// Preview keeps deferred typing before checking whether the opening range still matches.
+    /// Preview keeps the typing before checking whether the opening range still matches.
     #[test]
-    fn warichu_preview_refuses_a_range_changed_by_pending_typing() {
+    fn warichu_preview_refuses_a_range_changed_by_typing() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
@@ -1030,8 +1031,7 @@ mod tests {
         app.session.set_tool_option("select", &json!({"start": 0, "end": 0}));
         app.session.tool_text("Say ", view).unwrap();
         app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
-        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Hello");
-        assert!(app.session.interaction_unapplied());
+        assert!(app.session.in_interaction(), "the typing is in progress");
 
         driver::pump(&mut app);
         let lines: Vec<u8> = settings(&app, id).iter().map(|r| r.1).collect();
