@@ -706,8 +706,13 @@ impl How<'_> {
     fn apply(&self, a: &mut Arc<Node>) {
         // A transparent Bitmap's cutoff uses the source paint, before mapping it to visible plates.
         let bitmap_items: Vec<_> = if self.plates.is_some() {
-            a.appearance.items.iter().enumerate().filter(|(_, item)| crate::fx::draws_transparent_bitmap(item.effects()))
-                .map(|(i, item)| (i, item.clone())).collect()
+            a.appearance
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| crate::fx::draws_transparent_bitmap(item.effects()))
+                .map(|(i, item)| (i, item.clone()))
+                .collect()
         } else {
             Vec::new()
         };

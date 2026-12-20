@@ -357,21 +357,38 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
         .expect("the cyan plate makes some light source colors dark in grayscale");
     let dark_red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let neutral = RenderOptions { background: None, artboards: false, ..Default::default() };
-    let image = craft_image_codecs::Image::from_raw(10, 10, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, [0, 0, 0, 255].repeat(100)).unwrap();
+    let image = craft_image_codecs::Image::from_raw(
+        10,
+        10,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [0, 0, 0, 255].repeat(100),
+    )
+    .unwrap();
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let mut frozen = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
     frozen.images.insert("bitmap".into(), ImageBlob::new("image/png", png));
-    let n = Node::new(frozen.alloc_id(), NodeKind::Image(Box::new(ImageObject {
-        key: "bitmap".into(), width: 10, height: 10, xf: Affine::translate((5.0, 5.0)), link: None,
-        placement: Default::default(), pixels: None,
-    })));
+    let n = Node::new(
+        frozen.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "bitmap".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::translate((5.0, 5.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
     add(&mut frozen, n);
     for (source, alpha) in [(light_cyan, 0), (dark_red, 255), (Color::gray(1.0), 255)] {
         for placement in ["object", "fill", "group", "symbol", "nested group"] {
             let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
             let layer = document.layers[0].id;
             match placement {
-                "fill" => Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.items[0].effects_mut().push(transparent_bitmap()),
+                "fill" => {
+                    Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.items[0].effects_mut().push(transparent_bitmap())
+                }
                 "group" => {
                     let members = std::mem::take(document.children_mut(Some(layer)).unwrap());
                     let mut group = Node::group(document.alloc_id(), members);
@@ -383,14 +400,17 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
                     Arc::make_mut(&mut art).appearance.effects.push(transparent_bitmap());
                     let mut group = Node::group(document.alloc_id(), vec![art]);
                     group.appearance.effects.push(vectorcraft_doc::Effect {
-                        id: "blur.gaussian".into(), visible: true, params: serde_json::json!({"radius": 0.1}),
+                        id: "blur.gaussian".into(),
+                        visible: true,
+                        params: serde_json::json!({"radius": 0.1}),
                     });
                     add(&mut document, group);
                 }
                 "symbol" => {
                     let art = document.children_mut(Some(layer)).unwrap().pop().unwrap();
                     document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bitmap source".into(), art });
-                    let mut instance = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Bitmap source".into(), xf: Affine::IDENTITY });
+                    let mut instance =
+                        Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Bitmap source".into(), xf: Affine::IDENTITY });
                     instance.appearance.effects.push(transparent_bitmap());
                     add(&mut document, instance);
                 }
