@@ -1278,17 +1278,7 @@ fn separations_converting_spots_rasterize_a_spot_colorized_image_over_process_ar
     let print = |s: &Session, output: serde_json::Value| {
         let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "output": output})).unwrap();
         let saved = s.prefs.flattener_presets.clone();
-        let flat = crate::cmd::printadvanced::prepare_noting(
-            "file.print",
-            &s.doc().unwrap().doc,
-            &set,
-            &saved,
-            false,
-            false,
-            &mut crate::cmd::printadvanced::PreparedNotes::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let flat = crate::cmd::printadvanced::prepare("file.print", &s.doc().unwrap().doc, &set, &saved, false).unwrap().unwrap();
         colorized_images(&flat)
     };
     assert_eq!(print(&s, json!({"mode": "separations"})), [(id, true, true)], "the spot ink kept over cyan");

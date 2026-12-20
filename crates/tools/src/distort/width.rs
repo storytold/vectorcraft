@@ -31,6 +31,13 @@
 //! they have the same widths they show as one point, and they do not show while both have the
 //! stroke's own weight, as they do when the first width point creates the profile.
 //!
+//! With Show a Start Arrow with the Width Tool on ([`ToolContext::width_start_arrow`], off by
+//! default), each closed subpath of a selected or hovered stroke with a width profile shows a
+//! triangle outside the stroke's edge where the profile starts. Dragging it previews
+//! `stroke.widthProfile.setStart {id, start}`, and Shift snaps it to anchors and eighths of the
+//! subpath. With the preference off the triangle is not drawn and takes no clicks or drags, except
+//! that a drag under way finishes, and a start set before still applies.
+//!
 //! A stroke drawn with a brush is left alone, as a width profile does not change it: a press or a
 //! double-click on it sends no command and shows why in the status bar ([`KEEPS_SIZE`]). Without
 //! Shift, the press or double-click deselects the width points, and the cursor over it offers no
@@ -160,9 +167,9 @@ struct Drag {
     /// one of several selected points and the seam point of a closed stroke keep the mode the press
     /// gave them ([`WidthTool::switches_with_alt`]).
     live_alt: bool,
-    /// Whether the widths ran round the path when the drag began ([`runs_round`]). Each preview
-    /// starts from that profile, whatever the one before it left on the stroke.
-    smooth: bool,
+    /// The profile when the drag began, if the widths ran round the path ([`runs_round`]). Each
+    /// preview starts from it, whatever the one before it left on the stroke.
+    round: Option<WidthProfile>,
 }
 
 impl Drag {
@@ -789,6 +796,11 @@ pub fn runs_round(doc: &Document, owner: NodeId) -> bool {
         .is_some_and(|pr| pr.smooth_seam() && if pr.is_even() { smooth_closed_start(doc, owner) } else { closed_stroke(doc, owner) })
 }
 
+/// `owner`'s width profile, if its widths run round the path ([`runs_round`]).
+fn round_profile(doc: &Document, owner: NodeId) -> Option<WidthProfile> {
+    stroke_of(doc, owner).and_then(|st| st.profile.clone()).filter(|_| runs_round(doc, owner))
+}
+
 /// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
 /// applies to its closed subpaths and open subpaths ignore it.
 pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
@@ -873,7 +885,7 @@ impl WidthTool {
             let sp = path.subpaths.get(sub)?;
             let mut at = (st.profile_t(t, sp.closed), q, left_normal(tan));
             if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
-                at = Self::off_seam(st, sp, at);
+                at = Self::off_seam(st, st.profile.as_ref(), sp, at);
             }
             let (prof_t, q, n) = at;
             let (left, right) = sides_at(st, prof_t);
@@ -895,9 +907,10 @@ impl WidthTool {
 
     /// The place (fraction along the profile, point and left normal) of a width point of `st` at
     /// `at` on subpath `sp` when the width runs on across the start: one at the start moves just
-    /// inside it ([`WidthProfile::off_seam`]), to the point of the path there.
-    fn off_seam(st: &StrokeLayer, sp: &SubPath, at: (f64, Point, Vec2)) -> (f64, Point, Vec2) {
-        let t = WidthProfile::off_seam(at.0);
+    /// inside it, or onto a width point `profile` already has there
+    /// ([`WidthProfile::place_off_seam`]), to the point of the path there.
+    fn off_seam(st: &StrokeLayer, profile: Option<&WidthProfile>, sp: &SubPath, at: (f64, Point, Vec2)) -> (f64, Point, Vec2) {
+        let t = profile.map_or_else(|| WidthProfile::off_seam(at.0), |pr| pr.place_off_seam(at.0));
         if t == at.0 {
             return at;
         }
@@ -998,8 +1011,12 @@ impl WidthTool {
         out
     }
 
-    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
+    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke; none while
+    /// [`ToolContext::width_start_arrow`] is off.
     fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
+        if !cx.width_start_arrow {
+            return vec![];
+        }
         let editable = cx.editable_in_isolation();
         if !editable(owner) || self.keeps_size(cx, owner) || !has_closed_subpath(cx.doc, owner) {
             return vec![];
@@ -1330,10 +1347,10 @@ impl WidthTool {
 
     /// Stop the slid point at the profile limits.
     fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
-        if d.smooth
+        if let Some(profile) = &d.round
             && let Some(st) = stroke_of(cx.doc, d.spot.owner)
         {
-            (next_t, nq, nn) = Self::off_seam(st, sp, (next_t, nq, nn));
+            (next_t, nq, nn) = Self::off_seam(st, Some(profile), sp, (next_t, nq, nn));
         }
         if d.mode == Mode::Move
             && let Some(g) = &d.group
@@ -1534,7 +1551,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed,
                             live_alt,
-                            smooth: runs_round(cx.doc, spot.owner),
+                            round: round_profile(cx.doc, spot.owner),
                         }
                     }
                     None => {
@@ -1561,7 +1578,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed: false,
                             live_alt: false,
-                            smooth: runs_round(cx.doc, spot.owner),
+                            round: round_profile(cx.doc, spot.owner),
                         }
                     }
                 };
@@ -1805,10 +1822,16 @@ impl Tool for WidthTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PaintDefaults;
     use crate::testutil::*;
     use craft_geom::Point;
     use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Node, Selection, WidthProfile};
+
+    /// [`crate::testutil::cx`] with the start arrow on.
+    fn cx<'a>(doc: &'a Document, selection: &'a Selection, paint: &'a PaintDefaults) -> ToolContext<'a> {
+        ToolContext { width_start_arrow: true, ..crate::testutil::cx(doc, selection, paint) }
+    }
 
     /// Every subpath must be closed and start at a smooth anchor.
     #[test]
@@ -2009,6 +2032,32 @@ mod tests {
         let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.0, 100.0));
         let t = preview(&actions).1["t"].as_f64().unwrap();
         assert!(t == WidthProfile::SEAM_INSET || t == 1.0 - WidthProfile::SEAM_INSET, "{t}");
+    }
+
+    /// A width point nearer the start than a new one can be, dragged away and back, returns to its
+    /// own place, whether or not the stroke shows each preview.
+    #[test]
+    fn a_point_dragged_back_next_to_a_smooth_start_returns_to_its_place() {
+        let round = |mut points: Vec<(f64, f64, f64)>| {
+            WidthProfile::snap_seam(&mut points);
+            points
+        };
+        for immediate in [true, false] {
+            let (mut d, id) = doc_square(round(vec![(0.0, 1.0, 1.0), (5e-5, 2.0, 2.0), (0.25, 1.0, 1.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]));
+            let (s, p) = (Selection::default(), paint());
+            let mut tool = WidthTool::default();
+            tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 100.04, 100.0));
+            let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 200.0, 300.0));
+            let (command, params) = preview(&actions);
+            assert_eq!(command, "stroke.widthPoint.set");
+            assert!((params["t"].as_f64().unwrap() - 0.625).abs() < 1e-9, "{params}");
+            if immediate {
+                let points = round(vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.625, 2.0, 2.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]);
+                d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+            }
+            let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.04, 100.0));
+            assert_eq!(preview(&actions).1["t"], 5e-5, "immediate={immediate}");
+        }
     }
 
     /// A seam as wide as every other point keeps its handle on a path that starts at a corner, and
@@ -2988,6 +3037,51 @@ mod tests {
         assert!(t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, alt_shift)).is_empty());
         assert!(t.pointer(&c3, &ev(PointerKind::DoubleClick, 150.0, 200.0, alt_shift)).is_empty());
         assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+    }
+
+    /// With the start arrow off, a closed profiled stroke shows its width points and no triangle,
+    /// and the pointer finds nothing where the triangle would be.
+    #[test]
+    fn start_arrow_off_draws_nothing_and_takes_no_pointer() {
+        let (d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.5, 1.5, 1.5), (1.0, 2.0, 2.0)]);
+        let mut s = Selection::default();
+        s.objects.push(id);
+        let p = paint();
+        let on = cx(&d, &s, &p);
+        let off = ToolContext { width_start_arrow: false, ..cx(&d, &s, &p) };
+        let triangles = |overlays: &[Overlay]| overlays.iter().filter(|o| matches!(o, Overlay::Highlight { .. })).count();
+        let at = WidthTool::default().visible_start_handles(&on)[0].center(&on);
+
+        let mut t = WidthTool { selected: Some((id, vec![0.5])), ..Default::default() };
+        t.pointer(&off, &ev(PointerKind::Move, at.x, at.y, Mods::default()));
+        let shown = t.overlays(&off);
+        assert_eq!(triangles(&shown), 0);
+        assert!(!shown.iter().any(|o| matches!(o, Overlay::HoverText { .. })), "no tooltip");
+        assert!(shown.iter().any(|o| matches!(o, Overlay::Handle { .. })), "the width points still show");
+        assert_eq!(t.cursor(&off, at, Mods::default()), Cursor::Width);
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            let x = if kind == PointerKind::Down { at.x } else { at.x + 100.0 };
+            let acts = t.pointer(&off, &ev(kind, x, at.y, Mods::default()));
+            assert!(acts.is_empty(), "{kind:?}: {acts:?}");
+        }
+
+        // Turned off while the triangle is hovered, it goes without another pointer move.
+        let mut t = WidthTool::default();
+        t.pointer(&on, &ev(PointerKind::Move, at.x, at.y, Mods::default()));
+        assert_eq!((triangles(&t.overlays(&on)), t.cursor(&on, at, Mods::default())), (1, Cursor::WidthPoint));
+        assert_eq!((triangles(&t.overlays(&off)), t.cursor(&off, at, Mods::default())), (0, Cursor::Width));
+
+        // Turned off during a drag, the dragged triangle stays until the release, which commits the
+        // drag. Then it is gone, and the next press finds no triangle.
+        assert_eq!(t.pointer(&on, &ev(PointerKind::Down, at.x, at.y, Mods::default())), vec![Action::Begin("Width Profile Start".into())]);
+        let acts = t.pointer(&off, &ev(PointerKind::Drag, at.x + 50.0, at.y, Mods::default()));
+        let [Action::Preview(cmd, v)] = acts.as_slice() else { panic!("expected a preview: {acts:?}") };
+        assert_eq!((cmd.as_str(), &v["id"]), ("stroke.widthProfile.setStart", &json!(id.0)));
+        assert!(v["start"].as_f64().unwrap() > 0.0, "{v}");
+        assert_eq!((triangles(&t.overlays(&off)), t.cursor(&off, at, Mods::default())), (1, Cursor::WidthPoint));
+        assert_eq!(t.pointer(&off, &ev(PointerKind::Up, at.x + 50.0, at.y, Mods::default())), vec![Action::Commit]);
+        assert_eq!(triangles(&t.overlays(&off)), 0);
+        assert!(t.pointer(&off, &ev(PointerKind::Down, at.x, at.y, Mods::default())).is_empty());
     }
 
     #[test]

@@ -1074,12 +1074,12 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
 fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
     cx.selection.objects.iter().copied().filter_map(move |id| {
-        let n = cx.doc.node(id).filter(|n| n.shows_center())?;
+        cx.doc.node(id).filter(|n| n.shows_center())?;
         // After the center: on a locked artboard it measures the art of the layer object holding `id`.
         if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
             return None;
         }
-        Some((id, n.center_point_with(&symbols)?))
+        Some((id, vectorcraft_doc::hit::drawn_object(cx.doc, id)?.center_point_with(&symbols)?))
     })
 }
 

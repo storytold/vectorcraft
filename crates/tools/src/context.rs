@@ -347,6 +347,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
+    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
+    /// width profile, which drags where the profile starts.
+    pub width_start_arrow: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,

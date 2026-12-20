@@ -6875,7 +6875,9 @@ A null `id` is an error too.
 A click with the Selection tool on a selected top-level object, while two or more objects are selected or ruler guides are selected with it, runs `select.key {id}`, and a click on the key object again runs `select.key {}`.
 On a single selected object with no ruler guide selected, or on a group selected with only its own members, `select.key` sets no key.
 With a key object (or a key guide), `object.align` moves the other selected ruler guides too: a vertical guide goes to the key's left edge, centre or right edge, a horizontal one to its top, centre or bottom (#2143).
-Aligning to the selection or the artboard leaves guides where they are.
+Aligning to the artboard moves the selected guides to its edges or center too.
+Aligning to the selection leaves guides selected with objects where they are. With only guides selected, it aligns the vertical guides to the leftmost one, the rightmost one or the center between them, and the horizontal guides to the topmost one, the bottommost one or the center between them.
+With anchor points selected (Direct Selection), `object.align` aligns the points, and the selected guides stay where they are with every `to`.
 `select.key {guide}` makes a selected ruler guide (its `guide.list` index) the key instead, while one or more objects are selected (#2143).
 `object.align` then lines the objects up on the guide and the guide stays put: a vertical guide sets where their left edges, centres or right edges go and vertical alignment leaves them where they are, a horizontal guide the other way round.
 Selected anchor points align to it the same way. `object.distribute {spacing}` and `object.distributeSpacing {spacing}` space the objects from it (see [Align to Artboard](#align-to-artboard)).
@@ -10807,7 +10809,12 @@ refused, as the `clipboard.import*` commands are. When a `command.batch` fails, 
 the presets go back to what they were before the batch.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
-the layout fills the reshaped boundary. The Adjustment dialog previews edits before applying them in one step.
+the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
+objects together. A Repeater that does not fit is written without the distortion and without geometry effects or color
+adjustments of its own, and the reply's `warnings` says so. A legacy `.ai` file (`aiVersion`) holds every distorted
+Repeater that way, and other files hold those in the art of linked placed documents that way, with the same warning.
+Outside placed documents, the art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
+The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
@@ -11864,6 +11871,28 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
+
+A blend with Align to Path draws its key objects turned along its spine, so a point of such a key is drawn away from
+where it is stored. Points and offsets are in stored coordinates unless `drawn` is `true`; then they are where the
+canvas shows the object. The key keeps the turn it had before the edit, and its other points stay where they are drawn
+unless the edit also changes the direction of the spine at the key. One call moves points of objects turned differently
+by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
+`path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
+`path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
+`text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
+no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+`object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
+the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
+joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
+nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
+`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
+the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
+its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+`object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
+
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
 the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
@@ -13930,7 +13959,9 @@ image also moves that outline. Each Transform copy is measured with the effects 
 layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
 with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
-reach. Raster effects in a symbol's art and in a repeat's source art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
+when the instance is scaled. Raster effects in the source art of a repeat, blend or envelope, and on the fills and
+strokes of an area type's frame, are not measured, also in a symbol's art. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
@@ -13938,8 +13969,12 @@ a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur dis
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
 are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
 of the path. In one object, the art of at
-most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
-without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
+most 4,096 symbol instances is measured with its geometry, 3D or raster effects, and the other instances are measured
+without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
+and not at all when another object of the selection was measured with one like them before.
+An instance counts separately when it or the art has geometry or 3D effects, when the art has a Rasterize or an SVG
+filter, when the instance has paint overrides, scaled art strokes or a perspective projection, or when it or an
+instance in the art has raster effects on its fill or stroke. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
 
 ```json
@@ -14031,8 +14066,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
+- `widthToolStartArrow` (Selection & Anchor Display › Show a Start Arrow with the Width Tool, off by default): when on,
+  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
+  width profile, and dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle
+  is not drawn and takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a
+  width point where the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart`
+  works, either way. If the preference is turned off during a drag of the triangle, the triangle stays until the release
+  and the drag finishes.
 - `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
-  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's starting-point triangle, or pressing
+  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's start arrow, or pressing
   Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from
   the Width tool selects that path in the same undo step when it is not already covered by the selection (including via
   an ancestor group). Unchanged or canceled actions leave the selection alone. The underlying width commands
@@ -14746,18 +14788,22 @@ While they have the same widths they act as one point: a width set on either of 
 the stroke's weight, the stroke is uniform again. The Width tool shows them as one point,
 which keeps its place, and does not show them while both have the stroke's weight or the seam is smooth.
 On a stroke whose subpaths are all closed and start at smooth anchors, the first width point also adds a point at
-the stroke's weight half a turn away (`(t + 0.5) mod 1`, scaled with the new point if `adjustAdjoining` is true),
-and the seam is smooth: both seam points take the width that the curve through the other points has at the start,
-and the width and its slope run on across the start. Later edits, copies and deletions keep the seam smooth.
-A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjustAdjoining` takes the nearest point
-on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
-uniform stroke. A point next to both halves of a discontinuous point changes once.
+the stroke's weight half a turn away (`(t + 0.5) mod 1`, kept 0.0001 from the start, so `t` 0.5 adds it at 0.0001;
+scaled with the new point if `adjustAdjoining` is true), and the seam is smooth: both seam points take the width that
+the curve through the other points has at the start, and the width and its slope run on across the start. Later
+edits, copies and deletions keep the seam smooth.
+A point set or moved within 0.0001 of the start is placed 0.0001 from it, unless another point is already at that
+`t`. `adjustAdjoining` takes the nearest point on each side round the loop past the start, and deleting points until
+every one left has the stroke's weight leaves a uniform stroke. A point next to both halves of a discontinuous point
+changes once.
 A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
-the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Adding a width
-point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose ends were set
-before does not automatically smooth the seam. A profile whose ends already lie on the closed curve through its
-other points is read as smooth on any path, except that editing one whose points all have the same widths keeps the
-seam smooth only where every subpath starts at a smooth anchor.
+the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. An `index` edit that
+also moves a seam point to another `t` moves that point alone: the other keeps its place, and the two are no longer
+a seam. If they had the same widths, the other keeps its widths too, also with `adjustAdjoining`.
+Adding a width point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose
+ends were set before does not automatically smooth the seam. A profile whose ends already lie on the
+closed curve through its other points is read as smooth on any path, except that editing one whose points all have
+the same widths keeps the seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
 adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
@@ -14777,14 +14823,15 @@ profile, which runs along every subpath (the Width tool shows each subpath's poi
 stroked path or compound path, an Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
 stroke's current width in one undo step without opening Width Point Edit. On any path or compound path that has at least
-one closed subpath and a variable width profile, dragging a closed subpath's starting-point triangle (hold `Shift` to
-snap to path anchors and eighths; or call `stroke.widthProfile.setStart {id, start}`) shifts where the profile starts
-along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing its
-existing value succeeds without adding an undo step); open subpaths on the same path or compound path ignore
-`profileStart` and always run from `0`. Width-point `t` coordinates on closed subpaths are measured relative to the
-shifted profile (`(pathFraction - start) mod 1`), so after `start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places
-the width point at path fraction `0.35` (and targeting path fraction `0.1` requires `t: 0.85`). A path or compound path
-with no closed subpaths shows no start triangle and rejects `stroke.widthProfile.setStart`.
+one closed subpath and a variable width profile, `stroke.widthProfile.setStart {id, start}` shifts where the profile
+starts along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing
+its existing value succeeds without adding an undo step). With the `widthToolStartArrow` preference on, dragging a
+closed subpath's start arrow with the Width tool does the same (hold `Shift` to snap to path anchors and eighths). Open
+subpaths on the same path or compound path ignore `profileStart` and always run from `0`. Width-point `t` coordinates
+on closed subpaths are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
+`start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
+fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpaths shows no start arrow and rejects
+`stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
@@ -21976,8 +22023,8 @@ between two live rectangles with the same corner kinds and the same rotation and
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
 20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
-lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths with different anchor
-counts are matched by position ("How blends interpolate" below). Other pairs get up to 20,000 added anchors per
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths are matched by position
+even when their anchor counts are equal ("How blends interpolate" below). Equal-count polygons whose anchors are all corners keep their one-to-one corner correspondence. Other pairs get up to 20,000 added anchors per
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
 point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
 closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
@@ -22077,13 +22124,13 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 ```
 
 How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
-Two closed contours with different anchor counts are matched by position, which is VectorCraft's own rule: each is split
+Two closed contours are matched by position, including contours with equal anchor counts, which is VectorCraft's own rule: each is split
 where the other has an anchor in the same direction from its centroid, so a pie blended to a circle keeps its mouth where
 it is and a star blended to a circle does not turn. Corners up to a quarter turn apart that are each other's nearest pair
 up, and the places between two such pairs spread evenly from one to the next. A contour that turns back as it goes round
 its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
 from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
-other's nearest pair up with no split. A step of such a pair can have as many anchors as both contours together. When either contour
+other's nearest pair up with no split. Equal-count contours whose anchors are all corners retain their existing one-to-one corner rotation. A corner there is an anchor where the outline turns by more than 15 degrees, or any vertex between two straight sides, so two polygons with the same number of sides keep one anchor per vertex. A step of a position-matched pair can have as many anchors as both contours together. Freshly matched square/circle pairs can gain anchors and different intermediate geometry too. At an exact key, equal-count contours that gained splits recover their original anchors, except where a stroke needs a generated start point to keep its alignment. When a key has several contours that start at different places and a stroke that depends on them, such as one with dashes or a gradient along it, the stroke stays as drawn and the exact key has the contours as drawn too. Intermediate steps retain the prepared anchors. When either contour
 has more than 20,000 anchors, or an open contour pairs with a closed one, the contour with fewer anchors (an open
 contour's counted after it is folded out and back) gains up to 20,000 along its longest segments, and any still
 missing at its end.
@@ -22097,7 +22144,9 @@ on either key, is matched again. Making a blend of blends keeps each blend's mat
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
 Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
 whose stored match comes from a file written before they were matched by position are matched again, if both have 20,000
-anchors or fewer. When both keys consist entirely
+anchors or fewer.
+Valid stored equal-count matches without splits keep their original rotation, so opening an older blend does not silently change its correspondence. Newly generated equal-count splits are stored and reused like unequal-count splits; malformed splits or incompatible growth parts are matched again.
+When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
@@ -22369,7 +22418,7 @@ The first drag chooses the nearer row or column and keeps that choice until rele
 or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
 point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
 
-`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt}` exposes the same operation.
+`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt, drawn?: bool}` exposes the same operation.
 It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
 `tolerance` in both directions (default 0.1 pt, range 0.001–1 pt). This is an approximation for general curves,
 not exact reconstruction. The crossing line changes as its intersection moves. Point colors and opacity stay

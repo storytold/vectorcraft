@@ -24,7 +24,8 @@ use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
-use crate::meshedit::{MeshEdit, MeshGrab, grid_of, may_have_grid};
+use crate::drawn::on_canvas;
+use crate::meshedit::{MeshEdit, MeshGrab, drawn_grid, grid_of, may_have_grid};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -336,8 +337,10 @@ impl SlidePress {
             return None;
         }
         let node = cx.doc.node(grab.id)?;
-        let (lines, supported) = match &node.kind {
-            NodeKind::Mesh(mesh) if mesh.is_valid() && grab.index < mesh.points.len() => {
+        // The lines where the canvas draws them, as the pointer is.
+        let drawn = if matches!(node.kind, NodeKind::Mesh(_)) { drawn_grid(cx.doc, grab.id) } else { None };
+        let (lines, supported) = match drawn.as_deref() {
+            Some(mesh) if mesh.is_valid() && grab.index < mesh.points.len() => {
                 let (r, c) = (grab.index / (mesh.cols as usize + 1), grab.index % (mesh.cols as usize + 1));
                 let row = [(c > 0).then(|| mesh.edge_u(r, c - 1)), (c < mesh.cols as usize).then(|| mesh.edge_u(r, c))];
                 let column = [(r > 0).then(|| mesh.edge_v(r - 1, c)), (r < mesh.rows as usize).then(|| mesh.edge_v(r, c))];
@@ -409,13 +412,11 @@ impl MeshTool {
             let _ = self.edit.press(cx, &[slide.grab.id], slide.grab, slide.start, false);
             out.push(Action::Begin("Slide Mesh Point".into()));
         }
-        out.push(Action::Preview(
-            "object.mesh.slidePoint".into(),
-            json!({
-                "id": slide.grab.id.0, "index": slide.grab.index, "x": p.x, "y": p.y,
-                "line": if slide.along_row == Some(true) { "row" } else { "column" }
-            }),
-        ));
+        let params = json!({
+            "id": slide.grab.id.0, "index": slide.grab.index, "x": p.x, "y": p.y,
+            "line": if slide.along_row == Some(true) { "row" } else { "column" }
+        });
+        out.push(Action::Preview("object.mesh.slidePoint".into(), on_canvas(cx, [slide.grab.id], params)));
         Some(out)
     }
 
@@ -487,6 +488,9 @@ impl Tool for MeshTool {
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
+                    // The commands take the point where the object is stored. `object.mesh.addLine`
+                    // keeps a turned key where it is drawn, and a new mesh keeps the object's bounds.
+                    let p = crate::direct::to_stored(cx, id) * p;
                     match cx.doc.node(id).map(|n| &n.kind) {
                         Some(NodeKind::Mesh(_)) => {
                             let mut params = json!({"id": id.0, "x": p.x, "y": p.y, "tolerance": tol});
@@ -506,7 +510,7 @@ impl Tool for MeshTool {
                 }
                 vec![]
             }
-            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(p)).unwrap_or_default(),
+            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(cx, p)).unwrap_or_default(),
             PointerKind::Up => {
                 if let Some(slide) = self.slide.take() {
                     // A refused press may have come during an earlier slide, which the release commits.
@@ -531,7 +535,9 @@ impl Tool for MeshTool {
         let mut out = vec![];
         let editable = cx.editable_in_isolation();
         for id in cx.selection.objects.iter().filter(|id| editable(**id)) {
-            if let Some(NodeKind::Mesh(m)) = cx.doc.node(*id).map(|n| &n.kind) {
+            if cx.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)))
+                && let Some(m) = drawn_grid(cx.doc, *id)
+            {
                 out.push(Overlay::Path { path: m.lines().to_bezpath(), color: FEEDBACK, width: 1.0, dashed: false });
                 for q in &m.points {
                     out.push(Overlay::Anchor { p: q.p, color: FEEDBACK, filled: false, size: 5.0 });

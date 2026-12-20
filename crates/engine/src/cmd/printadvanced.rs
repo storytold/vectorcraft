@@ -52,15 +52,18 @@ pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[F
 pub(crate) struct PreparedNotes {
     /// Notes on the options, such as an image Print as Bitmap prints below its resolution.
     pub(crate) notes: Vec<String>,
-    /// What the printed art loses, such as an image that couldn't be decoded.
+    /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
+    /// distortion, which the job that prints the art cannot find in it.
     pub(crate) losses: Vec<String>,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
-/// added to `output.notes`, and the note on an image that couldn't be decoded and is missing from
-/// an image Print as Bitmap or the flattener makes where it shows on the printed sheets added to
-/// `output.losses`. When the sheets can't be laid out, a decode failure anywhere counts. `postscript`:
-/// the job prints PostScript, which prints the document's colors without the printer profile.
+/// added to `output.notes`. `output.losses` takes what the printed copy lost
+/// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
+/// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
+/// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
+/// `postscript`: the job prints PostScript, which prints the document's colors without the printer
+/// profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
@@ -76,7 +79,8 @@ pub(crate) fn prepare_noting(
     if !bitmap && flattener.is_none() {
         return Ok(None);
     }
-    let mut printed = vectorcraft_pdf::printed_document(doc, set);
+    let (mut printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
+    output.losses.extend(losses);
     if bitmap {
         let failed = vectorcraft_render::decode_failures();
         let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
