@@ -27,9 +27,17 @@ pub(crate) type Parent = Option<std::sync::Arc<winit::window::Window>>;
 #[derive(Default)]
 pub(crate) struct WindowsClipboardKeys {
     deferred: egui::ViewportIdMap<DeferredClipboardKeys>,
-    editor_copies: egui::ViewportIdMap<Option<Arc<clipboard::ClipboardStamp>>>,
+    editor_copies: egui::ViewportIdMap<EditorCopy>,
     native_pending: egui::ViewportIdMap<KeyReceipts>,
     native_ready: egui::ViewportIdMap<KeyReceipts>,
+}
+
+/// A Copy or Cut delivered to a text field or to a drawing tool's open value box.
+#[cfg(any(windows, test))]
+struct EditorCopy {
+    value_box: bool,
+    /// The clipboard once its text was published.
+    offer: Option<Arc<clipboard::ClipboardStamp>>,
 }
 
 #[cfg(any(windows, test))]
@@ -314,8 +322,8 @@ impl WindowsClipboardKeys {
     }
 
     pub(crate) fn publication_finished(&mut self, viewport: egui::ViewportId, offer: Option<clipboard::ClipboardStamp>) {
-        if let (Some(checkpoint), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
-            *checkpoint = Some(Arc::new(offer));
+        if let (Some(copy), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
+            copy.offer = Some(Arc::new(offer));
         }
     }
 
@@ -391,7 +399,7 @@ impl WindowsClipboardKeys {
                 (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
                     .then(|| PasteKey {
                         offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
-                        follows_copy: text_paste && follows_copy,
+                        follows_copy,
                     })
             })
             .collect();
@@ -442,8 +450,10 @@ impl WindowsClipboardKeys {
             ctx.request_repaint_of(viewport);
         }
         let typing = typing(raw);
-        if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
-            self.editor_copies.insert(viewport, None);
+        // The box can have opened since the keys arrived, so this reads it as the Copy or Cut is delivered.
+        let value_box = !typing && vectorcraft_ui_egui::VectorcraftApp::paste_origin(ctx).value_box;
+        if (typing || value_box) && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+            self.editor_copies.insert(viewport, EditorCopy { value_box, offer: None });
         }
         let canvas_offer =
             raw.events.iter().zip(&pastes).find_map(|(event, paste)| {
@@ -464,8 +474,10 @@ impl WindowsClipboardKeys {
         canvas_offer
     }
 
+    /// Gives the clipboard an [`EditorCopy`] published to the waiting pastes that follow it: a text field's to its own
+    /// paste keys, the value box's to every paste binding, since the box also takes Paste without Formatting.
     fn adopt_editor_copy(&mut self, viewport: egui::ViewportId) {
-        let Some(publication) = self.editor_copies.remove(&viewport) else { return };
+        let Some(copy) = self.editor_copies.remove(&viewport) else { return };
         let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
         for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
             if windows_clipboard_write(event).is_some() {
@@ -473,7 +485,8 @@ impl WindowsClipboardKeys {
             }
             let Some(paste) = paste else { continue };
             if paste.follows_copy
-                && let Some(offer) = &publication
+                && (copy.value_box || windows_text_paste_key(event))
+                && let Some(offer) = &copy.offer
             {
                 paste.offer = Some(Arc::clone(offer));
             }
