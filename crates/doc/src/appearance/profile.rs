@@ -725,20 +725,51 @@ fn loop_span_at(p: &[(f64, f64, f64)], ends: (usize, usize), k: isize, t: f64) -
     span_at(&window, 1, t)
 }
 
+/// Expand the consecutive `<= 1e-9` knot run containing `idx` and return `(before, after, left_end, right_start)`,
+/// preferring the nearest exact-duplicate sub-cluster (`<= 1e-12`) just as [`WidthProfile::step_clusters`] does.
+fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
+    let mut lo = idx;
+    while lo > 0 && (p[lo].0 - p[lo - 1].0).abs() <= 1e-9 {
+        lo -= 1;
+    }
+    let mut hi = idx;
+    while hi + 1 < p.len() && (p[hi + 1].0 - p[hi].0).abs() <= 1e-9 {
+        hi += 1;
+    }
+    let mut best_exact: Option<(usize, usize, f64)> = None;
+    let mut k = lo;
+    while k <= hi {
+        let t = p[k].0;
+        let mut m = k + 1;
+        while m <= hi && (p[m].0 - t).abs() <= 1e-12 {
+            m += 1;
+        }
+        if m - k > 1 {
+            let d = (u - t).abs();
+            if best_exact.is_none_or(|(_, _, bd)| d < bd) {
+                best_exact = Some((k, m, d));
+            }
+        }
+        k = m;
+    }
+    if let Some((k, m, _)) = best_exact {
+        return ((p[k].1, p[k].2), (p[m - 1].1, p[m - 1].2), k, m);
+    }
+    ((p[lo].1, p[lo].2), (p[hi].1, p[hi].2), lo, hi + 1)
+}
+
 /// Width limits `(before, after)` at `u` in `profile`, plus the slice bounds `(left_end, right_start)`
 /// for points strictly before and strictly after `u`. Prefers a cluster tightly at `u` (`<= 1e-9`)
-/// before falling back to a nearby knot within [`STEP`].
+/// before falling back to a nearby knot within [`STEP`], using [`cluster_at`] for both.
 fn split_limits(profile: &WidthProfile, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
     let p = &profile.points;
     let tight = p.partition_point(|q| q.0 < u - 1e-9);
-    if let Some(first) = p.get(tight).filter(|q| (q.0 - u).abs() <= 1e-9) {
-        let j = tight + p[tight..].partition_point(|q| q.0 - first.0 <= 1e-9) - 1;
-        return ((first.1, first.2), (p[j].1, p[j].2), tight, j + 1);
+    if p.get(tight).is_some_and(|q| (q.0 - u).abs() <= 1e-9) {
+        return cluster_at(p, tight, u);
     }
     let i = p.partition_point(|q| q.0 < u && (q.0 - u).abs() > STEP);
-    if let Some(first) = p.get(i).filter(|q| (q.0 - u).abs() <= STEP) {
-        let j = i + p[i..].partition_point(|q| q.0 - first.0 <= 1e-9) - 1;
-        return ((first.1, first.2), (p[j].1, p[j].2), i, j + 1);
+    if p.get(i).is_some_and(|q| (q.0 - u).abs() <= STEP) {
+        return cluster_at(p, i, u);
     }
     let v = profile.at(u);
     (v, v, i, i)
@@ -1113,6 +1144,30 @@ mod tests {
         let (l, r) = near.split_at(0.5);
         assert_eq!(l.points.last(), Some(&(1.0, 3.0, 3.0)));
         assert_eq!(r.points.first(), Some(&(0.0, 0.5, 0.25)));
+
+        // Consecutive-spacing clusters and exact-duplicate precedence match step_clusters.
+        let triple =
+            WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5000000008, 0.5, 0.5), (0.5000000016, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        let (l, r) = triple.split_at(0.5);
+        assert_eq!(l.points.last(), Some(&(1.0, 1.0, 1.0)));
+        assert_eq!(r.points.first(), Some(&(0.0, 0.0, 0.0)));
+
+        let separate = WidthProfile {
+            points: vec![
+                (0.0, 1.0, 1.0),
+                (0.125, 1.0, 1.0),
+                (0.125, 0.5, 0.5),
+                (0.125 + 5e-10, 0.5, 0.5),
+                (0.125 + 5e-10, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+            ],
+        };
+        let (l, r) = separate.split_at(0.125);
+        assert_eq!(l.points.last(), Some(&(1.0, 1.0, 1.0)));
+        assert_eq!(r.points.first(), Some(&(0.0, 0.5, 0.5)));
+        let (l, r) = separate.split_at(0.125 + 5e-10);
+        assert_eq!(l.points.last(), Some(&(1.0, 0.5, 0.5)));
+        assert_eq!(r.points.first(), Some(&(0.0, 0.0, 0.0)));
     }
 
     #[test]
