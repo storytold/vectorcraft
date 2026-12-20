@@ -1847,8 +1847,8 @@ fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
 }
 
 /// How the closed contours of two keys are matched, in the order the contours pair: as a stored
-/// match ([`BlendSpec::matches`]) says while its anchor counts, drawn winding, normalization, and fold
-/// hold, else by [`grow_by`] and [`best_rotation`]. Every match used is recorded in `used`.
+/// match ([`BlendSpec::matches`]) says while its picked starts, anchor counts, drawn winding,
+/// normalization, and fold hold, else by [`grow_by`] and [`best_rotation`]. Every match used is recorded in `used`.
 #[derive(Debug, Default)]
 struct Matcher<'a> {
     stored: BTreeMap<u32, &'a BlendMatch>,
@@ -1882,12 +1882,20 @@ impl<'a> Matcher<'a> {
         at
     }
 
-    /// The stored match for contour pair `at` with the same counts, winding, normalization, and fold.
-    fn next(&self, at: u32, anchors: [u32; 2], winding: [i8; 2], reversed: bool, fold: Option<BlendFold>) -> Option<&'a BlendMatch> {
-        self.stored
-            .get(&at)
-            .copied()
-            .filter(|m| m.anchors == anchors && m.winding.is_none_or(|old| old == winding) && m.reversed == reversed && m.fold == fold)
+    /// The stored match for contour pair `at` with the same picked starts, counts, winding,
+    /// normalization, and fold.
+    fn next(
+        &self,
+        at: u32,
+        picked: [Option<u32>; 2],
+        anchors: [u32; 2],
+        winding: [i8; 2],
+        reversed: bool,
+        fold: Option<BlendFold>,
+    ) -> Option<&'a BlendMatch> {
+        self.stored.get(&at).copied().filter(|m| {
+            m.picked == picked && m.anchors == anchors && m.winding.is_none_or(|old| old == winding) && m.reversed == reversed && m.fold == fold
+        })
     }
 }
 
@@ -2005,11 +2013,12 @@ impl PathPair {
             }
             let drawn = [sa.anchors.len(), sb.anchors.len()];
             let m = drawn[0].max(drawn[1]);
-            // Contours whose start is matched gain anchors as their stored match says, and the
-            // parts they are split into go with the match.
+            // Closed contours gain anchors as their stored match says, and the parts they are split
+            // into go with the match. A picked start stays first, so only its parts are stored.
             let matched = align_closed && !explicit;
             let anchors = match_counts(drawn);
-            let stored = if matched { matcher.next(at, anchors, winding, reversed, fold) } else { None };
+            let picked = [ka, kb].map(|k| k.map(|k| u32::try_from(k).unwrap_or(u32::MAX)));
+            let stored = if align_closed { matcher.next(at, picked, anchors, winding, reversed, fold) } else { None };
             let given = stored.map(|s| s.parts.as_slice());
             let parts = (grow_by(&mut sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(&mut sb, m, given.filter(|_| drawn[1] < drawn[0])));
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
@@ -2036,13 +2045,18 @@ impl PathPair {
                 }
                 (None, None) => {}
             }
-            if matched {
-                let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
+            let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
+            if matched || (align_closed && !parts.is_empty()) {
                 // A stored start indexes the anchors after its stored splits.
-                let stored = stored.filter(|m| m.parts == parts && (drawn[0] == drawn[1] || !parts.is_empty()));
-                let r = stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb));
+                let stored = stored.filter(|m| matched && m.parts == parts && (drawn[0] == drawn[1] || !parts.is_empty()));
+                let r = if matched {
+                    stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb))
+                } else {
+                    0
+                };
                 matcher.used.push(BlendMatch {
                     contour: at,
+                    picked,
                     anchors,
                     start: u32::try_from(r).unwrap_or(0),
                     reversed,
@@ -4481,18 +4495,23 @@ fn matched_pair<'a>(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), 
     (lerp, matcher)
 }
 
-/// Current member IDs for a positional pair, following the actual contour traversal, which can
-/// skip incompatible members or include collapsed counterparts. Returns `None` if the layout
-/// or member count has changed.
+/// The member IDs of the `new` copies of the `old` keys of `pair`, taken by position from the
+/// actual contour traversal, which can skip incompatible members or include collapsed
+/// counterparts. Returns `None` if the pair does not describe the old keys, or the copies have
+/// another layout.
 pub(crate) fn remapped_members(
-    a: &Node,
-    b: &Node,
+    old: [&Node; 2],
+    new: [&Node; 2],
     starts: (Option<usize>, Option<usize>),
     pair: &BlendPairMatches,
 ) -> Option<Vec<[Option<NodeId>; 2]>> {
-    let mut matcher = Matcher::with_stored(&pair.contours);
-    let _ = Lerp::matched(a, b, starts, false, &mut matcher);
-    (matcher.layout == pair.layout && matcher.members.len() == pair.members.len()).then_some(matcher.members)
+    let walked = |[a, b]: [&Node; 2]| {
+        let mut matcher = Matcher::with_stored(&pair.contours);
+        let _ = Lerp::matched(a, b, starts, false, &mut matcher);
+        (matcher.layout == pair.layout).then_some(matcher.members)
+    };
+    let members = walked(old).filter(|members| same_members(old[0], old[1], &pair.members, members))?;
+    walked(new).filter(|copied| copied.len() == members.len())
 }
 
 /// How a blend of `keys` matches each pair of neighboring keys' closed contours, for
@@ -6064,6 +6083,35 @@ mod tests {
         assert_eq!(step(&copies[0]), expected);
     }
 
+    /// A symbol's blend whose group keys have IDs of their own and whose members have none, or
+    /// share one, keeps its match when the document gives the members IDs.
+    #[test]
+    fn numbering_members_that_share_an_id_keeps_the_match_of_keys_with_their_own_ids() {
+        for shared in [0, 1] {
+            let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
+            let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            for key in &mut keys {
+                Arc::make_mut(&mut Arc::make_mut(key).children_mut().unwrap()[0]).id = NodeId(shared);
+            }
+            let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+            assert_eq!(spec.matches[0].members, [[Some(NodeId(shared)); 2]]);
+            for key in &mut keys {
+                Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+            }
+            let step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+            let expected = step(&keys, &spec);
+            assert_ne!(step(&keys, &plain), expected);
+            let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+            let mut doc = crate::Document::new(100.0, 100.0);
+            doc.symbols.push(crate::Symbol { name: "Blend".into(), art: Arc::new(blend), dynamic: false });
+            doc.fix_next_id();
+            let NodeKind::Blend { children, spec } = &doc.symbols[0].art.kind else { panic!("expected a blend") };
+            let members: Vec<_> = children.iter().map(|key| key.children().unwrap()[0].id).collect();
+            assert!(members[0] != members[1] && !members.contains(&NodeId(0)), "{members:?}");
+            assert_eq!(step(children, spec), expected, "members numbered {shared}");
+        }
+    }
+
     #[test]
     fn reid_keeps_group_matches_with_a_collapsed_counterpart() {
         let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
@@ -6175,6 +6223,37 @@ mod tests {
         assert_eq!(got.subpaths[0].anchors.len(), want.subpaths[0].anchors.len());
         for (g, w) in got.subpaths[0].anchors.iter().zip(&want.subpaths[0].anchors) {
             assert!((g.p - w.p).hypot() < 1e-6, "the step changed: {:?} against {:?}", g.p, w.p);
+        }
+    }
+
+    /// With a start picked on either key or both, the stretched blend still splits the sides it was
+    /// made with. The picked anchors stay paired, and another pick splits the sides again.
+    #[test]
+    fn a_non_uniform_resize_keeps_the_sides_that_gained_anchors_with_a_picked_start() {
+        let hexagon: Vec<Point> = (0..6).map(|i| Point::new(80.0 * (i as f64 * PI / 3.0).cos(), 80.0 * (i as f64 * PI / 3.0).sin())).collect();
+        let key = |id: u64, path: PathData, xf: Affine| Arc::new(Node::path(NodeId(id), path.transformed(xf), Appearance::default_art()));
+        let keys_at = |xf: Affine| {
+            vec![key(1, PathData::single(SubPath::polyline(&hexagon, true)), xf), key(2, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), xf)]
+        };
+        let keys = keys_at(Affine::IDENTITY);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let stretched = keys_at(wide);
+        for starts in [vec![None, Some(0)], vec![Some(2), None], vec![Some(4), Some(2)]] {
+            let plain = BlendSpec { starts: starts.clone(), ..Default::default() };
+            let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+            let stored = &spec.matches[0].contours[0];
+            assert_eq!((stored.picked, stored.start), ([starts[0], starts[1]], 0));
+            let fresh = blend_matches(&stretched, &plain);
+            assert_ne!(fresh[0].contours[0].parts, stored.parts, "{starts:?}: a blend made stretched splits other sides");
+            assert_eq!(blend_matches(&stretched, &spec), spec.matches, "{starts:?}: the stored splits are kept");
+            let (got, want) = (middle_step(&stretched, &spec), middle_step(&keys, &spec).transformed(wide));
+            assert_eq!(got.subpaths[0].anchors.len(), want.subpaths[0].anchors.len());
+            for (g, w) in got.subpaths[0].anchors.iter().zip(&want.subpaths[0].anchors) {
+                assert!((g.p - w.p).hypot() < 1e-6, "{starts:?}: the step changed: {:?} against {:?}", g.p, w.p);
+            }
+            let other = BlendSpec { starts: vec![Some(3), Some(3)], ..plain };
+            let moved = BlendSpec { matches: spec.matches, ..other.clone() };
+            assert_eq!(blend_matches(&stretched, &moved), blend_matches(&stretched, &other), "{starts:?}: another pick splits again");
         }
     }
 
@@ -6440,13 +6519,21 @@ mod tests {
     /// Out-of-order contours with the same counts and winding keep their own stored matches.
     #[test]
     fn stored_matches_are_indexed_by_contour() {
-        let matched =
-            |contour, start| BlendMatch { contour, anchors: [4, 4], start, reversed: false, winding: Some([1, 1]), fold: None, parts: vec![] };
+        let matched = |contour, start| BlendMatch {
+            contour,
+            picked: [None; 2],
+            anchors: [4, 4],
+            start,
+            reversed: false,
+            winding: Some([1, 1]),
+            fold: None,
+            parts: vec![],
+        };
         let contours = vec![matched(1, 3), matched(0, 2), matched(1, 1)];
         let pair = BlendPairMatches { keys: [NodeId(1), NodeId(2)], layout: vec![[4, 4]; 2], members: vec![], contours };
         let matcher = Matcher::with_stored(&pair.contours);
-        assert_eq!(matcher.next(0, [4, 4], [1, 1], false, None), Some(&pair.contours[1]));
-        assert_eq!(matcher.next(1, [4, 4], [1, 1], false, None), Some(&pair.contours[0]));
+        assert_eq!(matcher.next(0, [None; 2], [4, 4], [1, 1], false, None), Some(&pair.contours[1]));
+        assert_eq!(matcher.next(1, [None; 2], [4, 4], [1, 1], false, None), Some(&pair.contours[0]));
     }
 
     /// Turning the star a fifth of a turn keeps its anchor count, and the blend keeps the start it
@@ -6526,8 +6613,16 @@ mod tests {
     #[test]
     fn blend_matches_read_back_from_a_native_file() {
         let pair = |keys, layout, contours| BlendPairMatches { keys, layout, members: vec![], contours };
-        let matched =
-            BlendMatch { contour: 1, anchors: [10, 4], start: 7, reversed: true, winding: Some([1, -1]), fold: None, parts: vec![3, 2, 3, 2] };
+        let matched = BlendMatch {
+            contour: 1,
+            picked: [None, Some(2)],
+            anchors: [10, 4],
+            start: 7,
+            reversed: true,
+            winding: Some([1, -1]),
+            fold: None,
+            parts: vec![3, 2, 3, 2],
+        };
         let spec = BlendSpec {
             spacing: BlendSpacing::Steps(5),
             matches: vec![pair([NodeId(1), NodeId(2)], vec![[2, 2]], vec![]), pair([NodeId(2), NodeId(3)], vec![[2, 2], [10, 4]], vec![matched])],

@@ -21740,7 +21740,8 @@ changes which end an open contour folds from. Adding or removing a contour, chan
 or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
 stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
 on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
-matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again. When both keys consist entirely
+matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
+Contours with a picked start keep the segments they were split along too. When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the

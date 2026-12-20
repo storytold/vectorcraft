@@ -16152,8 +16152,16 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
     };
     // A stored start for the squares' contours; `with_spec` names the blend's keys in it.
     fn stored_start(start: u32) -> Vec<vectorcraft_doc::BlendPairMatches> {
-        let contours =
-            vec![vectorcraft_doc::BlendMatch { contour: 0, anchors: [4, 4], start, reversed: false, winding: None, fold: None, parts: vec![] }];
+        let contours = vec![vectorcraft_doc::BlendMatch {
+            contour: 0,
+            picked: [None; 2],
+            anchors: [4, 4],
+            start,
+            reversed: false,
+            winding: None,
+            fold: None,
+            parts: vec![],
+        }];
         vec![vectorcraft_doc::BlendPairMatches { keys: [vectorcraft_doc::NodeId(0); 2], layout: vec![[4, 4]], members: vec![], contours }]
     }
     type Make = Box<dyn Fn(&mut Document) -> Node>;
