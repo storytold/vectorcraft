@@ -101,7 +101,7 @@ pub(crate) fn picker_settings(app: &VectorcraftApp) -> FontPickerSettings {
 
 /// Writes back what the picker changed in `after` against `before`: the stars, and a Font Preview Size
 /// its row of buttons chose (written like Preferences does). Recents are not written: the font command a
-/// pick runs notes them.
+/// pick runs notes them, and Composite Fonts notes its picks when its OK is accepted.
 pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPickerSettings, after: FontPickerSettings) {
     if after.favorites != before.favorites {
         app.ui.favorite_fonts = after.favorites;

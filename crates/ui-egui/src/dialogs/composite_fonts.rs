@@ -139,11 +139,17 @@ struct PickerDraft {
     hold: PickerHold,
     before_settings: FontPickerSettings,
     before_filters: FontFilters,
+    /// The families picked for parts since the dialog opened, newest last. The cells list them as recent, and an
+    /// accepted OK records those its fonts use in the app's recent fonts.
+    picks: Vec<String>,
 }
 
 impl PickerDraft {
-    fn new(hold: PickerHold) -> Self {
-        Self { before_settings: hold.settings.clone(), before_filters: hold.filters.clone(), hold }
+    fn new(mut hold: PickerHold, picks: Vec<String>) -> Self {
+        for family in &picks {
+            hold.settings.note_recent(family);
+        }
+        Self { before_settings: hold.settings.clone(), before_filters: hold.filters.clone(), hold, picks }
     }
 }
 
@@ -153,7 +159,7 @@ struct PickerStore(Arc<Mutex<PickerDraft>>);
 
 impl PickerStore {
     fn new(hold: PickerHold) -> Self {
-        Self(Arc::new(Mutex::new(PickerDraft::new(hold))))
+        Self(Arc::new(Mutex::new(PickerDraft::new(hold, Vec::new()))))
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut PickerDraft) -> R) -> R {
@@ -184,7 +190,25 @@ impl PickerStore {
         changed(&mut target.properties.case, before_filters.properties.case, filters.properties.case);
         changed(&mut target.properties.figures, before_filters.properties.figures, filters.properties.figures);
         let hold = crate::font_menu::hold(app);
-        self.with(|d| *d = PickerDraft::new(hold));
+        self.with(|d| *d = PickerDraft::new(hold, std::mem::take(&mut d.picks)));
+    }
+
+    /// Remember `family`, picked for a part, as the newest of this dialog's picks.
+    fn note_pick(&self, family: &str) {
+        self.with(|d| {
+            d.picks.retain(|picked| picked != family);
+            d.picks.push(family.to_owned());
+        });
+    }
+
+    /// Record the picks that a part of the accepted `fonts` uses in the app's recent fonts.
+    fn record_recents(&self, app: &mut VectorcraftApp, fonts: &[CompositeFont]) {
+        let used = |family: &str| {
+            fonts.iter().any(|f| CharClass::ALL.iter().map(|c| f.parts.get(*c)).chain(f.custom.iter().map(|s| &s.part)).any(|p| p.font == family))
+        };
+        for family in self.with(|d| d.picks.clone()).iter().filter(|family| used(family)) {
+            app.note_recent_font(family);
+        }
     }
 }
 
@@ -269,7 +293,11 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         move |app, (document, fonts)| {
             store.flush(app);
             match app.session.active().filter(|active| active.uid == document.0) {
-                Some(active) if active.reverts == document.1 => app.run(COMMAND, json!({ "fonts": fonts })).map(|_| ()),
+                Some(active) if active.reverts == document.1 => {
+                    app.run(COMMAND, json!({ "fonts": fonts }))?;
+                    store.record_recents(app, fonts);
+                    Ok(())
+                }
                 Some(_) => Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned()),
                 None => Err(tl!("Composite Fonts can only change the document where it was opened.").to_owned()),
             }
@@ -577,6 +605,7 @@ impl CompositeFontsDialog {
                     return;
                 }
                 part.style = style.unwrap_or_else(|| db.styles(&family).first().cloned().unwrap_or_else(|| "Regular".into()));
+                self.hold.note_pick(&family);
                 part.font = family;
             }
             PartEdit::Style(style) => part.style = style,

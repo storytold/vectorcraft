@@ -101,6 +101,44 @@ fn cell_preferences_survive_cancel_and_reopen_before_the_pump() {
     cancel(&mut app);
 }
 
+/// Picks `family` for the part of `class` as the cell's picker does: the store's recents first, then the part.
+fn pick(app: &mut VectorcraftApp, class: CharClass, family: &str) {
+    dialog(app, |d| {
+        let mut settings = d.hold.settings();
+        settings.note_recent(family);
+        d.hold.set_settings(settings);
+        d.edit_part(row(class), PartEdit::Font(family.into(), None));
+    });
+}
+
+/// A picked family stays in the cells' Recent list after the pump, and becomes a recent font of the app only with OK.
+#[test]
+fn cell_picks_stay_recent_and_ok_records_the_used_ones() {
+    let mut app = app();
+    app.ui.recent_fonts = vec!["Inter".into()];
+    let context = ctx(&app);
+    open(&mut app).unwrap();
+    new_font(&mut app);
+    pick(&mut app, CharClass::Roman, "JetBrains Mono");
+    crate::dialogs::host::pump(&mut app, &context);
+    assert_eq!(dialog(&mut app, |d| d.hold.settings().recent), ["JetBrains Mono", "Inter"], "the pick stays recent in the dialog");
+    assert_eq!(app.ui.recent_fonts, ["Inter"], "no font is applied before OK");
+    cancel(&mut app);
+    assert_eq!(app.ui.recent_fonts, ["Inter"], "Cancel applies no font");
+
+    open(&mut app).unwrap();
+    assert_eq!(dialog(&mut app, |d| d.hold.settings().recent), ["Inter"], "a reopened dialog does not list the canceled pick");
+    new_font(&mut app);
+    new_set(&mut app);
+    // The Kana pick is replaced before OK, so no part uses it. The custom set's row follows the classes.
+    pick(&mut app, CharClass::Kana, "Discarded Family");
+    pick(&mut app, CharClass::Kana, "Source Serif 4");
+    crate::dialogs::host::pump(&mut app, &context);
+    dialog(&mut app, |d| d.edit_part(CharClass::ALL.len(), PartEdit::Font("JetBrains Mono".into(), None)));
+    ok(&mut app).unwrap();
+    assert_eq!(app.ui.recent_fonts, ["JetBrains Mono", "Source Serif 4", "Inter"], "OK records the picks its fonts use, newest first");
+}
+
 /// An idle draft cannot overwrite preferences changed elsewhere, and enabling Document loads its family set.
 #[test]
 fn picker_store_refreshes_external_preferences_and_document_families() {
