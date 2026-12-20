@@ -293,6 +293,8 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let doc = within.map_or(self.doc, |(_, read)| read);
             let extras = n.extras();
             let changed = format!("{:?}{}", extras.symbol_overrides, extras.repeater_color.is_some());
+            // The parts between 9-slice guides are each scaled by their own factors.
+            let bent = Bent { uneven: bent.uneven || doc.symbol_nine_slice(name).is_some(), ..bent };
             bent.depth > 0
                 && self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), changed, bent))
                 && doc

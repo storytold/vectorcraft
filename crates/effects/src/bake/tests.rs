@@ -1983,6 +1983,9 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         art.walk(&mut |n| left |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })));
         assert_eq!(left, !bent && what.contains("stroke"), "the pattern of {what} in the expanded art");
     }
+    d.set_symbol_nine_slice("Type", Some(Default::default()));
+    let sliced = Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: "Type".into(), xf: even });
+    assert!(found(&d, &envelope(sliced, true)), "in the stroke of type that 9-slice guides can scale unevenly");
     let hidden = WrittenArt { hidden: true, ..Default::default() };
     let tiled = envelope(square(paint("Hidden"), Paint::None, None), true);
     assert!(holds_distorted_repeater(&d, &tiled, hidden), "a writer that writes hidden objects");
