@@ -286,6 +286,16 @@ fn gradient_commands_refuse_a_name_that_is_not_a_string() {
     s.replay("paint.editGradient", &json!({"kind": null, "mode": null, "strokeMode": null, "angle": 45})).unwrap();
     let g = fill_gradient(&s, id);
     assert_eq!((g.gradient.kind, g.angle), (GradientKind::Radial, 45.0));
+    // Nor are they, or the number and switches, another edit beside a saved step's `stop`.
+    for key in ["kind", "mode", "strokeMode", "angle", "reverse", "dither", "skipFreeform"] {
+        let mut p = json!({"stop": {"index": 0, "opacity": 50}});
+        p[key] = json!(null);
+        assert!(s.execute("paint.editGradient", &p).is_err(), "a null `{key}` in a new command");
+        assert_eq!(fill_gradient(&s, id).gradient.stops[0].opacity, 1.0, "{key}");
+        s.replay("paint.editGradient", &p).unwrap_or_else(|e| panic!("a saved null `{key}`: {e}"));
+        assert_eq!(fill_gradient(&s, id).gradient.stops[0].opacity, 0.5, "{key}");
+        s.execute("paint.editGradient", &json!({"stop": {"index": 0, "opacity": 100}})).unwrap();
+    }
 }
 
 #[test]

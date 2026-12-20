@@ -1351,6 +1351,18 @@ pub(super) fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cm
     edits_stroke(s, p, item, !s.fill_active, cmd)
 }
 
+/// `p` without those of `keys` that it gives as null.
+fn without_nulls<'a>(p: &'a Value, keys: &[&str]) -> std::borrow::Cow<'a, Value> {
+    if !keys.iter().any(|k| p.get(*k).is_some_and(Value::is_null)) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    let mut p = p.clone();
+    if let Some(params) = p.as_object_mut() {
+        params.retain(|key, value| !(value.is_null() && keys.contains(&key.as_str())));
+    }
+    std::borrow::Cow::Owned(p)
+}
+
 /// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
 /// new paint to it. A stop-only edit leaves rows without a gradient unchanged.
 fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1369,6 +1381,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke = gradient_edits_stroke(s, p, item, C)?;
     check_switches(p, &["reverse", "dither", "skipFreeform"], C)?;
     check_numbers(p, &["angle"], C)?;
+    // The checks above pass a null only in a saved step, where it reads as left out.
+    let p = &without_nulls(p, &["kind", "mode", "strokeMode", "angle", "reverse", "dither", "skipFreeform"]);
     let item = item.of_kind(s, !stroke);
     let type_paths = if for_tool.is_none() { super::typepath::gradient_targets(s, p)? } else { vec![] };
     let (ids, skipped) = if type_paths.is_empty() { item.targets_and_skipped(s, p, !stroke)? } else { (type_paths.clone(), false) };
