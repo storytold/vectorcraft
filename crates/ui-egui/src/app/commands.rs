@@ -151,6 +151,35 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
 
 #[cfg(test)]
 #[test]
+fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
+    use serde_json::json;
+
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let params = json!({"commands": [
+        {"command": "dataset.select"},
+        {"command": "object.expand"},
+        {"command": "text.rescanFonts"}
+    ]});
+    let mut reply = json!({"warning": warning, "results": [
+        {"warning": "Data Set 1 was applied"},
+        {"warning": "Unrelated later warning"},
+        {"warning": warning}
+    ]});
+    let expected = vec!["Data Set 1 was applied", warning];
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("command.batch", &params, &reply, before, false);
+    assert_eq!(app.ui.status, expected.join("; "));
+
+    reply["results"] = json!([{}, {}, {}]);
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "command.batch")));
+    reply["results"][0] = json!({"warning": warning});
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "dataset.select")));
+}
+
+#[cfg(test)]
+#[test]
 fn command_status_warning_stays_english_until_drawn() {
     use crate::i18n::{self, Lang, LangExt};
 
