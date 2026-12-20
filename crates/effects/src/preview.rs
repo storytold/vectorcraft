@@ -36,7 +36,7 @@
 //! [`spread_stack`]). [`visual_bounds`] and [`bounds_in`] measure the art without raster effects.
 //! In one object, the art of at most 4,096 symbol instances is measured with its geometry, 3D and
 //! raster effects and trimmed strokes, and the other instances in it are measured without them.
-//! Instances whose raster effects reach equally far count once for them ([`Drawn::measure_symbol_art`]).
+//! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]).
 //! [`bounds_of_with`], [`oriented_bounds_with`] and [`anchor_bounds_with`] measure as these do and,
 //! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
 //! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
@@ -819,6 +819,8 @@ struct Drawn<'s, 'd> {
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, Painted>>,
     left: Cell<usize>,
+    /// Whether an instance was refused because none were `left`.
+    ran_out: Cell<bool>,
     /// Whether [`Self::raster_extent`] is measuring the art that a symbol instance places.
     in_symbol_art: Cell<bool>,
     three_d: bool,
@@ -833,6 +835,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             symbol_checks: RefCell::default(),
             symbol_paint: RefCell::default(),
             left: Cell::new(MAX_INSTANCES),
+            ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
             three_d: true,
             trim: stroke::trims_inner_lobes(),
@@ -857,15 +860,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// `pass`, which measures an object once more, with an allowance of [`MAX_INSTANCES`] of its own.
     fn apart<T>(&self, pass: impl FnOnce() -> T) -> T {
-        let left = self.left.replace(MAX_INSTANCES);
+        let (left, ran_out) = (self.left.replace(MAX_INSTANCES), self.ran_out.get());
         let out = pass();
         self.left.set(left);
+        // The pass runs out at the same instance wherever the object is measured.
+        self.ran_out.set(ran_out);
         out
     }
 
     fn charge_instance(&self) -> Option<()> {
         let Some(left) = self.left.get().checked_sub(1) else {
             self.symbols.mark_preview_work_limit();
+            self.ran_out.set(true);
             return None;
         };
         self.left.set(left);
@@ -1056,9 +1062,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
             Some(painted) => painted,
             None => {
                 let at_origin = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: xf.with_translation(Vec2::ZERO) });
-                let painted = paint(&at_origin, a.with_translation(Vec2::ZERO))?;
-                // With no instances left, some in the art may have been measured without their effects.
-                if self.left.get() > 0 {
+                let outer = self.ran_out.replace(false);
+                let painted = paint(&at_origin, a.with_translation(Vec2::ZERO));
+                // Past the limit, some instances in the art were measured without their effects.
+                let complete = !self.ran_out.get();
+                self.ran_out.set(outer || !complete);
+                let painted = painted?;
+                if complete {
                     self.symbol_paint.borrow_mut().insert(key, painted);
                 }
                 painted

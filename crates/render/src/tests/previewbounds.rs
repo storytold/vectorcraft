@@ -615,6 +615,23 @@ fn many_instances_measure_the_effects_in_their_art() {
 }
 
 #[test]
+fn an_instance_like_the_last_one_the_limit_allows_is_measured() {
+    // 4,096 instances at different scales, then one like the last of them, 100 pt to its right.
+    let mut d = doc();
+    let art = with(square(&mut d, 0.0, 0.0, 10.0), &[shadow(50.0, 0.0)]);
+    d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    let scale = |i: usize| 1.0 + i as f64 / 4096.0;
+    let placed = (0..4096).map(|i| Affine::scale(scale(i))).chain([Affine::translate((100.0, 0.0)) * Affine::scale(scale(4095))]);
+    let members = placed.map(|xf| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf })).collect();
+    let g = group(&mut d, members);
+    let id = insert(&mut d, g);
+    let measure = effects::preview::Measure { preview: true, glyphs: false };
+    let measured = effects::preview::checked_bounds_of_with(&d, &[id], measure).ok().flatten().unwrap();
+    let side = 10.0 * scale(4095);
+    assert!(near(measured, Rect::new(0.0, 0.0, 150.0 + side, side), 1e-6), "{measured:?}");
+}
+
+#[test]
 fn rows_at_zero_opacity_cast_nothing() {
     let faded = |d: &mut Document, fill: bool, stroke: bool| {
         let ap = Appearance::basic(black(), black(), 10.0);
