@@ -22,9 +22,9 @@ use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_c
 use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
-    MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults,
-    collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv,
-    validate_character_set, validate_png_sample, validate_web_sample, web_package,
+    MAX_FONT_FEATURE_FILE_BYTES, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set, character_set_coverage,
+    collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
+    spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
@@ -415,6 +415,97 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_d
 }
 
 impl Studio {
+    fn feature_file_params(&self) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space,
+            "margin": self.margin, "features": self.features, "pairs": self.pairs
+        })
+    }
+
+    fn import_feature_file(&self, app: &mut VectorcraftApp) -> Result<(), String> {
+        const COMMAND: &str = "document.importFontFeatures";
+        if !file_asks::can(app, PickKind::Open) {
+            return Err("No file picker is available.".into());
+        }
+        app.ui.font_import_error = None;
+        let params = self.feature_file_params();
+        let document = app.session.active().map(|st| (st.uid, st.revision));
+        let uid = self.uid;
+        let request = PickRequest::open("OpenType features").filter("OpenType Features", &["fea"]);
+        let pending = file_asks::ask_reading_at_most(app, request, MAX_FONT_FEATURE_FILE_BYTES, Owner::Free, move |app, picked| {
+            let result = (|| {
+                if let Picked::Failed(error) = &picked {
+                    return Err(error.clone());
+                }
+                let Some(mut input) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
+                if app.session.tool_editing()
+                    || app.session.active().map(|st| (st.uid, st.revision)) != document
+                    || app.ui.font_studio.as_ref().filter(|s| s.open && s.uid == uid).is_none_or(|s| s.feature_file_params() != params)
+                {
+                    return Err("The font project changed. Import the feature file again.".into());
+                }
+                input.extend(params.as_object().ok_or("Missing feature file settings.")?.clone());
+                let result = app.run(COMMAND, input.into())?;
+                let features = serde_json::from_value(result["features"].clone()).map_err(|e| e.to_string())?;
+                let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?.to_owned();
+                let studio = app.ui.font_studio.as_mut().ok_or("The font project closed.")?;
+                studio.features = features;
+                studio.pairs = pairs;
+                studio.preview = None;
+                studio.spacing = None;
+                studio.checked_format = None;
+                studio.suggestion = None;
+                studio.clear_specimen_notice();
+                Ok(result)
+            })();
+            if let Err(error) = &result {
+                show_in_panel(app, COMMAND, error);
+            }
+            result
+        });
+        if pending.is_null() {
+            return Err("No file picker is available.".into());
+        }
+        Ok(())
+    }
+
+    fn export_feature_file(&self, app: &mut VectorcraftApp) -> Result<(), String> {
+        const COMMAND: &str = "document.exportFontFeatures";
+        app.ui.font_import_error = None;
+        let mut params = self.feature_file_params();
+        let result = app.run(COMMAND, params.clone())?;
+        let source = result["source"].as_str().ok_or("Missing feature file text.")?;
+        let request =
+            PickRequest::save("OpenType features").file_name("features.fea").suggested_extension("fea").filter("OpenType Features", &["fea"]);
+        if app.files_host().files().browser_saves() {
+            file_asks::save_with_failures(app, request, source.as_bytes().to_vec(), Owner::Free, |app, picked| {
+                if let Picked::Failed(error) = picked {
+                    show_in_panel(app, COMMAND, &error);
+                    return Err(error);
+                }
+                Ok(serde_json::Value::Null)
+            });
+        } else {
+            let document = app.session.active().map(|st| (st.uid, st.revision));
+            crate::io::save::ask_save_path(
+                app,
+                request,
+                Owner::Document,
+                ("fea".to_string(), |_| false),
+                |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
+                Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, error)),
+                move |app, path| {
+                    if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                        return Err("The font project changed. Export the feature file again.".into());
+                    }
+                    params["path"] = path.into();
+                    app.run(COMMAND, params)
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
         let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
@@ -520,6 +611,12 @@ impl Studio {
     fn build(&mut self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
+        }
+        if ext == "fea-import" {
+            return self.import_feature_file(app);
+        }
+        if ext == "fea-export" {
+            return self.export_feature_file(app);
         }
         if ext == "csv" && app.files_host().files().browser_saves() {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
@@ -1787,6 +1884,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             (jump, add) = coverage_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("OpenType features"), |ui| {
                 ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Import Feature File…")).clicked() {
+                        action = Some("fea-import");
+                    }
+                    if ui.button(tr("Export Feature File…")).clicked() {
+                        action = Some("fea-export");
+                    }
+                });
                 let f = &mut s.features;
                 for (title, field) in [
                     ("Ligatures (fi=ﬁ)", &mut f.ligatures),
@@ -2227,6 +2332,44 @@ mod tests {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn feature_file_picker_updates_only_the_original_unchanged_draft_and_exports_it() {
+        let mut app = app_with_artboards(&[Rect::new(350., 0., 625., 275.)]);
+        let uid = app.session.active().unwrap().uid;
+        let revision = app.session.active().unwrap().revision;
+        let picker = crate::tests::picks::scripted_browser(&mut app);
+        let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+        studio.perform_action(&mut app, "fea-import");
+        app.ui.font_studio = Some(studio);
+        assert_eq!(picker.requests()[0].filters[0].extensions, ["fea"]);
+        picker.answer_contents(&[("rules.fea", b"feature kern { pos A V -80; } kern;")]);
+        file_asks::poll(&mut app);
+        let mut studio = app.ui.font_studio.take().unwrap();
+        assert_eq!(studio.pairs, "AV -80");
+        assert_eq!(app.session.active().unwrap().revision, revision);
+        assert!(!app.session.active().unwrap().doc.unknown.contains_key(KEY));
+
+        studio.perform_action(&mut app, "fea-export");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        app.ui.font_studio = Some(studio);
+        picker.answer_saved("rules.fea", None);
+        file_asks::poll(&mut app);
+        let exported = String::from_utf8(picker.file("rules.fea").unwrap()).unwrap();
+        let mut roundtrip = app.ui.font_studio.as_ref().unwrap().feature_file_params();
+        roundtrip["source"] = serde_json::json!(exported);
+        let imported = app.run("document.importFontFeatures", roundtrip).unwrap();
+        assert_eq!(imported["pairs"], "AV -80");
+
+        let mut studio = app.ui.font_studio.take().unwrap();
+        studio.perform_action(&mut app, "fea-import");
+        studio.pairs = "AV -30".into();
+        app.ui.font_studio = Some(studio);
+        picker.answer_contents(&[("rules.fea", b"feature kern { pos A V -90; } kern;")]);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().pairs, "AV -30");
+        assert!(app.ui.font_import_error.as_deref().unwrap().contains("font project changed"));
     }
 
     #[test]

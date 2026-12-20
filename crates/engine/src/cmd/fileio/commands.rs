@@ -95,6 +95,24 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::font_export::save_settings
         ),
         cmd!(
+            query "document.importFontFeatures",
+            "Import Font Features",
+            [],
+            None,
+            "{source | path | name | dataBase64, sequence?, baseline?, pairs?, autoSpace?, margin?, features?} reads a UTF-8 OpenType feature file of at most 2 MiB and returns {features, pairs} as an editable draft. Supported blocks are liga, salt, smcp, calt, kern and ss01 through ss20. Named blocks replace those settings, including empty blocks, and other settings are preserved. Glyphs must map to project artboards. Unsupported rules are refused. Omitted settings use saved values. Use document.setFontSettings to save the returned draft.",
+            has_doc,
+            crate::font_export::import_feature_file
+        ),
+        cmd!(
+            query "document.exportFontFeatures",
+            "Export Font Features",
+            [],
+            None,
+            "{path?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?, acknowledgeLoss?} exports a UTF-8 OpenType feature file using the supported editable layout rules and mapped glyph production names. Omitted settings use saved values. With no path returns {source, bytes}; otherwise saves the feature file and reports the output path and byte count. Unsupported authored layout rules are refused.",
+            has_doc,
+            crate::font_export::export_feature_file
+        ),
+        cmd!(
             query "document.suggestKerning",
             "Suggest Kerning",
             [],

@@ -129,6 +129,24 @@ metrics to the outline width rounded up to a whole unit plus `margin` on
 each side. The margin accepts integers from 0 to 500 and defaults to 50.
 The original artwork stays in place.
 
+In **Create Font**, open **OpenType features** and choose **Import Feature File**
+or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
+blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
+Each block in an import replaces that block's draft rules; omitted blocks and
+other font settings stay intact. Imported rules use glyphs mapped to artboards,
+and unsupported rules are refused. Export writes production glyph names.
+
+Automation uses `document.importFontFeatures` with `source` text, `path`, or a
+file `name` and `dataBase64`. It returns the validated `features` and `pairs` for
+the draft; pass the returned `features` and `pairs` (and any other draft options)
+to subsequent imports or exports. Omitted options read the saved font settings.
+To save the draft, pass the returned `features` and `pairs` to
+`document.setFontSettings` along with the other font settings you want to retain.
+The command replaces the saved settings; leaving out these fields loses the draft rules.
+`document.exportFontFeatures` reads the draft or saved settings, returns `source`
+and `bytes` when no `path` is given, or writes a feature file at that path.
+Export refuses unsupported authored layout rules rather than omitting them.
+
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 `autoSpace`, `margin`, `features` and `gap`. The target gap accepts integers
@@ -18779,7 +18797,16 @@ It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity 
 mask and effects. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
-glyph.
+glyph. Type on a perspective plane is outlined as it is drawn on the plane, also while Edit Text shows it flat, and the
+group is attached to the same plane. The visible geometry effects of such type are applied to the paths before the
+projection instead of staying live on the group, with one path for the glyphs of each run of characters instead of one
+per glyph, and its hidden ones are left out. Create Outlines and Expand refuse if the type object's geometry effects
+are too complex to apply in full or their plug-in fails, is missing or is turned off, leaving the type editable.
+A fill or stroke of such type with a random Transform effect has its
+geometry effects applied too. Its inline graphics become symbol instances drawn on the plane: a Transform effect moves
+them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
+type becomes its flat outlines, which are what it clips by. Type with a visible 3D effect is drawn from its flat
+outlines and keeps those outlines and the live effect.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of

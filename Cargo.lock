@@ -1628,6 +1628,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-font-features"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=48083dd36e06fd27bea8f64c15627e7e7fa20ffc#48083dd36e06fd27bea8f64c15627e7e7fa20ffc"
+
+[[package]]
 name = "craft-font-info"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=48083dd36e06fd27bea8f64c15627e7e7fa20ffc#48083dd36e06fd27bea8f64c15627e7e7fa20ffc"
@@ -8733,6 +8738,7 @@ dependencies = [
  "craft-docpath",
  "craft-dwg",
  "craft-font-catalog",
+ "craft-font-features",
  "craft-font-store",
  "craft-geom",
  "craft-image-codecs",
