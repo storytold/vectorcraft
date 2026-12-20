@@ -381,6 +381,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
+    (
+        "taskBarPaintPopover",
+        "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
+    ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (
         "toolStripsInRow",

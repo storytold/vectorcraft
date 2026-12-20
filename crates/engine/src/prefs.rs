@@ -362,6 +362,8 @@ pub struct Prefs {
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
+    /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
+    pub task_bar_paint_popover: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
@@ -910,6 +912,7 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
+            task_bar_paint_popover: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
             ui_tool_icons: s("classic"),
