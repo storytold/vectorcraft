@@ -233,7 +233,8 @@ pub(super) fn visual_path_bounds(
                 && !item.paint().is_none()
                 && let Some(slot) = items.get_mut(j)
             {
-                let bytes = crate::lru::path_bytes(&ig) + std::mem::size_of::<BezPath>() + std::mem::size_of::<effects::Carry>() + c.allocated_bytes();
+                let bytes =
+                    crate::lru::path_bytes(&ig) + std::mem::size_of::<BezPath>() + std::mem::size_of::<effects::Carry>() + c.allocated_bytes();
                 // Bound retained geometry as each item is evaluated. A later item may need
                 // more room than remains; drawing that item simply takes the ordinary route.
                 if bytes <= **remaining {

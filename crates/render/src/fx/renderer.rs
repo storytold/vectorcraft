@@ -488,7 +488,10 @@ impl Renderer {
             self.measured_bytes += bytes;
             self.measured_fx_geom.insert(
                 key,
-                (FxGeom { node: a.clone(), g: Arc::new(bp), lobe_fallback: false, carried: None, items, painted_bounds: None, stamp: self.stamp }, bytes),
+                (
+                    FxGeom { node: a.clone(), g: Arc::new(bp), lobe_fallback: false, carried: None, items, painted_bounds: None, stamp: self.stamp },
+                    bytes,
+                ),
             );
         }
         Some(bounds.map(|b| {
