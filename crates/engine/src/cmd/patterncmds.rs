@@ -9,7 +9,7 @@
 //! **Repeat** objects are live nodes (`NodeKind::Repeat`) holding the source art and the
 //! arrangement; `vectorcraft_doc::pattern` evaluates the instances.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
@@ -1091,16 +1091,20 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
+fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
+    let original = n.id;
     n.id = d.alloc_id();
+    if let Some(copies) = tracked.get_mut(&original) {
+        copies.push(n.id);
+    }
     mark_placed_sample(n, placed);
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(c), placed);
+            fix_ids(d, Arc::make_mut(c), placed, tracked);
         }
     });
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        fix_ids(d, Arc::make_mut(&mut mask.art), placed);
+        fix_ids(d, Arc::make_mut(&mut mask.art), placed, tracked);
     }
 }
 
@@ -1178,8 +1182,14 @@ impl<'a> RepeatExpansion<'a> {
 
     /// Install the completed subtree at the original Repeat's ID and position.
     pub(super) fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+        self.replace_tracking(d, id, nested, &mut HashMap::new())
+    }
+
+    /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
+    /// Flattening a selected descendant uses one placement for all selected source roots.
+    pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
         let Some(n) = d.node(id).cloned() else { return Ok(()) };
-        let mut art = self.copies(d, &n)?;
+        let mut art = self.copies(d, &n, tracked)?;
         self.finish_copies(d, &mut art, nested, 0)?;
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         d.remove(id)?;
@@ -1193,12 +1203,12 @@ impl<'a> RepeatExpansion<'a> {
 
     /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
     /// attributes ([`super::live::keep_own_look`]).
-    fn copies(&mut self, d: &mut Document, n: &Node) -> Result<Node> {
+    fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
         let (mut group, _) = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left)
             .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
         super::live::keep_own_look(n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(child), self.placed);
+            fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
         Ok(group)
     }
@@ -1231,7 +1241,7 @@ impl<'a> RepeatExpansion<'a> {
             if !nested {
                 return Ok(());
             }
-            *art = self.copies(d, art)?;
+            *art = self.copies(d, art, &mut HashMap::new())?;
         }
         for child in art.children_mut().into_iter().flatten() {
             self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1)?;

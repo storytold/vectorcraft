@@ -385,6 +385,8 @@ pub(super) struct Kept {
     steps: Vec<Step>,
     /// The outer Repeat objects whose source type must be outlined after placing their copies.
     outline_repeats: Vec<NodeId>,
+    /// Whether outlining any of this root's type can change Repeat placement.
+    outlines_unclipped_text: bool,
     /// The objects with overprints, each with the type or leaf shape that holds it (itself
     /// included) when a step replaces that.
     overprinted: Vec<(NodeId, Option<NodeId>)>,
@@ -427,6 +429,7 @@ impl Kept {
             shown_strokes: vec![],
             steps: vec![],
             outline_repeats: vec![],
+            outlines_unclipped_text: false,
             overprinted: vec![],
             opaque: vec![],
         };
@@ -480,6 +483,7 @@ impl Kept {
                     self.shown_text.push(n.id);
                 }
                 self.steps.push(Step::Text { id: n.id, leaf: at.leaf });
+                self.outlines_unclipped_text |= !clipping;
                 if let Some(repeat) = repeat
                     && self.outline_repeats.last() != Some(&repeat)
                 {
@@ -520,6 +524,71 @@ impl Kept {
             self.visit(c, o, inside);
         }
     }
+}
+
+/// The outer geometry-dependent Repeat containing a selected source object, if any. A Mirror
+/// has a fixed axis.
+fn source_repeat(d: &Document, id: NodeId) -> Option<NodeId> {
+    let ancestors = d.ancestry(id)?;
+    ancestors.into_iter().take_while(|ancestor| *ancestor != id).find(|ancestor| {
+        d.node(*ancestor).is_some_and(|n| {
+            matches!(&n.kind, NodeKind::Repeat(spec) if !matches!(spec.kind, vectorcraft_doc::pattern::RepeatKind::Mirror { .. }))
+        })
+    })
+}
+
+/// Place a Repeat holding selected source roots before editing its type. All selected roots in
+/// the same Repeat follow their corresponding placed copies, including roots that do not need
+/// type outlines. Unselected siblings stay unchanged. Repeat the operation for nested Repeats,
+/// with the existing single generation budget for the whole Flatten Transparency edit.
+fn place_selected_repeat_sources(
+    d: &mut Document,
+    mut work: Vec<Kept>,
+    o: &FlattenOptions,
+    expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+) -> Result<Vec<Kept>> {
+    while work.iter().any(|k| k.outlines_unclipped_text) {
+        let ancestors: Vec<_> = work.iter().map(|k| source_repeat(d, k.id)).collect();
+        let repeats: HashSet<_> = work
+            .iter()
+            .zip(&ancestors)
+            .filter(|(k, ancestor)| ancestor.is_some() && k.outlines_unclipped_text && !super::in_clipping_path(d, k.id))
+            .filter_map(|(_, id)| *id)
+            .collect();
+        if repeats.is_empty() {
+            break;
+        }
+        let mut by_repeat = std::collections::BTreeMap::<NodeId, Vec<Kept>>::new();
+        let mut remaining = vec![];
+        for (k, ancestor) in work.into_iter().zip(ancestors) {
+            if let Some(repeat) = ancestor.filter(|repeat| repeats.contains(repeat)) {
+                by_repeat.entry(repeat).or_default().push(k);
+            } else {
+                remaining.push(k);
+            }
+        }
+        for (repeat, group) in by_repeat {
+            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().flat_map(|k| std::iter::once(k.id).chain(k.opaque.iter().copied())).map(|id| (id, vec![])).collect();
+            expansion.replace_tracking(d, repeat, false, &mut tracked)?;
+            let opaque: HashSet<_> = group.iter().flat_map(|k| k.opaque.iter()).flat_map(|id| tracked[id].iter().copied()).collect();
+            for k in group {
+                for id in &tracked[&k.id] {
+                    let mut copy = Kept::of(d, *id, o);
+                    copy.opaque.clear();
+                    if !opaque.is_empty() && let Some(node) = d.node(*id) {
+                        node.walk(&mut |n| {
+                            if opaque.contains(&n.id) {
+                                copy.opaque.push(n.id);
+                            }
+                        });
+                    }
+                    remaining.push(copy);
+                }
+            }
+        }
+        work = remaining;
+    }
+    Ok(work)
 }
 
 /// `roots` of `src` (`plain`: as plain art; `reaches`: where each can paint, clipped) in the
@@ -2398,7 +2467,7 @@ pub(super) fn apply(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    for k in plan.work {
+    for k in place_selected_repeat_sources(d, plan.work, o, &mut expansion)? {
         let k = k.place_outline_repeats(d, o, &mut expansion)?;
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
