@@ -358,7 +358,10 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
 }
 
 /// Names used by the generated nominal glyphs and the font's built-in glyphs are reserved.
-pub(crate) fn validate_named_glyph_names<'a>(nominal: impl IntoIterator<Item = char>, named: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+pub(crate) fn validate_named_glyph_names<'a>(
+    nominal: impl IntoIterator<Item = char>,
+    named: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
     let mut names: std::collections::BTreeSet<_> = nominal.into_iter().map(crate::font_formats::glyph_name).collect();
     names.extend(["space".to_owned(), ".notdef".to_owned(), crate::font_formats::glyph_name(' ')]);
     for name in named {
