@@ -1684,6 +1684,7 @@ impl Features {
             needed.insert(link.glyph.clone());
         }
         let composed = crate::font_components::targets(&self.components)?;
+        let attached_marks = crate::font_components::attached_marks(&self.base_anchors, &self.mark_anchors);
         let mut measured = BTreeMap::new();
         for glyph in needed {
             let ch = one_char(&glyph).ok_or_else(|| format!("Use one mapped character for a metric link.\n{glyph}"))?;
@@ -1702,7 +1703,9 @@ impl Features {
                 let outline = Self::true_type_metric_outline(letters, ch, masters.into_iter().flatten())?;
                 (outline.bbox.x_min, outline.bbox.x_max)
             };
-            let (advance, left) = self.glyph_metrics.get(&ch).map_or((*advance, min), |metric| (metric.advance, metric.left_bearing));
+            // An attached mark without custom metrics exports with an advance of zero.
+            let default_advance = if attached_marks.contains(&ch) { 0 } else { *advance };
+            let (advance, left) = self.glyph_metrics.get(&ch).map_or((default_advance, min), |metric| (metric.advance, metric.left_bearing));
             let advance = i32::from(advance);
             let left = i32::from(left);
             let width = i32::from(max) - i32::from(min);
@@ -2650,6 +2653,31 @@ mod tests {
     fn sample() -> Letters {
         let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
+    }
+
+    #[test]
+    fn linked_metrics_measure_the_exported_advance_of_positioned_marks() -> Result<(), String> {
+        use craft_font_metrics::{Link, Links, Metric};
+
+        let mark = '\u{300}';
+        let rect = |width, advance| (Rect::new(20., 0., width, 650.).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('A', rect(300., 600)), ('B', rect(500., 600)), (mark, rect(70., 100))]);
+        let mut features = Features {
+            glyph_metric_links: BTreeMap::from([('B', Links { advance: Some(Link::new(mark.to_string(), Metric::Advance)), ..Default::default() })]),
+            ..Default::default()
+        };
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&'B'].advance, 100, "an unpositioned mark retains its measured advance");
+        features.base_anchors = "A=top:100:650".into();
+        features.mark_anchors = format!("{mark}=top:30:0");
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&'B'].advance, 0, "the link measures the mark as exported");
+        features.glyph_metrics.insert(mark, GlyphMetrics { advance: 0, left_bearing: 20 });
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs[&'B'].1, glyphs[&mark].1);
+        assert_eq!(glyphs[&mark].1, 0);
+        features.glyph_metrics.get_mut(&mark).ok_or("Missing custom mark metrics")?.advance = 100;
+        assert!(features.apply(&mut glyphs).is_err(), "invalid explicit metrics still fail export validation");
+        Ok(())
     }
 
     #[derive(Default)]

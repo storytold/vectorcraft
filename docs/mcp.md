@@ -506,6 +506,9 @@ custom metrics for its target also removes that target's links. Export uses the
 stored numeric `glyphMetrics`. Saving link rules through `document.setFontSettings`
 does not recalculate them. Use `document.updateLinkedFontMetrics {sequence?, baseline?, autoSpace?, margin?, features?}` or Font Studio's **Update linked metrics** to apply
 saved rules before export when the artwork or source metrics have changed.
+The command returns updated `features` without saving them. Pass those features
+to export, or save them with `document.setFontSettings` and the other font
+settings you want to keep.
 An import stores `features.trueTypeBearings` so the other export formats
 can preserve the same horizontal placement. TrueType measures from the stored
 points of the glyph. CFF measures from the left bound of the rounded outline,
