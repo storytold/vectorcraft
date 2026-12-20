@@ -1918,14 +1918,10 @@ pub(crate) fn part_takes(paint: &Paint) -> bool {
 /// Make `paint` the fill or stroke of new art. New art takes an unplaced gradient so that it fits
 /// the new object's own bounds, and a painted stroke on art that had none gets the 1 pt default.
 fn paint_new_art(s: &mut Session, paint: &Paint, fill: bool) {
-    if fill {
-        s.paint.fill = unplaced(paint);
-    } else {
-        if !paint.is_none() && s.paint.stroke.is_none() && s.paint.stroke_width == 0.0 {
-            s.paint.stroke_width = 1.0;
-        }
-        s.paint.stroke = unplaced(paint);
+    if !fill && !paint.is_none() && s.paint.stroke.is_none() && s.paint.stroke_width == 0.0 {
+        s.paint.stroke_width = 1.0;
     }
+    s.paint.choose(fill, unplaced(paint));
 }
 
 /// Does `p` ask for `span: "selection"` (#2127)? Only an unplaced linear, radial, conic or
@@ -2313,9 +2309,11 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     if s.paint.stroke.is_none() && !s.paint.fill.is_none() && s.paint.stroke_width == 0.0 {
         s.paint.stroke_width = 1.0;
     }
-    std::mem::swap(&mut s.paint.fill, &mut s.paint.stroke);
+    let (fill, stroke) = (std::mem::take(&mut s.paint.fill), std::mem::take(&mut s.paint.stroke));
+    s.paint.choose(true, stroke);
+    s.paint.choose(false, fill);
     if let Some(stroke) = shown_stroke {
-        s.paint.fill = stroke;
+        s.paint.choose(true, stroke);
     }
     ok()
 }
@@ -2409,7 +2407,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if ids.is_empty() && !groups.is_empty() {
         // With only whole Live Paint groups given or selected, new art takes what their parts took, and nothing else.
+        s.paint.patterns.all_chosen();
         s.paint = vectorcraft_tools::PaintDefaults {
+            patterns: std::mem::take(&mut s.paint.patterns),
             fill: Paint::None,
             stroke: Paint::solid(Color::BLACK),
             stroke_width: LIVE_PAINT_DEFAULT_WEIGHT,

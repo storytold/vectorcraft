@@ -513,8 +513,10 @@ pub(crate) fn chain(
                     None
                 }
             }
-            (Some((_, steps)), None) => steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit)),
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
+            (Some((_, steps)), None) => {
+                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+            }
+            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
         };
         if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {
@@ -539,9 +541,20 @@ pub fn apply_geometry_bez(effects: &[Effect], path: &BezPath, bounds: Rect, ctx:
 }
 
 /// Geometry effect `id` with params `p` on `path`, whose reference box is `b`; `None` when its
-/// result would not fit `budget` (the effects that multiply anchors build within its anchors).
-pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget) -> Option<PathData> {
-    let out = apply_unchecked(id, p, path, b, ctx, budget.anchors);
+/// result would not fit `budget` (the effects that multiply anchors build within its anchors),
+/// or a plug-in fails to return geometry when `strict`.
+pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    let out = if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
+        crate::params::check_returned_effects();
+        let paints = Paints { at: ctx.stage, ..ctx.paints() };
+        match vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc) {
+            Some(out) => out,
+            None if strict => return None,
+            None => path.clone(),
+        }
+    } else {
+        apply_unchecked(id, p, path, b, ctx, budget.anchors)
+    };
     let cost = Budget::of(&out);
     if budget.fits(cost) {
         return Some(out);
@@ -615,11 +628,6 @@ fn builds_within(id: &str) -> bool {
 /// [`apply_one`] whose result may pass `max` when the effect doesn't build within it.
 fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, max: usize) -> PathData {
     use util::{join, num};
-    if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
-        crate::params::check_returned_effects();
-        let paints = Paints { at: ctx.stage, ..ctx.paints() };
-        return vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc).unwrap_or_else(|| path.clone());
-    }
     match id {
         "distort.freeDistort" => distort::free_distort(path, b, p, max),
         "distort.puckerBloat" => distort::pucker_bloat(path, b, num(p, "amount", 0.0)),

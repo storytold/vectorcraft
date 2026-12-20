@@ -1091,6 +1091,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, after)) = paints {
         s.paint = after;
     }
+    s.settle_new_art_patterns(true);
     if let Some(marks) = restored {
         let after = s.paint.clone();
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
