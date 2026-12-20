@@ -1024,7 +1024,7 @@ impl Node {
 
     /// [`Node::geometric_bounds`], with type and symbol instances measured flat, before any
     /// projection they are drawn through.
-    fn flat_geometric_bounds(&self) -> Option<Rect> {
+    pub(crate) fn flat_geometric_bounds(&self) -> Option<Rect> {
         match &self.kind {
             NodeKind::Text(t) => t.bounds(),
             NodeKind::SymbolInstance { xf, .. } => Some(xf.transform_rect_bbox(SYMBOL_SQUARE)),

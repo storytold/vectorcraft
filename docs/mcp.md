@@ -21698,7 +21698,16 @@ gradient against a front key's stroke with no paint is not drawn on the steps, s
 removes it. When the keys' fills and strokes do not line up row by row, only each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from
 the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
-steps. A pattern fill or stroke against no paint switches halfway through the color transition too. When one of two
+steps. A pattern fill or stroke against no paint switches halfway through the color transition too. Gradients of
+one kind, and a solid color against a gradient, interpolate their colors with the color transition and their placement
+with the step's shape. A gradient placed on a key (with the Gradient tool, or by reflecting or rotating the key) keeps
+its offset from the key's center on the step, its angle turns the shorter way round and its length lies between
+the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Two
+freeform gradients with the same number of points interpolate each point's place, color, opacity and spread, and a
+solid color or a linear, radial, conic or diamond gradient against a freeform one is sampled at the freeform
+gradient's points, so every step is freeform. Other pairs of gradient kinds, a contour gradient or one along
+or across a stroke against a freeform one, and freeform gradients with different numbers of points switch halfway through the color transition, the copied
+gradient moved onto the step. These gradient rules are VectorCraft's own. When one of two
 path keys is a single point, the point takes the other key's fills and strokes first (see below), whichever key is
 in front. Where both keys paint a stroke, the point keeps its own, and the two strokes blend as those of any other
 pair of keys do (a pattern still switches halfway through the color transition); a point with no painted stroke shows the other key's stroke on every step. A filled point adds no fill to

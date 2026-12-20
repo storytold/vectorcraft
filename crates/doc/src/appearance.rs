@@ -464,6 +464,22 @@ impl Appearance {
             }
         }
     }
+    /// [`Self::rebase_gradients`] keeping each gradient's angle
+    /// ([`vectorcraft_color::GradientPaint::refit`]).
+    pub(crate) fn refit_gradients(&mut self, from: craft_geom::Rect, to: craft_geom::Rect) {
+        for i in &mut self.items {
+            match i {
+                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.refit(from, to),
+                AppearanceItem::Stroke(s) => {
+                    let (f, t) = (s.paint_bounds(from), s.paint_bounds(to));
+                    for g in s.drawing_gradients_mut() {
+                        g.refit(f, t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// Map placed gradients through `a`.
     pub fn transform_gradients(&mut self, a: craft_geom::Affine) {
         for g in self.drawing_gradients_mut() {
