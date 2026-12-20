@@ -167,13 +167,40 @@ impl ScissorsCut {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many candidates the nearest search has validated (tests count calls, not time).
+    pub(crate) static CLICK_CUTS_AT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a Scissors click at `p` cuts at `p` itself, through the same snap-and-target
 /// calculation a press makes (on a fresh snap, so the live hover state is untouched),
 /// rather than at an anchor it picks instead of `p` (which may refuse the cut), or nowhere.
 fn click_cuts_at(cx: &ToolContext, p: Point) -> bool {
+    #[cfg(test)]
+    CLICK_CUTS_AT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let snapped = DrawSnap::default().press(cx, p, &[], None);
     let (_, cut, _) = AnchorTool::scissors_target(cx, p, snapped);
     cut.and_then(|cut| cut.point(cx)).is_some_and(|q| q.distance(p) < 1e-6)
+}
+
+/// Whether pixel or grid snapping would move `p` (past curve-evaluation error). Such a
+/// candidate is dropped before any path search: a click there lands on the moved point,
+/// not on `p`.
+fn snap_moves(cx: &ToolContext, p: Point) -> bool {
+    (cx.snaps_to_pixel(crate::PixelOp::Drawing) && Point::new(p.x.round(), p.y.round()).distance(p) > 1e-9)
+        || (cx.snap_to_grid && cx.snap_grid_point(p).distance(p) > 1e-9)
+}
+
+/// Where pixel or grid snapping puts `p` (arithmetically; target snapping is separate).
+fn snap_adjusted(cx: &ToolContext, p: Point) -> Point {
+    if cx.snaps_to_pixel(crate::PixelOp::Drawing) {
+        Point::new(p.x.round(), p.y.round())
+    } else if cx.snap_to_grid {
+        cx.snap_grid_point(p)
+    } else {
+        p
+    }
 }
 
 /// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
@@ -182,77 +209,78 @@ fn click_cuts_at(cx: &ToolContext, p: Point) -> bool {
 /// can be made there, so an open path's end, which a click cannot split, is passed over: the
 /// segment's nearest eligible point is just inside that end instead.
 fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
-    use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest, Rect};
-    let mut best: Option<(f64, Point)> = None;
+    use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
+    // First, every segment's nearest distance, so candidate validation below runs from the
+    // nearest segment outward and can stop as soon as no remaining segment can be nearer.
+    let mut segments: Vec<(f64, NodeId, usize, usize, f64)> = Vec::new();
     for id in super::candidate_paths(cx) {
         let Some(path) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
         for (si, sp) in path.subpaths.iter().enumerate() {
             for seg in 0..sp.segment_count() {
-                let c = sp.segment(seg);
-                if let Some((best_sq, _)) = best {
-                    // A segment's curve lies inside its control points' box: skip one whose
-                    // box is already farther away than the best point found.
-                    let reach = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
-                    let dx = (reach.x0 - raw.x).max(raw.x - reach.x1).max(0.0);
-                    let dy = (reach.y0 - raw.y).max(raw.y - reach.y1).max(0.0);
-                    if dx * dx + dy * dy >= best_sq {
-                        continue;
-                    }
-                }
-                let near = c.nearest(raw, 1e-6);
-                if let Some((best_sq, _)) = best {
-                    // Every candidate from this segment is a curve point, or one snapping
-                    // moved by at most the snap allowance: skip the segment before paying
-                    // for candidate validation when even that cannot beat the best point.
-                    let allowance = cx.snapping_tolerance.max(cx.grid_step() * std::f64::consts::FRAC_1_SQRT_2);
-                    if near.distance_sq.sqrt() - allowance >= best_sq.sqrt() {
-                        continue;
-                    }
-                }
-                // Where the nearest point is an end a click cannot split, the segment's
-                // nearest point that can be split is just inside that end.
-                let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
-                let Some(mut p) = eligible(near.t).or_else(|| eligible(near.t.clamp(2e-6, 1.0 - 2e-6))) else { continue };
-                if !click_cuts_at(cx, p) {
-                    // A click on `p` is taken by an anchor instead (and may be refused
-                    // there), or snapping moves it off the cut: search the segment's
-                    // click-eligible interval — just past either end's anchor hit region,
-                    // and the arclength middle — together with where snapping puts each
-                    // sample, for the nearest point whose click cuts there.
-                    let total = c.arclen(1e-3);
-                    let want = cx.point_tol() + cx.tol(0.5);
-                    let mut ts = vec![c.inv_arclen(total / 2.0, 1e-3)];
-                    if total > want {
-                        ts.push(c.inv_arclen(want, 1e-3));
-                        ts.push(c.inv_arclen(total - want, 1e-3));
-                    }
-                    let mut samples: Vec<Point> = ts.iter().filter_map(|t| eligible(*t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6)))).collect();
-                    if cx.snap_to_grid {
-                        // Grid-compatible points lie along the whole segment, not only at
-                        // the samples: step along it by the grid spacing (bounded), so a
-                        // diagonal reaches the grid points it crosses.
-                        let stride = cx.grid_step().max(total / 256.0);
-                        let mut s = want;
-                        while s <= total - want {
-                            let t = c.inv_arclen(s, 1e-3);
-                            if let Some(q) = eligible(t) {
-                                samples.push(q);
-                            }
-                            s += stride;
-                        }
-                    }
-                    let snapped: Vec<Point> = samples.iter().map(|q| DrawSnap::default().press(cx, *q, &[], None)).collect();
-                    samples.extend(snapped);
-                    let valid = samples.into_iter().filter(|q| click_cuts_at(cx, *q)).min_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
-                    match valid {
-                        Some(q) => p = q,
-                        None => continue,
-                    }
-                }
-                let d = p.distance(raw);
+                let near = sp.segment(seg).nearest(raw, 1e-6);
+                segments.push((near.distance_sq, id, si, seg, near.t));
+            }
+        }
+    }
+    segments.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A validated candidate lies on its segment, or where snapping moved it by at most this.
+    let allowance = cx.snapping_tolerance.max(cx.grid_step() * std::f64::consts::FRAC_1_SQRT_2);
+    let mut best: Option<(f64, Point)> = None;
+    for (dist_sq, id, si, seg, t) in segments {
+        if let Some((best_sq, _)) = best
+            && dist_sq.sqrt() - allowance >= best_sq.sqrt()
+        {
+            break;
+        }
+        let Some(sp) = cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)) else { continue };
+        let c = sp.segment(seg);
+        // Where the nearest point is an end a click cannot split, the segment's nearest
+        // point that can be split is just inside that end.
+        let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
+        let mut samples: Vec<Point> = Vec::new();
+        if let Some(p) = eligible(t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6))) {
+            samples.push(p);
+        }
+        // When the nearest point cannot be clicked (an anchor takes the click, or snapping
+        // moves it), search the segment's click-eligible interval: just past either end's
+        // anchor hit region and the arclength middle; under grid snapping, also stepped
+        // along the segment by the grid spacing (bounded), so a diagonal reaches the grid
+        // points it crosses. Where snapping puts each sample is a candidate too.
+        let total = c.arclen(1e-3);
+        let want = cx.point_tol() + cx.tol(0.5);
+        let mut ts = vec![c.inv_arclen(total / 2.0, 1e-3)];
+        if total > want {
+            ts.push(c.inv_arclen(want, 1e-3));
+            ts.push(c.inv_arclen(total - want, 1e-3));
+        }
+        if cx.snap_to_grid {
+            let stride = cx.grid_step().max(total / 256.0);
+            let mut s = want;
+            while s <= total - want {
+                ts.push(c.inv_arclen(s, 1e-3));
+                s += stride;
+            }
+        }
+        for t in ts {
+            if let Some(q) = eligible(t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6))) {
+                samples.push(q);
+            }
+        }
+        let adjusted: Vec<Point> = samples.iter().map(|q| snap_adjusted(cx, *q)).filter(|q| !samples.contains(q)).collect();
+        samples.extend(adjusted);
+        samples.sort_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
+        samples.dedup_by(|a, b| a.distance(*b) < 1e-9);
+        for q in samples {
+            // A candidate pixel or grid snapping moves is dropped before any path search.
+            if snap_moves(cx, q) {
+                continue;
+            }
+            if click_cuts_at(cx, q) {
+                let d = q.distance(raw);
                 if best.is_none_or(|(best_sq, _)| d * d < best_sq) {
-                    best = Some((d * d, p));
+                    best = Some((d * d, q));
                 }
+                break;
             }
         }
     }
@@ -270,6 +298,47 @@ struct ScissorsHover {
     selection_tolerance: f64,
 }
 
+/// What the nearest-point search's result depends on, beyond the hover itself: a redraw with
+/// the same key reuses the kept result instead of searching again.
+#[derive(Clone, Copy, PartialEq)]
+struct NearestKey {
+    raw: Point,
+    revision: (u64, u64),
+    screen: Option<crate::ScreenFrame>,
+    isolation: Option<NodeId>,
+    zoom: f64,
+    selection_tolerance: f64,
+    anchor_size: u32,
+    snapping_tolerance: f64,
+    snap_tolerance: f64,
+    snap: [bool; 7],
+}
+
+impl NearestKey {
+    fn of(cx: &ToolContext, raw: Point) -> Self {
+        Self {
+            raw,
+            revision: cx.revision,
+            screen: cx.screen,
+            isolation: cx.isolation,
+            zoom: cx.zoom,
+            selection_tolerance: cx.selection_tolerance,
+            anchor_size: cx.anchor_size,
+            snapping_tolerance: cx.snapping_tolerance,
+            snap_tolerance: cx.snap_tolerance,
+            snap: [
+                cx.smart_guides,
+                cx.snap_to_point,
+                cx.snaps_to_pixel(crate::PixelOp::Drawing),
+                cx.snap_to_grid,
+                cx.force_snap_to_grid,
+                cx.snap_tangent,
+                cx.snap_perpendicular,
+            ],
+        }
+    }
+}
+
 pub struct AnchorTool {
     id: &'static str,
     state: State,
@@ -281,6 +350,8 @@ pub struct AnchorTool {
     scissors_hover: Option<ScissorsHover>,
     /// Cursor snaps keep their targets without changing the hover or its guides.
     scissors_cursor_snap: RefCell<DrawSnap>,
+    /// The nearest-point search's last result, kept for redraws of the same hover.
+    scissors_nearest_cache: RefCell<Option<(NearestKey, Option<Point>)>>,
     /// Move offset while Shift-dragging an anchor or spine point (pointer, delta).
     measure: Option<(Point, f64, f64)>,
     /// While Space is held during a convert/handle drag, the shape gesture to return to.
@@ -306,6 +377,7 @@ impl AnchorTool {
             scissors_snap: DrawSnap::default(),
             scissors_hover: None,
             scissors_cursor_snap: RefCell::new(DrawSnap::default()),
+            scissors_nearest_cache: RefCell::new(None),
             measure: None,
             space_resume: None,
             lent: false,
@@ -315,6 +387,7 @@ impl AnchorTool {
     fn clear_scissors_snap(&mut self) {
         self.scissors_snap.clear();
         self.scissors_hover = None;
+        *self.scissors_nearest_cache.get_mut() = None;
     }
 
     fn current_scissors_hover(&self, cx: &ToolContext) -> Option<&ScissorsHover> {
@@ -1081,8 +1154,21 @@ impl Tool for AnchorTool {
                 // the click is refused (an open path's end), which marks nothing.
                 let refused =
                     cut.is_some_and(|cut| cut.point(cx).is_none()) || Self::scissors_cut(cx, h.raw, &[]).is_some_and(|cut| cut.point(cx).is_none());
-                if !refused && let Some(p) = scissors_nearest_point(cx, h.raw) {
-                    out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 7.0 });
+                if !refused {
+                    // The search runs once per hover state; redraws reuse its result.
+                    let key = NearestKey::of(cx, h.raw);
+                    let mut cache = self.scissors_nearest_cache.borrow_mut();
+                    let point = match *cache {
+                        Some((kept, point)) if kept == key => point,
+                        _ => {
+                            let point = scissors_nearest_point(cx, h.raw);
+                            *cache = Some((key, point));
+                            point
+                        }
+                    };
+                    if let Some(p) = point {
+                        out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 7.0 });
+                    }
                 }
             }
         }

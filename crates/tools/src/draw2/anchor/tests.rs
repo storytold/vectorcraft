@@ -1643,6 +1643,63 @@ fn scissors_pref_on_nearest_point_on_a_diagonal_under_a_forced_grid() {
     assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
 }
 
+/// With many segments and the nearest path visited last, the hover search validates only a
+/// few candidates — nearest first, stopping early — with and without Snap to Grid, and a
+/// redraw of the same hover validates none. (Calls are counted, not timed.)
+#[test]
+fn scissors_pref_on_nearest_search_counts_validations() {
+    let mut d = vectorcraft_doc::Document::new(800.0, 600.0);
+    // The near line is inserted first (visited last); the many-segment path sits on top.
+    let near = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            near,
+            craft_geom::shapes::line(Point::new(400.0, 400.0), Point::new(500.0, 400.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let far = d.alloc_id();
+    let anchors: Vec<craft_geom::Anchor> =
+        (0..=300).map(|i| craft_geom::Anchor::corner(Point::new(10.0 + i as f64 * 1.4, 40.0 + (i % 2) as f64 * 30.0))).collect();
+    d.insert(
+        Some(d.layers[0].id),
+        1,
+        vectorcraft_doc::Node::path(
+            far,
+            craft_geom::PathData::single(craft_geom::SubPath::new(anchors, false)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    for grid in [false, true] {
+        let on = ToolContext {
+            highlight_nearest_scissors_cut: true,
+            smart_guides: false,
+            snap_to_point: false,
+            snap_to_grid: grid,
+            ..cx(&d, &selected, &paint)
+        };
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 450.0, 390.0));
+        super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+        let marks = scissors_nearest_marks(&tool, &on);
+        assert_eq!(marks.len(), 1, "grid={grid}: {marks:?}");
+        assert!(marks[0].distance(Point::new(450.0, 400.0)) < 1e-6, "grid={grid}: {marks:?}");
+        let calls = super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get());
+        assert!(calls <= 4, "grid={grid}: the search validated {calls} candidates");
+        // A redraw of the same hover reuses the kept result.
+        super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+        assert_eq!(scissors_nearest_marks(&tool, &on), marks);
+        assert_eq!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()), 0, "grid={grid}: a redraw searches again");
+    }
+}
+
 /// On a segment shorter than twice an end's hit region, the highlighted point is the
 /// click-eligible middle, not an offset that lands inside the other end's region.
 #[test]
