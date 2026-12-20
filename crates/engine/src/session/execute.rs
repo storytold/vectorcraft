@@ -188,6 +188,8 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
+        // So are Repeaters evaluated before a plug-in was installed or removed.
+        self.poll_plugin_art();
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
@@ -450,6 +452,8 @@ impl Session {
         if self.depth != 0 {
             // The next batch step can measure/outline definitions this step adopted.
             cmd::compositefonts::sync(self);
+            // It can read Repeaters whose boundary draws a plug-in effect too.
+            self.evaluate_plugin_art_after_step();
         }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
@@ -490,7 +494,7 @@ impl Session {
                 {
                     after.clone_from(&self.paint);
                     e.recost_paints();
-                    st.history.trim();
+                    st.trim_history();
                 }
             }
         }
@@ -504,7 +508,10 @@ impl Session {
             // composite fonts, also where no frame polls for it (the automation interface), and
             // before the active tool hears of the command below. The Type tool keeps its caret within
             // the text that flowed; Undo and Redo place it by the text as it ends.
-            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+            let relaid = self.poll_fonts_quietly().0;
+            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+            // command included.
+            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
                 self.notify_text_tool("text.relayoutAfterCommand");
             }
         }

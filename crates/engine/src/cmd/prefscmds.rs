@@ -523,6 +523,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appendConverted", "File Handling", "Files", "Mark Older Files as [Converted] When Opened", bool),
     // Native saves (`document.save {compress}`)
     p!("useCompression", "File Handling", "Files", "Use Compression", bool),
+    // Windows: carried to the Explorer thumbnail handler by the desktop app
+    p!("explorerAppIcon", "File Handling", "Files", "Show App Icon Instead of Artwork in File Explorer", bool),
     // Web: files the hosting page opens (`vectorcraft:open`, `window.vectorcraft.openFile`)
     p!("hostSaveInPlace", "File Handling", "Files", "Save Files Opened by the Host Page Back Under Their Name", bool),
     // The W/H link of the Transform panel, the Properties panel and the Control bar
@@ -895,7 +897,7 @@ impl Session {
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
-                st.history.trim();
+                st.trim_history();
             }
             if similar_turned_off {
                 super::globaledit::forget_similar(st);

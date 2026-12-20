@@ -1903,6 +1903,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-materialx"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
+dependencies = [
+ "craft-xml",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-media"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
@@ -1924,6 +1933,26 @@ dependencies = [
  "egui",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-mesh"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "craft-mesh-ops"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
+dependencies = [
+ "glam 0.30.10",
+ "mikktspace",
+ "rayon",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2020,6 +2049,8 @@ name = "craft-pbr"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
 dependencies = [
+ "craft-materialx",
+ "craft-mesh",
  "craft-texture",
  "thiserror 2.0.21",
 ]
@@ -3832,6 +3863,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3abb554f8ee44336b72d522e0a7fe86a29e09f839a36022fa869a7dfe941a54b"
+
+[[package]]
+name = "glam"
+version = "0.30.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "glifo"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5334,6 +5380,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mikktspace"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d0b56b403871a8f992ca626d52cc0a690d4841baea8955dc4af6304ac62f8b0"
+dependencies = [
+ "glam 0.15.2",
 ]
 
 [[package]]
@@ -8777,9 +8832,11 @@ version = "0.25.3"
 dependencies = [
  "craft-geom",
  "craft-image-codecs",
+ "craft-mesh-ops",
  "craft-pathops",
  "craft-raster3d",
  "craft-svg",
+ "craft-texture",
  "image",
  "kurbo 0.13.1",
  "proptest",
@@ -8815,12 +8872,18 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-jxl",
+ "craft-materialx",
+ "craft-mesh",
+ "craft-mesh-ops",
  "craft-objects",
  "craft-pathops",
+ "craft-pbr",
  "craft-proof",
  "craft-psd",
  "craft-stream-codecs",
+ "craft-texture",
  "craft-xml",
+ "craft-zip",
  "crc32fast",
  "encoding_rs",
  "flate2",

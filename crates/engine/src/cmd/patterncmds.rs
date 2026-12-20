@@ -1741,7 +1741,7 @@ mod expansion_tests {
         doc.insert(doc.default_layer(), 0, instance).unwrap();
         let mut doc = Arc::new(doc);
         let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
-        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, false).unwrap();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, None).unwrap();
         assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
     }
 }
