@@ -545,9 +545,15 @@ impl Studio {
         }
     }
 
+    fn metric_link_params(&self, features: &Features) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space,
+            "margin": self.margin, "features": features
+        })
+    }
+
     fn update_metric_links(&mut self, session: &mut vectorcraft_engine::Session, features: Features) -> Result<(), String> {
-        let mut params = self.feature_file_params();
-        params["features"] = serde_json::to_value(features).map_err(|error| error.to_string())?;
+        let params = self.metric_link_params(&features);
         let result = session.execute("document.updateLinkedFontMetrics", &params).map_err(|error| match error {
             vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
             other => other.to_string(),
@@ -3561,7 +3567,7 @@ mod tests {
         studio.set_custom_metrics(&doc)?;
         studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 700;
         assert_eq!(studio.features.glyph_metrics[&'B'].advance, 620);
-        let result = session.execute("document.updateLinkedFontMetrics", &studio.feature_file_params()).map_err(|error| error.to_string())?;
+        let result = session.execute("document.updateLinkedFontMetrics", &studio.metric_link_params(&studio.features)).map_err(|error| error.to_string())?;
         let updated: Features = serde_json::from_value(result["features"].clone()).map_err(|error| error.to_string())?;
         assert_eq!(updated.glyph_metrics[&'B'].advance, 720);
         assert_eq!(session.active().ok_or("Missing drawing")?.revision, revision);
