@@ -357,6 +357,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_collection_import_respects_the_listing_limits_and_directory_validation() -> Result<(), String> {
+        let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
+        let mut malformed = craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let second_directory = u32::from_be_bytes(malformed[16..20].try_into().map_err(|_| "Missing second face")?) as usize;
+        // The requested first face remains intact; a different face has a table outside the file.
+        malformed[second_directory + 20..second_directory + 24].copy_from_slice(&u32::MAX.to_be_bytes());
+        let too_many = craft_font_store::encode_font_collection(&vec![source.as_slice(); 257], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let mut session = crate::Session::new();
+        let before = session.documents().len();
+        for bytes in [malformed, too_many] {
+            let data = vectorcraft_format::base64_encode(&bytes);
+            assert!(session.execute(LIST_CMD, &json!({"name": "Family.ttc", "dataBase64": data})).is_err());
+            assert!(session.execute(CMD, &json!({"name": "Family.ttc", "dataBase64": data, "characters": "A", "faceIndex": 0})).is_err());
+            assert_eq!(session.documents().len(), before);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn woff_outlines_and_metrics_are_editable() -> Result<(), String> {
         let glyph = Rect::new(30., -100., 320., 600.).to_path(0.1);
         let letters = Letters::from([('A', (glyph, 530))]);
