@@ -323,7 +323,9 @@ fn a_blank_define_grid_accessible_edit_restores_required_numbers() {
     let fields = |panel: &Panel| host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
     for name in ["Gridline every:", "Viewing Angle:", "Viewing Distance:", "Horizon Height:", "X:", "Y:"] {
         let before = fields(&panel);
+        let displayed = panel.value_role(name, Role::SPIN_BUTTON).expect("the spinner reports a value");
         panel.click_role(name, Role::SPIN_BUTTON);
+        let focused = panel.value_role(name, Role::SPIN_BUTTON).expect("the focused spinner reports a value");
         panel.key(Key::A, Modifiers::COMMAND);
         panel.type_text("7");
         assert_ne!(fields(&panel), before, "typing into {name} proposes a value");
@@ -335,8 +337,10 @@ fn a_blank_define_grid_accessible_edit_restores_required_numbers() {
         };
         panel.frame_with(vec![Event::AccessKitActionRequest(request)]);
         assert_eq!(fields(&panel), before, "a blank accessible replacement restores {name}");
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(focused.as_str()), "the restored {name} is immediately displayed");
         panel.key(Key::Tab, Modifiers::NONE);
         assert_eq!(fields(&panel), before, "leaving {name} after the blank replacement keeps the original value");
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(displayed.as_str()), "leaving {name} displays its original value");
     }
 }
 
