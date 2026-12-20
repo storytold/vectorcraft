@@ -359,6 +359,28 @@ fn metrics_pair_survives_transition_to_optical() {
     assert!((mixed[1] - advances(&optical)[0]).abs() > 0.1, "Optical corrects the next pair");
 }
 
+/// The pair entering Optical keeps the font's kerning and the pairs after it lose it, also when
+/// the Optical text is only the last two letters: their pair is spaced as it is alone.
+#[test]
+fn last_optical_pair_after_metrics_text_is_spaced_as_it_is_alone() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
+    let advance = |text: &TextObject, at: usize| layout(db(), text).glyphs[at].advance;
+    for text in ["HTo", "AVA"] {
+        let pair = TextObject::point(Point::ZERO, &text[1..], CharStyle { optical_kerning: true, ..st.clone() });
+        let metrics = TextObject::point(Point::ZERO, text, st.clone());
+        let unkerned = TextObject::point(Point::ZERO, text, CharStyle { kerning: Some(0.0), ..st.clone() });
+        assert!((advance(&metrics, 1) - advance(&unkerned, 1)).abs() > 0.1, "{text}: the font kerns the last pair");
+        let mut mixed = metrics.clone();
+        edit::style_range(&mut mixed.runs, 1, 3, |s| s.optical_kerning = true);
+        let (alone, last) = (advance(&pair, 0), advance(&mixed, 1));
+        assert!((last - alone).abs() < 0.01, "{text}: {last} after metrics text, {alone} alone");
+        assert!((advance(&mixed, 0) - advance(&metrics, 0)).abs() < 0.01, "{text}: the pair entering Optical keeps the font's kerning");
+        let mut last_only = metrics.clone();
+        edit::style_range(&mut last_only.runs, 2, 3, |s| s.optical_kerning = true);
+        assert!((advance(&last_only, 1) - advance(&metrics, 1)).abs() < 0.01, "{text}: one Optical letter keeps the font's pair before it");
+    }
+}
+
 #[test]
 fn manual_pair_before_optical_does_not_gain_font_kerning() {
     let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
@@ -2024,6 +2046,7 @@ fn manual_kerning_replaces_both_halves_of_the_fonts_pair_after_it() {
     assert_eq!(set("AV", 1..2), [kerned], "manual kerning on the V keeps the A-V pair");
     assert_eq!(set("HAV", 0..1), [kerned], "manual kerning on the H before them keeps the A-V pair");
     assert_eq!(set("AVAV", 1..4), [kerned, unkerned], "manual kerning from the first V on: the second pair is off");
+    assert_eq!(set("HAV", 1..3), [unkerned], "manual kerning on the last two letters turns off their pair");
     assert_eq!(set("AV\u{301}", 1..4), [kerned], "manual kerning on a V with a combining accent keeps the A-V pair");
     // An ß in All Caps is set as SS: with manual kerning on it, the font's S-S pair is off.
     let caps = |manual: std::ops::Range<usize>| {

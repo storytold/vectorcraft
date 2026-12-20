@@ -1154,6 +1154,7 @@ impl Session {
                 for group in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
                     group.journal.retain(|&(n, _)| n < journal);
                     group.steps.retain(|&(n, _)| n < journal);
+                    group.history_moves.retain(|m| m.entry < journal);
                 }
                 self.clear_deferred_overlay_cache();
                 self.decoded_images.empty();
