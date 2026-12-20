@@ -1493,7 +1493,8 @@ fn paste_fired_with_an_unrelated_layer_open_leaves_the_value_box_alone() {
 /// A command from the bar must leave the value box alone while a separate popup remains beneath the bar.
 #[test]
 fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
-    use craft::ui::contract::Bind;
+    use craft::ui::contract::{Bind, ShowContainer as _};
+    use craft::ui::display::Text;
     use craft::ui::popover::Popover;
 
     let (mut app, ctx) = with_clipboard("25");
@@ -1508,7 +1509,7 @@ fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
         |app, ui| {
             app.tick(ui.ctx());
             Popover::new("Independent options", Bind::given(true)).at_point(pos2(500., 300.)).show(ui, |ui, _| {
-                ui.label("Other popup");
+                Text::new("Other popup").show(ui);
             });
             app.ui(ui);
         },
