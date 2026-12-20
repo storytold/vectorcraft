@@ -6904,11 +6904,12 @@ overrides selected anchors or guides. Every explicit id is validated before any 
 or unknown id leaves the document unchanged. An empty `ids` array does nothing. Layers themselves
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
-Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove, by default
-those picked with the active tool on a selected envelope (a saved step without `points` deletes the envelope whole);
-the envelope keeps its other anchors and stays selected, while the rest of the selection is deleted in the same undo
-step. Another subpath than the outline's largest is removed too when one anchor is left of it. `points`
-together with `ids` is an error, and so is an envelope in `points` that is inside a selected object.
+Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove. Such an
+envelope keeps its other anchors and stays selected, while the rest of the selection is deleted in the same undo step.
+Another subpath than the outline's largest is removed too when one anchor is left of it, and at least 3 anchors must be
+left in the largest one. By default the anchors are those picked with the active tool on a selected envelope. A selected
+envelope with none or all of its anchors picked is deleted whole, and so is each one in a saved step without `points`.
+`points` together with `ids` is an error, and so is an envelope in `points` that is inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
