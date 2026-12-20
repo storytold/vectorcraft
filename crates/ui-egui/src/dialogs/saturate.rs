@@ -7,12 +7,11 @@
 use craft::theme::Srgba;
 use craft::ui::patterns::form_dialogs::{DialogFields, Param};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
+use vectorcraft_color::hsb_to_rgb;
 
 use super::color_balance::{Adjust, percent_row};
 use super::color_picker::ColorDialogs;
 use crate::VectorcraftApp;
-use crate::panels::c32;
 
 pub(crate) use super::color_balance::Open;
 
@@ -46,7 +45,8 @@ fn params(fields: &DialogFields) -> Value {
 }
 
 fn intensity_rail(x: f32) -> Srgba {
-    Srgba::from(c32(&Color::from_hsb(12.0, x, 0.85)))
+    let [r, g, b] = hsb_to_rgb([12.0, x, 0.85]);
+    Srgba::rgb(r, g, b)
 }
 
 fn rows() -> Vec<Param> {
