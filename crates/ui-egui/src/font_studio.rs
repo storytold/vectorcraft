@@ -3769,7 +3769,15 @@ mod tests {
         let names = panel.read_out();
         assert!(names.iter().any(|name| name.ends_with(advance)), "the advance removal is named by its link");
         assert!(names.iter().any(|name| name.ends_with(left)), "the left bearing removal is named by its link");
+        panel.focus(advance);
+        for _ in 0..30 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        assert!(panel.focused(advance), "the named removal can receive keyboard focus");
+        assert!(focused_shows_whole(&panel), "the named removal is fully visible before clicking");
         panel.click(advance);
+        panel.frame();
         let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
         let links = &studio.features.glyph_metric_links[&'B'];
         assert!(links.advance.is_none(), "the identified link is removed");
