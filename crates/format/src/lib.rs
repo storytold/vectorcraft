@@ -1189,7 +1189,16 @@ mod tests {
     fn native_load_still_normalizes_text_in_every_stored_art_location() {
         use vectorcraft_doc::{CharStyle, GraphDesign, OpacityMask, PatternDef, PatternEdit, RubySpan, Symbol, TextObject};
 
-        for location in ["layer", "mask", "symbol", "graph design", "pattern", "pattern original"] {
+        #[derive(Clone, Copy, Debug)]
+        enum Location {
+            Layer,
+            Mask,
+            Symbol,
+            GraphDesign,
+            Pattern,
+            PatternOriginal,
+        }
+        for location in [Location::Layer, Location::Mask, Location::Symbol, Location::GraphDesign, Location::Pattern, Location::PatternOriginal] {
             let mut doc = Document::new(200.0, 200.0);
             let layer = doc.layers[0].id;
             let id = doc.alloc_id();
@@ -1198,21 +1207,20 @@ mod tests {
             text.ruby.push(RubySpan::new(2, 99, " ruby "));
             let node = Node::new(id, NodeKind::Text(Box::new(text)));
             match location {
-                "layer" => {
+                Location::Layer => {
                     doc.insert(Some(layer), 0, node).unwrap();
                 }
-                "mask" => {
+                Location::Mask => {
                     let owner = doc.alloc_id();
                     let rect = Node::path(owner, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
                     doc.insert(Some(layer), 0, rect.with_mask(Some(Box::new(OpacityMask::new(node, true))))).unwrap();
                 }
-                "symbol" => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(node), dynamic: false }),
-                "graph design" => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(node) }),
-                "pattern" => doc.patterns.push(PatternDef::new("P", vec![Arc::new(node)])),
-                "pattern original" => {
+                Location::Symbol => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(node), dynamic: false }),
+                Location::GraphDesign => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(node) }),
+                Location::Pattern => doc.patterns.push(PatternDef::new("P", vec![Arc::new(node)])),
+                Location::PatternOriginal => {
                     doc.pattern_edit = Some(PatternEdit { pattern: "P".into(), layer, original: Some(PatternDef::new("P", vec![Arc::new(node)])) });
                 }
-                _ => unreachable!(),
             }
             let loaded = load_with_type_checks(&doc);
             let mut found = 0;
@@ -1220,15 +1228,15 @@ mod tests {
                 vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
                     if let NodeKind::Text(text) = &node.kind {
                         found += 1;
-                        assert_eq!(text.runs[0].style.aki_left, vectorcraft_doc::text::MAX_AKI, "{location}");
-                        assert_eq!(text.runs[0].style.small_caps, Some(200.0), "{location}");
-                        assert_eq!(text.ruby.len(), 1, "{location}");
+                        assert_eq!(text.runs[0].style.aki_left, vectorcraft_doc::text::MAX_AKI, "{location:?}");
+                        assert_eq!(text.runs[0].style.small_caps, Some(200.0), "{location:?}");
+                        assert_eq!(text.ruby.len(), 1, "{location:?}");
                         let ruby = &text.ruby[0];
-                        assert_eq!((ruby.start, ruby.end, ruby.text.as_str()), (2, 3, "ruby"), "{location}");
+                        assert_eq!((ruby.start, ruby.end, ruby.text.as_str()), (2, 3, "ruby"), "{location:?}");
                     }
                 });
             }
-            assert_eq!(found, 1, "{location}");
+            assert_eq!(found, 1, "{location:?}");
         }
     }
 
