@@ -19,12 +19,7 @@ fn nonuniform_stroke(transform: Affine, props: &craft::pdf::interpret::StrokePro
 
 /// Keep the original painted outline when a nonuniform stroke is the only artwork of its path
 /// that reaches the page. The path is in the stroke's own coordinate space, before the CTM.
-fn off_page_stroke_outline(
-    page: craft_geom::Rect,
-    path: &BezPath,
-    transform: Affine,
-    props: &craft::pdf::interpret::StrokeProps,
-) -> Option<BezPath> {
+fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Affine, props: &craft::pdf::interpret::StrokeProps) -> Option<BezPath> {
     let off_page = |b: craft_geom::Rect| b.x1 < page.x0 || b.x0 > page.x1 || b.y1 < page.y0 || b.y0 > page.y1;
     if page.area() <= 0.0 || !off_page(transform.transform_rect_bbox(path.bounding_box())) {
         return None;

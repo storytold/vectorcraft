@@ -1570,11 +1570,12 @@ fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
     let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * bounds.x1 - 6.0, 50.0 - 6.0 * bounds.center().y]);
     add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf }));
     let imported = roundtrip(&d);
-    assert!(objects(&imported).iter().any(|n| {
-        n.appearance.fill().is_some()
-            && n.appearance.stroke().is_none()
-            && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
-    }), "the visible character stroke is retained as painted art");
+    assert!(
+        objects(&imported).iter().any(|n| {
+            n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+        }),
+        "the visible character stroke is retained as painted art"
+    );
 }
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {
