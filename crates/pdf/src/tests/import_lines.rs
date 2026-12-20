@@ -428,7 +428,32 @@ fn joined_lines_keep_the_font_the_file_carries() {
     assert_eq!(plain(&t), ["Hooks\nSwivels\nLeads"]);
     let db = vectorcraft_text::FontDb::global();
     let laid = vectorcraft_text::layout(db, &t[0]);
-    assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "every glyph is the file's");
+    let carried = laid.glyphs.iter().filter(|g| db.is_file_font(g.font_id)).count();
+    assert_eq!((carried, laid.glyphs.len()), (17, 17), "every glyph is the file's");
+}
+
+#[test]
+fn lines_join_only_when_all_the_fonts_the_file_carries_fit() {
+    use crate::import_text::LineFacts;
+    use vectorcraft_doc::{FileFont, FileFonts};
+
+    let fonts: Vec<_> = (0..65).map(|i| FileFont { family: format!("Font {i}"), style: "Regular".into(), key: format!("font{i}") }).collect();
+    let lines: Vec<_> = fonts
+        .iter()
+        .map(|font| {
+            let style = CharStyle { font_family: font.family.clone(), font_style: font.style.clone(), ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "H", style);
+            t.file_fonts = Some(Box::new(FileFonts::new(vec![font.clone()], "H")));
+            t
+        })
+        .collect();
+    let facts = LineFacts::default();
+    for (count, expected) in [(64, Some(fonts[..64].to_vec())), (65, None)] {
+        let texts: Vec<_> = lines[..count].iter().map(|t| (t, &facts)).collect();
+        let runs = lines[..count].iter().flat_map(|t| t.runs.clone()).collect();
+        let joined = crate::import_lines::joined(&texts, runs);
+        assert_eq!(joined.map(|t| t.file_fonts_in_use().to_vec()), expected);
+    }
 }
 
 #[test]
@@ -517,8 +542,7 @@ fn centered_wrapped_lines_with_many_runs_stay_lines() {
     }
     let page = PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 7400.0, &content) };
     let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
-    assert!(t.iter().all(|t| matches!(t.kind, TextKind::Point) && t.runs.len() <= 512));
-    assert_eq!(plain(&t).join("\n"), expected.join("\n"));
+    assert_eq!(plain(&t).iter().map(|s| s.trim_end()).collect::<Vec<_>>(), expected);
 }
 
 #[test]

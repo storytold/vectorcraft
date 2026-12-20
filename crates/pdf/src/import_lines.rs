@@ -328,21 +328,23 @@ fn push_run(runs: &mut Vec<TextRun>, text: &str, style: CharStyle) {
 }
 
 /// The first of lines `texts` with the text `runs` of all of them, and the fonts the file carries
-/// that draw them.
-fn joined(texts: &[(&TextObject, &LineFacts)], runs: Vec<TextRun>) -> Option<TextObject> {
+/// that draw them. `None` when they use more than `MAX_FILE_FONTS` distinct carried fonts.
+pub(crate) fn joined(texts: &[(&TextObject, &LineFacts)], runs: Vec<TextRun>) -> Option<TextObject> {
     let (first, _) = texts.first()?;
     let mut t = (*first).clone();
     t.runs = runs;
     let mut fonts: Vec<FileFont> = vec![];
     for f in texts.iter().flat_map(|(t, _)| t.file_fonts_in_use()) {
         if !fonts.contains(f) {
+            if fonts.len() == vectorcraft_doc::text::MAX_FILE_FONTS {
+                return None;
+            }
             fonts.push(f.clone());
         }
     }
     t.file_fonts = (!fonts.is_empty()).then(|| {
         let resources = fonts
             .iter()
-            .take(vectorcraft_doc::text::MAX_FILE_FONTS)
             .filter_map(|font| {
                 texts
                     .iter()
