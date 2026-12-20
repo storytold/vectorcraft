@@ -493,7 +493,8 @@ mod tests {
         panel.room(egui::vec2(400.0, 2400.0));
         assert!(panel.enabled("Clear Material"));
         panel.click("Clear Material");
-        let doc = &panel.app().session.doc().unwrap().doc;
+        let app = panel.app();
+        let doc = &app.session.doc().unwrap().doc;
         assert!(doc.node(vectorcraft_doc::NodeId(plain.as_u64().unwrap())).unwrap().appearance.effects.is_empty());
         let effect = &doc.node(vectorcraft_doc::NodeId(solid.as_u64().unwrap())).unwrap().appearance.effects[0];
         assert_eq!(effect.params["material"], json!({"roughness":1.0,"metallic":0.0}));
