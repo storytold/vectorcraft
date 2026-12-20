@@ -891,6 +891,8 @@ impl<'a> PageComparison<'a> {
     /// The share of differing pixels. Choosing an artboard uses the total alone.
     pub(super) fn difference(&self, board: Rect) -> f64 {
         // The two documents' images can share their keys and have different pixels.
+        #[cfg(test)]
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(count.get() + 1));
         let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), &self.layers, board, self.scale, self.samples);
         let Some(pixels) = comparable_pixels(&self.page, &rendered) else { return 1.0 };
         let area = self.page.width as usize * self.page.height as usize;
@@ -902,6 +904,7 @@ impl<'a> PageComparison<'a> {
 #[cfg(test)]
 thread_local! {
     static REFERENCE_PAGE_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANDIDATE_LAYER_RENDERERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1230,6 +1233,31 @@ pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_artboards_share_one_layer_renderer() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (layers, boards, _) = squares(4, 20.3, None);
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(0));
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        for board in boards {
+            assert!(comparison.difference(board) < 0.01);
+        }
+        assert_eq!(CANDIDATE_LAYER_RENDERERS.with(|count| count.replace(0)), 1, "the same layer document keeps one renderer");
+    }
+
+    #[test]
+    fn candidate_differences_match_fresh_renderers() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (layers, boards, _) = squares(3, 20.3, Some(1));
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        for board in [boards[0], boards[1], boards[2], boards[0]] {
+            let fresh = difference(&visible, page[0], &layers, board).any;
+            let reused = comparison.difference(board);
+            assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
+        }
+        assert!(comparison.difference(boards[0]) < comparison.difference(boards[1]));
+    }
 
     /// One page that differs only in its type and another that differs only in its art keep both
     /// shares when they are taken together.
