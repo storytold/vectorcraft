@@ -272,13 +272,16 @@ impl Renderer {
         let separated = bitmap_plane(ink, &chain);
         // Separations Preview prepares vector paints in the visible plates. A Bitmap must draw its
         // original source instead, and show the finished image through the same tables as Rasterize.
-        let plate = f.plates.filter(|p| p.separation_proof().is_some() && chain.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r))));
+        let plate = f.plates.filter(|p| {
+            separated.is_none() && p.separation_proof().is_some() && chain.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
+        });
         let source_opts = plate.map(|_| crate::RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() });
         let source_symbols = plate.and(f.unseparated);
         let screen_colors = Frame {
             ink: if plate.is_some() { ink.screen() } else { separated.map_or(ink, Ink::screen) },
             opts: source_opts.as_ref().unwrap_or(f.opts),
             doc: source_symbols.map(crate::SymbolBoxes::document).unwrap_or(f.doc),
+            brush_plate: if let Some(symbols) = source_symbols { symbols.document().brush_plate.as_ref().filter(|plate| !plate.is_postscript()) } else { f.brush_plate },
             symbols: source_symbols.unwrap_or(f.symbols),
             plates: if plate.is_some() { None } else { f.plates },
             unseparated: if plate.is_some() { None } else { f.unseparated },

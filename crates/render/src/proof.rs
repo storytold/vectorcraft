@@ -815,7 +815,8 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     // An object-level transparent Bitmap first draws this whole subtree in its own source colors.
     // The resulting image is separated after the cutoff, just as Object › Rasterize is.
     if how.plates.is_some() && crate::fx::draws_transparent_bitmap(&n.appearance.effects) {
-        return n.clone();
+        // The prepared frame keeps a separate identity from the source node, even when its paints agree.
+        return Arc::new(Node::clone(n));
     }
     let members = n.children().map(|ch| {
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();

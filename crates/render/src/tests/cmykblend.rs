@@ -367,7 +367,7 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
     })));
     add(&mut frozen, n);
     for (source, alpha) in [(light_cyan, 0), (dark_red, 255)] {
-        for placement in ["object", "fill", "group"] {
+        for placement in ["object", "fill", "group", "symbol"] {
             let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
             let layer = document.layers[0].id;
             match placement {
@@ -377,6 +377,13 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
                     let mut group = Node::group(document.alloc_id(), members);
                     group.appearance.effects.push(transparent_bitmap());
                     add(&mut document, group);
+                }
+                "symbol" => {
+                    let art = document.children_mut(Some(layer)).unwrap().pop().unwrap();
+                    document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bitmap source".into(), art });
+                    let mut instance = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Bitmap source".into(), xf: Affine::IDENTITY });
+                    instance.appearance.effects.push(transparent_bitmap());
+                    add(&mut document, instance);
                 }
                 _ => Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(transparent_bitmap()),
             }

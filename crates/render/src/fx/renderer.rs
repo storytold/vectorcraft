@@ -677,9 +677,11 @@ impl Renderer {
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
-        let mut art = self.fx_art(f.symbols, a, cache);
+        let bitmap = separations.is_some() && super::raster::draws_transparent_bitmap(effects::outer_effects(a));
+        let symbols = if bitmap { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+        let mut art = self.fx_art(symbols, a, cache);
         if let Some(proof) = separations
-            && !super::raster::draws_transparent_bitmap(effects::outer_effects(a))
+            && !bitmap
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
             // Symbol effects outline their type before drawing, so live foreground
