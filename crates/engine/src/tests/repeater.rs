@@ -8,6 +8,7 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 use super::clip::{assert_outputs_agree, id_of, opaque, render, select};
 use crate::*;
 
+mod plugin_boundary;
 mod template_recursion;
 
 fn session() -> Session {

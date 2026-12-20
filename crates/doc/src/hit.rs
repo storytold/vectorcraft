@@ -14,7 +14,7 @@ use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
-pub use drawn::{HeldKeys, drawn_object};
+pub use drawn::{HeldKeys, drawn_object, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1588,9 +1588,10 @@ thread_local! {
 /// or Align to Path, moves and turns each key from where it is stored
 /// ([`crate::blend::blend_key_transforms`], as [`crate::blend::blend_expand`] places them). The
 /// keys keep their ids, so Direct and Group Selection still pick them. `None` when no key moves,
-/// and for objects other than blends. Test the blend's own art ([`hit_leaf`]) on `n`, not on this
-/// copy. The placement is kept as [`placed_blend`] says.
-fn placed_keys(n: &Node) -> Option<Rc<Node>> {
+/// and for objects other than blends. Test the blend's own art (`hit_leaf`) on `n`, not on this
+/// copy. The placement is kept as `placed_blend` says. A copy's keys are placed already: do not
+/// place them again.
+pub fn placed_keys(n: &Node) -> Option<Rc<Node>> {
     placed_blend(n)?.node.clone()
 }
 
@@ -2061,7 +2062,14 @@ impl AncestorClips {
     pub fn new(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
         let chain = doc.ancestry(id).unwrap_or_default();
         let nodes: Vec<&Node> = chain.iter().filter_map(|id| doc.node(*id)).collect();
-        let below = opt.scope.and_then(|s| chain.iter().position(|id| *id == s)).map_or(0, |i| i + 1);
+        Self::of_lineage(&nodes, opt)
+    }
+
+    /// The clipping ancestors of the last of `nodes`, an object and the containers that hold it, the
+    /// layer first. With the nodes inside a blend's key where the blend draws them ([`placed_keys`]),
+    /// the masks are there too.
+    pub fn of_lineage(nodes: &[&Node], opt: HitOptions) -> Self {
+        let below = opt.scope.and_then(|s| nodes.iter().position(|n| n.id == s)).map_or(0, |i| i + 1);
         let mut kept = MaskChain(Vec::new());
         let clips = nodes
             .windows(2)

@@ -666,7 +666,8 @@ impl Exporter<'_> {
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
+        let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));

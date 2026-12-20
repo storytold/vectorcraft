@@ -671,10 +671,13 @@ pub(super) fn face_art(
             *elements = before.saturating_add(mapped.elements().len());
             let mut paint = piece.paint.clone();
             vectorcraft_doc::recolor::map_paint(&mut paint, &|c| {
-                let shaded = crate::lighting::shade(c, light);
-                let Some([hr, hg, hb]) = highlight else { return shaded };
-                let [r, g, b] = shaded.to_rgb();
-                vectorcraft_doc::color::Color::rgb(1.0 - (1.0 - r) * (1.0 - hr), 1.0 - (1.0 - g) * (1.0 - hg), 1.0 - (1.0 - b) * (1.0 - hb))
+                let mut shown = crate::lighting::lit_rgb(c.to_rgb(), light);
+                if let Some(highlight) = highlight {
+                    for (v, h) in shown.iter_mut().zip(highlight) {
+                        *v = 1.0 - (1.0 - *v) * (1.0 - h);
+                    }
+                }
+                vectorcraft_doc::color::Color::from_display_rgb(shown)
             });
             // A pattern's tiles follow the graphic onto the face, as its gradients do below.
             if let Paint::Pattern { xf, .. } = &mut paint {

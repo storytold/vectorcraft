@@ -82,6 +82,7 @@ impl VectorcraftApp {
                 panels::layers::forget(ctx, *closed);
             }
             panels::layers::retain_open(ctx, &uids);
+            panels::history::retain_bookmark_thumbnails(ctx, docs);
         }
         self.view_uids = uids;
         crate::doc_windows::retain_views(self);
