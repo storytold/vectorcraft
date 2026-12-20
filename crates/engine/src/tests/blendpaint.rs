@@ -263,6 +263,33 @@ fn the_proxies_of_a_selected_blend_show_its_first_key() {
     assert!(node(&s, b).appearance.items.is_empty(), "reading the proxies changes nothing");
 }
 
+/// A contents edit of a blend or group in a compound shape changes the objects inside it, and leaves
+/// its own stack and the compound shape's as they are.
+#[test]
+fn a_contents_edit_of_a_blend_in_a_compound_shape_changes_its_keys() {
+    for make in ["object.blend.make", "object.group"] {
+        let mut s = session();
+        let (_, keys) = blend(&mut s);
+        s.execute("object.blend.release", &json!({})).unwrap();
+        sel(&mut s, &keys);
+        let member = id_of(&s.execute(make, &json!({})).unwrap());
+        s.execute("appearance.addStroke", &json!({"ids": [member.0]})).unwrap();
+        let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 10, "height": 10})).unwrap());
+        sel(&mut s, &[member, other]);
+        let shape = id_of(&s.execute("object.compoundShape.make", &json!({})).unwrap());
+        let own = |s: &Session| [member, shape, other].map(|id| node(s, id).appearance);
+        let before = own(&s);
+        let key_weights = |s: &Session| keys.map(|k| weight(s, k));
+        assert_eq!(key_weights(&s), [Some(1.0); 2], "{make}");
+        s.execute("stroke.set", &json!({"ids": [member.0], "weight": 4, "target": "contents"})).unwrap();
+        assert_eq!(key_weights(&s), [Some(4.0); 2], "{make}: named");
+        sel(&mut s, &[member]);
+        s.execute("stroke.set", &json!({"weight": 6, "target": "contents"})).unwrap();
+        assert_eq!(key_weights(&s), [Some(6.0); 2], "{make}: selected");
+        assert_eq!(own(&s), before, "{make}: the member, the compound shape and its other member keep theirs");
+    }
+}
+
 #[test]
 fn a_blend_with_its_own_stroke_row_edits_that_row() {
     let mut s = session();

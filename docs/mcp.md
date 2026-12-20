@@ -9979,7 +9979,8 @@ fills and strokes above it paint over the members (characters), those below unde
 `contents` to say where the row ends up in the same undo step; `document.node` shows the slot as
 `appearance.contents_index`. The `appearance.*`, `effect.*` and `graphicStyle.apply` commands edit the selected
 objects themselves (a group's own stack; layers through `ids`) or, with `target: "contents"`, the objects inside the
-groups, layers and blends. A directly selected or named compound member keeps its own stack for a Contents edit.
+groups, layers and blends. A Contents edit of a directly selected or named compound member changes the objects inside
+it when it is a group or blend, and its own stack when it is any other object; the compound's stack stays as it is.
 In a Live Paint group the Contents targets are its faces and edges. Hidden source paths are skipped.
 `appearance.addFill` adds a fill to the faces only, and `appearance.addStroke` adds a stroke to the edges only. On a
 selected group left with only its hidden source paths, either command changes nothing. A

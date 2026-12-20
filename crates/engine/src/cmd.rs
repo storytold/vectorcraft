@@ -942,7 +942,8 @@ pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
 }
 
 /// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups,
-/// layers and blends in a compound expand to their contents too, and a selected member keeps its own stack.
+/// layers and blends in a compound expand to their contents too, and any other selected member of a
+/// compound is edited on its own stack.
 pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, true)
 }
