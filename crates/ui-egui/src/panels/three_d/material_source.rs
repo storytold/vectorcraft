@@ -293,6 +293,24 @@ mod tests {
     use vectorcraft_engine::Session;
 
     #[test]
+    fn the_material_source_can_opt_into_saving_a_download_to_the_user_library() {
+        let dir = vectorcraft_testkit::TempDir::new("ambientcg-library-choice");
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.session.material_library_dir = Some(dir.to_string_lossy().into_owned());
+        app.three_d.library.source.consent = true;
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        assert!(panel.shows("Also save to User Library"), "the optional library save needs a visible control");
+        assert!(!panel.app().three_d.library.source.keep);
+        panel.click("Also save to User Library");
+        assert!(panel.app().three_d.library.source.keep);
+        panel.click("Also save to User Library");
+        assert!(!panel.app().three_d.library.source.keep);
+        panel.app().session.material_library_dir = None;
+        panel.frame();
+        assert!(!panel.enabled("Also save to User Library"));
+    }
+
+    #[test]
     fn a_cancelled_or_disconnected_catalog_result_cannot_update_the_panel() {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
         for (consent, cancelled) in [(true, true), (false, false)] {
