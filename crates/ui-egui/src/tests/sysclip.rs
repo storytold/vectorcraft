@@ -1954,6 +1954,77 @@ fn on_the_web_a_paste_under_the_home_screen_leaves_the_covered_document_alone() 
     assert_eq!(count(&app), 1);
 }
 
+/// A picture pasted while About, a message or a context menu is open pastes nothing in the document behind it, as with
+/// the paste keys: not while it is open, not when the host reads the file after it closed, and not when the paste came
+/// before it opened. Once it has closed, a paste goes in.
+#[test]
+fn on_the_web_a_paste_behind_a_dialog_or_a_menu_leaves_the_document_alone() {
+    let window_frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect, events, ..Default::default() });
+    };
+    let secondary = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(700.0, 500.0),
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let picture = || Flavour { mime: PNG, data: blue_png() };
+    let mut wrong = vec![];
+    for layer in ["about", "message", "menu"] {
+        let mut app = crate::testing::windowed(web_app());
+        run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+        let ctx = app.ui_ctx.clone().unwrap();
+        for _ in 0..3 {
+            window_frame(&mut app, vec![]);
+        }
+        let before = VectorcraftApp::paste_origin(&ctx);
+        match layer {
+            "about" => drop(run(&mut app, "help.about", json!({}))),
+            "message" => crate::dialogs::confirm::tell(&mut app, "Test", ""),
+            _ => {
+                window_frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(700.0, 500.0)), secondary(true)]);
+                window_frame(&mut app, vec![secondary(false)]);
+            }
+        }
+        for _ in 0..3 {
+            window_frame(&mut app, vec![]);
+        }
+        assert!(app.dialog_has_keys(), "{layer}: open");
+        let behind = VectorcraftApp::paste_origin(&ctx);
+        app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, behind);
+        let open = count(&app);
+        app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, before);
+        let opened_since = count(&app) - open;
+        window_frame(&mut app, vec![key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+        window_frame(&mut app, vec![key(egui::Key::Escape, false, egui::Modifiers::NONE)]);
+        assert!(!app.dialog_has_keys(), "{layer}: closed");
+        let shown = count(&app);
+        app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, behind);
+        let closed_since = count(&app) - shown;
+        if (open, opened_since, closed_since) != (0, 0, 0) {
+            wrong.push((layer, open, opened_since, closed_since));
+        }
+        let shown = count(&app);
+        app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, VectorcraftApp::paste_origin(&ctx));
+        assert_eq!(count(&app), shown + 1, "{layer}: a paste after it closed goes in");
+    }
+    assert!(wrong.is_empty(), "pasted behind (while open, opened since, closed since): {wrong:?}");
+
+    // The flyout of an icon column shows a panel, which leaves the paste to the document.
+    let mut app = crate::testing::windowed(web_app());
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut app, "window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"}));
+    for _ in 0..3 {
+        window_frame(&mut app, vec![]);
+    }
+    assert!(app.any_dialog_open() && !app.dialog_has_keys(), "the flyout is open");
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, VectorcraftApp::paste_origin(&ctx));
+    assert_eq!(count(&app), 1, "a paste with a panel's flyout open goes in");
+}
+
 /// Pastes `f` as a web page does that reads its file at once.
 pub(super) fn host_paste(app: &mut VectorcraftApp, ctx: &egui::Context, f: Flavour, held: egui::Modifiers) {
     app.note_paste_origin(ctx);
