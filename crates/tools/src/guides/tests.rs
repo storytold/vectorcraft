@@ -352,8 +352,10 @@ fn art_in_a_turned_blend_key_is_a_target_where_it_is_drawn() {
     }
     let around = |p: Point| Rect::from_center_size(p, (8.0, 8.0));
     for root in [blend, key_id, right_id] {
-        assert!(gives(&Targets::points_near(&d, &[root], around(drawn)), drawn), "{root:?}");
-        assert!(!gives(&Targets::points_near(&d, &[root], around(stored)), stored), "{root:?}");
+        let t = Targets::near(&d, &[root], around(drawn), true, false, false);
+        assert!(t.points.iter().any(|(p, _)| near(*p, drawn)), "{root:?}: the drawn corner");
+        assert!(t.segments.iter().any(|(_, s)| near(s.start(), drawn) || near(s.end(), drawn)), "{root:?}: the drawn sides");
+        assert!(!gives(&Targets::near(&d, &[root], around(stored), true, false, false), stored), "{root:?}");
     }
     let boxes = object_boxes(&d, &[left_id], false);
     let has = |r: Rect| boxes.iter().any(|b| near(b.origin(), r.origin()) && near(Point::new(b.x1, b.y1), Point::new(r.x1, r.y1)));
