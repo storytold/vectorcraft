@@ -1712,6 +1712,7 @@ impl Renderer {
             }
             // The item's own geometry effects on `g`, from the cache when there is one.
             let slot = cache.as_deref_mut().and_then(|c| c.get_mut(j));
+            let keeps_geometry = slot.is_some();
             let made = || {
                 let ((ig, carry), fallback) = with_lobe_fallback(|| apply_carrying(item_effects(item), g, &gctx.item(item)));
                 (Arc::new(ig), Arc::new(carry), fallback)
@@ -1726,6 +1727,7 @@ impl Renderer {
                 Some(s) => s.insert(made()).clone(),
                 None => made(),
             };
+            let kept_geometry = keeps_geometry.then_some(&ig);
             let ig = &*ig;
             // The item with its gradient moved along with its own effects.
             let carried = (!carry.is_empty() && matches!(item.paint(), vectorcraft_color::Paint::Gradient(_))).then(|| {
@@ -1749,7 +1751,7 @@ impl Renderer {
                 if last {
                     break;
                 }
-                self.paint_item(ctx, f, n, item, ig, rule, ib);
+                self.paint_item(ctx, f, n, item, ig, rule, ib, kept_geometry);
                 continue;
             }
             // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
@@ -1790,7 +1792,7 @@ impl Renderer {
                 bounds,
                 kept: None,
             };
-            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
+            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
             if last {
                 break;
@@ -1800,7 +1802,10 @@ impl Renderer {
 
     /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).
     #[allow(clippy::too_many_arguments)]
-    fn paint_item(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, item: &AppearanceItem, ig: &BezPath, rule: FillRule, ib: Rect) {
+    fn paint_item(
+        &mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, item: &AppearanceItem, ig: &BezPath, rule: FillRule, ib: Rect,
+        kept_geometry: Option<&Arc<BezPath>>,
+    ) {
         if f.opts.shadows_only {
             return;
         }
@@ -1835,7 +1840,11 @@ impl Renderer {
                 if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st) {
                     return;
                 }
-                self.draw_stroke(ctx, f, Affine::IDENTITY, ig, rule, st, None, ib);
+                if let Some(geometry) = kept_geometry {
+                    self.draw_effect_stroke(ctx, f, geometry, rule, st, ib);
+                } else {
+                    self.draw_stroke(ctx, f, Affine::IDENTITY, ig, rule, st, None, ib);
+                }
             }
         }
     }

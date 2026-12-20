@@ -515,6 +515,7 @@ impl Renderer {
         self.strokes.clear();
         self.moved_strokes.clear();
         self.char_strokes.clear();
+        self.effect_strokes.clear();
         self.type_edges.clear();
         self.stroke_slices.clear();
         self.moved_slices.clear();
