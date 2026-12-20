@@ -2112,6 +2112,8 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
         json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5}),
         json!({"id": id, "start": 3, "end": 7, "warichuCharsBefore": 2, "warichuCharsAfter": 4}),
         json!({"id": id, "warichuCharsAfter": 4}),
+        // A whole number written with a decimal point.
+        json!({"id": id, "warichuCharsAfter": 4.0}),
     ] {
         let out = s.execute("text.setRangeStyle", &p).unwrap();
         assert_eq!(out, json!({"id": id, "runs": 3}), "{p}");
@@ -2143,6 +2145,11 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
         let p = json!({"id": id, "start": 0, "end": 1, "runs": [{"text": "x", "style": style}]});
         let e = s.execute("text.editRange", &p).unwrap_err();
         assert!(e.to_string().contains(&format!("bad `runs`: `{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        // A run given as an array of its values, whose style has no key to check, and a style given as one.
+        for run in [json!(["x", p["runs"][0]["style"], null]), json!({"text": "x", "style": []})] {
+            let e = s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 1, "runs": [run]})).unwrap_err();
+            assert!(e.to_string().contains("each run must be an object {text, style}, with `style` an object"), "{run}: {e}");
+        }
     }
     assert!(s.doc().unwrap().doc == before, "refused without an edit");
 

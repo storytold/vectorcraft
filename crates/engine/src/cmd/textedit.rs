@@ -288,8 +288,14 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
         None => None,
         Some(v) => {
-            for style in v.as_array().into_iter().flatten().filter_map(|r| r.get("style")?.as_object()) {
-                CharStyle::check_whole_numbers(style).map_err(|e| bad(C, format!("bad `runs`: {e}")))?;
+            for run in v.as_array().into_iter().flatten() {
+                // The reader also takes a run or a style as an array of its values, which has no keys to check.
+                if !run.is_object() || run.get("style").is_some_and(|s| !s.is_object()) {
+                    return Err(bad(C, "bad `runs`: each run must be an object {text, style}, with `style` an object"));
+                }
+                if let Some(style) = run.get("style").and_then(Value::as_object) {
+                    CharStyle::check_whole_numbers(style).map_err(|e| bad(C, format!("bad `runs`: {e}")))?;
+                }
             }
             Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?)
         }
@@ -559,7 +565,8 @@ pub(crate) fn warichu_break_param(p: &Value, key: &str, cmd: &str) -> Result<Opt
 fn whole_param(p: &Value, key: &str, range: std::ops::RangeInclusive<u8>, cmd: &str) -> Result<Option<u8>> {
     let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let error = || bad(cmd, format!("`{key}` must be a whole number from {} to {}", range.start(), range.end()));
-    let n = v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| range.contains(n)).ok_or_else(error)?;
+    // A whole number may be written 3 or 3.0.
+    let n = v.as_f64().and_then(|v| range.clone().find(|n| f64::from(*n) == v)).ok_or_else(error)?;
     Ok(Some(n))
 }
 
