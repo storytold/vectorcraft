@@ -452,7 +452,7 @@ mod tests {
                 assert_eq!(angles, [-16384, 16384]);
                 assert_eq!(gradient.extend, craft_font_color::Extend::Pad);
                 assert_eq!(gradient.stops.len(), repeats as usize * 2);
-                for (run, stops) in gradient.stops.chunks_exact(2).enumerate() {
+                for (run, stops) in gradient.stops.as_chunks::<2>().0.iter().enumerate() {
                     let offset = |k: usize| (16384. * k as f64 / f64::from(repeats)).round() as i16;
                     let expected = if spread == GradientSpread::Reflect && run % 2 == 1 { [1, 0] } else { [0, 1] };
                     assert_eq!([stops[0].offset, stops[1].offset], [offset(run), offset(run + 1)]);
