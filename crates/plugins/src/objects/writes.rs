@@ -289,6 +289,7 @@ fn set_text(doc: &Document, t: &mut TextObject, threaded: bool, runs: Option<&Va
             let text = o.get(key).and_then(Value::as_str).ok_or_else(|| out_err(&at, format!("`{key}` must be a string")))?;
             let style_v = o.get("style").unwrap_or(&Value::Null);
             let mut style: CharStyle = strict(style_v, &at, "style")?;
+            style_v.as_object().map_or(Ok(()), CharStyle::check_whole_numbers).map_err(|e| range_err(&format!("{at}.style"), &e))?;
             known_keys::<vectorcraft_doc::Dash>(style_v, &format!("{at}.style"), "stroke_dash")?;
             let inline = match o.get("inline") {
                 None | Some(Value::Null) => None,

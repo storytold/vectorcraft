@@ -328,6 +328,400 @@ fn a_groups_effects_measure_as_many_symbol_instances_as_its_art() {
     }
 }
 
+/// An instance of a new symbol of `art`, placed by `xf`.
+fn instance(d: &mut Document, art: Node, xf: Affine) -> Node {
+    let symbol = format!("Art {}", d.symbols.len());
+    d.symbols.push(Symbol { dynamic: true, name: symbol.clone(), art: Arc::new(art) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf })
+}
+
+#[test]
+fn effects_in_symbol_art_measure_as_they_are_painted() {
+    let placements = [
+        ("moved", Affine::translate((100.0, 120.0))),
+        ("scaled", Affine::translate((100.0, 120.0)) * Affine::scale_non_uniform(2.0, 0.5)),
+        ("turned", Affine::translate((200.0, 120.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2)),
+        ("reflected", Affine::translate((200.0, 120.0)) * Affine::scale_non_uniform(-1.0, 1.0)),
+    ];
+    let stacks = [
+        ("a shadow", vec![shadow(60.0, 0.0)]),
+        ("a white image", vec![shadow(30.0, 0.0), rasterize(true, false, 10.0)]),
+        ("a masked image", vec![shadow(30.0, 0.0), rasterize(false, true, 0.0), shadow(0.0, 70.0)]),
+        ("a shadow of a larger shape", vec![effect("path.offsetPath", json!({"offset": 5})), shadow(70.0, 0.0)]),
+    ];
+    for (placed, xf) in placements {
+        for (what, fx) in &stacks {
+            for fill in [false, true] {
+                let mut d = doc();
+                let art = square(&mut d, 0.0, 0.0, 50.0);
+                let art = if fill { with_fill(art, fx) } else { with(art, fx) };
+                let n = instance(&mut d, art, xf);
+                assert_measured_as_painted(d, n, 1e-6, &format!("{what} {placed}, on the fill {fill}"));
+            }
+        }
+    }
+    // The shadow keeps its offset while the instance is scaled.
+    let mut d = doc();
+    let art = with(square(&mut d, 0.0, 0.0, 50.0), &[shadow(60.0, 0.0)]);
+    let n = instance(&mut d, art, Affine::translate((100.0, 100.0)) * Affine::scale(2.0));
+    let measured = assert_measured_as_painted(d, n, 1e-6, "twice the size");
+    assert!(near(measured, Rect::new(100.0, 100.0, 260.0, 200.0), 1e-6), "{measured:?}");
+}
+
+#[test]
+fn effects_around_an_instance_spread_from_the_effects_in_its_art() {
+    let shadowed = |d: &mut Document| with(square(d, 0.0, 0.0, 50.0), &[shadow(60.0, 0.0)]);
+    let at = Affine::translate((100.0, 100.0));
+    // Through an instance in the art.
+    let mut d = doc();
+    let art = shadowed(&mut d);
+    let inner = instance(&mut d, art, Affine::translate((10.0, 0.0)));
+    let n = instance(&mut d, inner, at);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "nested");
+    assert!(near(measured, Rect::new(110.0, 100.0, 220.0, 150.0), 1e-6), "{measured:?}");
+    // The shadows and images of the instance, of its group and of a group with a Transform effect.
+    let moved = effect("distort.transform", json!({"moveH": 30.0, "moveV": 80.0, "copies": 1}));
+    let stacks = [vec![shadow(0.0, 80.0)], vec![rasterize(true, false, 5.0)], vec![shadow(0.0, 80.0), moved.clone()], vec![moved], vec![]];
+    for (i, fx) in stacks.iter().enumerate() {
+        for grouped in [false, true] {
+            let mut d = doc();
+            let art = shadowed(&mut d);
+            let n = instance(&mut d, art, at);
+            let n = if grouped { with(group(&mut d, vec![n]), fx) } else { with(n, fx) };
+            assert_measured_as_painted(d, n, 1e-6, &format!("stack {i}, on the group {grouped}"));
+        }
+    }
+    // An effect on the instance's fill, which the fills in the art take.
+    let mut d = doc();
+    let art = shadowed(&mut d);
+    let mut n = instance(&mut d, art, at);
+    n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+    let n = with_fill(n, &[shadow(0.0, 80.0)]);
+    assert_measured_as_painted(d, n, 1e-6, "on the instance's fill");
+    // An instance that a 3D effect turns.
+    let mut d = doc();
+    let art = shadowed(&mut d);
+    let turned = effect("threeD.classicRotate", json!({"rotationX": 0, "rotationY": 0, "rotationZ": 45, "perspectiveAngle": 0, "shade": false}));
+    let n = with(instance(&mut d, art, at), &[turned]);
+    assert_measured_as_painted(d, n, 1.0, "turned by a 3D effect");
+    // A clipping path cuts the shadow in the art off.
+    let mut d = doc();
+    let art = shadowed(&mut d);
+    let n = instance(&mut d, art, at);
+    let clip = path(&mut d, shapes::rectangle(Rect::new(90.0, 90.0, 180.0, 160.0)), Appearance::default());
+    let mut g = with(group(&mut d, vec![clip, n]), &[shadow(0.0, 100.0)]);
+    g.set_clips(true);
+    let measured = assert_measured_as_painted(d, g, 1e-6, "clipped");
+    assert!(near(measured, Rect::new(90.0, 90.0, 180.0, 250.0), 1e-6), "{measured:?}");
+}
+
+#[test]
+fn an_instances_own_changes_to_its_art_change_what_the_effects_in_it_reach() {
+    let at = Affine::translate((100.0, 100.0));
+    // A symbol with 9-slice guides keeps its corners while the instance is stretched.
+    let mut d = doc();
+    let clear = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default());
+    let corner = with(square(&mut d, 0.0, 0.0, 10.0), &[shadow(0.0, 90.0)]);
+    let art = group(&mut d, vec![clear, corner]);
+    let n = instance(&mut d, art, at * Affine::scale_non_uniform(3.0, 1.0));
+    d.set_symbol_nine_slice("Art 0", Some(vectorcraft_doc::SymbolNineSlice { left: 0.25, top: 0.25, right: 0.25, bottom: 0.25 }));
+    assert_measured_as_painted(d, n, 1e-6, "9-slice");
+    // A fill that the instance gives to a shape without paint, and one that it takes away.
+    for (fill, reach) in [(black(), 210.0), (Paint::None, 150.0)] {
+        let mut d = doc();
+        let mut art = with(square(&mut d, 0.0, 0.0, 50.0), &[shadow(60.0, 0.0)]);
+        if reach > 200.0 {
+            art.appearance.set_fill(Paint::None);
+        }
+        let mut n = instance(&mut d, art, at);
+        n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(fill), ..Default::default() }];
+        let measured = assert_measured_as_painted(d, n, 1e-6, "another fill");
+        assert!(near(measured, Rect::new(100.0, 100.0, reach, 150.0), 1e-6), "{measured:?}");
+    }
+    // An instance that a Transform effect copies after its shadow.
+    let mut d = doc();
+    let art = square(&mut d, 0.0, 0.0, 50.0);
+    let copied = effect("distort.transform", json!({"moveH": 0.0, "moveV": 120.0, "copies": 1}));
+    let n = with(instance(&mut d, art, at), &[shadow(60.0, 0.0), copied]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "copied with its shadow");
+    assert!(near(measured, Rect::new(100.0, 100.0, 210.0, 270.0), 1e-6), "{measured:?}");
+}
+
+#[test]
+fn an_image_around_an_instance_has_the_room_the_renderer_gives_it() {
+    // A symbol of two squares 100 pt apart, with a shadow on the left one only. The renderer gives
+    // the image the room of that shadow on every side of both.
+    let art = |d: &mut Document| {
+        let (shadowed, plain) = (square(d, 0.0, 0.0, 20.0), square(d, 100.0, 0.0, 20.0));
+        let shadowed = with(shadowed, &[shadow(0.0, 40.0)]);
+        group(d, vec![shadowed, plain])
+    };
+    let at = Affine::translate((120.0, 120.0));
+    let image = rasterize(true, false, 0.0);
+    let overrides = [
+        vec![],
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(Paint::None), ..Default::default() }],
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }],
+    ];
+    for (i, parts) in overrides.into_iter().enumerate() {
+        for grouped in [false, true] {
+            for nested in [false, true] {
+                let mut d = doc();
+                let a = art(&mut d);
+                let mut n = instance(&mut d, a, if nested { Affine::IDENTITY } else { at });
+                n.extras_mut().symbol_overrides = parts.clone();
+                let n = if nested { instance(&mut d, n, at) } else { n };
+                let n = if grouped { with(group(&mut d, vec![n]), std::slice::from_ref(&image)) } else { with(n, std::slice::from_ref(&image)) };
+                let measured = assert_measured_as_painted(d, n, 1e-6, &format!("overrides {i}, grouped {grouped}, nested {nested}"));
+                assert!(near(measured, Rect::new(80.0, 80.0, 280.0, 180.0), 1e-6), "{measured:?}");
+            }
+        }
+    }
+    // With a shadow on the instance's fill, and with a Transform effect on the instance.
+    let moved = effect("distort.transform", json!({"moveH": 20.0, "moveV": 10.0, "copies": 0}));
+    for (shadowed, rows) in [(true, false), (true, true), (false, true)] {
+        let mut d = doc();
+        let a = if shadowed { art(&mut d) } else { square(&mut d, 0.0, 0.0, 20.0) };
+        let mut n = instance(&mut d, a, at);
+        n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+        let n = if rows { with_fill(n, &[shadow(10.0, 0.0)]) } else { with(n, std::slice::from_ref(&moved)) };
+        let g = with(group(&mut d, vec![n]), std::slice::from_ref(&image));
+        assert_measured_as_painted(d, g, 1e-6, &format!("a shadow in the art {shadowed}, on the instance's fill {rows}"));
+    }
+}
+
+#[test]
+fn an_image_has_the_room_of_an_instances_own_stroke() {
+    // Two instances of a square with a shadow 40 pt below it, one of them with a 2 pt stroke, whose
+    // miters can reach 10 pt.
+    for strokes in [[2.0, 0.0], [0.0, 2.0]] {
+        for nested in [false, true] {
+            let mut d = doc();
+            let art = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 40.0)]);
+            d.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
+            let mut members = Vec::new();
+            for (x, width) in [120.0, 200.0].into_iter().zip(strokes) {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((x, 120.0)) });
+                if width > 0.0 {
+                    n.appearance = Appearance::basic(Paint::None, black(), width).into();
+                }
+                members.push(if nested { instance(&mut d, n, Affine::IDENTITY) } else { n });
+            }
+            let g = with(group(&mut d, members), &[rasterize(true, false, 0.0)]);
+            let measured = assert_measured_as_painted(d, g, 1e-6, &format!("strokes {strokes:?}, nested {nested}"));
+            let [left, right] = strokes.map(|width| width * 5.0);
+            assert!(near(measured, Rect::new(80.0 - left, 70.0, 260.0 + right, 190.0), 1e-6), "{measured:?}");
+        }
+    }
+    // The stroke itself paints nothing, so a shadow of the group spreads from the art without it.
+    let mut d = doc();
+    let art = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 40.0)]);
+    let mut n = instance(&mut d, art, Affine::translate((120.0, 120.0)));
+    n.appearance = Appearance::basic(Paint::None, black(), 2.0).into();
+    let g = with(group(&mut d, vec![n]), &[shadow(100.0, 0.0)]);
+    let measured = assert_measured_as_painted(d, g, 1e-6, "a shadow around a stroked instance");
+    assert!(near(measured, Rect::new(110.0, 110.0, 240.0, 180.0), 1e-6), "{measured:?}");
+}
+
+#[test]
+fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
+    for geometry in [false, true] {
+        let mut d = doc();
+        let stroke = Appearance::basic(Paint::None, black(), 4.0);
+        let clip = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), stroke);
+        let offset = geometry.then(|| effect("path.offsetPath", json!({"offset": 5})));
+        let clip = with(clip, &offset.into_iter().chain([shadow(0.0, 30.0)]).collect::<Vec<_>>());
+        let filled = square(&mut d, 0.0, 0.0, 60.0);
+        let mut g = group(&mut d, vec![clip, filled]);
+        g.set_clips(true);
+        let n = instance(&mut d, g, Affine::translate((150.0, 150.0)));
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        assert_measured_as_painted(d, outer, 1e-6, &format!("a clipping path with a geometry effect {geometry}"));
+    }
+    // Transform copies in the art enlarge the shadow they carry.
+    let mut d = doc();
+    let copied = effect("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0, "moveH": 50.0, "copies": 1}));
+    let art = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 20.0), copied]);
+    let n = instance(&mut d, art, Affine::translate((150.0, 150.0)));
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    assert_measured_as_painted(d, outer, 1e-6, "copies with their shadows");
+    // Copies of an instance with their shadows, in the group and in the art of another symbol.
+    let copied = effect("distort.transform", json!({"moveH": 40.0, "copies": 1}));
+    for nested in [false, true] {
+        for shadowed in [false, true] {
+            let mut d = doc();
+            let art = square(&mut d, 0.0, 0.0, 20.0);
+            let art = if shadowed { with(art, &[shadow(0.0, 10.0)]) } else { art };
+            let n = with(instance(&mut d, art, Affine::translate((150.0, 150.0))), &[shadow(0.0, 20.0), copied.clone()]);
+            let n = if nested { instance(&mut d, n, Affine::IDENTITY) } else { n };
+            let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+            assert_measured_as_painted(d, outer, 1e-6, &format!("copies of an instance, nested {nested}, with a shadow in its art {shadowed}"));
+        }
+    }
+    // The image has the room of a shadow at 0% opacity, and of a Transform effect's art.
+    let hidden = effect("stylize.dropShadow", json!({"x": 30.0, "y": 0.0, "blur": 0.0, "opacity": 0}));
+    for fx in [hidden, effect("distort.transform", json!({"moveH": 40.0, "copies": 0}))] {
+        let mut d = doc();
+        let art = with(square(&mut d, 0.0, 0.0, 20.0), std::slice::from_ref(&fx));
+        let n = instance(&mut d, art, Affine::translate((150.0, 150.0)));
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        let measured = assert_measured_as_painted(d, outer, 1e-6, &fx.id);
+        assert!(measured.x0 < 125.0 && measured.y0 < 125.0, "{}: {measured:?}", fx.id);
+    }
+    // A hidden square's shadow in the art also gives the image room.
+    let mut d = doc();
+    let mut hidden = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 30.0)]);
+    hidden.visible = false;
+    let shown = square(&mut d, 0.0, 0.0, 20.0);
+    let art = group(&mut d, vec![hidden, shown]);
+    let n = instance(&mut d, art, Affine::translate((150.0, 150.0)));
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a hidden shadow");
+    assert!(near(measured, Rect::new(120.0, 120.0, 200.0, 200.0), 1e-6), "{measured:?}");
+    // A 9-slice corner keeps its size, and the room of its blur follows the stretched art.
+    let mut d = doc();
+    let clear = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default());
+    let corner = with(square(&mut d, 0.0, 0.0, 10.0), &[effect("blur.radial", json!({"amount": 50, "method": "zoom"}))]);
+    let art = group(&mut d, vec![clear, corner]);
+    let n = instance(&mut d, art, Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(3.0, 1.0));
+    d.set_symbol_nine_slice("Art 0", Some(vectorcraft_doc::SymbolNineSlice { left: 0.25, top: 0.25, right: 0.25, bottom: 0.25 }));
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    let expected = crate::drawn_bounds(&d, &outer).unwrap();
+    let id = insert(&mut d, outer);
+    let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+    assert!(near(measured, expected, 1e-6) && measured.x0 < 93.0, "measured {measured:?}, drawn {expected:?}");
+}
+
+#[test]
+fn an_instances_fill_effects_spread_from_the_shapes_they_are_on() {
+    // The unpainted square keeps the instance's box wide and casts no shadow.
+    let mut d = doc();
+    let empty = path(&mut d, shapes::rectangle(Rect::new(100.0, 0.0, 120.0, 20.0)), Appearance::default());
+    let filled = square(&mut d, 0.0, 0.0, 20.0);
+    let art = group(&mut d, vec![filled, empty]);
+    let mut n = instance(&mut d, art, Affine::translate((100.0, 100.0)));
+    n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+    let n = with_fill(n, &[shadow(0.0, 50.0)]);
+    let g = with(group(&mut d, vec![n]), &[shadow(150.0, 0.0)]);
+    let measured = assert_measured_as_painted(d, g, 1e-6, "an unpainted shape");
+    assert!(near(measured, Rect::new(100.0, 100.0, 270.0, 170.0), 1e-6), "{measured:?}");
+    // A fill without paint, of an instance in another symbol, passes its effects on too.
+    let mut d = doc();
+    let filled = square(&mut d, 0.0, 0.0, 20.0);
+    let mut inner = instance(&mut d, filled, Affine::IDENTITY);
+    inner.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let mut row = vectorcraft_doc::FillLayer::new(Paint::None);
+    row.effects = vec![shadow(0.0, 50.0)];
+    inner.appearance.items = vec![AppearanceItem::Fill(row)];
+    let n = instance(&mut d, inner, Affine::translate((100.0, 100.0)));
+    let measured = assert_measured_as_painted(d, n, 1e-6, "a fill without paint");
+    assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 170.0), 1e-6), "{measured:?}");
+}
+
+#[test]
+fn many_instances_measure_the_effects_in_their_art() {
+    // The last of 5,000 instances of a 10 pt square with a shadow 50 pt to its right is 100 pt right of
+    // the others. They place their art alike, so they count as one of the 4,096 an object can measure.
+    let placed = |fx: &[Effect], count: usize, around: &[Effect]| {
+        let mut d = doc();
+        let art = with(square(&mut d, 0.0, 0.0, 10.0), fx);
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let member =
+            |i: usize| NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((if i + 1 == count { 100.0 } else { 0.0 }, 0.0)) };
+        let members = (0..count).map(|i| Node::new(d.alloc_id(), member(i))).collect();
+        let g = with(group(&mut d, members), around);
+        let id = insert(&mut d, g);
+        let limited = effects::preview::checked_bounds_of_with(&d, &[id], effects::preview::Measure { preview: true, glyphs: false }).is_err();
+        (effects::preview::bounds_of(&d, &[id], true).unwrap(), limited)
+    };
+    let (measured, limited) = placed(&[shadow(50.0, 0.0)], 5000, &[]);
+    assert!(near(measured, Rect::new(0.0, 0.0, 160.0, 10.0), 1e-6) && !limited, "{measured:?}");
+    // The image around them has the room of the shadow on every side.
+    let (measured, limited) = placed(&[shadow(50.0, 0.0)], 5000, &[rasterize(true, false, 0.0)]);
+    assert!(near(measured, Rect::new(-50.0, -50.0, 160.0, 60.0), 1e-6) && !limited, "{measured:?}");
+    // Images on the page's pixel grid are measured one by one, and those past 4,096 without them.
+    for (count, right) in [(4096, 120.0), (4097, 110.0)] {
+        let (measured, limited) = placed(&[rasterize(true, false, 10.0)], count, &[]);
+        assert!(near(measured, Rect::new(-10.0, -10.0, right, 20.0), 1e-6), "{count}: {measured:?}");
+        assert_eq!(limited, count > 4096);
+    }
+}
+
+#[test]
+fn an_instance_like_the_last_one_the_limit_allows_is_measured() {
+    // 4,096 instances at different scales, then one like the last of them, 100 pt to its right.
+    let mut d = doc();
+    let art = with(square(&mut d, 0.0, 0.0, 10.0), &[shadow(50.0, 0.0)]);
+    d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    let scale = |i: usize| 1.0 + i as f64 / 4096.0;
+    let placed = (0..4096).map(|i| Affine::scale(scale(i))).chain([Affine::translate((100.0, 0.0)) * Affine::scale(scale(4095))]);
+    let members = placed.map(|xf| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf })).collect();
+    let g = group(&mut d, members);
+    let id = insert(&mut d, g);
+    let measure = effects::preview::Measure { preview: true, glyphs: false };
+    let measured = effects::preview::checked_bounds_of_with(&d, &[id], measure).ok().flatten().unwrap();
+    let side = 10.0 * scale(4095);
+    assert!(near(measured, Rect::new(0.0, 0.0, 150.0 + side, side), 1e-6), "{measured:?}");
+}
+
+#[test]
+fn instances_with_and_without_a_shadow_of_their_own_count_once_for_the_same_art() {
+    // Instances at different scales, and one like each of them 100 pt to its right with a shadow of
+    // its own 30 pt further right.
+    let shadowed_square = |d: &mut Document| with(square(d, 0.0, 0.0, 10.0), &[shadow(50.0, 0.0)]);
+    let nested = |d: &mut Document, faded: bool| {
+        let art = shadowed_square(d);
+        let mut n = instance(d, art, Affine::IDENTITY);
+        if faded {
+            n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+        }
+        n
+    };
+    // Only the measurement with the instance's own shadow takes in what a clipping group paints.
+    let clipped = |d: &mut Document, [faded, inside_faded]: [bool; 2]| {
+        let (shown, inside) = (nested(d, faded), nested(d, inside_faded));
+        let clip = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let mut g = group(d, vec![clip, inside]);
+        g.set_clips(true);
+        group(d, vec![shown, g])
+    };
+    let placed = |art: &dyn Fn(&mut Document) -> Node, count: usize, shadowed_first: bool| {
+        let mut d = doc();
+        let art = art(&mut d);
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let mut members = Vec::new();
+        for shadowed in [shadowed_first, !shadowed_first] {
+            for i in 0..count {
+                let xf = Affine::translate((if shadowed { 100.0 } else { 0.0 }, 0.0)) * Affine::scale(1.0 + i as f64 / count as f64);
+                let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+                members.push(if shadowed { with(n, &[shadow(30.0, 0.0)]) } else { n });
+            }
+        }
+        let g = group(&mut d, members);
+        let id = insert(&mut d, g);
+        effects::preview::checked_bounds_of_with(&d, &[id], effects::preview::Measure { preview: true, glyphs: false }).ok().flatten()
+    };
+    // The instances in the art count too, those with paint overrides of their own as well.
+    type Case<'a> = (&'a str, usize, &'a dyn Fn(&mut Document) -> Node);
+    let arts: [Case; 6] = [
+        ("a square", 4096, &shadowed_square),
+        ("an instance", 2048, &|d| nested(d, false)),
+        ("a faded instance", 2048, &|d| nested(d, true)),
+        ("an instance and a clipped one", 1365, &|d| clipped(d, [false, false])),
+        ("an instance and a clipped faded one", 1365, &|d| clipped(d, [false, true])),
+        ("faded instances, one clipped", 1365, &|d| clipped(d, [true, true])),
+    ];
+    for (what, most, art) in arts {
+        for shadowed_first in [false, true] {
+            let side = 10.0 * (1.0 + (most - 1) as f64 / most as f64);
+            let measured = placed(art, most, shadowed_first);
+            let expected = Rect::new(0.0, 0.0, 180.0 + side, side);
+            assert!(measured.is_some_and(|r| near(r, expected, 1e-6)), "{what}, shadowed first {shadowed_first}: {measured:?}");
+            assert_eq!(placed(art, most + 1, shadowed_first), None, "{what}, shadowed first {shadowed_first}");
+        }
+    }
+}
+
 #[test]
 fn rows_at_zero_opacity_cast_nothing() {
     let faded = |d: &mut Document, fill: bool, stroke: bool| {

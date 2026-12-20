@@ -133,6 +133,38 @@ fn moving_snaps_to_other_artboards_with_smart_guides() {
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -97.0);
 }
 
+/// An artboard moved, copied or resized lines up with a guide object only while the guides show,
+/// also when they are hidden and shown again during the drag.
+#[test]
+fn dragging_leaves_hidden_guide_objects_alone() {
+    let mut d = two_boards();
+    add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(530.0, 320.0, 560.0, 370.0)));
+    let (s, p) = (Selection::default(), paint());
+    let shown = cx(&d, &s, &p);
+    let hidden = guides_hidden(&shown);
+    let (none, shift, alt) = (Mods::default(), Mods { shift: true, ..Default::default() }, Mods { alt: true, ..Default::default() });
+    // Each takes artboard 2's left edge to 2 pt right of the guide object's.
+    let (middle, left, corner) = (Point::new(700.0, 100.0), Point::new(600.0, 100.0), Point::new(600.0, 200.0));
+    let to_left = Vec2::new(-68.0, 0.0);
+    for (name, grab, by, m, key, snapped, raw) in [
+        ("move", middle, to_left, none, "dx", -70.0, -68.0),
+        ("move along Shift's line", middle, to_left, shift, "dx", -70.0, -68.0),
+        ("copy", middle, to_left, alt, "dx", -70.0, -68.0),
+        ("side", left, to_left, none, "x", 530.0, 532.0),
+        ("proportional corner", corner, Vec2::new(-68.0, 68.0), shift, "x", 530.0, 532.0),
+    ] {
+        for press in [&shown, &hidden] {
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(press, &ev(PointerKind::Down, grab.x, grab.y));
+            for (c, expected) in [(press, if press.guides_visible { snapped } else { raw }), (&hidden, raw), (&shown, snapped)] {
+                let at = grab + by;
+                let v = preview_params(&t.pointer(c, &ev(PointerKind::Drag, at.x, at.y).with_mods(m)));
+                assert!((v[key].as_f64().unwrap() - expected).abs() < 1e-9, "{name}: {v}, not {expected}");
+            }
+        }
+    }
+}
+
 #[test]
 fn moving_never_snaps_to_itself_or_the_art_it_carries() {
     let mut d = two_boards();

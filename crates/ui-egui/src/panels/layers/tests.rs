@@ -743,6 +743,33 @@ fn basic(app: &VectorcraftApp, id: NodeId) -> bool {
     app.session.active().unwrap().doc.node(id).unwrap().appearance.is_basic()
 }
 
+/// The row of an object with an effect has no effects arrow or fx badge, as the panel lists no effects under it: its
+/// target circle shows the additional appearance, and the Effects filter lists only that object (#12825).
+#[test]
+fn an_object_with_an_effect_has_no_effects_arrow_or_badge() {
+    use crate::tests::panel_harness::Panel;
+    use craft::layers::ui::filter::FilterObject;
+    use craft::ui::contract::Role;
+
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.run("effect.apply", json!({"ids": [a.0], "effect": "stylize.dropShadow"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(!basic(&app, a) && basic(&app, b), "only A has the effect");
+
+    let mut panel = Panel::new(app, show);
+    let badge = craft::layers::testing::fx_badge_rect(panel.ctx(), panel.node_role("A", Role::TREE_ITEM));
+    let arrow = ["Expand effects A", "Collapse effects A"].map(|name| panel.shows(name));
+    assert_eq!((badge, arrow), (None, [false, false]), "A's row has no fx badge and no effects arrow");
+    let additional = "Target appearance: not targeted, additional appearance or transparency";
+    assert_eq!(panel.description("Target A").as_deref(), Some(additional), "the target circle shows the appearance");
+
+    panel.app().ui.layers_ui.filter.objects = vec![FilterObject::Effects];
+    panel.frame();
+    assert!(panel.shows("Target A") && !panel.shows("Target B"), "the Effects filter lists the object with the effect");
+}
+
 /// A target circle dropped on Delete Selection reduces its row's appearance to a basic appearance and keeps the row;
 /// Create New Layer refuses it. Neither button takes a paint or the selected art dragged from a panel.
 #[test]
@@ -1924,6 +1951,20 @@ fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
             assert_ne!(x, y, "all four actual cell looks differ");
         }
     }
+}
+
+/// A blend shows the appearance mark once it has a stroke of its own, as a group does.
+#[test]
+fn a_blend_with_its_own_stroke_shows_the_appearance_mark() {
+    let (mut app, _, [a, b]) = two_rects();
+    let made = app.session.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(made["id"].as_u64().unwrap());
+    // A new blend has Knockout Group on, which shows the mark by itself.
+    app.session.execute("transparency.set", &json!({"ids": [blend.0], "knockout": "neutral"})).unwrap();
+    let styled = |app: &VectorcraftApp| super::rows::has_styled_target(app.session.active().unwrap().doc.node(blend).unwrap());
+    assert!(!styled(&app), "the blend has no appearance of its own");
+    app.session.execute("appearance.addStroke", &json!({"ids": [blend.0]})).unwrap();
+    assert!(styled(&app));
 }
 
 /// Hover and accessibility explain the mark without replacing the contextual row name; the same

@@ -1387,6 +1387,31 @@ fn a_distorted_repeater_with_effects_of_its_own_keeps_its_boundary_effects() {
     }
 }
 
+/// Flattening for EPS draws a distorted Repeater that did not fit in the export's allowance with
+/// its distortion, so the file needs no warning about it.
+#[test]
+fn flattening_for_eps_keeps_the_distortion_of_a_repeater_that_stays_live() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+    let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+    run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+    run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary, "distorted": true}));
+    let doc = s.doc().unwrap().doc.clone();
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let o = crate::cmd::flatten::FlattenOptions { preserve_alpha: false, ..Default::default() };
+    let flat = || crate::cmd::flatten::flatten_expanded_noting_in(&doc, &o, &[page]).unwrap().0;
+    let flat = vectorcraft_render::effects::with_repeater_allowance(0, flat).unwrap_or_else(|| panic!("the Repeater is flattened"));
+    let live = |l| vectorcraft_render::effects::holds_distorted_repeater(&flat, l, Default::default());
+    assert!(!flat.layers.iter().any(|l| live(l)), "no Repeater stays live");
+    let drawn = Renderer::new().render_region(&flat, page, 1.0, true);
+    let live = picture(&s);
+    let past_boundary = (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).any(|(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]);
+    assert!(past_boundary, "the distortion moves the copies past the boundary");
+    // The copies become an image, whose edges are sampled again here.
+    assert!(changed(&live, &drawn) < 0.05, "the flattened copies moved ({})", changed(&live, &drawn));
+}
+
 #[test]
 fn a_distorted_repeater_flattens_and_exports_where_its_boundary_effects_draw_the_copies() {
     let _settings = settings_lock();

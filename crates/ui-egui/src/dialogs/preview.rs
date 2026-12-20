@@ -203,8 +203,8 @@ mod tests {
 
     use super::*;
 
-    /// An app with Real-time Drawing off and " world" typed after "Hello", not yet applied → the
-    /// type's id.
+    /// An app with Real-time Drawing off and " world" typed after "Hello", the typing in progress →
+    /// the type's id.
     fn typing(app: &mut crate::VectorcraftApp) -> u64 {
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
@@ -359,7 +359,6 @@ mod tests {
         let fill = json!({"color": "#00a000"});
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
         let id = typing(&mut app);
-        assert_eq!(plain(&app, id), "Hello", "the typing waits");
         let steps = app.session.active().unwrap().history.undo.len();
         let answer = LivePreview::default().run(&mut app, true, "Fill Color", "paint.setFill", &fill);
         assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
@@ -368,7 +367,7 @@ mod tests {
         assert_eq!(st.history.undo.len(), steps + 1, "the typing is a step of its own");
         assert_eq!(st.interaction.as_ref().map(|it| it.label.as_str()), Some("Fill Color"));
 
-        // The typing's deferred preview warns that type is skipped (as Bloat does with type selected).
+        // A preview not in the document yet warns that type is skipped (as Bloat does with type selected).
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         let rect = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap();
@@ -572,6 +571,14 @@ mod tests {
         app.session.prefs.background_save = true;
         app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        let add_bookmark =
+            |session: &mut Session, name: &str| session.execute("history.addBookmark", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+        let mut bookmarks = vec![add_bookmark(&mut app.session, "Drawn")];
+        // The History panel's rows for the bookmarks, read without running a command during the preview.
+        let bookmarked = |session: &Session, bookmarks: &[u64]| {
+            let st = session.doc().unwrap();
+            bookmarks.iter().all(|&id| st.history.bookmark(id).is_some_and(|b| st.history.bookmark_row(st.history_document(), b).is_some()))
+        };
         let mut preview = LivePreview::default();
         let fill = json!({"color": "#00a000"});
         assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill), Some(Ok(_))));
@@ -582,6 +589,8 @@ mod tests {
         writing.recv().unwrap();
         if edit_during_write {
             app.run("object.move", json!({"dx": 25})).unwrap();
+            // The restarted preview's baseline is this newer state, which the save then stamps.
+            bookmarks.push(add_bookmark(&mut app.session, "Moved"));
         }
         let target = app.session.doc().unwrap().selection.objects[0];
         let confirmed = app.session.doc().unwrap().doc.node(target).cloned();
@@ -598,7 +607,9 @@ mod tests {
         assert_eq!(dates(&saved), (Some(date), Some(date)));
         assert_eq!(dates(&app.session), dates(&saved));
         assert!(app.session.doc().unwrap().is_dirty(), "the live fill is still a preview");
+        assert!(bookmarked(&app.session, &bookmarks), "the bookmarks stay on the stamped states during the preview");
         preview.cancel(&mut app);
+        assert!(bookmarked(&app.session, &bookmarks));
         assert_eq!(dates(&app.session), dates(&saved));
         let st = app.session.doc().unwrap();
         assert_eq!(st.doc.node(target).cloned(), confirmed);
@@ -790,8 +801,8 @@ mod tests {
     }
 
     /// Typing begun while a dialog previews, with Real-time Drawing off, does not join the dialog's interaction: it
-    /// starts from the document without the preview, the dialog waits while it goes on, keeping it applies the typed
-    /// text as its own step, and the dialog then previews again.
+    /// starts from the document without the preview, the dialog waits while it goes on, keeping it makes the typed
+    /// text its own step, and the dialog then previews again.
     #[test]
     fn typing_begun_during_a_preview_is_its_own_edit() {
         let green = json!({"color": "#00a000"});
@@ -799,7 +810,7 @@ mod tests {
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
         let id = app.run("text.create", json!({"x": 100, "y": 100, "text": "Hello", "size": 20})).unwrap()["id"].as_u64().unwrap();
-        app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 100, "height": 100})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
         let original = app.session.doc().unwrap().doc.clone();
         let steps = app.session.doc().unwrap().history.undo.len();
         let mut preview = LivePreview::default();
@@ -814,14 +825,17 @@ mod tests {
         app.session.tool_text(" world", v).unwrap();
         let label = app.session.active().and_then(|st| st.interaction.as_ref()).map(|it| it.label.clone());
         assert_eq!(label.as_deref(), Some("Typing"), "the typing has its own interaction");
-        assert_eq!(app.session.doc().unwrap().doc, original, "the dialog's preview is off the document");
+        assert_eq!(plain(&app, id), "Hello world", "the text changes as it is typed");
+        let st = app.session.doc().unwrap();
+        let node = |doc: &vectorcraft_doc::Document| doc.node(vectorcraft_doc::NodeId(rect)).cloned();
+        assert_eq!(node(&st.doc), node(&original), "the dialog's preview is off the document");
         assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &green).is_none(), "the dialog waits for the typing");
         let mut reset = LivePreview::default();
         assert!(reset.run(&mut app, true, "Fill Color", "paint.setFill", &green).is_none(), "a dialog that reset its preview waits too");
         assert_eq!(app.session.active().and_then(|st| st.interaction.as_ref()).map(|it| it.label.as_str()), Some("Typing"));
 
         app.keep_typing().unwrap();
-        assert_eq!(plain(&app, id), "Hello world", "the queued text is applied");
+        assert_eq!(plain(&app, id), "Hello world", "the typed text is kept");
         let st = app.session.doc().unwrap();
         assert_eq!(st.history.undo.len(), steps + 1, "the typing is one step");
         assert_ne!(st.history.undo.last().map(|h| h.label.as_str()), Some("Fill Color"));
@@ -848,7 +862,7 @@ mod tests {
         app.session.pointer(&PointerEvent::new(PointerKind::Up, b.x1 - 1.0, b.center().y), v).unwrap();
         app.session.tool_text(" world", v).unwrap();
         assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill).is_none(), "the dialog waits for typing");
-        assert_eq!(plain(&app, id), "Hello", "the text is still deferred");
+        assert_eq!(plain(&app, id), "Hello world", "the typing is still in the document");
         app.session.tool_text("!", v).unwrap();
 
         app.keep_typing().unwrap();
@@ -960,8 +974,8 @@ mod tests {
         typing_takes_no_previewed_formatting("ui.warichuSettings", json!({}), &[("preview", json!(true)), ("warichuLines", json!(4))], true);
     }
 
-    /// The font menus end the typing session before their preview: the typing Real-time Drawing
-    /// off left unapplied is kept as a step of its own.
+    /// The font menus end the typing session before their preview: the typing is kept as a step of
+    /// its own.
     #[test]
     fn ending_typing_for_the_font_menus_keeps_the_typing() {
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
@@ -976,7 +990,7 @@ mod tests {
     }
 
     /// A Character panel change keeps the typing first and acts on the characters the Type tool
-    /// selected in the typed text, not on a selection cut short to the text before the typing.
+    /// selected in the typed text.
     #[test]
     fn a_character_change_acts_on_characters_selected_in_the_typing() {
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
