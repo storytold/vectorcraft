@@ -243,6 +243,31 @@ pub(crate) fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool
     false
 }
 
+/// Writes forty fonts, "Menu Face 00" to "Menu Face 39", to a folder of their own and has the font scan read it, so that
+/// a font menu has more rows than it shows. Each has the letter H alone, 500 thousandths of an em wide and ten more for
+/// each family after the first. The folder lasts as long as what this returns. The scanned folders are the whole
+/// process's: a caller runs in a process of its own ([`in_own_process`]).
+pub(crate) fn add_menu_faces() -> tempfile::TempDir {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    for n in 0..40 {
+        let mut glyph = FileGlyph { ch: 'H', outline: Default::default(), advance: 500.0 + 10.0 * f64::from(n) };
+        glyph.outline.move_to((50.0, 0.0));
+        glyph.outline.line_to((50.0, 700.0));
+        glyph.outline.line_to((450.0, 700.0));
+        glyph.outline.line_to((450.0, 0.0));
+        glyph.outline.close_path();
+        let info =
+            FileFontInfo { family: format!("Menu Face {n:02}"), style: "Regular".into(), ascent: 800.0, descent: -200.0, ..Default::default() };
+        let font = build_file_font(&info, &[glyph]).expect("the test font builds");
+        std::fs::write(dir.path().join(format!("{n:02}.ttf")), font).expect("the test font is written");
+    }
+    vectorcraft_text::set_user_font_dirs(vec![dir.path().to_path_buf()]);
+    let listed = FontDb::global().catalog().listed_families();
+    assert_eq!(listed.iter().filter(|family| family.starts_with("Menu Face ")).count(), 40, "the font scan lists the test fonts");
+    dir
+}
+
 /// The default proof view, held: View › Proof Colors, Overprint Preview and Separations Preview are the whole process's
 /// and the canvas draws through them, so a test that sets them, or that compares the canvas's renders, holds this. It
 /// leaves the default view when it is dropped.
