@@ -45,14 +45,35 @@ pub(super) fn marker(dir: &Path) -> Option<Vec<u8>> {
     (identity(dir, id)? == bytes).then_some(bytes)
 }
 
-pub(super) fn create_lock(dir: &Path, path: &Path) -> Result<(), String> {
-    let bytes = marker(dir).ok_or("not an owned recovery area")?;
-    create(path, &Sha256::digest(bytes))
+/// Is the marker missing, or another one than this folder's? One that can't be read now is not.
+fn marker_replaced(dir: &Path) -> bool {
+    let path = dir.join(MARK);
+    match fs::symlink_metadata(&path) {
+        Err(e) => return FolderStore::is_gone(&e),
+        Ok(m) if !is_plain(&m) || m.len() != AREA as u64 => return true,
+        Ok(_) => {}
+    }
+    let Ok(bytes) = read_capped_plain(&path, AREA as u64) else { return false };
+    match bytes.strip_prefix(MAGIC).and_then(|rest| rest.get(..ID)) {
+        Some(id) => identity(dir, id).is_some_and(|own| own != bytes),
+        None => true,
+    }
 }
 
-/// Read through the locked handle: Windows can refuse a second handle while it is locked.
-pub(super) fn lock_matches(dir: &Path, file: &fs::File) -> bool {
-    let Some(mark) = marker(dir) else { return false };
+/// Write the lock file of marked area `dir`. Another session can publish it first: that one is
+/// this area's lock file too, and the caller locks it.
+pub(super) fn create_lock(dir: &Path, path: &Path) -> Result<(), String> {
+    let bytes = marker(dir).ok_or("not an owned recovery area")?;
+    let digest = Sha256::digest(bytes);
+    match vectorcraft_format::write_new_with(path, |f| f.write_all(&digest)) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(FolderStore::file_error(path, &e)),
+        _ => Ok(()),
+    }
+}
+
+/// What the lock file holds, at most one byte more than the store writes. Read through the locked
+/// handle: Windows can refuse a second handle while it is locked.
+fn lock_content(file: &fs::File) -> std::io::Result<Vec<u8>> {
     let mut bytes = [0; 33];
     #[cfg(unix)]
     let read = std::os::unix::fs::FileExt::read_at(file, &mut bytes, 0);
@@ -60,7 +81,24 @@ pub(super) fn lock_matches(dir: &Path, file: &fs::File) -> bool {
     let read = std::os::windows::fs::FileExt::seek_read(file, &mut bytes, 0);
     #[cfg(not(any(unix, windows)))]
     let read = std::io::Seek::rewind(&mut &*file).and_then(|_| (&*file).read(&mut bytes));
-    read.is_ok_and(|n| bytes.get(..n) == Some(&Sha256::digest(mark)[..]))
+    read.map(|n| bytes.iter().take(n).copied().collect())
+}
+
+pub(super) fn lock_matches(dir: &Path, file: &fs::File) -> bool {
+    let Some(mark) = marker(dir) else { return false };
+    lock_content(file).is_ok_and(|bytes| bytes == Sha256::digest(mark)[..])
+}
+
+/// Do the marker or the locked file show that the area is not this store's any more? A file that
+/// can't be read now shows nothing.
+pub(super) fn replaced(dir: &Path, file: &fs::File) -> bool {
+    marker_replaced(dir) || marker(dir).is_some_and(|mark| lock_content(file).is_ok_and(|bytes| bytes != Sha256::digest(mark)[..]))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: runs once on this thread when an entry's bytes are in place and its receipt is not.
+    pub(crate) static BEFORE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The hidden receipt is beside its file. Its name is short even at the component length limit.
@@ -136,7 +174,14 @@ impl<'a> Entry<'a> {
         self.verified().is_some()
     }
 
+    /// Write the entry and its receipt. Canceled work stops before the entry, never between the
+    /// two: without its receipt the entry could not be replaced or removed again.
     pub(super) fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+        super::uncancelable(|| self.write_both(bytes))
+    }
+
+    fn write_both(&self, bytes: &[u8]) -> Result<(), String> {
         let digest = Sha256::digest(bytes);
         let previous = read_capped_plain(&self.receipt, RECEIPT as u64).ok();
         if fs::symlink_metadata(self.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
@@ -156,6 +201,10 @@ impl<'a> Entry<'a> {
                 return Ok(());
             }
             vectorcraft_format::write_atomic(self.file, bytes).map_err(|e| FolderStore::file_error(self.file, &e))?;
+        }
+        #[cfg(test)]
+        if let Some(run) = BEFORE_RECEIPT.take() {
+            run();
         }
         // Publish the receipt last. An interruption leaves readable bytes with no authority to
         // replace or delete them. The next recovery save must choose another stem in that case.

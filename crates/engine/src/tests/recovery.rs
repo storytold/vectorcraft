@@ -2771,6 +2771,234 @@ fn shared_root_an_interrupted_image_receipt_does_not_block_the_next_save() {
     assert!(again.documents().iter().any(|d| d.doc.images.get("art").is_some_and(|b| b.bytes.as_slice() == png.as_slice())));
 }
 
+/// Change the first byte of `path` in place, keeping its size and time, so only its bytes tell. →
+/// the bytes it has now.
+fn replace_in_place(path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    bytes
+}
+
+/// A draft replaced with its size and time kept is not written over, and the next save of its
+/// document takes another name instead of failing on the old one again.
+#[test]
+fn shared_root_a_replaced_draft_gets_a_fresh_name_at_the_next_save() {
+    let scratch = crate::tests_links::Folder::new("recovery-replaced-draft");
+    let root = &scratch.0;
+    let (mut current, area) = saved_in(root);
+    let doc = root.join(&area).join("Untitled-1-1.vectorcraft");
+    let replaced = replace_in_place(&doc);
+    let mut files = vec![];
+    for x in [12, 24] {
+        current.execute("shape.ellipse", &json!({"x": x, "y": 12, "width": 4, "height": 4})).unwrap();
+        let r = current.execute("file.recovery.save", &json!({})).unwrap();
+        files.push(r["saved"][0]["file"].as_str().unwrap().to_string());
+    }
+    assert_ne!(files[0], format!("{area}/Untitled-1-1"));
+    assert_eq!(files[0], files[1], "the new copy keeps its name");
+    assert!(root.join(format!("{}.vectorcraft", files[0])).is_file());
+    assert_eq!(std::fs::read(doc).unwrap(), replaced);
+}
+
+/// An image replaced with its size and time kept is not taken for the one it was: the next save
+/// writes the image again under another name, and the copy restores with it.
+#[test]
+fn shared_root_a_replaced_image_is_written_again_at_the_next_save() {
+    let scratch = crate::tests_links::Folder::new("recovery-replaced-image");
+    let root = &scratch.0;
+    let (mut current, area) = saved_in(root);
+    let png = crate::tests_links::png(1, 1, [20, 40, 60]);
+    Arc::make_mut(&mut current.doc_mut().unwrap().doc).images.insert("art".into(), vectorcraft_doc::ImageBlob::new("image/png", png.clone()));
+    current.execute("file.recovery.save", &json!({})).unwrap();
+    let names = FolderStore::new(root).list_area(&area).unwrap();
+    let image = root.join(names.iter().find(|n| n.ends_with(".blob")).unwrap());
+    let replaced = replace_in_place(&image);
+    current.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+    let r = current.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(r["saved"][0]["imageBytes"], png.len(), "{r}");
+    drop(current);
+    let mut next = other_app(root);
+    assert_eq!(restored(next.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(next.doc().unwrap().doc.images["art"].bytes.as_slice(), png.as_slice());
+    assert_eq!(std::fs::read(image).unwrap(), replaced);
+}
+
+/// Work canceled once a copy is started, between a file and its receipt, still finishes the copy:
+/// a restore opens it, a save records it, and every file of it is the store's own.
+#[test]
+fn a_copy_that_was_started_is_finished_when_the_work_is_canceled() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let scratch = crate::tests_links::Folder::new("recovery-cancel-receipt");
+    let root = &scratch.0;
+    let store = FolderStore::new(root);
+    let token_at_receipt = || {
+        let token = CancelToken::new();
+        let raised = token.clone();
+        cmd::recovery::BEFORE_RECEIPT.set(Some(Box::new(move || raised.cancel())));
+        token
+    };
+    let owned = |file: &str| [".vectorcraft", ".json"].iter().all(|ext| store.owns(&format!("{file}{ext}")));
+
+    // A single entry.
+    let cmd::recovery::Lock::Held(hold) = store.lock("7-1").unwrap() else { panic!("expected a held area") };
+    let token = token_at_receipt();
+    scope(&token, None, || store.write("7-1/note-1.json", b"{}")).unwrap();
+    assert!(token.is_cancelled() && store.owns("7-1/note-1.json"));
+    assert!(scope(&token, None, || store.write("7-1/note-2.json", b"{}")).is_err(), "canceled work starts no entry");
+    assert!(!root.join("7-1/note-2.json").exists());
+    drop(hold);
+
+    // A save.
+    let mut current = other_app(root);
+    current.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    current.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let token = token_at_receipt();
+    let r = scope(&token, None, || current.execute("file.recovery.save", &json!({}))).unwrap();
+    assert!(token.is_cancelled());
+    let file = r["saved"][0]["file"].as_str().unwrap().to_string();
+    assert!(owned(&file));
+    drop(current);
+
+    // A restore.
+    let mut next = other_app(root);
+    let token = token_at_receipt();
+    let r = scope(&token, None, || next.execute("file.recovery.restore", &json!({ "file": file }))).unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(next.documents().len(), 1);
+    assert!(owned(r["restored"][0]["file"].as_str().unwrap()), "{r}");
+    assert!(!root.join(format!("{file}.vectorcraft")).exists(), "the copy moved");
+}
+
+/// An older version's draft whose lock file was removed is still offered, as a copy only: nothing
+/// in its folder changes. A drawing without recovery details in a folder named like an area is no
+/// draft.
+#[test]
+fn an_old_draft_without_its_lock_file_is_copy_only() {
+    let scratch = crate::tests_links::Folder::new("recovery-legacy-no-lock");
+    let root = &scratch.0;
+    let (old, area) = saved_in(root);
+    drop(old);
+    let dir = root.join(&area);
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with('.') {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let own = root.join("2024-1");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::copy(dir.join("Untitled-1-1.vectorcraft"), own.join("drawing-1.vectorcraft")).unwrap();
+    let names = |dir: &std::path::Path| {
+        let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        v.sort();
+        v
+    };
+    let before = names(&dir);
+    assert_eq!(before, ["Untitled-1-1.json", "Untitled-1-1.vectorcraft"]);
+    let file = format!("{area}/Untitled-1-1");
+    let mut next = other_app(root);
+    let listed = next.execute("file.recovery.list", &json!({})).unwrap();
+    let rows = listed["copies"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!((&rows[0]["file"], &rows[0]["copyOnly"], &rows[0]["running"]), (&json!(file), &json!(true), &json!(false)));
+    assert!(next.execute("file.recovery.discard", &json!({ "file": file })).is_err());
+    assert_eq!(next.execute("file.recovery.discard", &json!({})).unwrap()["discarded"], json!([]));
+    for params in [json!({ "file": file }), json!({})] {
+        assert_eq!(restored(next.execute("file.recovery.restore", &params).unwrap()), 1);
+    }
+    cmd::recovery::forget_all(&mut next);
+    assert_eq!(names(&dir), before);
+    assert_eq!(names(&own), ["drawing-1.vectorcraft"]);
+}
+
+/// An area whose folder can be listed but not looked into is reported, not taken for an empty one.
+#[cfg(unix)]
+#[test]
+fn an_area_that_cannot_be_checked_is_reported() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let scratch = crate::tests_links::Folder::new("recovery-unchecked-area");
+    let root = &scratch.0;
+    drop(saved_in(root));
+    let mode = |m| std::fs::set_permissions(root, std::fs::Permissions::from_mode(m)).unwrap();
+    let mut next = other_app(root);
+    mode(0o400);
+    let listed = next.execute("file.recovery.list", &json!({}));
+    mode(0o700);
+    let listed = listed.unwrap();
+    assert_eq!(listed["copies"], json!([]));
+    assert_eq!(listed["warnings"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(offered(&mut next), ["Untitled-1"]);
+}
+
+/// A lock file or marker that can't be read for the moment leaves the session in its area. One that
+/// is gone, or another one in its place, moves it to a new area.
+#[cfg(unix)]
+#[test]
+fn an_area_that_cannot_be_checked_now_stays_held() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let scratch = crate::tests_links::Folder::new("recovery-unread-lock");
+    let root = &scratch.0;
+    let (mut current, area) = saved_in(root);
+    let dir = root.join(&area);
+    let mark = dir.join(".vectorcraft-recovery-area");
+    let mode = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for (path, readable) in [(&dir, 0o700), (&mark, 0o600)] {
+        mode(path, 0o000);
+        let lost = cmd::recovery::heartbeat(&mut current);
+        mode(path, readable);
+        assert!(lost.is_empty(), "{}", path.display());
+        assert_eq!(current.recovery.own_area(), Some(area.as_str()), "{}", path.display());
+    }
+    current.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+    let r = current.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(r["saved"][0]["file"], format!("{area}/Untitled-1-1"));
+    // The same lock file with other content, then a marker that is gone.
+    std::fs::write(dir.join(".lock"), b"another lock").unwrap();
+    cmd::recovery::heartbeat(&mut current);
+    let second = current.recovery.own_area().unwrap().to_string();
+    assert_ne!(second, area);
+    std::fs::remove_file(root.join(&second).join(".vectorcraft-recovery-area")).unwrap();
+    cmd::recovery::heartbeat(&mut current);
+    assert!(current.recovery.own_area().is_some_and(|now| now != second && now != area));
+}
+
+/// Two apps can both find that a marked area has no lock file. The one whose lock file comes second
+/// locks the one that is there.
+#[test]
+fn an_area_whose_lock_file_another_app_just_made_can_be_locked() {
+    use cmd::recovery::Lock;
+    let scratch = crate::tests_links::Folder::new("recovery-lock-made-meanwhile");
+    let root = &scratch.0;
+    let Ok(Lock::Held(hold)) = FolderStore::new(root).lock("8-1") else { panic!("expected a held area") };
+    let dir = root.join("8-1");
+    assert!(matches!(FolderStore::lock_area(&dir), Ok(Lock::Busy)));
+    drop(hold);
+    assert!(matches!(FolderStore::lock_area(&dir), Ok(Lock::Held(_))));
+}
+
+/// Listing offers Discard (`copyOnly` false) only for a draft that Discard would delete.
+#[test]
+fn a_replaced_draft_is_listed_as_copy_only() {
+    let scratch = crate::tests_links::Folder::new("recovery-replaced-listed");
+    let root = &scratch.0;
+    let (old, area) = saved_in(root);
+    drop(old);
+    let mut next = other_app(root);
+    let copy_only = |s: &mut Session| s.execute("file.recovery.list", &json!({})).unwrap()["copies"][0]["copyOnly"].clone();
+    assert_eq!(copy_only(&mut next), false);
+    replace_in_place(&root.join(&area).join("Untitled-1-1.vectorcraft"));
+    assert_eq!(copy_only(&mut next), true);
+    assert!(next.execute("file.recovery.discard", &json!({"file": format!("{area}/Untitled-1-1")})).is_err());
+}
+
 /// No read permission on one directory, but its lock can still be checked. Never assume a
 /// running instance has no keeps- marker there. As soon as it exits the good draft is usable.
 #[cfg(unix)]
