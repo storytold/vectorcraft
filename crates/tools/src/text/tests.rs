@@ -2640,6 +2640,49 @@ fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
     assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
 }
 
+/// Retyping the selected characters as they are is no step, and the Undo of the step before it still puts the caret where
+/// that step changed the text.
+#[test]
+fn undo_after_retyped_text_puts_the_caret_where_the_text_changed() {
+    let (mut d, id, mut tool) = editing("abc def");
+    let mut before = d.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(id).unwrap().kind else { panic!("text") };
+    edit::replace_range(&mut t.runs, 0, 4, "");
+    tool.start_editing(id, 4);
+    tool.caret = 7;
+    type_in(&mut tool, &mut d, "def");
+    assert_eq!((plain_of(&d, id).as_str(), tool.anchor, tool.caret), ("abc def", 7, 7));
+    assert!(tool.typing.is_none());
+    history_step(&mut tool, &before, id, "edit.undo");
+    assert_eq!((tool.anchor, tool.caret), (0, 0));
+}
+
+/// Marking the selected characters as they are begins no typing session. Type laid out again in other fonts keeps that
+/// marking while the text stays as it was, and ends it when the text flowed, so the commit replaces no other characters.
+#[test]
+fn a_relayout_that_changes_the_text_ends_the_marking_of_unchanged_text() {
+    for flowed in [false, true] {
+        let (mut d, id, mut tool) = editing("one two");
+        let (mut sel, p) = (Selection::default(), paint());
+        sel.set([id]);
+        tool.anchor = 4;
+        tool.caret = 7;
+        assert_eq!(tool.ime_preedit(&cx(&d, &sel, &p), "two", None), vec![]);
+        assert!(tool.composing());
+        if flowed {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+            edit::replace_range(&mut t.runs, 0, 4, "");
+            assert_eq!(t.plain_text(), "two");
+        }
+        tool.notify(&cx(&d, &sel, &p), "text.relayout");
+        assert_eq!(tool.composing(), !flowed);
+        let snap = d.clone();
+        let acts = tool.text_input(&cx(&d, &sel, &p), "!");
+        apply(&mut d, &snap, &acts);
+        assert_eq!(plain_of(&d, id), if flowed { "two!" } else { "one !" });
+    }
+}
+
 #[test]
 fn canceling_composition_keeps_story_deletions() {
     let (mut d, id, mut tool) = editing("abc");
