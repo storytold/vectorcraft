@@ -2864,7 +2864,9 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
                 // In a symbol's art, the character strokes can paint beyond the text's box.
                 // Test the painted glyph paths there rather than accepting the whole reach box.
-                if ArtOnly::on() && !opt.outline && !opt.fill_only
+                if ArtOnly::on()
+                    && !opt.outline
+                    && !opt.fill_only
                     && let NodeKind::Text(t) = &n.kind
                     && t.char_stroke_reach() > 0.0
                     && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(n))

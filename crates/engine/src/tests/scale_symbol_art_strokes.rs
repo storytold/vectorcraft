@@ -302,7 +302,11 @@ fn a_stretched_symbol_character_stroke_past_its_box_is_selectable() {
     run(&mut s, "select.set", json!({"ids": [text.0]}));
     let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Stroked type"})));
     let bounds = node(&s, id).geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
-    run(&mut s, "object.transform", json!({"ids": [id.0], "matrix": [10, 0, 0, 10, 100.0 - 10.0 * bounds.x1, 50.0 - 10.0 * mid_y], "strokes": false}));
+    run(
+        &mut s,
+        "object.transform",
+        json!({"ids": [id.0], "matrix": [10, 0, 0, 10, 100.0 - 10.0 * bounds.x1, 50.0 - 10.0 * mid_y], "strokes": false}),
+    );
     let doc = &s.doc().unwrap().doc;
     let opt = HitOptions { tol: 0.25, ..HitOptions::default() };
     let at = |x, options| hit_test(doc, Point::new(x, 50.0), options).map(|hit| hit.leaf);
