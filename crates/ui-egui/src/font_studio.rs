@@ -971,7 +971,7 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         Err(error) => {
             let (message, detail) = error.split_once('\n').unwrap_or((&error, ""));
             let message = format!("{} {detail}", crate::i18n::tr(ui_language, message));
-            Notice::new(Tone::Neutral, message.trim().to_owned()).layout(NoticeLayout::Inline).show(ui);
+            Notice::new(Tone::Neutral, message.trim().to_owned()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             return Vec::new();
         }
     };

@@ -82,7 +82,7 @@ impl GlyphFilter {
             Self::ComponentSources => crate::font_components::sources(&features.components)?,
             Self::ComposedGlyphs => crate::font_components::targets(&features.components)?,
             Self::CustomMetrics => features.glyph_metrics.keys().copied().collect(),
-            Self::AttachedMarks => crate::font_components::attached_marks(&features.base_anchors, &features.mark_anchors),
+            Self::AttachedMarks => crate::font_components::checked_attached_marks(&features.base_anchors, &features.mark_anchors)?,
             Self::WeightMasters => weight_glyphs(features, None, false)?,
             Self::WeightMasterFindings => weight_glyphs(features, Some(audit()?), true)?,
             Self::WeightMastersClear => weight_glyphs(features, Some(audit()?), false)?,
@@ -957,6 +957,8 @@ mod tests {
         assert_eq!(GlyphFilter::ComposedGlyphs.characters(&features, None), Ok(Some(['B', 'C'].into())));
         assert_eq!(GlyphFilter::CustomMetrics.characters(&features, None), Ok(Some(['A'].into())));
         assert_eq!(GlyphFilter::AttachedMarks.characters(&features, None), Ok(Some(['\u{0301}'].into())));
+        let malformed = Features { mark_anchors: "invalid".into(), ..features };
+        assert!(GlyphFilter::AttachedMarks.characters(&malformed, None).is_err());
     }
 
     #[test]
