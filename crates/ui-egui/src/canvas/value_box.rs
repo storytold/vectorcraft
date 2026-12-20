@@ -478,14 +478,15 @@ pub(crate) fn edit_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired:
             return app.canvas.value_edits.remove(at).2;
         }
     }
-    has_keys(app, ctx) && edit(app, ctx, &fired.command.id, decimal_sign(&Env::of_root(ctx).units()), app.view_info()).is_some()
+    has_keys_for(app, ctx, fired.source == FireSource::Menu)
+        && edit(app, ctx, &fired.command.id, decimal_sign(&Env::of_root(ctx).units()), app.view_info()).is_some()
 }
 
 /// Select All, Copy or Cut (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
 /// [`edit_command`] runs the menu's: `None` when the box does not have the keys or shows no value, else the result of
 /// the edit.
 pub(crate) fn menu_edit(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
-    if !takes_edit(id) || !has_keys(app, ctx) {
+    if !takes_edit(id) || !has_keys_for(app, ctx, true) {
         return None;
     }
     edit(app, ctx, id, decimal_sign(&Env::of_root(ctx).units()), app.view_info())
