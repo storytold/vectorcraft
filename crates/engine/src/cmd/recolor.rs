@@ -2523,6 +2523,21 @@ mod tests {
     /// in all and still read the image.
     #[test]
     fn reads_of_one_image_share_the_clip_work_limit() {
+        read_one_image_clip_budget();
+    }
+
+    #[test]
+    fn clip_budget_fixture_keeps_its_rgb_expectations_under_another_active_profile() {
+        use vectorcraft_color::cms;
+
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            assert_ne!(ColorKey::of(&Color::from_display_rgb([1.0, 0.0, 0.0])), ColorKey::of(&RED));
+            read_one_image_clip_budget();
+        });
+    }
+
+    fn read_one_image_clip_budget() {
         let d = Document::new(100.0, 100.0);
         let red = blob([255, 0, 0, 255], 64);
         let mut t = Theme::new(&d);
