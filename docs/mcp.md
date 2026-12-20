@@ -11878,11 +11878,12 @@ canvas shows the object. The key keeps the turn it had before the edit, and its 
 unless the edit also changes the direction of the spine at the key. One call moves points of objects turned differently
 by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
-`path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
+`path.curvatureEdit`, `path.quickPen`, `path.quickPenLength`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`,
+`text.reshapeArea`, `text.reshapePath`,
 `text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
-the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
-Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools use the stored coordinates
 and do not keep the key's turn. With anchor points selected, `object.align`, `object.distribute` and
 `object.distributeSpacing` use the places where the canvas draws the points, the key anchor and the key object, and the
 other points of a turned key stay where they are drawn. When the edit changes the direction of the spine at the key, the
@@ -12689,17 +12690,20 @@ removes the selected anchors, or the selected objects (`edit.clear {}`). While a
 adds a piece as before. Which presses select, which move, and the drag snapping only an anchor are VectorCraft's own
 rules.
 
-`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?}` draws such a path and selects it, as one
+`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, drawn?}` draws such a path and selects it, as one
 undo step, and answers `{id}`. With `start`, it makes a new path with the current paint (a black stroke when the paint
 has neither fill nor stroke). With `id`, it draws on the open subpath `subpath` (0 when left out) of that path: its
 first `keep` points stay (all of them when left out) and the pieces follow. Each piece is
 `{x, y, action?, turn?, flip?}`: it ends at `x`, `y`, `action` is `"line"` when left out, `turn` is 180 when left out,
 and `flip` puts a sharp-corner arc on the right of the direction drawn. A piece that ends where the path does adds
 nothing. With `closed: true`, a last piece that ends on the first point joins it; otherwise a straight segment closes
-the path. The command returns an error and changes nothing when both or neither of `start` and `id` are given
+the path. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
+place in a blend key that Align to Path turns. On such a key the tool draws from the end the canvas shows, and an edit
+that makes the blend show the path elsewhere ends the path being drawn. These are VectorCraft's own rules.
+The command returns an error and changes nothing when both or neither of `start` and `id` are given
 (`` give either `start` for a new path or `id`, not both ``), when `subpath` or `keep` comes without `id`, when
 `pieces` is not a list of at most 10000 pieces, when a point's x or y is not a number or is 1e9 or more in size, for
-an unknown `action`, a `turn` outside 1 to 359, a `flip` or `closed` that is not true or false, a `keep` outside 1 to
+an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` that is not true or false, a `keep` outside 1 to
 the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
@@ -12717,12 +12721,14 @@ end goes where the pointer is let go. A click on a handle that does not drag is 
 click: it adds a point, closes the path or starts a new one. The handle's place, the 359° limit, the 1° minimum,
 Escape during a drag, the handles on a selected path and the dragged end not snapping are VectorCraft's own rules.
 
-`path.quickPenLength {id, subpath?, end?, length}` does the same for scripts and agents: it makes the line or arc at
+`path.quickPenLength {id, subpath?, end?, length, drawn?}` does the same for scripts and agents: it makes the line or arc at
 `end` (`"end"`, the default, or `"start"`) of the open subpath `subpath` (0 when left out) `length` points long,
 selects the path, as one undo step, and answers `{id, kind, length}`, where `kind` is `"line"` or `"arc"`. The arc at an
 end is the run of segments before it that lie on one circle and turn the same way, as the Quick Pen draws them. A
-`length` the line or arc already has changes nothing and records no undo step. The command returns an error and
-changes nothing when `id` or `length` is missing, when `length` is not a number, is under 0.001, or is over 1000000
+`length` the line or arc already has changes nothing and records no undo step. With `drawn: true`, a blend key that
+Align to Path turns keeps its turn, so the rest of its path stays where the canvas shows it. The command returns an
+error and changes nothing when `drawn` is not true or false, when `id` or `length` is missing, when `length` is not a
+number, is under 0.001, or is over 1000000
 for a line or over 359° of its circle for an arc, for an `end` other than `"start"` or `"end"`, an end that is neither
 a straight line nor a circular arc (`the end is not a straight line or a circular arc`), a result that would reach past
 the canvas, a closed subpath, a locked or hidden path, and an `id` that is not a path. For an arc, the error gives the
@@ -22019,8 +22025,8 @@ between two live rectangles with the same corner kinds and the same rotation and
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
 20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
-lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths with different anchor
-counts are matched by position ("How blends interpolate" below). Other pairs get up to 20,000 added anchors per
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths are matched by position
+even when their anchor counts are equal ("How blends interpolate" below). Equal-count polygons whose anchors are all corners keep their one-to-one corner correspondence. Other pairs get up to 20,000 added anchors per
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
 point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
 closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
@@ -22120,13 +22126,13 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 ```
 
 How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
-Two closed contours with different anchor counts are matched by position, which is VectorCraft's own rule: each is split
+Two closed contours are matched by position, including contours with equal anchor counts, which is VectorCraft's own rule: each is split
 where the other has an anchor in the same direction from its centroid, so a pie blended to a circle keeps its mouth where
 it is and a star blended to a circle does not turn. Corners up to a quarter turn apart that are each other's nearest pair
 up, and the places between two such pairs spread evenly from one to the next. A contour that turns back as it goes round
 its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
 from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
-other's nearest pair up with no split. A step of such a pair can have as many anchors as both contours together. When either contour
+other's nearest pair up with no split. Equal-count contours whose anchors are all corners retain their existing one-to-one corner rotation. A corner there is an anchor where the outline turns by more than 15 degrees, or any vertex between two straight sides, so two polygons with the same number of sides keep one anchor per vertex. A step of a position-matched pair can have as many anchors as both contours together. Freshly matched square/circle pairs can gain anchors and different intermediate geometry too. At an exact key, equal-count contours that gained splits recover their original anchors, except where a stroke needs a generated start point to keep its alignment. When a key has several contours that start at different places and a stroke that depends on them, such as one with dashes or a gradient along it, the stroke stays as drawn and the exact key has the contours as drawn too. Intermediate steps retain the prepared anchors. When either contour
 has more than 20,000 anchors, or an open contour pairs with a closed one, the contour with fewer anchors (an open
 contour's counted after it is folded out and back) gains up to 20,000 along its longest segments, and any still
 missing at its end.
@@ -22140,7 +22146,9 @@ on either key, is matched again. Making a blend of blends keeps each blend's mat
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
 Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
 whose stored match comes from a file written before they were matched by position are matched again, if both have 20,000
-anchors or fewer. When both keys consist entirely
+anchors or fewer.
+Valid stored equal-count matches without splits keep their original rotation, so opening an older blend does not silently change its correspondence. Newly generated equal-count splits are stored and reused like unequal-count splits; malformed splits or incompatible growth parts are matched again.
+When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
