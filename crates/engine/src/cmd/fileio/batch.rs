@@ -1,5 +1,7 @@
 //! `command.batch`: several commands as one undo step (in each document they edit).
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -67,9 +69,12 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let saved = crate::cmd::plugin_call::Saved::of(s);
     let caps_lock = (s.caps_lock, s.caps_lock_set);
-    let result = batch_impl(s, p, false, |_| {});
+    let (result, panic) = run_unwinding(s, |s| batch_impl(s, p, false, |_| {}));
     saved.restore(s);
     (s.caps_lock, s.caps_lock_set) = caps_lock;
+    if let Some(panic) = panic {
+        resume_unwind(panic);
+    }
     result
 }
 
@@ -132,6 +137,26 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
     let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
     Ok(json!({ "results": results }))
+}
+
+/// Runs a batch's steps `f` → their result, with the payload of a panic that ended them. A panic's result is an error,
+/// so the batch is rolled back as after a failed step; the caller then lets the panic carry on to the guard of the
+/// command, script or plug-in call that ran the batch. The command depth, the preview and selection restoring flags and
+/// the notes for the batch's journal entry go back to how they were before the steps, and the selection commands held
+/// for a document switch are dropped.
+fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> (Result<T>, Option<Box<dyn Any + Send>>) {
+    let (depth, previewing, restoring_selection) = (s.depth, s.previewing, s.restoring_selection);
+    let notes = (s.journal_note.clone(), s.note_depth);
+    match catch_unwind(AssertUnwindSafe(|| f(s))) {
+        Ok(r) => (r, None),
+        Err(panic) => {
+            (s.depth, s.previewing, s.restoring_selection) = (depth, previewing, restoring_selection);
+            (s.journal_note, s.note_depth) = notes;
+            s.batch_step_prefix = None;
+            let msg = crate::guard::panic_message(panic.as_ref());
+            (Err(EngineError::Internal { cmd: "command.batch".into(), msg }), Some(panic))
+        }
+    }
 }
 
 fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl FnMut(Step<'_>)) -> Result<Value> {
@@ -200,7 +225,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };
-    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook));
+    let (r, panic) =
+        run_unwinding(s, |s| crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook)));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -232,6 +258,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.caps_lock, s.caps_lock_set) = caps_lock;
             s.pending_paint = None;
             s.restore_concept_jobs(concept_jobs);
+            if let Some(panic) = panic {
+                resume_unwind(panic);
+            }
             return Err(e);
         }
     };
@@ -413,8 +442,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(e);
     }
     let interaction = s.active().and_then(|d| d.interaction.as_ref()).map_or(0, |it| it.id);
-    let r = crate::file_access::confine(no_files.as_ref(), || run_discarded(s, (uid, interaction), preview, &parsed, steps, require_save_path));
-    let r = r.and_then(|results| {
+    let (r, panic) = run_unwinding(s, |s| {
+        let confined = || run_discarded(s, (uid, interaction), preview, &parsed, steps, require_save_path);
+        let results = crate::file_access::confine(no_files.as_ref(), confined)?;
         s.cancel_interaction()?;
         Ok(results)
     });
@@ -452,6 +482,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             // A step that ended the preview journaled it as kept.
             if s.journal.len() > journaled {
                 s.journal.truncate(journaled);
+            }
+            if let Some(panic) = panic {
+                resume_unwind(panic);
             }
             return Err(e);
         }
@@ -822,9 +855,16 @@ fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState]) {
     let open = std::mem::take(&mut s.docs);
     s.docs = start;
     for st in &mut s.docs {
+        let (mut newest, mut rollbacks, mut replaced) = (st.revision, st.rollbacks, false);
+        for reached in open.iter().chain(stash).filter(|d| d.uid == st.uid) {
+            newest = newest.max(reached.revision);
+            rollbacks = rollbacks.max(reached.rollbacks);
+            replaced |= !Arc::ptr_eq(&reached.doc, &st.doc);
+        }
         // Past the newest revision the document reached, so the restored one redraws.
-        let newest = open.iter().chain(stash).filter(|d| d.uid == st.uid).map(|d| d.revision).max().unwrap_or(st.revision);
         st.revision = newest.saturating_add(1);
+        // An object the steps made can lose its node ID to a new one.
+        st.rollbacks = rollbacks.saturating_add(u64::from(replaced));
         crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
     }
 }
