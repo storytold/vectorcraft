@@ -49,6 +49,24 @@ fn painted(doc: &Document) -> ([u8; 4], [u8; 4]) {
     (pixel(25, 50), pixel(75, 50))
 }
 
+#[test]
+fn imported_material_names_reserve_space_for_the_collision_suffix() {
+    let mut s = set_up();
+    let data = vectorcraft_format::base64_encode(&texture_zip());
+    for (base, stem) in [("a".repeat(255), "a".repeat(254)), ("b".repeat(256), "b".repeat(254)), (format!("{}éz", "c".repeat(253)), "c".repeat(253))]
+    {
+        command(&mut s, "material.new", json!({"name": base}));
+        for n in [2, 3] {
+            let imported = command(&mut s, "material.import", json!({"name":"Sample.zip","dataBase64":data,"materialName":base}));
+            let expected = format!("{stem} {n}");
+            assert_eq!(imported["name"], expected);
+            let doc = &s.doc().unwrap().doc;
+            assert!(doc.material(&base).unwrap().surface.maps.is_empty());
+            assert!(doc.material(&expected).is_some_and(|preset| preset.valid() && !preset.surface.maps.is_empty()));
+        }
+    }
+}
+
 /// Import, apply and save a live, textured plane through the same commands the panel runs.
 /// The image map must actually draw two different colors and survive without its library entry.
 #[test]
@@ -74,6 +92,103 @@ fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
     assert_eq!(painted(&back), rendered, "the applied texture resources survive native save");
     command(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
+}
+
+#[test]
+fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
+    let mut s = set_up();
+    for (i, alpha, transparent, expected) in [
+        (0, "blend", true, [255, 255, 255, 128]),
+        (1, "mask", true, [255, 255, 255, 128]),
+        (2, "auto", true, [255, 255, 255, 128]),
+        (3, "opaque", true, [188, 188, 188, 255]),
+        (4, "opaque", false, [188, 188, 188, 255]),
+    ] {
+        let pixels = image::RgbaImage::from_fn(8192, 1, |x, _| {
+            image::Rgba(if x.is_multiple_of(2) { [0, 0, 0, if transparent { 0 } else { 255 }] } else { [255; 4] })
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let name = format!("Color {i}");
+        command(&mut s, "material.new", json!({"name":name,"surface":{"alpha":alpha}}));
+        command(
+            &mut s,
+            "material.setMap",
+            json!({"name":name,"role":"baseColor","linear":false,"dataBase64":vectorcraft_format::base64_encode(&bytes.into_inner())}),
+        );
+        let exported = command(&mut s, "material.export", json!({"name":name,"format":"gltf"}));
+        let imported = command(
+            &mut s,
+            "material.import",
+            json!({"name":"Color.gltf","materialName":format!("Imported {i}"),"dataBase64":exported["dataBase64"]}),
+        );
+        let doc = &s.doc().unwrap().doc;
+        let back = doc.material(imported["name"].as_str().unwrap()).unwrap();
+        let map = &back.surface.maps[&Role::BaseColor];
+        let (image, _) = vectorcraft_doc::decode::decode_within(&doc.images[&map.key].bytes, 1 << 20).unwrap().unwrap();
+        let rgba = image.to_rgba8();
+        assert_eq!(rgba.dimensions(), (4096, 1));
+        assert_eq!(rgba.get_pixel(2048, 0).0, expected, "{alpha}, transparent={transparent}");
+    }
+}
+
+#[test]
+fn gltf_combines_crossed_map_aspects_in_base_and_metallic_roughness() {
+    let mut s = set_up();
+    command(&mut s, "material.new", json!({"name":"Crossed","surface":{"alpha":"blend"}}));
+    for (role, w, h, sample) in
+        [("baseColor", 128, 1, [255, 0, 0, 255]), ("opacity", 1, 128, [128; 4]), ("roughness", 128, 1, [64; 4]), ("metallic", 1, 128, [192; 4])]
+    {
+        let pixels = image::RgbaImage::from_pixel(w, h, image::Rgba(sample));
+        let mut bytes = Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        command(&mut s, "material.setMap", json!({"name":"Crossed","role":role,"dataBase64":vectorcraft_format::base64_encode(&bytes.into_inner())}));
+    }
+    let exported = command(&mut s, "material.export", json!({"name":"Crossed","format":"gltf"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let scene = craft_mesh::gltf::read(&bytes, &craft_mesh::Limits::default(), &mut |_| None).unwrap();
+    let material = &scene.materials[0];
+    for (texture, expected) in [
+        (material.base_color_texture.as_ref().unwrap(), [255, 0, 0, 128]),
+        (material.metallic_roughness_texture.as_ref().unwrap(), [255, 64, 192, 255]),
+    ] {
+        let pixels = image::load_from_memory(scene.images[texture.image].data.as_ref().unwrap()).unwrap().to_rgba8();
+        assert_eq!(pixels.dimensions(), (128, 128));
+        assert!(pixels.pixels().all(|p| p.0 == expected), "{:?}", pixels.get_pixel(64, 64).0);
+    }
+}
+
+#[test]
+fn gltf_height_conversion_respects_each_surface_wrap_axis() {
+    let mut s = set_up();
+    let heights = [63, 126, 63, 0];
+    let image = image::RgbaImage::from_fn(4, 4, |x, y| {
+        let h = (heights[x as usize] + heights[y as usize]) as u8;
+        image::Rgba([h, h, h, 255])
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&bytes.into_inner());
+    for (i, wrap) in [["repeat", "clamp"], ["mirror", "repeat"], ["repeat", "repeat"], ["clamp", "mirror"]].into_iter().enumerate() {
+        let name = format!("Height {i}");
+        command(&mut s, "material.new", json!({"name":name,"surface":{"heightScale":1.0,"wrap":wrap}}));
+        command(&mut s, "material.setMap", json!({"name":name,"role":"height","dataBase64":data,"linear":true}));
+        let exported = command(&mut s, "material.export", json!({"name":name,"format":"gltf"}));
+        let imported = command(
+            &mut s,
+            "material.import",
+            json!({"name":"Height.gltf","materialName":format!("Normal {i}"),"dataBase64":exported["dataBase64"]}),
+        );
+        let doc = &s.doc().unwrap().doc;
+        let back = doc.material(imported["name"].as_str().unwrap()).unwrap();
+        let map = &back.surface.maps[&Role::Normal];
+        let (normal, _) = vectorcraft_doc::decode::decode_within(&doc.images[&map.key].bytes, 1 << 20).unwrap().unwrap();
+        let actual = normal.to_rgba8().get_pixel(0, 0).0;
+        let [gx, gy] = wrap.map(|mode| if mode == "repeat" { 63.0 / 255.0 } else { 31.5 / 255.0 });
+        let length = (gx * gx + gy * gy + 1.0_f32).sqrt();
+        let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0].map(|v| (v * 255.0).round() as u8);
+        assert_eq!(actual, expected, "exported normal sample for {wrap:?}");
+    }
 }
 
 /// The open-format package keeps mapping parameters and original map bytes. Its MaterialX

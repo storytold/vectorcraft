@@ -1043,9 +1043,11 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
     for (i, c) in children.iter_mut().enumerate() {
         let c = std::sync::Arc::make_mut(c);
         c.id = own.get(i).copied().unwrap_or_else(|| d.alloc_id());
-        if let Some(ch) = c.children_mut() {
-            renumber(ch, &[], d);
-        }
+        c.remap_blend_child_ids(|c| {
+            if let Some(ch) = c.children_mut() {
+                renumber(ch, &[], d);
+            }
+        });
     }
 }
 
@@ -1174,9 +1176,11 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
         changed.outline = false;
     } else if changed.outline {
         let own: Vec<NodeId> = n.children().map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default();
-        if let Some(ch) = m.children_mut() {
-            renumber(ch, &own, ctx.doc);
-        }
+        m.remap_blend_child_ids(|m| {
+            if let Some(ch) = m.children_mut() {
+                renumber(ch, &own, ctx.doc);
+            }
+        });
     }
     if give_node {
         changed.apply(m, n, ctx.check_outline)?;
@@ -1823,6 +1827,18 @@ mod tests {
     use craft_geom::{Anchor, SubPath};
     use std::sync::Arc;
     use vectorcraft_doc::OpacityMask;
+
+    #[test]
+    fn renumbering_global_edit_copies_keeps_blend_matches() {
+        use crate::tests::blendfidelity::{blend_middle, stretched_blend};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let blend = stretched_blend(&mut doc);
+        let expected = blend_middle(&blend);
+        let mut children = [Arc::new(blend)];
+        renumber(&mut children, &[], &mut doc);
+        assert_eq!(blend_middle(&children[0]), expected);
+    }
 
     /// Global Edit's support as it was decided by building the form.
     fn by_form(n: &Node) -> bool {

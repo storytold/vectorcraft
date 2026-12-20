@@ -458,14 +458,13 @@ impl VectorcraftApp {
     /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
     /// panel body shows in (an icon column's flyout) is left out.
     fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
-        // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
-        let popup = |ctx: &egui::Context| {
-            overlay::top(ctx)
-                .and_then(|id| overlay::entry(ctx, id))
-                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
-        };
-        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
-            || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
+        let left_out: &[egui::Id] = if flyouts { &[] } else { panel_docking::panel_layers(self) };
+        self.ui_ctx.as_ref().is_some_and(|ctx| layer_open(ctx, filter, left_out)) || self.modal_pending()
+    }
+
+    /// Whether the dialog host has a modal dialog open, drawn yet or not.
+    pub(crate) fn modal_pending(&self) -> bool {
+        self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }
 
     /// The background job service: the one the window's host installed, the app's own host (the one
@@ -484,4 +483,12 @@ impl VectorcraftApp {
     pub(crate) fn files_host(&self) -> Arc<Host> {
         self.ui_ctx.as_ref().and_then(Host::try_of_ctx).unwrap_or_else(|| self.host.clone())
     }
+}
+
+/// Whether the last pass showed a layer matching the filter, or a popup that is not one of `left_out` on top.
+pub(crate) fn layer_open(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id]) -> bool {
+    // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
+    let popup =
+        || overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup && !left_out.contains(&e.id));
+    overlay::any_open(ctx, filter) || popup()
 }

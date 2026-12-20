@@ -344,24 +344,27 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .selected
         .clone()
         .and_then(|key| presets.iter().find(|(builtin, material)| *builtin == key.0 && material.name == key.1).cloned());
+    Row::new().show(ui, |ui, _| {
+        if let Some((builtin, preset)) = &current
+            && clicked(&Button::new(tl!("Apply")).enabled(selected).show(ui))
+        {
+            super::finish(app);
+            run(app, "material.apply", json!({"name": &preset.name, "builtIn": builtin}));
+        }
+        let can_clear = app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(super::find).is_some()));
+        if clicked(&Button::new(tl!("Clear Material")).enabled(can_clear).show(ui)) {
+            super::finish(app);
+            run(app, "material.clear", json!({}));
+        }
+        if let Some((builtin, preset)) = &current
+            && clicked(&Button::new(tl!("Delete")).enabled(!*builtin).show(ui))
+        {
+            run(app, "material.delete", json!({"name": &preset.name}));
+            app.three_d.library.selected = None;
+        }
+    });
     if let Some((builtin, preset)) = current {
         let name = &preset.name;
-        Row::new().show(ui, |ui, _| {
-            if clicked(&Button::new(tl!("Apply")).enabled(selected).show(ui)) {
-                super::finish(app);
-                run(app, "material.apply", json!({"name": name, "builtIn": builtin}));
-            }
-            let can_clear =
-                app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(super::find).is_some()));
-            if clicked(&Button::new(tl!("Clear Material")).enabled(can_clear).show(ui)) {
-                super::finish(app);
-                run(app, "material.clear", json!({}));
-            }
-            if clicked(&Button::new(tl!("Delete")).enabled(!builtin).show(ui)) {
-                run(app, "material.delete", json!({"name": name}));
-                app.three_d.library.selected = None;
-            }
-        });
         if !builtin {
             properties(app, ui, &preset);
         }
@@ -484,6 +487,14 @@ mod tests {
         panel.click("Delete");
         assert!(panel.app().session.doc().unwrap().doc.materials.is_empty());
         assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+        assert!(panel.shows("Clear Material"), "deleting the preset must leave the applied surface clearable");
+        assert!(panel.enabled("Clear Material"));
+        panel.click("Clear Material");
+        let cleared = panel.app().run("effect.list", json!({})).unwrap();
+        assert_eq!(cleared["applied"][0]["effects"][0]["params"]["material"], json!({"roughness": 1.0, "metallic": 0.0}));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+        panel.frame();
         panel.click("Material 1");
         panel.click("Add to Document");
         let restored = panel.app().run("material.get", json!({"name": "Material 1"})).unwrap();

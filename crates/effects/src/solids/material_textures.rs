@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
-use craft_raster3d::{Material, TexInfo, Vertex, srgb_to_linear};
+use craft_raster3d::{Material, TexInfo, Vertex};
 use craft_texture::{Image, Kind, Limits};
-use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
+use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapPixels, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
 
 use super::SolidMesh;
 
@@ -54,27 +54,56 @@ fn size(w: u32, h: u32) -> (u32, u32) {
     ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
 }
 
+fn finite_unit(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, surface: &SurfaceMaterial) -> Result<MaterialMapPixels, String> {
+    let (w, h) = size(image.width(), image.height());
+    surface.filtered_map(&image, role, linear, [w, h]).ok_or_else(|| INVALID.into())
+}
+
 fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result<Option<Image>, String> {
     let Some(reference) = surface.maps.get(&role) else { return Ok(None) };
     let blob = doc.and_then(|d| d.images.get(&reference.key)).ok_or(INVALID)?;
     let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_MAP_BYTES).map_err(err)?.ok_or(INVALID)?;
     let color = matches!(role, Role::BaseColor | Role::Emissive);
     let image = if color && !reference.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
-    let (w, h) = size(image.width(), image.height());
-    // Limit the float conversion to the render-size image. The original is retained for export.
-    let image = image.resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgba32f();
+    // Filter color in linear light, sanitize float data before filtering, and keep the
+    // original image unchanged for export.
+    let image = render_texture_map(image, role, reference.linear, surface)?;
+    let (w, h) = image.dimensions();
     let kind = if color || role == Role::Normal { Kind::Color } else { Kind::Gray };
     Image::try_generate(w, h, kind, &limits(), |x, y| {
-        let mut p = image.get_pixel(x, y).0.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-        if color && !reference.linear {
-            p[..3].iter_mut().for_each(|v| *v = srgb_to_linear(*v));
-        }
+        let mut p = image.get_pixel(x, y).0.map(finite_unit);
         if role == Role::Normal && surface.normal_y_down {
             p[1] = 1.0 - p[1];
         }
         p
     })
     .map(Some)
+    .map_err(err)
+}
+
+/// Derive normals with the same per-axis edge sampling the surface uses when drawing.
+fn height_normal(height: &Image, surface: &SurfaceMaterial) -> Result<Image, String> {
+    use craft_texture::normal::{HeightNormalOptions, NormalConvention, encode_normal, normal_from_neighborhood, try_height_to_normal};
+
+    let repeat = surface.wrap.map(|mode| mode == MaterialWrap::Repeat);
+    if !repeat[0] && !repeat[1] {
+        let mut options = HeightNormalOptions::default();
+        options.strength = surface.height_scale;
+        return try_height_to_normal(height, &options, &limits()).map_err(err);
+    }
+    if !surface.height_scale.is_finite() {
+        return Err(INVALID.into());
+    }
+
+    Image::try_generate(height.width(), height.height(), Kind::Color, &limits(), |x, y| {
+        let heights = surface.height_neighborhood([x, y], [height.width(), height.height()], |x, y| height.get_gray(x, y, false));
+        let [r, g, b] = encode_normal(normal_from_neighborhood(heights, surface.height_scale), NormalConvention::OpenGl);
+        [r, g, b, 1.0]
+    })
     .map_err(err)
 }
 
@@ -153,8 +182,27 @@ impl Textures {
         let opacity = load(doc, surface, Role::Opacity)?;
         if base.is_some() || opacity.is_some() {
             let (w, h) = same_size(&[base.as_ref(), opacity.as_ref()]);
+            let premultiply = surface.alpha != MaterialAlpha::Opaque && base.as_ref().is_some_and(|image| (image.width(), image.height()) != (w, h));
+            let base = if premultiply {
+                base.map(|image| {
+                    Image::try_generate(image.width(), image.height(), Kind::Color, &limits(), |x, y| {
+                        let mut pixel = image.get(i64::from(x), i64::from(y), false);
+                        let alpha = pixel[3];
+                        pixel[..3].iter_mut().for_each(|v| *v *= alpha);
+                        pixel
+                    })
+                    .map_err(err)
+                })
+                .transpose()?
+            } else {
+                base
+            };
             let combined = Image::try_generate_uv(w, h, Kind::Color, &limits(), |u, v| {
                 let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample_axes(u, v, tiling));
+                if premultiply && pixel[3] > 0.0 {
+                    let alpha = pixel[3];
+                    pixel[..3].iter_mut().for_each(|v| *v /= alpha);
+                }
                 pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_axes(u, v, tiling)[0]);
                 pixel
             })
@@ -187,9 +235,7 @@ impl Textures {
         if normal.is_none()
             && let Some(height) = load(doc, surface, Role::Height)?
         {
-            let mut options = craft_texture::normal::HeightNormalOptions::default();
-            options.strength = surface.height_scale;
-            normal = Some(craft_texture::normal::try_height_to_normal(&height, &options, &limits()).map_err(err)?);
+            normal = Some(height_normal(&height, surface)?);
         }
         if let Some(normal) = normal {
             slots.normal = self.add(&normal, surface.wrap)?;
@@ -277,14 +323,161 @@ pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_raster3d::srgb_to_linear;
     use vectorcraft_doc::{ImageBlob, MaterialMap};
 
-    fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: image::RgbaImage) {
+    fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: impl Into<image::DynamicImage>) {
         let mut bytes = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        image.into().write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let key = format!("{role:?}");
         doc.images.insert(key.clone(), ImageBlob::png(bytes.into_inner()));
         surface.maps.insert(role, MaterialMap { key, linear: true });
+    }
+
+    #[test]
+    fn oversized_srgb_color_maps_average_in_linear_light() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { alpha: MaterialAlpha::Opaque, ..Default::default() };
+        for role in [Role::BaseColor, Role::Emissive] {
+            map(
+                &mut doc,
+                &mut surface,
+                role,
+                image::RgbaImage::from_fn(2048, 2, |x, _| image::Rgba(if x.is_multiple_of(2) { [0, 0, 0, 64] } else { [255, 255, 255, 192] })),
+            );
+            for linear in [false, true] {
+                surface.maps.get_mut(&role).unwrap().linear = linear;
+                let resized = load(Some(&doc), &surface, role).unwrap().unwrap();
+                assert_eq!((resized.width(), resized.height()), (1024, 1));
+                let value = resized.get(512, 0, false);
+                assert!(value[..3].iter().all(|v| (*v - 0.5).abs() < 0.01), "{role:?}, linear={linear}: {value:?}");
+                assert!((value[3] - 128.0 / 255.0).abs() < 0.005, "alpha is linear: {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_base_color_filters_transparent_pixels_without_color_fringes() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        for role in [Role::BaseColor, Role::Emissive] {
+            map(
+                &mut doc,
+                &mut surface,
+                role,
+                image::RgbaImage::from_fn(2048, 2, |x, _| image::Rgba(if x.is_multiple_of(2) { [255, 0, 0, 0] } else { [0, 0, 255, 255] })),
+            );
+            surface.maps.get_mut(&role).unwrap().linear = false;
+            for alpha in [MaterialAlpha::Auto, MaterialAlpha::Mask, MaterialAlpha::Blend, MaterialAlpha::Opaque] {
+                surface.alpha = alpha;
+                let image = load(Some(&doc), &surface, role).unwrap().unwrap();
+                let pixel = image.get(512, 0, false);
+                let expected = if role == Role::BaseColor && alpha != MaterialAlpha::Opaque { [0.0, 0.0, 1.0, 0.5] } else { [0.5, 0.0, 0.5, 0.5] };
+                assert!(pixel.iter().zip(expected).all(|(p, e)| (*p - e).abs() < 0.01), "{role:?}, {alpha:?}: {pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn combining_base_color_with_larger_opacity_map_weights_color_by_base_alpha() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { wrap: [MaterialWrap::Clamp; 2], ..Default::default() };
+        map(
+            &mut doc,
+            &mut surface,
+            Role::BaseColor,
+            image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(if x == 0 { [255, 0, 0, 0] } else { [0, 0, 255, 255] })),
+        );
+        map(&mut doc, &mut surface, Role::Opacity, image::RgbaImage::from_pixel(4, 1, image::Rgba([128; 4])));
+        for alpha in [MaterialAlpha::Auto, MaterialAlpha::Mask, MaterialAlpha::Blend, MaterialAlpha::Opaque] {
+            surface.alpha = alpha;
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let info = &textures.info[slots.base as usize];
+            assert_eq!((info.width, info.height), (4, 1));
+            let pixel = textures.pixels[info.offset as usize + 1];
+            let expected = if alpha == MaterialAlpha::Opaque { [0.75, 0.0, 0.25] } else { [0.0, 0.0, 1.0] };
+            assert!(pixel[..3].iter().zip(expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{alpha:?}: {pixel:?}");
+            assert!((pixel[3] - 0.25 * 128.0 / 255.0).abs() < 0.00001, "{pixel:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_float_data_maps_sanitize_source_samples_before_filtering() {
+        let source = image::Rgba32FImage::from_fn(2048, 2, |x, _| {
+            image::Rgba(if x.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
+        });
+        for role in [Role::Roughness, Role::Metallic, Role::Height, Role::AmbientOcclusion, Role::Opacity, Role::Normal] {
+            let image = render_texture_map(image::DynamicImage::ImageRgba32F(source.clone()), role, true, &SurfaceMaterial::default()).unwrap();
+            let value = image.get_pixel(512, 0).0.map(finite_unit);
+            assert!((value[0] - 0.5).abs() < 0.01, "{role:?}: {value:?}");
+            if role == Role::Normal {
+                assert!((value[1] - 0.25).abs() < 0.01 && (value[2] - 0.5).abs() < 0.01, "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_color_maps_keep_sixteen_bit_samples() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        let values = [12345u16, 23456, 34567, 45678];
+        map(&mut doc, &mut surface, Role::BaseColor, image::ImageBuffer::from_pixel(2048, 2, image::Rgba(values)));
+        surface.maps.get_mut(&Role::BaseColor).unwrap().linear = false;
+        let resized = load(Some(&doc), &surface, Role::BaseColor).unwrap().unwrap();
+        let actual = resized.get(512, 0, false);
+        for i in 0..3 {
+            assert!((actual[i] - srgb_to_linear(f32::from(values[i]) / 65535.0)).abs() < 0.00001, "{actual:?}");
+        }
+        assert!((actual[3] - f32::from(values[3]) / 65535.0).abs() < 0.00001, "{actual:?}");
+    }
+
+    #[test]
+    fn float_color_samples_are_made_finite_before_filtering() {
+        for (w, h) in [(2048, 2), (2, 2048)] {
+            let source = image::Rgba32FImage::from_fn(w, h, |x, y| {
+                let i = if w > h { x } else { y };
+                image::Rgba(if i.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
+            });
+            let (rw, rh) = size(w, h);
+            let surface = SurfaceMaterial { alpha: MaterialAlpha::Opaque, ..Default::default() };
+            let resized = surface.filtered_map(&image::DynamicImage::ImageRgba32F(source), Role::BaseColor, false, [rw, rh]).unwrap();
+            let value = resized.get_pixel(rw / 2, rh / 2).0;
+            let expected = [0.5, srgb_to_linear(0.5) / 2.0, 0.5, 0.5];
+            assert!(value.iter().zip(expected).all(|(actual, expected)| (*actual - expected).abs() < 0.00001), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn height_map_normals_respect_each_surface_wrap_axis() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { height_scale: 1.0, ..Default::default() };
+        let heights = [63, 126, 63, 0];
+        map(
+            &mut doc,
+            &mut surface,
+            Role::Height,
+            image::RgbaImage::from_fn(4, 4, |x, y| {
+                let h = (heights[x as usize] + heights[y as usize]) as u8;
+                image::Rgba([h, h, h, 255])
+            }),
+        );
+        for wrap in [
+            [MaterialWrap::Repeat; 2],
+            [MaterialWrap::Repeat, MaterialWrap::Clamp],
+            [MaterialWrap::Mirror, MaterialWrap::Repeat],
+            [MaterialWrap::Clamp; 2],
+            [MaterialWrap::Mirror; 2],
+        ] {
+            surface.wrap = wrap;
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let actual = textures.pixels[textures.info[slots.normal as usize].offset as usize];
+            let [gx, gy] = wrap.map(|mode| if mode == MaterialWrap::Repeat { 63.0 / 255.0 } else { 31.5 / 255.0 });
+            let length = (gx * gx + gy * gy + 1.0_f32).sqrt();
+            let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0];
+            assert!(actual.iter().zip(expected).all(|(a, b)| (*a - b).abs() < 0.00001), "{wrap:?}: {actual:?}, {expected:?}");
+        }
     }
 
     #[test]
