@@ -903,6 +903,10 @@ fn negative_offset_path_keeps_a_ring_with_a_narrow_counter() {
     for (y, alpha) in [(102, 0), (109, 255), (116, 0), (120, 0), (124, 0), (131, 255), (138, 0)] {
         assert_eq!(pixels.pixel(150, y)[3], alpha, "row {y}");
     }
+    // The walls beside it were 20 wide and are now 10 wide.
+    for (x, alpha) in [(102, 0), (110, 255), (118, 0), (182, 0), (190, 255), (198, 0)] {
+        assert_eq!(pixels.pixel(x, 120)[3], alpha, "column {x}");
+    }
 }
 
 /// A small negative Offset Path thins a letter that has a counter and does not remove it (#12686).
@@ -917,12 +921,17 @@ fn small_negative_offset_path_keeps_letters_with_counters() {
             run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": offset}, "item": null}));
         }
         let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
-        (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| pixels.pixel(x, y)[3] > 0).count()
+        (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| pixels.pixel(x, y)[3] > 0).collect::<Vec<(u32, u32)>>()
     };
-    let mut last = inked(None);
-    for offset in [-0.5, -1.0, -1.5] {
-        let left = inked(Some(offset));
-        assert!(left > 0 && left < last, "offset {offset}: {left} pixels, {last} before");
+    let plain = inked(None);
+    let mut last = plain.clone();
+    for inset in [0.5, 1.0, 1.5_f64] {
+        let left = inked(Some(-inset));
+        assert!(left.len() < last.len() && left.iter().all(|p| last.contains(p)), "an inset of {inset} thins the letter");
+        // No part of the letter is gone: each of its pixels is near one that is left.
+        let reach = inset.ceil() as u32 + 2;
+        let lost = plain.iter().find(|p| !left.iter().any(|q| p.0.abs_diff(q.0) <= reach && p.1.abs_diff(q.1) <= reach));
+        assert_eq!(lost, None, "an inset of {inset} removes the letter there");
         last = left;
     }
 }

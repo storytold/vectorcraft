@@ -1543,8 +1543,8 @@ fn settling_checks_again_after_a_stale_result() {
     assert_eq!(written[0].0, "/tmp/stale-summary.txt");
 }
 
-/// Save Summary… keeps its place when the warnings of a check that ends replace the line that shows it running. A click
-/// aimed at the button before the check ended still reaches it and writes the file.
+/// Save Summary… keeps its place when the warnings of a check that ends replace the line that shows it running. A pointer
+/// that went down on the button before the check ended comes up on it and writes the file.
 #[test]
 fn save_summary_keeps_its_place_when_the_check_ends_under_a_click() {
     if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_keeps_its_place_when_the_check_ends_under_a_click") {
@@ -1563,14 +1563,21 @@ fn save_summary_keeps_its_place_when_the_check_ends_under_a_click() {
     assert!(summary(&app).contains(CHECKING), "{}", summary(&app));
     let while_checking = control_rect(&mut app, "Save Summary…");
 
-    // From now on a running check ends as a pass begins: that pass still shows it running, and takes its result at the end.
-    let ending = jobs.clone();
-    app.ui_ctx.as_ref().unwrap().on_begin_pass("end the held checks", std::sync::Arc::new(move |_| ending.run_all()));
-    press(&mut app, "Save Summary…");
-    settle(&mut app);
-
+    // The pointer goes down on the button, the check ends and its warnings show, then the pointer comes up.
+    let ctx = app.ui_ctx.clone().unwrap();
+    let at = while_checking.center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(at), button(true)] {
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![event], ..Default::default() });
+    }
+    jobs.run_all();
+    pump(&mut app);
+    pump(&mut app);
     assert!(!summary(&app).contains(CHECKING), "{}", summary(&app));
     assert_eq!(control_rect(&mut app, "Save Summary…"), while_checking, "the warnings do not move the button");
+    assert!(written.borrow().is_empty(), "the pointer is still down");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![button(false)], ..Default::default() });
+    settle(&mut app);
     assert_eq!(written.borrow().len(), 1, "{}", app.ui.status);
 }
 
