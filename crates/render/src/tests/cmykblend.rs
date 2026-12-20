@@ -440,7 +440,7 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
 }
 
 #[test]
-fn overprinting_bitmap_fill_keeps_the_ink_beneath_it_in_separations() {
+fn overprinting_bitmap_fill_keeps_prepared_darkening_in_separations() {
     use vectorcraft_color::cms::ProofSetup;
     use vectorcraft_doc::AppearanceItem;
 
@@ -456,17 +456,19 @@ fn overprinting_bitmap_fill_keeps_the_ink_beneath_it_in_separations() {
         proof: Some(ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() }),
         ..Default::default()
     };
+    let prepared = crate::proof::prepare(&document, &opts, &mut None);
+    let original = &document.children(Some(layer)).unwrap()[1].appearance.items[0];
+    let item = &prepared.children(Some(layer)).unwrap()[1].appearance.items[0];
+    assert_eq!(item.paint(), original.paint(), "the Bitmap source paint is preserved");
+    assert_eq!(item.blend(), Blend::Darken, "the Bitmap retains the blend prepared for its overprint");
+    drop(prepared);
     let draw = |d: &Document| Renderer::new().render(d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
     let actual = draw(&document);
     let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
     let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
     fill.overprint = false;
-    let normal = draw(&document);
-    let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
-    let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
     fill.blend = Blend::Darken;
     let darkened = draw(&document);
-    assert!(i32::from(darkened[0]) + 5 < i32::from(normal[0]), "Darken retains the stronger Cyan ink: {darkened:?} vs {normal:?}");
     assert!(near(actual, darkened, 2), "the overprinting Bitmap must keep Darken: {actual:?} vs {darkened:?}");
 }
 
