@@ -179,8 +179,8 @@ pub(crate) use types::LINKED_PREVIEWS;
 pub(crate) use types::MAX_NODES;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
-pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, LINKED_PLACEHOLDERS, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{PlacedEps, PlacedPage, STYLES_UNREAD};
+pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
+pub use types::{LINKED_PLACEHOLDERS, PlacedEps, PlacedPage, STYLES_UNREAD};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]

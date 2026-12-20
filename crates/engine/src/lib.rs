@@ -87,7 +87,13 @@ pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
 pub(crate) enum BatchStepGroups {
-    Command { documents: Vec<u64>, switched: Option<usize> },
+    /// `history_move` is the document whose undo group the step moved through older steps in
+    /// ([`UndoGroup::history_moves`]).
+    Command {
+        documents: Vec<u64>,
+        switched: Option<usize>,
+        history_move: Option<u64>,
+    },
     Selection(Option<u64>),
 }
 
