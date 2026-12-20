@@ -4279,14 +4279,34 @@ mod tests {
         Ok(())
     }
 
+    fn coverage_fixture(characters: &str) -> Result<Vec<u8>, String> {
+        let mut doc = Document::new(300., 500.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards[0].clone();
+        for (i, ch) in characters.chars().enumerate() {
+            let x = i as f64 * 350.;
+            let mut board = template.clone();
+            board.id = (i + 1) as u32;
+            board.name = ch.to_string();
+            board.rect = Rect::new(x, 0., x + 300., 500.);
+            if i == 0 {
+                doc.artboards[0] = board;
+            } else {
+                doc.artboards.push(board);
+            }
+            let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x + 20., 50., x + 260., 420.)), Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|error| error.to_string())?;
+        }
+        export(&collect(&doc, "", 800)?, "Browse Test", "", "ttf")
+    }
+
     #[test]
     fn browsing_font_characters_creates_only_the_chosen_outline_artboards() -> Result<(), String> {
         use crate::tests::{panel_harness::Panel, picks};
         use craft::ui::contract::Role;
         use serde_json::json;
 
-        let shape = Rect::new(20., 50., 260., 420.).to_path(0.1);
-        let font = export(&Letters::from([('A', (shape.clone(), 400)), ('B', (shape, 500))]), "Browse Test", "", "ttf")?;
+        let font = coverage_fixture("AB")?;
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let picker = picks::scripted_browser(&mut app);
         app.run("type.createFont", json!({}))?;
@@ -4363,7 +4383,7 @@ mod tests {
         use craft::ui::contract::Role;
         use serde_json::json;
 
-        let font = export(&Letters::from([('A', (Rect::new(20., 50., 260., 420.).to_path(0.1), 400))]), "Browse Test", "", "ttf")?;
+        let font = coverage_fixture("A")?;
         let folder = crate::tests_folder::Folder::new("font-browse-standalone");
         let path = folder.join("Browse.ttf");
         std::fs::write(&path, font).map_err(|error| error.to_string())?;
