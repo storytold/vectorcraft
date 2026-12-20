@@ -204,10 +204,7 @@ mod tests {
         use vectorcraft_color::cms;
 
         let samples = || {
-            SLIDERS
-                .iter()
-                .map(|slider| (0..RAIL_STOPS).map(|k| slider.4(k as f32 / (RAIL_STOPS - 1) as f32)).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
+            SLIDERS.iter().map(|slider| (0..RAIL_STOPS).map(|k| slider.4(k as f32 / (RAIL_STOPS - 1) as f32)).collect::<Vec<_>>()).collect::<Vec<_>>()
         };
         let in_space = |profile: &str| {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
