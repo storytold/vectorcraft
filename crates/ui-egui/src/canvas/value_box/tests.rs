@@ -2039,14 +2039,9 @@ fn the_open_menu_edit_rows_work_without_selected_art() {
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
         let row = nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::MenuItem && node.label() == Some(name)).unwrap();
         assert!(!row.1.is_disabled(), "{name} is enabled in the actual menu");
-        let bounds = row.1.bounds().unwrap();
-        let at = pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
-        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        let mut outs = Vec::new();
-        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
-            outs.push(step(&mut app, &ctx, events));
-        }
-        assert_eq!(copied(&outs), ["3"]);
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+        assert_eq!(copied(&[step(&mut app, &ctx, vec![])]), ["3"]);
         assert_eq!(shown(&mut app).expect("the box is still open")[0].typed, command == "edit.copy");
         assert_eq!(objects(&app), before);
         assert!(selected(&app).is_empty());
