@@ -84,7 +84,7 @@ fn alternating_triangles_meet_along_their_slanted_sides() {
     let reply = run(&mut s, "object.pushTogether", json!({}));
     assert!(reply.get("warning").is_none());
     all_near(&lefts(&s, &ids), &[20.0, 70.0, 120.0, 170.0, 220.0], 1e-9);
-    assert!(ids.iter().zip(&before).all(|(id, b)| bounds(&s, *id).y0 == b.y0), "nothing moves across the axis");
+    assert_eq!(ids.map(|id| bounds(&s, id).y0), before.map(|b| b.y0), "nothing moves across the axis");
     assert_eq!(undo_steps(&s), steps + 1);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(ids.map(|id| bounds(&s, id)), before, "undo puts them back");
@@ -519,7 +519,7 @@ fn compound_shape_member_effects_count_with_preview_bounds() {
 fn symbol_instance_fill_effects_count_with_preview_bounds() {
     for (bounds_kind, left) in [("geometric", 50.0), ("preview", 80.0)] {
         let mut s = session();
-        let a = up(&mut s, 0.0);
+        up(&mut s, 0.0);
         run(&mut s, "paint.setStroke", json!({"none": true}));
         let instance = made(run(&mut s, "symbol.new", json!({"name": "Triangle"})));
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
