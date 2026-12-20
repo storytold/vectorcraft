@@ -1170,6 +1170,7 @@ fn lerp_appearance_prepared(
     boxes: Option<&StepBoxes>,
 ) -> Appearance {
     let tf = t as f32;
+    let near = if t < 0.5 { Side::A } else { Side::B };
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
     // An open key's strokes ignore their `profile_start`; a copy of them must not carry that
     // dormant offset onto steps whose contours close.
@@ -1185,10 +1186,16 @@ fn lerp_appearance_prepared(
                         Some(side) => {
                             *o = (if side == Side::A { x } else { y }).clone();
                             move_paint(&mut o.paint, boxes, side);
+                            if let Some(source) = o.plate_source.as_deref_mut() {
+                                move_paint(source, boxes, side);
+                            }
                         }
                         None => {
                             o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
                             o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+                            if let Some(source) = o.plate_source.as_deref_mut() {
+                                move_paint(source, boxes, near);
+                            }
                         }
                     }
                 }
@@ -1207,9 +1214,9 @@ fn lerp_appearance_prepared(
         }
         return out;
     }
-    // The rows under the top ones are the nearer key's.
+    // Refit all the nearer key's rows, including the top fill's source if it is kept.
     if let Some(boxes) = boxes {
-        out.refit_gradients(boxes.key(if t < 0.5 { Side::A } else { Side::B }), boxes.step);
+        out.refit_gradients(boxes.key(near), boxes.step);
     }
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
     match painted_against_none(&top_fill_source(a), &top_fill_source(b), t) {
@@ -1217,6 +1224,9 @@ fn lerp_appearance_prepared(
             let painted = if side == Side::A { a } else { b };
             if let Some(mut src) = painted.fill().cloned() {
                 move_paint(&mut src.paint, boxes, side);
+                if let Some(source) = src.plate_source.as_deref_mut() {
+                    move_paint(source, boxes, side);
+                }
                 match out.fill_mut() {
                     Some(f) => *f = src,
                     None => {
@@ -2928,9 +2938,13 @@ fn paint_like(point: &mut Appearance, shape: &Appearance, boxes: Option<(Rect, R
 
 /// Whether a fill or stroke of `ap` needs the steps' boxes ([`needs_boxes`]).
 fn appearance_needs_boxes(ap: &Appearance) -> bool {
-    ap.items
-        .iter()
-        .any(|item| needs_boxes(item.paint()) || matches!(item, AppearanceItem::Stroke(s) if s.plate_source.as_deref().is_some_and(needs_boxes)))
+    ap.items.iter().any(|item| {
+        needs_boxes(item.paint())
+            || match item {
+                AppearanceItem::Fill(f) => f.plate_source.as_deref().is_some_and(needs_boxes),
+                AppearanceItem::Stroke(s) => s.plate_source.as_deref().is_some_and(needs_boxes),
+            }
+    })
 }
 
 fn center_of(n: &Node) -> Point {
@@ -9035,6 +9049,45 @@ mod tests {
             let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
             assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?}");
             assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?}");
+        }
+    }
+
+    #[test]
+    fn fill_plate_source_gradients_fit_the_step() {
+        let key = |x: f64, paints: bool, drawn: bool| {
+            let mut n = filled_square(x, if paints && drawn { Paint::solid(Color::BLACK) } else { Paint::None });
+            let fill = n.appearance.fill_mut().unwrap_or_else(|| panic!("a fill"));
+            fill.plate_source = paints.then(|| Box::new(placed_at(x, red_to_blue(GradientKind::Linear))));
+            n
+        };
+        let fits = |fill: &crate::appearance::FillLayer, bounds: Rect| {
+            let Some(Paint::Gradient(g)) = fill.plate_source.as_deref() else { panic!("a gradient plate source") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+            assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+        };
+        for (a_paints, b_paints) in [(true, true), (true, false), (false, true)] {
+            for drawn in [false, true] {
+                let a = key(50.0, a_paints, drawn);
+                let mut b = key(450.0, b_paints, drawn);
+                for different_stacks in [false, true] {
+                    if different_stacks {
+                        let lower = key(450.0, true, drawn).appearance.fill().cloned().unwrap_or_else(|| panic!("a lower fill"));
+                        b.appearance.items.insert(0, AppearanceItem::Fill(lower));
+                    }
+                    let lerp = Lerp::new(&a, &b, (None, None));
+                    for fraction in [0.25, 0.75] {
+                        let step = lerp.at_eased(fraction, 1.0 - fraction);
+                        let bounds = step.geometric_bounds().unwrap_or_else(|| panic!("step bounds"));
+                        fits(step.appearance.fill().unwrap_or_else(|| panic!("a top fill")), bounds);
+                        if different_stacks && fraction < 0.5 {
+                            let Some(AppearanceItem::Fill(lower)) = step.appearance.items.first() else { panic!("a lower fill") };
+                            fits(lower, bounds);
+                            assert_eq!(step.appearance.items.iter().filter(|item| item.is_fill()).count(), 2);
+                        }
+                    }
+                }
+            }
         }
     }
 
