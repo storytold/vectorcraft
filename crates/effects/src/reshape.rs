@@ -1202,6 +1202,12 @@ fn outline_art_with(
         _ => return None,
     };
     outline_nested_text(paint_doc, &mut art, false);
+    if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+        && let Some(shaped) = crate::group::evaluate_container(paint_doc, &art)
+    {
+        // The boundary's effects on a distorted Repeater's copies apply before the Repeater's own.
+        art = shaped;
+    }
     if matches!(n.kind, NodeKind::Text(_)) && !geometry_effects(n).is_empty() {
         // The frame's and runs' effects shape their own art before the whole type's effects.
         crate::group::members_as_drawn(paint_doc, &mut art);
@@ -1334,7 +1340,7 @@ pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
 /// ([`crate::clip_outline`]), with its id, name and visibility. For type that paints, the geometry
 /// effects of its fills and strokes reshape what they paint and leave that region as it is.
 /// `None` when it has nothing to clip by.
-pub(crate) fn clip_region_path(clip: &Node) -> Option<Node> {
+pub fn clip_region_path(clip: &Node) -> Option<Node> {
     let (bp, rule) = crate::clip_outline(clip)?;
     let mut p = Node::path(clip.id, PathData::from_bezpath(&bp), Appearance::default());
     if let NodeKind::Path { rule: r, clipping, .. } = &mut p.kind {
@@ -1347,7 +1353,8 @@ pub(crate) fn clip_region_path(clip: &Node) -> Option<Node> {
 
 /// Separate a group's or layer's clipping type into its glyph region and painted artwork.
 /// Frame artwork stays behind the glyph clip; character fills stay inside it and strokes paint
-/// above it. Effects remain live for the caller to evaluate, and source ids are retained.
+/// above it. The fills and strokes of the group or layer itself move with the glyph clip, as they
+/// paint inside it. Effects remain live for the caller to evaluate, and source ids are retained.
 pub fn separate_type_clip(n: &Node) -> Option<Node> {
     try_separate_type_clip(n, |_| Ok::<_, std::convert::Infallible>(())).ok().flatten()
 }
@@ -1422,6 +1429,14 @@ fn separate_type_clip_with<E>(
     reserve(1)?;
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
     knockout_inside(&mut m, &mut inner);
+    if !m.appearance.items.is_empty() {
+        inner.appearance.items = std::mem::take(&mut m.appearance.items);
+        inner.appearance.contents_index = m.appearance.contents_index.take();
+    }
+    if m.extras().clip_wrapper {
+        // Release Clipping Mask takes the clip group apart, as it would `n`.
+        (m.extras_mut().clip_wrapper, inner.extras_mut().clip_wrapper) = (false, true);
+    }
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;

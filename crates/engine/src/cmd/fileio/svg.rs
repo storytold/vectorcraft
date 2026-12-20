@@ -238,7 +238,9 @@ fn encode_flattening(
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
-    let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
+    // Inspect original visible text before effects are flattened. Some SVG export paths turn
+    // type into pixels, bypassing the lower-level text writer's omission warning.
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
     use crate::cmd::rasterfx::rasterize_band_warning;
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
@@ -275,7 +277,8 @@ fn encode_flattening(
         // the opacity masks and other inputs that contribute to the baked pixels. The SVG writes
         // only the symbols and patterns that art uses.
         let artwork = super::export::raster_art_over_any(doc, regions);
-        let written_band = match super::export::without_unused_resources(&artwork) {
+        let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
+        let written_band = match super::export::without_unused_resources(&artwork, hidden) {
             None if regions.is_empty() => band,
             used => without_lobe_fallback(|| prepare(used.as_ref().unwrap_or(&*artwork))).2,
         };
@@ -323,7 +326,11 @@ fn encode_flattening(
     {
         enc.warnings.push(w);
     }
-    enc.warnings.extend(overflow);
+    for warning in text_warnings {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
     Ok(enc)
 }
 

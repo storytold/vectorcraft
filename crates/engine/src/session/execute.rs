@@ -271,13 +271,27 @@ impl Session {
         let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
-        let execute = |s: &mut Session| s.execute_spec(spec, id, params, run_spec, preview);
-        let r = if self.depth == 0 {
-            self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
-        } else {
-            execute(self)
+        let targeted = params.get("ids").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
+        // Restore the caller's suppression before an outside command resumes the preview.
+        let outer_suppression = self.suppress_step_subject;
+        let execute = |s: &mut Session| {
+            s.suppress_step_subject |= targeted;
+            let r = s.execute_spec(spec, id, params, run_spec, preview);
+            s.suppress_step_subject = outer_suppression;
+            r
         };
+        // A panic in a command that a plug-in calls passes through here to the guard around that
+        // call, after which the session runs on: both flags are put back before it carries on.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.depth == 0 {
+                self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
+            } else {
+                execute(self)
+            }
+        }));
+        self.suppress_step_subject = outer_suppression;
         self.reading = outer;
+        let r = r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
         }
@@ -706,6 +720,7 @@ impl Session {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
                 g.steps.retain(|&(n, _)| n < last);
+                g.history_moves.retain(|m| m.entry < last);
             }
         }
         Some(params)
@@ -754,7 +769,8 @@ impl Session {
     /// history outside script runs. During a script run, the run's own rollback restores it.
     /// The guard also restores the active document, drawing mode and Draw Inside target if that
     /// document is still open. If it stayed closed, the surviving active document can resume
-    /// Draw Inside.
+    /// Draw Inside. A `command.batch` rolls back before its panic gets here, so the documents its
+    /// steps closed are open again and the ones they opened are closed.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;
@@ -791,6 +807,8 @@ impl Session {
                     st.doc = doc;
                     st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
+                    // A batch can lock or hide guides and slices before a later step panics.
+                    crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;

@@ -151,6 +151,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
+    // A drawing tool's value box opened or closed by a click or Escape, which Select All, Copy, Cut and Paste act on.
+    crate::canvas::value_box::menu_key(app).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open, app.ui.home.is_some()).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
@@ -1316,8 +1318,8 @@ mod tests {
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(counts(&app), (states + 2, trees, layouts), "a command runs the states alone");
-        let undo = app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.label));
-        assert_eq!(labels(&app, "edit.undo"), [undo.clone(), undo], "Edit › Undo names the command in both bars");
+        let undo = Some("Undo Fill Color 2 Objects".to_string());
+        assert_eq!(labels(&app, "edit.undo"), [undo.clone(), undo], "Edit › Undo names the command and its objects in both bars");
         assert_ne!(app.menus.laid.revision(), patched, "the in-window bar draws the new name");
 
         // The shortcut in the frame right after a selection change, with no frame between them.

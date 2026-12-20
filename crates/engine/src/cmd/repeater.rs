@@ -220,6 +220,28 @@ fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Docum
     Ok(())
 }
 
+/// Check the Template Repeaters that hold the `edited` ones in `staged`, the document `doc` after
+/// the edit: each one that had a source to place in `doc` still has one. [`layouts_valid`] checks
+/// that every Repeater around the edited ones lays out.
+fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in edited.iter().flat_map(|id| staged.ancestry(*id).unwrap_or_default()) {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(NodeKind::Repeat(spec)) = staged.node(id).map(|n| &n.kind) else { continue };
+        let RepeatKind::Repeater(grid) = &spec.kind else { continue };
+        if validate_template_sources(spec, grid, staged, cmd).is_err()
+            && let Some(NodeKind::Repeat(was)) = doc.node(id).map(|n| &n.kind)
+            && let RepeatKind::Repeater(old) = &was.kind
+            && validate_template_sources(was, old, doc, cmd).is_ok()
+        {
+            return Err(bad(cmd, "the Template Repeater around this one needs a named source with positive width and height"));
+        }
+    }
+    Ok(())
+}
+
 struct BackdropSampler<'a> {
     source: &'a Document,
     // Build the rendering document only when a boundary actually needs a sample.
@@ -618,7 +640,8 @@ fn refresh_stored_backdrops(
             tiles.push((i, art));
         }
     }
-    if roots.is_empty() && tiles.is_empty() {
+    let brushes = refresh_brush_backdrops(&mut sampler, before, doc, changes, placed, wrap)?;
+    if roots.is_empty() && tiles.is_empty() && brushes.is_empty() {
         return Ok(false);
     }
     laid_out.get_or_insert_with(|| doc.clone());
@@ -632,7 +655,79 @@ fn refresh_stored_backdrops(
     apply_backdrop_updates(definitions, roots);
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
     apply_backdrop_updates(patterns.map(|tile| &mut tile.art), tiles);
+    if let Some(library) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+        apply_backdrop_updates(library.iter_mut(), brushes);
+    }
     Ok(true)
+}
+
+/// A stored brush's artwork and the fields in its original library entry that carry it.
+fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
+    use vectorcraft_brush::BrushKind;
+    match &brush.kind {
+        BrushKind::Scatter(scatter) => vec![("art", &scatter.art)],
+        BrushKind::Art(art) => vec![("art", &art.art)],
+        BrushKind::Pattern(pattern) => std::iter::once(("side", &pattern.side))
+            .chain(
+                [("outer_corner", &pattern.outer_corner), ("inner_corner", &pattern.inner_corner), ("start", &pattern.start), ("end", &pattern.end)]
+                    .into_iter()
+                    .filter_map(|(key, art)| art.as_ref().map(|art| (key, art))),
+            )
+            .collect(),
+        BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => Vec::new(),
+    }
+}
+
+/// Refresh library artwork that is not already mounted for an edit or a linked file. Write only
+/// changed art fields back to their original slots, preserving duplicate names, other brush
+/// settings, unknown fields and any entries that cannot be parsed.
+fn refresh_brush_backdrops(
+    sampler: &mut BackdropSampler<'_>,
+    before: &Document,
+    doc: &Document,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Vec<(usize, Value)>> {
+    let Some(library) = doc.unknown.get(vectorcraft_brush::DOC_KEY) else { return Ok(Vec::new()) };
+    let Some(entries) = library.as_array() else { return Ok(Vec::new()) };
+    let old_library = before.unknown.get(vectorcraft_brush::DOC_KEY);
+    if !changes.any() && old_library == Some(library) {
+        return Ok(Vec::new());
+    }
+    let (brushes, slots) = vectorcraft_brush::parse_library_with_slots(library);
+    let old = old_library.map(vectorcraft_brush::parse_library).unwrap_or_default();
+    let old_by_name: HashMap<_, _> = old.iter().map(|brush| (brush.name.as_str(), brush)).collect();
+    let mut updates = Vec::new();
+    for (index, (brush, slot)) in brushes.iter().zip(slots).enumerate() {
+        if doc.mounted_art.iter().any(|(_, owner)| {
+            owner["kind"] == "brush" && (owner["name"].as_str() == Some(brush.name.as_str()) || owner["index"].as_u64() == Some(index as u64))
+        }) {
+            continue;
+        }
+        let previous = old_by_name.get(brush.name.as_str()).map(|brush| brush_roots(brush)).unwrap_or_default();
+        let mut updated = None;
+        for (key, node) in brush_roots(brush) {
+            if node.children().is_none() && node.extras().mask.is_none() {
+                continue;
+            }
+            let root = Arc::new(node.clone());
+            let old = previous.iter().find(|(old_key, _)| *old_key == key).map(
+                |(_, old)| {
+                    if *old == node { root.clone() } else { Arc::new(Node::clone(old)) }
+                },
+            );
+            if let Some(art) = refreshed_backdrop(sampler, &root, old.as_ref(), changes, placed, wrap)? {
+                let art = refresh_stored_wrap(art, wrap)?;
+                updated.get_or_insert_with(|| entries[slot].clone())[key] =
+                    serde_json::to_value(art).map_err(|e| crate::EngineError::Other(format!("could not save refreshed Repeater brush art: {e}")))?;
+            }
+        }
+        if let Some(entry) = updated {
+            updates.push((slot, entry));
+        }
+    }
+    Ok(updates)
 }
 
 fn apply_backdrop_updates<'a, T: 'a>(roots: impl Iterator<Item = &'a mut T>, updates: Vec<(usize, T)>) {
@@ -956,12 +1051,13 @@ fn layouts_valid(staged: &Document, changed: &[NodeId]) -> bool {
     valid
 }
 
-/// [`layouts_valid`] for Repeater `id` of `doc` with `spec` in its place.
-fn replacement_valid(doc: &Document, id: NodeId, spec: &RepeatSpec) -> bool {
+/// `doc` with `spec` in place of Repeater `id`.
+fn replacing(doc: &Document, id: NodeId, spec: &RepeatSpec) -> Document {
     let mut staged = doc.clone();
-    let Some(node) = staged.node_mut(id) else { return false };
-    node.kind = NodeKind::Repeat(spec.clone());
-    layouts_valid(&staged, &[id])
+    if let Some(node) = staged.node_mut(id) {
+        node.kind = NodeKind::Repeat(spec.clone());
+    }
+    staged
 }
 
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1005,6 +1101,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     if changes.is_empty() {
         return Ok(json!({ "changed": 0 }));
     }
+    validate_containing(doc, &staged, &reps, C)?;
     if !layouts_valid(&staged, &reps) {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }

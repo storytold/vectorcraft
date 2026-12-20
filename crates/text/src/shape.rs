@@ -1,5 +1,6 @@
 //! Shaping: text runs -> positioned glyphs in points (before line breaking).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use skrifa::MetadataProvider;
 use skrifa::charmap::Charmap;
 use skrifa::instance::Size;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
-use vectorcraft_doc::{CharStyle, Digits, InlineArt};
+use vectorcraft_doc::{CharStyle, Digits, InlineArt, TextRun};
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
@@ -758,8 +759,6 @@ pub(crate) fn shape_runs(
         // A span's style is the style of its first source run.
         let Some(primary) = run_face(db, faces, source_runs.start, st) else { continue };
         let pmap = primary.skrifa().map(|f| f.charmap());
-        // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
-        let small_caps = st.small_caps.is_some() && !st.all_caps;
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
@@ -772,16 +771,18 @@ pub(crate) fn shape_runs(
             let level = level_at(i);
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
-            let face = if drawn_chars(cluster, st.digits).all(|c| in_face(pmap.as_ref(), c)) {
+            // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
+            let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
                 primary.clone()
             } else if let Some(f) = cache.get(cluster) {
                 f.clone()
             } else {
-                let f = fallback_face(db, &primary, pmap.as_ref(), cluster, st.digits);
+                let f = fallback_face(db, &primary, pmap.as_ref(), &cluster_chars(cluster, st).collect::<String>());
                 cache.insert(cluster, f.clone());
                 f
             };
-            let small = small_caps && c.is_lowercase();
+            // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
+            let small = small_capital(cluster, st);
             let next_script = shaping_script(c);
             let strong_script = (!matches!(next_script, Script::Common | Script::Inherited)).then_some(next_script);
             // Combining marks, zero width joiners and non-joiners, and variation selectors stay
@@ -929,7 +930,10 @@ fn profile_edges(lines: &[(f64, f64, f64, f64)], y: f64, sx: f64, sy: f64, dx: f
 
 /// The ink gaps between glyph outline `a` and glyph outline `b` placed `advance` after it, at 24
 /// heights between `low` and `high` where both have ink, sorted. Each outline is placed by its
-/// (scale x, scale y, offset x, offset y).
+/// (scale x, scale y, offset x, offset y). No gap counts more than `depth` beyond the narrowest
+/// one, so the open space between the arms of an `E`, under the bar of a `T` or inside the curve
+/// of an `S` counts only that far. An infinite `depth` measures every gap in full.
+#[allow(clippy::too_many_arguments)]
 fn ink_gaps(
     a: &[(f64, f64, f64, f64)],
     b: &[(f64, f64, f64, f64)],
@@ -938,9 +942,10 @@ fn ink_gaps(
     advance: f64,
     low: f64,
     high: f64,
+    depth: f64,
 ) -> Vec<f64> {
     let mut gaps = Vec::new();
-    if !low.is_finite() || !high.is_finite() || high <= low || !advance.is_finite() {
+    if !low.is_finite() || !high.is_finite() || high <= low || !advance.is_finite() || depth.is_nan() || depth < 0.0 {
         return gaps;
     }
     for j in 0..24 {
@@ -955,37 +960,99 @@ fn ink_gaps(
         }
     }
     gaps.sort_by(f64::total_cmp);
+    if let Some(&narrowest) = gaps.first() {
+        for gap in &mut gaps {
+            *gap = gap.min(narrowest + depth);
+        }
+    }
     gaps
+}
+
+/// The mean of `gaps`, or `None` when there are none or their sum is not finite.
+fn mean_gap(gaps: &[f64]) -> Option<f64> {
+    let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+    (!gaps.is_empty() && mean.is_finite()).then_some(mean)
 }
 
 /// How far an Optical pair moves toward the reference gap (1 = all the way).
 const OPTICAL_PULL: f64 = 0.6;
-/// The narrowest ink gap an Optical correction leaves, as a fraction of the reference gap.
+/// How much wider than a pair's narrowest ink gap any of its gaps counts, in em.
+const OPTICAL_DEPTH: f64 = 0.12;
+/// The ink gap an Optical correction opens a narrower pair toward, as a fraction of the reference
+/// gap. A pair opens by at most [`OPTICAL_MAX_LOOSEN`].
 const OPTICAL_FLOOR: f64 = 0.3;
+/// The narrowest ink gap an Optical correction tightens a pair to, as a fraction of the reference
+/// gap. A pair already narrower than this is not tightened.
+const OPTICAL_TIGHTEST: f64 = 0.75;
 /// The most an Optical correction tightens and loosens a pair, in em.
 const OPTICAL_MAX_TIGHTEN: f64 = 0.12;
 const OPTICAL_MAX_LOOSEN: f64 = 0.06;
 /// The reference gap of a face that has none of the reference pairs, in em.
 const OPTICAL_FALLBACK_GAP: f64 = 0.08;
 
-/// The face's own spacing between two straight stems, in font units: the median ink gap of `nn`,
-/// or of `HH`, then `oo`, when the face doesn't map the letter. `None` when it has none of them.
-fn reference_gap(db: &FontDb, face: &FontFace, cache: &mut HashMap<(u32, u32), Option<Arc<CachedProfile>>>) -> Option<f64> {
-    let upem = face.units_per_em();
-    ['n', 'H', 'o'].into_iter().filter(|&c| face.covers(c)).find_map(|c| {
-        let gid = face.glyph_for(c);
-        let profile = outline_profile(db, face, gid, cache)?;
-        let place = (1.0, 1.0, 0.0, 0.0);
-        let gaps = ink_gaps(&profile.0, &profile.0, place, place, face.advance(gid), profile.1.0, profile.1.1);
-        let gap = gaps.get(gaps.len() / 2).copied()?;
-        (gap.is_finite() && gap > 0.0 && gap < upem).then_some(gap)
-    })
+/// Which of a face's reference pairs an Optical pair is spaced by: two capitals by the capitals'
+/// stems, two other letters by the lowercase stems, and a capital beside another letter by the
+/// mean of the two.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum OpticalCase {
+    Capitals,
+    Lowercase,
+    Mixed,
 }
 
-/// The correction to an Optical pair's advance: the pair's median ink gap moves part of the way
-/// ([`OPTICAL_PULL`]) toward `target`, the face's reference gap in the drawn size, its narrowest
-/// gap stays at least [`OPTICAL_FLOOR`] of `target` where the pair allows it, and the change is
-/// rounded to one font unit and limited to [`OPTICAL_MAX_TIGHTEN`] and [`OPTICAL_MAX_LOOSEN`].
+impl OpticalCase {
+    /// The case of a pair whose characters are drawn as capitals or not (see [`drawn_as_capital`]).
+    fn of(left: bool, right: bool) -> Self {
+        match (left, right) {
+            (true, true) => Self::Capitals,
+            (false, false) => Self::Lowercase,
+            _ => Self::Mixed,
+        }
+    }
+}
+
+/// Is `c` drawn as a capital in `style`? Capitals are, and so are the letters All Caps or Small
+/// Caps turns into capitals.
+fn drawn_as_capital(c: char, style: &CharStyle) -> bool {
+    let turned = style.all_caps || (style.small_caps.is_some() && c.is_lowercase());
+    c.is_uppercase() || (turned && c.to_uppercase().next() != Some(c))
+}
+
+/// The face's own spacing between two straight stems, in font units: the mean ink gap of `HH` for
+/// [`OpticalCase::Capitals`] and of `nn` otherwise, with no gap counted more than
+/// [`OPTICAL_DEPTH`] beyond the narrowest (the measure [`profile_correction`] uses). When the face
+/// does not map the letter, has no outline for it, or sets it with no gap or a gap of an em or
+/// more, `OO` or `oo` is used, then the other case's pairs. [`OpticalCase::Mixed`] takes the mean
+/// of the capital and lowercase gaps. `None` when no reference letter gives a gap.
+fn reference_gap(db: &FontDb, face: &FontFace, case: OpticalCase, cache: &mut HashMap<(u32, u32), Option<Arc<CachedProfile>>>) -> Option<f64> {
+    let upem = face.units_per_em();
+    let mut gap = |letters: [char; 4]| {
+        letters.into_iter().filter(|&c| face.covers(c)).find_map(|c| {
+            let gid = face.glyph_for(c);
+            let profile = outline_profile(db, face, gid, cache)?;
+            let place = (1.0, 1.0, 0.0, 0.0);
+            let gaps = ink_gaps(&profile.0, &profile.0, place, place, face.advance(gid), profile.1.0, profile.1.1, OPTICAL_DEPTH * upem);
+            let gap = mean_gap(&gaps)?;
+            (gap > 0.0 && gap < upem).then_some(gap)
+        })
+    };
+    match case {
+        OpticalCase::Capitals => gap(['H', 'O', 'n', 'o']),
+        OpticalCase::Lowercase => gap(['n', 'o', 'H', 'O']),
+        OpticalCase::Mixed => {
+            let capitals = gap(['H', 'O', 'n', 'o'])?;
+            let lowercase = gap(['n', 'o', 'H', 'O'])?;
+            Some((capitals + lowercase) / 2.0)
+        }
+    }
+}
+
+/// The correction to an Optical pair's advance. The pair's mean ink gap, with no gap counted more
+/// than `depth` beyond the narrowest (see [`ink_gaps`]), moves part of the way ([`OPTICAL_PULL`])
+/// toward `target`, the face's reference gap in the drawn size. Tightening stops where the
+/// narrowest gap reaches [`OPTICAL_TIGHTEST`] of `target`, and a pair whose narrowest gap is under
+/// [`OPTICAL_FLOOR`] of `target` opens toward it. The change is rounded to one font unit and
+/// limited to [`OPTICAL_MAX_TIGHTEN`] and [`OPTICAL_MAX_LOOSEN`].
 #[allow(clippy::too_many_arguments)]
 fn profile_correction(
     a: &[(f64, f64, f64, f64)],
@@ -994,6 +1061,7 @@ fn profile_correction(
     right: (f64, f64, f64, f64),
     advance: f64,
     target: f64,
+    depth: f64,
     em: f64,
     upem: f64,
     low: f64,
@@ -1002,10 +1070,13 @@ fn profile_correction(
     if !em.is_finite() || em <= 0.0 || !upem.is_finite() || upem <= 0.0 || !target.is_finite() || target <= 0.0 {
         return None;
     }
-    let gaps = ink_gaps(a, b, left, right, advance, low, high);
-    let (Some(&narrowest), Some(&gap)) = (gaps.first(), gaps.get(gaps.len() / 2)) else { return None };
+    let gaps = ink_gaps(a, b, left, right, advance, low, high, depth);
+    let (Some(&narrowest), Some(gap)) = (gaps.first(), mean_gap(&gaps)) else { return None };
     let pulled = OPTICAL_PULL * (target - gap);
-    let correction = pulled.max(OPTICAL_FLOOR * target - narrowest).clamp(-OPTICAL_MAX_TIGHTEN * em, OPTICAL_MAX_LOOSEN * em);
+    let correction = pulled
+        .max(OPTICAL_FLOOR * target - narrowest)
+        .max((OPTICAL_TIGHTEST * target - narrowest).min(0.0))
+        .clamp(-OPTICAL_MAX_TIGHTEN * em, OPTICAL_MAX_LOOSEN * em);
     let unit = em / upem;
     let correction = ((correction / unit).round() * unit).clamp(-OPTICAL_MAX_TIGHTEN * em, OPTICAL_MAX_LOOSEN * em);
     correction.is_finite().then_some(correction)
@@ -1021,11 +1092,12 @@ fn optical_spaces(c: char) -> bool {
 
 /// Move each Optical pair part of the way toward the face's own stem spacing (see
 /// [`reference_gap`] and [`profile_correction`]), measured at 24 overlapping vertical slices. The
-/// median avoids a single narrow tip deciding the entire pair. Missing ink gives zero correction.
+/// mean avoids a single narrow tip deciding the entire pair, and the depth limit caps how much an
+/// open side counts as space. Missing ink gives zero correction.
 fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<usize>, &CharStyle)]) {
     let mut cache = HashMap::new();
-    let mut corrections: HashMap<[u64; 15], Option<f64>> = HashMap::new();
-    let mut references: HashMap<u32, Option<f64>> = HashMap::new();
+    let mut corrections: HashMap<([u64; 15], OpticalCase), Option<f64>> = HashMap::new();
+    let mut references: HashMap<(u32, OpticalCase), Option<f64>> = HashMap::new();
     // The Insert Aki and Tsume a cluster's last glyph holds do not make a mark its base.
     let shaped_advances: Vec<f64> = glyphs.iter().map(|g| g.adv - g.aki + g.tsume).collect();
     for i in 0..glyphs.len().saturating_sub(1) {
@@ -1115,8 +1187,10 @@ fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<
             em.to_bits(),
             left.face.upem.to_bits(),
         ];
-        let correction = *corrections.entry(key).or_insert_with(|| {
-            let reference = *references.entry(left.face.id()).or_insert_with(|| reference_gap(db, &left.face, &mut cache));
+        let Some(right_style) = runs.get(right.run).map(|(_, s)| *s) else { continue };
+        let case = OpticalCase::of(drawn_as_capital(left.ch, left_style), drawn_as_capital(right.ch, right_style));
+        let correction = *corrections.entry((key, case)).or_insert_with(|| {
+            let reference = *references.entry((left.face.id(), case)).or_insert_with(|| reference_gap(db, &left.face, case, &mut cache));
             let reference = reference.map_or(OPTICAL_FALLBACK_GAP * em, |gap| gap * left.sx);
             let (Some(a), Some(b)) = (outline_profile(db, &left.face, left.gid, &mut cache), outline_profile(db, &right.face, right.gid, &mut cache))
             else {
@@ -1131,6 +1205,7 @@ fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<
                 (right.sx, right.sy, right_x, right_y),
                 advance,
                 reference,
+                OPTICAL_DEPTH * left.face.upem * left.sx,
                 em,
                 left.face.upem,
                 low,
@@ -1166,6 +1241,8 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         // Export diagnostics do not change shaping or cluster boundaries.
         fill_source_inks: _,
         stroke_source_inks: _,
+        fill_plate_source: _,
+        stroke_plate_source: _,
         font_family,
         font_style,
         file_font_id,
@@ -1305,6 +1382,8 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         // Export diagnostics do not change shaping or cluster boundaries.
         fill_source_inks: _,
         stroke_source_inks: _,
+        fill_plate_source: _,
+        stroke_plate_source: _,
         font_family,
         font_style,
         file_font_id,
@@ -1400,15 +1479,64 @@ pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '
     craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
 }
 
-/// The characters one face needs to draw all of `text` in style `st`: those of [`drawn_chars`],
-/// which the layout picks a face by, and the capitals it then draws in that face for All Caps, and
-/// for the lowercase letters of synthesized Small Caps.
-pub fn cased_chars<'a>(text: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
-    let (all_caps, small_caps) = (st.all_caps, st.small_caps.is_some());
-    drawn_chars(text, st.digits).flat_map(move |c| {
-        let capitals = (all_caps || (small_caps && c.is_lowercase())).then(|| c.to_uppercase());
-        std::iter::once(c).chain(capitals.into_iter().flatten())
+/// The characters one face needs to draw all of `text` in style `st`, which the layout picks a face
+/// by: those of [`drawn_chars`], with the capitals in place of the letters as typed for All Caps,
+/// and for the lowercase letters of synthesized Small Caps.
+pub fn cased_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
+    text.graphemes(true).flat_map(|cluster| cluster_chars(cluster, st))
+}
+
+/// The text of `runs` in the pieces it is shaped in, each with the style of its first run: adjacent
+/// runs that shape alike (a change of color) are one piece, so a letter and its mark in two such
+/// runs are one grapheme cluster. Inline graphics, which are drawn without a glyph, are left out.
+pub fn shaped_texts(runs: &[TextRun]) -> Vec<(&CharStyle, Cow<'_, str>)> {
+    shaped_pieces(runs).into_iter().filter(|p| !p.inline).map(|p| (p.st, p.text)).collect()
+}
+
+/// A piece of [`shaped_texts`], or an inline graphic.
+struct Piece<'a> {
+    st: &'a CharStyle,
+    text: Cow<'a, str>,
+    inline: bool,
+}
+
+fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
+    let mut pieces: Vec<Piece<'_>> = vec![];
+    for r in runs.iter().filter(|r| !r.text.is_empty()) {
+        let inline = r.inline.is_some();
+        match pieces.last_mut() {
+            Some(last) if !last.inline && !inline && shapes_alike(last.st, &r.style) => last.text.to_mut().push_str(&r.text),
+            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), inline }),
+        }
+    }
+    pieces
+}
+
+/// The grapheme clusters `runs` are shaped in, in order: how many characters each holds, and whether
+/// they are drawn as capitals: in All Caps, and in synthesized Small Caps when the cluster starts
+/// with a lowercase letter.
+pub fn drawn_clusters(runs: &[TextRun]) -> Vec<(usize, bool)> {
+    let mut clusters = vec![];
+    for Piece { st, text, .. } in shaped_pieces(runs) {
+        clusters.extend(text.graphemes(true).map(|cluster| (cluster.chars().count(), st.all_caps || small_capital(cluster, st))));
+    }
+    clusters
+}
+
+/// [`cased_chars`] of one grapheme cluster, which is drawn in capitals or as typed as a whole.
+fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+    let upper = st.all_caps || small_capital(cluster, st);
+    drawn_chars(cluster, st.digits).flat_map(move |c| {
+        let (typed, capitals) = if upper { (None, Some(c.to_uppercase())) } else { (Some(c), None) };
+        typed.into_iter().chain(capitals.into_iter().flatten())
     })
+}
+
+/// Does synthesized Small Caps draw grapheme cluster `cluster` as smaller capitals: does it start
+/// with a lowercase letter (All Caps draws every letter as a full-size capital)? A mark on its own
+/// is drawn as typed.
+fn small_capital(cluster: &str, st: &CharStyle) -> bool {
+    st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
@@ -1416,14 +1544,15 @@ fn in_face(map: Option<&Charmap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
-/// The face of a grapheme cluster the primary face (charmap `pmap`) lacks a character of: the
-/// first fallback face with all of them, so that a letter's marks are shaped with it and attach to
-/// it (#4491); when there is none, the face its first character takes on its own.
-fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&Charmap<'_>>, cluster: &str, digits: Digits) -> Arc<FontFace> {
+/// The face of a grapheme cluster drawn as `drawn` ([`cluster_chars`]) that the primary face
+/// (charmap `pmap`) lacks a character of: the first fallback face with all of them, so that a
+/// letter's marks are shaped with it and attach to it (#4491); when there is none, the face its
+/// first character takes on its own.
+fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&Charmap<'_>>, drawn: &str) -> Arc<FontFace> {
     craft::font_catalog::cluster_face(
-        cluster,
+        drawn,
         primary,
-        |c| digits.map(c),
+        |c| c,
         |c| in_face(pmap, c),
         |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic),
         |face, c| face.covers(c),
@@ -1567,18 +1696,30 @@ struct Shaped {
 /// The features that turn the whole-text features `base` into `own` over the clusters `range`, put
 /// after `base` so that they win there: each feature of `own` that `base` lacks or has with
 /// another value, and each of `base` that `own` leaves out, back at the value the shaper has
-/// without it (on for the default features, off for the rest). The range is given with an
-/// inclusive end because harfrust's `Feature::new` takes an exclusive end one cluster short, but
-/// applies it as exclusive: a one-byte character would get an empty range.
+/// without it (on for the default features, off for the rest).
 fn ranged_features(base: &[Feature], own: &[Feature], range: Range<usize>, out: &mut Vec<Feature>) {
     const ON_BY_DEFAULT: [&[u8; 4]; 7] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk"];
     for f in own.iter().filter(|f| !base.iter().any(|b| b.tag == f.tag && b.value == f.value)) {
-        out.push(Feature::new(f.tag, f.value, range.start..=range.end));
+        out.push(feature_over(f.tag, f.value, &range));
     }
     for b in base.iter().filter(|b| !own.iter().any(|f| f.tag == b.tag)) {
         let default = ON_BY_DEFAULT.iter().any(|t| Tag::new(t) == b.tag);
-        out.push(Feature::new(b.tag, u32::from(default), range.start..=range.end));
+        out.push(feature_over(b.tag, u32::from(default), &range));
     }
+}
+
+/// The feature `tag` at `value` over the clusters `range`, its end left out. harfrust's
+/// `Feature::new` stores an exclusive end one cluster short and then applies it as exclusive, so
+/// a range that ends in a one-byte character would miss it: it is given an inclusive end.
+fn feature_over(tag: Tag, value: u32, range: &Range<usize>) -> Feature {
+    Feature::new(tag, value, range.start..=range.end)
+}
+
+/// The font's pair kerning, along the line and down the column, turned off over the clusters
+/// `range`; no features for an empty range.
+fn pair_kerning_off(range: &Range<usize>) -> Vec<Feature> {
+    let tags: &[&[u8; 4]] = if range.is_empty() { &[] } else { &[b"kern", b"apkn", b"vkrn", b"vapk"] };
+    tags.iter().map(|t| feature_over(Tag::new(t), 0, range)).collect()
 }
 
 fn is_mark(c: char) -> bool {
@@ -1768,7 +1909,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 // Tsume measures each glyph on its own width: the same glyphs set without the
                 // font's pair kerning (`kern` and `apkn`) give it.
                 let mut bare = along_features.clone();
-                bare.extend([b"kern", b"apkn"].map(|t| Feature::new(Tag::new(t), 0, range.start..=range.end)));
+                bare.extend([b"kern", b"apkn"].map(|t| feature_over(Tag::new(t), 0, &range)));
                 let bare = shape(&bare, along);
                 if same_glyphs(&bare) {
                     *unkerned = bare.iter().map(|g| g.2).collect();
@@ -1849,12 +1990,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 text.get(start..range.end).and_then(|s| s.chars().next()).map_or(range.end, |c| start + c.len_utf8())
             }
         });
-        let off = optical_off.min(manual_off);
-        let more: Vec<Feature> = [b"kern", b"apkn", b"vkrn", b"vapk"]
-            .into_iter()
-            .filter(|_| off < range.end)
-            .map(|t| Feature::new(Tag::new(t), 0, off..range.end))
-            .collect();
+        let more = pair_kerning_off(&(optical_off.min(manual_off)..range.end));
         shape_in(&CharStyle { kerning: None, ..run_at(range.start).1.clone() }, &more)
     } else if mixed_kerning {
         // A font's kerning pair applies after a character with automatic kerning and not after one
@@ -1871,12 +2007,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             return shape_apart(vec![first], out);
         }
         let off = text.get(first..range.end).and_then(|s| s.chars().next()).map_or(range.end, |c| first + c.len_utf8());
-        let more: Vec<Feature> = [b"kern", b"apkn", b"vkrn", b"vapk"]
-            .into_iter()
-            .filter(|_| off < range.end)
-            .map(|t| Feature::new(Tag::new(t), 0, off..range.end))
-            .collect();
-        shape_in(&CharStyle { kerning: None, ..(*st).clone() }, &more)
+        shape_in(&CharStyle { kerning: None, ..(*st).clone() }, &pair_kerning_off(&(off..range.end)))
     } else {
         // The span's first run may lie outside the segment (a span split by font, case, script
         // or direction): the kerning mode is that of the segment's own runs.
@@ -2143,7 +2274,7 @@ mod optical_tests {
         let b = box_profile(0.0, 20.0);
         let place = (1.0, 1.0, 0.0, 0.0);
         let correct = |a: &[(f64, f64, f64, f64)], advance: f64, target: f64| {
-            profile_correction(a, &b, place, place, advance, target, 100.0, 1000.0, 0.0, 100.0)
+            profile_correction(a, &b, place, place, advance, target, 5.0, 100.0, 1000.0, 0.0, 100.0)
         };
         assert_eq!(correct(&a, 120.0, 8.0), Some(-12.0), "a 40 pt gap tightens by at most 0.12 em");
         assert_eq!(correct(&a, 60.0, 8.0), Some(6.0), "overlapping ink loosens by at most 0.06 em");
@@ -2151,16 +2282,121 @@ mod optical_tests {
         assert!((correct(&a, 98.0, 8.0).unwrap() - -6.0).abs() < 1e-9, "a pair moves 0.6 of the way toward the reference");
         assert!((correct(&a, 84.0, 8.0).unwrap() - 2.4).abs() < 1e-9, "a tight pair opens 0.6 of the way");
         assert_eq!(correct(&a, 88.0, 0.0), None);
-        assert_eq!(profile_correction(&a, &b, place, place, 120.0, 8.0, 100.0, 1000.0, 100.0, 100.0), None);
-        assert_eq!(profile_correction(&[], &b, place, place, 120.0, 8.0, 100.0, 1000.0, 0.0, 100.0), None);
+        assert_eq!(profile_correction(&a, &b, place, place, 120.0, 8.0, 5.0, 100.0, 1000.0, 100.0, 100.0), None);
+        assert_eq!(profile_correction(&[], &b, place, place, 120.0, 8.0, 5.0, 100.0, 1000.0, 0.0, 100.0), None);
+        assert_eq!(profile_correction(&a, &b, place, place, 120.0, 8.0, f64::NAN, 100.0, 1000.0, 0.0, 100.0), None, "no depth");
+        assert_eq!(profile_correction(&a, &b, place, place, 120.0, 8.0, -1.0, 100.0, 1000.0, 0.0, 100.0), None, "a negative depth");
 
-        // A right side slanting from x 60 at the bottom to x 100 at the top: the median gap is
-        // near the 20 pt reference, but the top nearly touches. The floor keeps 0.3 of it.
+        // A right side slanting from x 60 at the bottom to x 100 at the top: the top nearly
+        // touches. The floor opens the narrowest gap to at least 0.3 of the reference.
         let slanted = vec![(0.0, 0.0, 0.0, 100.0), (60.0, 0.0, 100.0, 100.0)];
         let correction = correct(&slanted, 100.0, 20.0).unwrap();
-        let narrowest = ink_gaps(&slanted, &b, place, place, 100.0, 0.0, 100.0)[0];
+        let narrowest = ink_gaps(&slanted, &b, place, place, 100.0, 0.0, 100.0, 5.0)[0];
         assert!(correction > 1.0, "the narrowest gap opens: {correction}");
         assert!(narrowest + correction >= 0.3 * 20.0 - 0.1, "{narrowest} + {correction}");
+    }
+
+    /// An `E`: a stem with three arms reaching 60 pt to the right, beside a plain stem. The space
+    /// between the arms is open, not a gap between the letters, so the pair is not closed up.
+    fn e_profile() -> Profile {
+        let mut e = vec![(0.0, 0.0, 0.0, 100.0)];
+        let mut y = 0.0;
+        for (arm_top, gap_top) in [(10.0, 45.0), (55.0, 90.0), (100.0, 100.0)] {
+            e.extend([(80.0, y, 80.0, arm_top), (20.0, arm_top, 20.0, gap_top)]);
+            y = gap_top;
+        }
+        e
+    }
+
+    #[test]
+    fn open_sides_count_only_to_the_depth_limit() {
+        let e = e_profile();
+        let stem = box_profile(0.0, 20.0);
+        let place = (1.0, 1.0, 0.0, 0.0);
+        // The arm tips sit 10 pt from the stem, the font's own 10 pt stem gap.
+        let full = ink_gaps(&e, &stem, place, place, 90.0, 0.0, 100.0, f64::INFINITY);
+        let limited = ink_gaps(&e, &stem, place, place, 90.0, 0.0, 100.0, 5.0);
+        assert_eq!((full[0], limited[0]), (10.0, 10.0), "the arm tips are the narrowest gap either way");
+        assert_eq!(full.last(), Some(&70.0), "between the arms the full gap reaches the stem");
+        assert_eq!(limited.last(), Some(&15.0), "the limited gap stops 5 pt past the narrowest");
+
+        let correction = profile_correction(&e, &stem, place, place, 90.0, 10.0, 5.0, 100.0, 1000.0, 0.0, 100.0).unwrap();
+        assert!(correction >= -0.3 * 10.0, "an E beside a stem tightens by at most 0.03 em: {correction}");
+        assert!(10.0 + correction >= 0.75 * 10.0 - 0.1, "its arms stay at least 0.75 of the stem gap away: {correction}");
+        let deep = profile_correction(&e, &stem, place, place, 90.0, 10.0, f64::INFINITY, 100.0, 1000.0, 0.0, 100.0).unwrap();
+        assert!(deep < correction, "counting the whole open side would close the pair further: {deep} {correction}");
+    }
+
+    #[test]
+    fn tightening_stops_at_three_quarters_of_the_reference() {
+        // A side slanting from 20 pt off the next stem at the bottom to 60 pt at the top, against
+        // a 20 pt reference: the pull alone would close the narrowest gap to about 9 pt.
+        let slanted = vec![(0.0, 0.0, 0.0, 100.0), (40.0, 0.0, 0.0, 100.0)];
+        let stem = box_profile(0.0, 20.0);
+        let place = (1.0, 1.0, 0.0, 0.0);
+        let narrowest = ink_gaps(&slanted, &stem, place, place, 60.0, 0.0, 100.0, f64::INFINITY)[0];
+        let correction = profile_correction(&slanted, &stem, place, place, 60.0, 20.0, f64::INFINITY, 100.0, 1000.0, 0.0, 100.0).unwrap();
+        assert!(correction < 0.0, "the pair tightens: {correction}");
+        assert!((narrowest + correction - 0.75 * 20.0).abs() <= 0.1, "{narrowest} + {correction}");
+        let tight = profile_correction(&slanted, &stem, place, place, 50.0, 20.0, f64::INFINITY, 100.0, 1000.0, 0.0, 100.0).unwrap();
+        assert_eq!(tight, 0.0, "a pair already under 0.75 of the reference is not tightened");
+    }
+
+    #[test]
+    fn capitals_lowercase_and_mixed_pairs_take_their_own_reference() {
+        let plain = CharStyle::default();
+        let case = |a: char, b: char, style: &CharStyle| OpticalCase::of(drawn_as_capital(a, style), drawn_as_capital(b, style));
+        assert_eq!(case('H', 'E', &plain), OpticalCase::Capitals);
+        assert_eq!(case('n', 'o', &plain), OpticalCase::Lowercase);
+        assert_eq!(case('1', '.', &plain), OpticalCase::Lowercase);
+        assert_eq!(case('T', 'o', &plain), OpticalCase::Mixed);
+        assert_eq!(case('o', 'T', &plain), OpticalCase::Mixed);
+        let all_caps = CharStyle { all_caps: true, ..CharStyle::default() };
+        let small_caps = CharStyle { small_caps: Some(70.0), ..CharStyle::default() };
+        assert_eq!(case('T', 'o', &all_caps), OpticalCase::Capitals, "All Caps draws lowercase letters as capitals");
+        assert_eq!(case('e', 'r', &small_caps), OpticalCase::Capitals, "so does Small Caps");
+        assert_eq!(case('1', 'e', &all_caps), OpticalCase::Mixed, "a digit is not a capital");
+        assert_eq!(case('\u{1C5}', 'H', &all_caps), OpticalCase::Capitals, "All Caps draws a titlecase letter as a capital");
+        assert_eq!(case('\u{1C5}', 'H', &small_caps), OpticalCase::Mixed, "Small Caps leaves a titlecase letter as it is");
+    }
+
+    /// The reference gap for `case`, in font units, of a face whose `letters` are boxes set the
+    /// given ink gap (thousandths of an em) apart.
+    fn boxes_reference(letters: &[(char, f64)], case: OpticalCase) -> Option<f64> {
+        let glyphs: Vec<crate::FileGlyph> = letters
+            .iter()
+            .map(|&(ch, gap)| crate::FileGlyph {
+                ch,
+                outline: kurbo::Shape::to_path(&kurbo::Rect::new(gap / 2.0, 0.0, gap / 2.0 + 50.0, 700.0), 0.1),
+                advance: 50.0 + gap,
+            })
+            .collect();
+        let info = crate::FileFontInfo { family: "Boxes".into(), style: "Regular".into(), postscript: "Boxes-Regular".into(), ..Default::default() };
+        let blob = vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, crate::build_file_font(&info, &glyphs).unwrap());
+        let db = FontDb::with_font_dirs(vec![]);
+        let face = db.keep_file_font(&blob).unwrap();
+        reference_gap(&db, &face, case, &mut HashMap::new())
+    }
+
+    #[test]
+    fn the_reference_gap_follows_the_case_and_falls_back_to_the_letters_the_face_has() {
+        // The face has 2000 units per em: two for each thousandth.
+        let both = [('H', 100.0), ('n', 60.0)];
+        assert_eq!(boxes_reference(&both, OpticalCase::Capitals), Some(200.0));
+        assert_eq!(boxes_reference(&both, OpticalCase::Lowercase), Some(120.0));
+        assert_eq!(boxes_reference(&both, OpticalCase::Mixed), Some(160.0), "the mean of the two");
+        let round = [('O', 80.0), ('n', 60.0)];
+        assert_eq!(boxes_reference(&round, OpticalCase::Capitals), Some(160.0), "O stands in for H");
+        assert_eq!(boxes_reference(&[('H', 100.0), ('o', 80.0)], OpticalCase::Lowercase), Some(160.0), "o stands in for n");
+        for gap in [-10.0, 1000.0] {
+            let odd = [('H', gap), ('O', 80.0), ('n', 60.0)];
+            assert_eq!(boxes_reference(&odd, OpticalCase::Capitals), Some(160.0), "an H set {gap} apart is passed over");
+        }
+        for case in [OpticalCase::Capitals, OpticalCase::Lowercase, OpticalCase::Mixed] {
+            assert_eq!(boxes_reference(&[('n', 60.0)], case), Some(120.0), "a face without capitals: {case:?}");
+            assert_eq!(boxes_reference(&[('H', 100.0)], case), Some(200.0), "a face without lowercase: {case:?}");
+            assert_eq!(boxes_reference(&[('x', 60.0)], case), None, "a face with no reference letter: {case:?}");
+        }
     }
 
     #[test]

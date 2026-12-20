@@ -93,7 +93,7 @@ pub(crate) use raster::{
 };
 #[cfg(test)]
 pub(crate) use raster::{RASTERIZE_BUDGET, RASTERIZED};
-pub use raster::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use raster::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;

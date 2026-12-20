@@ -1727,6 +1727,78 @@ fn nested_reshape_counts_successful_descendants_once() {
     assert!(spent <= max - total + 1 + 2 * total, "at most the outer and the inner art are dropped: {spent}");
 }
 
+/// Repeater `id` whose boundary's Transform effect moves its copies.
+fn distorted_repeater(id: u64) -> Node {
+    let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square(id + 1, 10.0))], Arc::new(square(id + 2, 100.0)));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(NodeId(id), NodeKind::Repeat(spec))
+}
+
+/// The distorted Repeaters of one bake share the objects they may generate, whichever effects of
+/// their own they have: with room for one of them, the second stays live.
+#[test]
+fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
+    let own = [None, Some(fx("distort.transform", json!({"moveV": 5}))), Some(fx("adjust.brightnessContrast", json!({"brightness": 50})))];
+    for effect in own {
+        let repeater = |id| {
+            let mut n = distorted_repeater(id);
+            n.appearance.effects.extend(effect.clone());
+            n
+        };
+        let mut d = doc_with(repeater(900));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, repeater(910)).unwrap();
+        let budget = RepeaterBudget::enter();
+        let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        assert!(bake_object(&mut d.clone(), &repeater(900)).is_some());
+        let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        assert!(cost > 0, "{effect:?}");
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let out = bake(&d, None).unwrap();
+        let live = [900, 910].map(|id| matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_)));
+        assert_eq!(live, [false, true], "{effect:?}");
+        drop(budget);
+    }
+}
+
+/// After a bake of a distorted Repeater panics, the next one on the thread is charged again.
+#[test]
+fn a_panic_in_a_distorted_repeater_leaves_the_next_one_charged() {
+    let caught = std::panic::catch_unwind(|| charged_to_repeaters(|| panic!("a panic in the bake")));
+    assert!(caught.is_err());
+    assert!(!IN_REPEATER.with(std::cell::Cell::get));
+    assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None);
+}
+
+/// A hidden distorted Repeater that the export leaves out takes nothing from the objects the
+/// shown ones may generate, also in a document without symbols.
+#[test]
+fn distorted_repeaters_left_out_of_an_export_cost_nothing() {
+    let repeater = |id: u64, visible: bool| Node { visible, ..distorted_repeater(id) };
+    let live = |d: &Document, id| matches!(d.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_));
+    let mut d = doc_with(repeater(900, false));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, repeater(910, true)).unwrap();
+    // What one of them generates, as an export that writes only the second one counts it.
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(bake_object(&mut d.clone(), &repeater(910, true)).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(cost > 0);
+    for (layers, baked) in [(WrittenLayers::default(), 910), (WrittenLayers { hidden_objects: true, ..WrittenLayers::default() }, 900)] {
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let out = bake(&d, Some((true, u64::MAX, layers))).unwrap();
+        for id in [900, 910] {
+            assert_eq!(live(&out, id), id != baked, "{layers:?}: {id}");
+        }
+    }
+    drop(budget);
+}
+
 /// Copies that get new IDs for the sampled symbols in their masks keep the IDs of the other mask
 /// art, which seed its random Transform effects.
 #[test]

@@ -86,7 +86,13 @@ pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
 pub(crate) enum BatchStepGroups {
-    Command { documents: Vec<u64>, switched: Option<usize> },
+    /// `history_move` is the document whose undo group the step moved through older steps in
+    /// ([`UndoGroup::history_moves`]).
+    Command {
+        documents: Vec<u64>,
+        switched: Option<usize>,
+        history_move: Option<u64>,
+    },
     Selection(Option<u64>),
 }
 
@@ -209,6 +215,8 @@ pub struct Session {
     /// cursor asked for again over an unchanged document and selection measures nothing again.
     pub(crate) preview_memo: vectorcraft_tools::select::PreviewMemo,
     depth: u32,
+    /// Suppresses undo step subjects for explicit targets and edits to parts of objects.
+    suppress_step_subject: bool,
     /// Set while saved steps play ([`Session::replay`]): [`Session::execute`] then takes keys the
     /// command's params description doesn't name instead of refusing them.
     replaying: bool,
@@ -662,7 +670,7 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 use tests::{
     adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
     links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
-    persp_select as tests_persp_select, textimport as tests_textimport,
+    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
 };
 
 mod command_sets;
@@ -686,7 +694,7 @@ pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRow
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
-pub use history::{History, HistoryEntry, NamedStep, default_history_budget};
+pub use history::{History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject, default_history_budget};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};

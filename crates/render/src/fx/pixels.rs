@@ -4,7 +4,7 @@ use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks,
     bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region, filter_region_within,
     frame_banded_pixel_budget, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
+    rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap, transparent_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -13,6 +13,8 @@ use super::{
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
 };
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
+use std::collections::VecDeque;
+use vello_cpu::Pixmap;
 
 /// The content to filter. An inner glow's output has an enclosing clip, while a shadow can spread beyond its content.
 pub(super) enum FilterReach {
@@ -21,13 +23,92 @@ pub(super) enum FilterReach {
     PlainDropShadow(Rect),
 }
 
-/// What a Rasterize first in a content's chain makes of the content ([`Renderer::first_rasterize`]).
-enum Rasterized {
-    /// The image on its own grid, as (pixels, columns, rows), and the rect of the document it covers.
-    Image(std::rc::Rc<(Vec<u8>, usize, usize)>, Rect),
-    /// The raster's pixels with a larger image, drawn in bands on its own grid, composed into them.
-    Composed(vello_cpu::Pixmap),
+/// An image on its own grid, stored as premultiplied RGBA bytes, columns and rows.
+type RasterImage = (Vec<u8>, usize, usize);
+
+/// The grid the first effect reads, or the point already reached by the pixel draw.
+enum SourceGrid {
+    /// Content drawn on the output raster's grid, ready for the first effect.
+    Output,
+    /// A Rasterize image on its own grid, ready to compose into the output raster.
+    Image(std::rc::Rc<RasterImage>, Rect),
+    /// A banded Rasterize image already composed into the output raster.
+    Composed,
+    /// The coverage draw has completed the effect chain.
+    Filtered,
 }
+
+/// Pack one bit per live pixel with nonzero alpha.
+fn bitmap_cutoff(live: &[u8]) -> Vec<u8> {
+    live.as_chunks::<4>().0.chunks(8).map(|chunk| chunk.iter().enumerate().fold(0, |bits, (i, p)| bits | (u8::from(p[3] > 0) << i))).collect()
+}
+
+/// Keep normalized alpha where the live Bitmap has nonzero alpha.
+fn mask_bitmap_coverage(coverage: &mut [u8], cutoff: Vec<u8>) {
+    let kept = cutoff.into_iter().flat_map(|byte| (0..8).map(move |i| byte & (1 << i) != 0));
+    for (out, kept) in coverage.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+        *out = [0, 0, 0, if kept { out[3] } else { 0 }];
+    }
+}
+
+/// The live alpha of a Bitmap on the output grid.
+enum BitmapCutoff {
+    /// A smaller image cell retains the normalized geometry of the output pixel.
+    Mask(Vec<u8>),
+    /// A resolved image cell retains its quantized alpha, including image boundary coverage.
+    Alpha(Vec<u8>),
+}
+
+/// Cutoffs recorded or read at each Bitmap step in a pixel chain.
+enum ChainCoverage<'a> {
+    /// Run a normal effect chain.
+    Draw,
+    /// Record each Bitmap step's live cutoff.
+    Save(&'a mut VecDeque<BitmapCutoff>),
+    /// Read each Bitmap step's live cutoff.
+    Apply(&'a mut VecDeque<BitmapCutoff>),
+}
+
+impl ChainCoverage<'_> {
+    /// Save or apply the cutoff for this step. A native coverage image already has its cutoff.
+    fn bitmap_step(&mut self, pixels: &mut [u8], native: bool, resolved: bool) {
+        match self {
+            Self::Draw => {}
+            Self::Save(cutoffs) => {
+                let cutoff = if resolved && !native {
+                    BitmapCutoff::Alpha(pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect())
+                } else {
+                    BitmapCutoff::Mask(bitmap_cutoff(pixels))
+                };
+                cutoffs.push_back(cutoff);
+            }
+            Self::Apply(cutoffs) => match cutoffs.pop_front().filter(|_| !native) {
+                Some(BitmapCutoff::Mask(cutoff)) => mask_bitmap_coverage(pixels, cutoff),
+                Some(BitmapCutoff::Alpha(alpha)) => {
+                    for (out, a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+                        *out = [0, 0, 0, a];
+                    }
+                }
+                None => {}
+            },
+        }
+    }
+}
+
+/// The frame that plans an image grid and the frame for its output pixmap.
+struct PixelDraw<'a, 'f> {
+    /// Frame whose view and output determine whole-image or banded drawing.
+    plan: &'a Frame<'f>,
+    /// Frame that draws at the effect raster's resolution when there is no initial image.
+    output: &'a Frame<'f>,
+    /// The dimensions of the output pixmap.
+    size: (u16, u16),
+    /// The output pixmap's placement and the effects' scale.
+    space: &'a effects::PixelSpace,
+}
+
+/// The work allowances that the live and coverage draws share.
+type BitmapWork = (u64, u64, u64, u64, u64, u32);
 
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
@@ -111,7 +192,7 @@ impl Renderer {
     /// it read their content in screen colors, and as outermost ones blended in inks
     /// ([`Self::paint_in_inks`]).
     pub(super) fn raster_key(&self, f: &Frame, n: &Node, slot: usize, ink: Ink) -> crate::frame::RasterKey {
-        (std::ptr::from_ref(n) as usize, slot, ink, f.raster_neutral_marks(n), self.bitmap_ink_pass)
+        (std::ptr::from_ref(n) as usize, slot, ink, f.raster_neutral_marks(n), self.bitmap_ink_pass, f.opts.coverage_opacity)
     }
 
     /// Whether kept pixel rasters and view copies draw in frame `f` only at the current sampling
@@ -170,31 +251,7 @@ impl Renderer {
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
-        // When the first draw of this content kept its raster, that raster is drawn.
-        if let Some(KeptImage::Raster(
-            image,
-            place,
-            failed,
-            image_left_out,
-            showed_still,
-            lobe_fallback,
-            contour_fallbacks,
-            band_fallbacks,
-            work_fallback,
-        )) = content.kept.and_then(|k| k.image.borrow().clone())
-        {
-            note_band_work_fallback(work_fallback);
-            crate::pattern::note_still_in_draft(showed_still);
-            self.stats.contour_fallbacks += contour_fallbacks;
-            crate::paint::add_decode_failures(failed);
-            if lobe_fallback {
-                note_lobe_fallback();
-            }
-            add_rasterize_band_fallbacks(band_fallbacks);
-            if image_left_out {
-                self.image_left_out = self.image_left_out.map(|_| true);
-            }
-            draw_placed(ctx, image, f.view * place);
+        if self.draw_split_raster(ctx, f, content) {
             return;
         }
         // Content kept with an image over the limits is drawn in the split's frame, over where the
@@ -404,22 +461,8 @@ impl Renderer {
         // evenly, so the centre stays the same.
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
-        let (wz, hz) = (wu as usize, hu as usize);
-        let hard_source = hard_edged(&chain, px);
-        let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_source;
-        let ((mut grid, mut pm, composed), lobe_fallback) = with_lobe_fallback(|| {
-            // A Rasterize first in the chain draws its content on the image's own grid within the
-            // limits for a whole image or a banded draw.
-            let rasterized = match chain.first() {
-                Some(RasterFx::Rasterize(r)) => self.first_rasterize(f, content, r, (wu, hu), &space, paint),
-                _ => None,
-            };
-            match rasterized {
-                Some(Rasterized::Composed(pm)) => (None, pm, true),
-                Some(Rasterized::Image(image, rect)) => (Some((image, rect)), vello_cpu::Pixmap::new(wu, hu), false),
-                None => (None, self.content_raster(&frame, &chain, (wu, hu), paint), false),
-            }
-        });
+        let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
+        let ((mut pm, grid), lobe_fallback) = with_lobe_fallback(|| self.pixel_source(&draw, content, &chain, paint));
         let failed = crate::paint::decode_failures() - decoded;
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
@@ -430,54 +473,17 @@ impl Renderer {
         // What the raster is made from, for its object once it moves (`move_pixel_content`): of
         // the rasters cropped to the view or made coarser, only a drag's moves.
         let made = key.map(|_| Made {
-            pixels: if (whole || drag_keep) && !composed { pm.data_as_u8_slice().to_vec() } else { Vec::new() },
+            pixels: if (whole || drag_keep) && matches!(grid, SourceGrid::Output | SourceGrid::Image(..)) {
+                pm.data_as_u8_slice().to_vec()
+            } else {
+                Vec::new()
+            },
             fx: chain.iter().map(|fx| (*fx).clone()).collect(),
             size: content.reach.size(),
             channels: Some(channels),
             outline: feather_outline(&chain, content, content.reach.origin()),
         });
-        // What the content covers after the effects run so far: Rasterize makes its image over it.
-        let mut bounds = content.bounds.unwrap_or(content.reach);
-        // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
-        // on white without a clipping mask, its image.
-        let mut image_outline: Option<BezPath> = None;
-        for (i, fx) in chain.into_iter().enumerate() {
-            let before = bounds;
-            bounds = fx.spread(before, space.line);
-            let outline = image_outline.as_ref().map(|g| (g, FillRule::NonZero)).or(content.outline);
-            match fx {
-                RasterFx::GaussianBlur { radius, linear } => {
-                    #[cfg(test)]
-                    GAUSSIAN_BLUR_DRAWS.set(GAUSSIAN_BLUR_DRAWS.get() + 1);
-                    let blur = if *linear { effects::pixel::gaussian_rgba_linear } else { effects::pixel::gaussian_rgba };
-                    blur(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / px)
-                }
-                RasterFx::Feather { radius } => {
-                    effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / px);
-                    if let Some((g, rule)) = outline {
-                        self.clip_pixels(&mut pm, &frame, g, rule);
-                    }
-                }
-                RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, &space),
-                RasterFx::Rasterize(r) => {
-                    match grid.take().filter(|_| i == 0) {
-                        Some((image, rect)) => {
-                            let (pixels, cols, rows) = &*image;
-                            r.compose(pm.data_as_u8_slice_mut(), wz, hz, &space, pixels, *cols, *rows, rect)
-                        }
-                        None if i == 0 && composed => {}
-                        None => r.apply(pm.data_as_u8_slice_mut(), wz, hz, &space, before, source_anti_alias),
-                    }
-                    if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
-                        self.clip_pixels(&mut pm, &frame, g, rule);
-                    }
-                    if r.white && !r.clipping_mask {
-                        image_outline = Some(bounds.to_path(0.1));
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw));
         separate_bitmap(separated, pm.data_as_u8_slice_mut());
         let image = std::sync::Arc::new(pm);
         // A raster kept for this view alone at a lower resolution than the view's is resampled to the
@@ -540,10 +546,10 @@ impl Renderer {
         }
         // An image over the limits was drawn at a frame's resolution: its raster is kept. The
         // placements of a copied image each draw their own (`Kept::shared`).
-        match content.kept.filter(|kept| !kept.shared && kept.image.borrow().is_none()) {
+        match content.kept.filter(|kept| !kept.shared && kept.image(f.opts.coverage_opacity).borrow().is_none()) {
             Some(kept) => {
                 let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image.borrow_mut() = Some(KeptImage::Raster(
+                *kept.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Raster(
                     image.clone(),
                     place,
                     failed,
@@ -558,6 +564,37 @@ impl Renderer {
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
         }
+    }
+
+    /// Draw the raster kept by an earlier draw of the same part of a split stack.
+    fn draw_split_raster(&mut self, ctx: &mut RenderContext, f: &Frame, content: &Content) -> bool {
+        let Some(KeptImage::Raster(
+            image,
+            place,
+            failed,
+            image_left_out,
+            showed_still,
+            lobe_fallback,
+            contour_fallbacks,
+            band_fallbacks,
+            work_fallback,
+        )) = content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
+        else {
+            return false;
+        };
+        note_band_work_fallback(work_fallback);
+        crate::pattern::note_still_in_draft(showed_still);
+        self.stats.contour_fallbacks += contour_fallbacks;
+        crate::paint::add_decode_failures(failed);
+        if lobe_fallback {
+            note_lobe_fallback();
+        }
+        add_rasterize_band_fallbacks(band_fallbacks);
+        if image_left_out {
+            self.image_left_out = self.image_left_out.map(|_| true);
+        }
+        draw_placed(ctx, image, f.view * place);
+        true
     }
 
     /// Paint content into `ctx` with `paint`. For a transparent Bitmap being separated in a CMYK
@@ -632,9 +669,9 @@ impl Renderer {
         r: &effects::Rasterize,
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
-    ) -> Option<std::rc::Rc<(Vec<u8>, usize, usize)>> {
+    ) -> Option<std::rc::Rc<RasterImage>> {
         if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
-            content.kept.and_then(|k| k.image.borrow().clone())
+            content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
         {
             note_band_work_fallback(work_fallback);
             crate::paint::add_decode_failures(failed);
@@ -662,7 +699,7 @@ impl Renderer {
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let showed_still = crate::pattern::stills_in_draft() != stills;
             let work_fallback = band_work_fallbacks() != work_fallbacks;
-            *k.image.borrow_mut() = Some(KeptImage::Grid(
+            *k.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
                 crate::paint::decode_failures() - failures,
                 left_out,
@@ -801,7 +838,7 @@ impl Renderer {
         let (linear, stamp, anchor) = (linear_key(f.view), self.stamp, content.reach.origin());
         let outline = feather_outline(chain, content, anchor);
         let fits = |k: &crate::frame::RasterKey, e: &PixelEntry| {
-            (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
+            (k.1, k.2, k.3, k.4, k.5) == (key.1, key.2, key.3, key.4, key.5)
                 && e.stamp < stamp
                 && e.linear == linear
                 && match crop {
@@ -888,7 +925,7 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
-        (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid).hash(&mut h);
+        (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity).hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -1043,7 +1080,7 @@ impl Renderer {
         let mut planes = std::collections::HashMap::<_, Vec<_>>::new();
         for (&key, e) in &self.pixel_fx {
             if matches!(key.2.base(), Ink::Cmy | Ink::K) && e.pan.is_some() && e.k < 1.0 && !e.exact_pans {
-                planes.entry((key.0, key.1, key.4)).or_default().push(key);
+                planes.entry((key.0, key.1, key.4, key.5)).or_default().push(key);
             }
         }
         planes.retain(|_, keys| keys.iter().any(|key| key.2.base() == Ink::Cmy) && keys.iter().any(|key| key.2.base() == Ink::K));
@@ -1059,7 +1096,8 @@ impl Renderer {
                 if !pixel {
                     continue;
                 }
-                let keys = planes.get(&(key.0, key.1, key.4)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                let keys =
+                    planes.get(&(key.0, key.1, key.4, key.5)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
                 // A pair is reduced only when every plane has a view copy; otherwise both keep
                 // their whole rasters, and are evicted together below if still over budget.
                 if keys.len() > 1 && !keys.iter().all(|key| self.pixel_fx.get(key).is_some_and(|e| e.pan.is_some() && e.shown.is_some())) {
@@ -1083,8 +1121,10 @@ impl Renderer {
                     return;
                 }
                 if pixel {
-                    let keys =
-                        planes.get(&(key.0, key.1, key.4)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                    let keys = planes
+                        .get(&(key.0, key.1, key.4, key.5))
+                        .filter(|keys| keys.contains(&key))
+                        .map_or(std::slice::from_ref(&key), Vec::as_slice);
                     for key in keys {
                         total -= self.pixel_fx.remove(key).map_or(0, |e| e.bytes());
                     }
@@ -1102,6 +1142,7 @@ impl Renderer {
     /// [`crate::MAX_RASTER_SIDE`]. Objects outside `whole_image` (the document rect of the whole
     /// image when `rect` is one band of it), or else outside `rect`, are not drawn.
     /// A larger Rasterize inside a band is made from the art drawn at the band's resolution.
+    /// Transparent Bitmap coverage uses the live image's surviving cells at full alpha.
     /// → (pixels, columns, rows)
     fn rasterize_image(
         &mut self,
@@ -1110,7 +1151,7 @@ impl Renderer {
         rect: Rect,
         whole_image: Option<Rect>,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
-    ) -> Option<(Vec<u8>, usize, usize)> {
+    ) -> Option<RasterImage> {
         let line = 72.0 / doc_raster_ppi(f.doc);
         let (w, h) = image_size(r, rect, line)?;
         #[cfg(test)]
@@ -1123,8 +1164,10 @@ impl Renderer {
             (true, true) => crate::AntiAlias::Type,
             (true, false) => crate::AntiAlias::Art,
         };
+        // A transparent Bitmap on its own grid reads live colors and opacity for its cutoff.
         // Pattern tiles inherit the output's banding mode and use their own work allowances.
-        let opts = crate::RenderOptions { anti_alias, ..f.opts.clone() };
+        let bitmap_coverage = f.opts.coverage_opacity && transparent_bitmap(r);
+        let opts = crate::RenderOptions { anti_alias, coverage_opacity: f.opts.coverage_opacity && !bitmap_coverage, ..f.opts.clone() };
         // The image's pixels are the output's.
         let visible = whole_image.unwrap_or(rect);
         let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
@@ -1142,7 +1185,186 @@ impl Renderer {
         #[cfg(test)]
         crate::group::RASTERIZE_BUFFERS.with(|b| b.set((rendered, pixels.as_ptr() as usize)));
         r.finish(&mut pixels);
+        if bitmap_coverage {
+            // Every surviving native Bitmap pixel covers its entire cell.
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                *pixel = [0, 0, 0, if pixel[3] > 0 { 255 } else { 0 }];
+            }
+        }
         Some((pixels, usize::from(w), usize::from(h)))
+    }
+
+    /// Draw both Bitmap passes with the same starting work allowances and return the coverage result.
+    fn bitmap_passes<T>(&mut self, opts: &crate::RenderOptions, mut draw: impl FnMut(&mut Self, &crate::RenderOptions) -> T) -> T {
+        use crate::RasterizeBand::{Rejected, WorkDenied};
+
+        let before = self.bitmap_work();
+        let band = self.rasterize_band;
+        let live_opts = crate::RenderOptions { coverage_opacity: false, ..opts.clone() };
+        draw(self, &live_opts);
+        let live_work = self.bitmap_work();
+        let live_band = self.rasterize_band;
+        self.set_bitmap_work(before);
+        self.rasterize_band = band;
+        let coverage = draw(self, opts);
+        let (symbols, stacks, band_symbols, band_stacks, band_pixels, twice_drawn) = self.bitmap_work();
+        self.set_bitmap_work((
+            symbols.max(live_work.0),
+            stacks.max(live_work.1),
+            band_symbols.max(live_work.2),
+            band_stacks.max(live_work.3),
+            band_pixels.max(live_work.4),
+            twice_drawn.max(live_work.5),
+        ));
+        self.rasterize_band = match (live_band, self.rasterize_band) {
+            (Some(WorkDenied), _) | (_, Some(WorkDenied)) => Some(WorkDenied),
+            (Some(Rejected), _) | (_, Some(Rejected)) => Some(Rejected),
+            _ => band,
+        };
+        coverage
+    }
+
+    /// Save the counters shared by the Bitmap's two passes.
+    fn bitmap_work(&self) -> BitmapWork {
+        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels, self.twice_drawn)
+    }
+
+    /// Restore the counters shared by the Bitmap's two passes.
+    fn set_bitmap_work(&mut self, work: BitmapWork) {
+        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels, self.twice_drawn) = work;
+    }
+
+    /// Draw the chain's source or the finished coverage when both passes need to run the chain.
+    fn pixel_source(
+        &mut self,
+        draw: &PixelDraw,
+        content: &Content,
+        chain: &[&RasterFx],
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> (Pixmap, SourceGrid) {
+        let last_bitmap = if draw.plan.opts.coverage_opacity {
+            chain.iter().rposition(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
+        } else {
+            None
+        };
+        match last_bitmap {
+            Some(last) if last > 0 => (self.bitmap_pixel_chain(draw, content, chain, last, paint), SourceGrid::Filtered),
+            bitmap => self.pixel_source_image(draw, content, chain, paint).unwrap_or_else(|| {
+                if bitmap.is_some() {
+                    (self.bitmap_pixel_chain(draw, content, chain, 0, paint), SourceGrid::Filtered)
+                } else {
+                    (self.content_raster(draw.output, chain, draw.size, paint), SourceGrid::Output)
+                }
+            }),
+        }
+    }
+
+    /// Draw an initial Rasterize on its own grid, as a whole image or in bands.
+    fn pixel_source_image(
+        &mut self,
+        draw: &PixelDraw,
+        content: &Content,
+        chain: &[&RasterFx],
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> Option<(Pixmap, SourceGrid)> {
+        let RasterFx::Rasterize(r) = chain.first()? else { return None };
+        self.first_rasterize(draw.plan, content, r, draw.size, draw.space, paint)
+    }
+
+    /// Record cutoffs through the last live Bitmap, then run the full coverage chain with those
+    /// cutoffs. An initial Rasterize can draw on its native grid unless it already fell back.
+    fn bitmap_pixel_chain(
+        &mut self,
+        draw: &PixelDraw,
+        content: &Content,
+        chain: &[&RasterFx],
+        last_bitmap: usize,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> Pixmap {
+        let content = Content { kept: None, ..*content };
+        let mut cutoffs = VecDeque::new();
+        let coverage = self.bitmap_passes(draw.plan.opts, |r, opts| {
+            let (chain, coverage) = if opts.coverage_opacity {
+                (chain, ChainCoverage::Apply(&mut cutoffs))
+            } else {
+                (&chain[..=last_bitmap], ChainCoverage::Save(&mut cutoffs))
+            };
+            let plan = Frame { opts, ..*draw.plan };
+            let output = Frame { opts, ..*draw.output };
+            let draw = PixelDraw { plan: &plan, output: &output, ..*draw };
+            let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
+            let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
+            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage));
+            opts.coverage_opacity.then_some(pm)
+        });
+        coverage.unwrap_or_else(|| Pixmap::new(draw.size.0, draw.size.1))
+    }
+
+    /// Apply the stack's pixel effects in order on the source or Rasterize image.
+    fn apply_pixel_chain(
+        &mut self,
+        frame: &Frame,
+        content: &Content,
+        chain: &[&RasterFx],
+        space: &effects::PixelSpace,
+        pm: &mut Pixmap,
+        (grid, mut coverage): (SourceGrid, ChainCoverage<'_>),
+    ) {
+        if matches!(grid, SourceGrid::Filtered) {
+            return;
+        }
+        let (wz, hz) = (usize::from(pm.width()), usize::from(pm.height()));
+        let source_anti_alias = frame.opts.anti_alias != crate::AntiAlias::None && !hard_edged(chain, space.px);
+        // What the content covers after the effects run so far: Rasterize makes its image over it.
+        let mut bounds = content.bounds.unwrap_or(content.reach);
+        // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
+        // on white without a clipping mask, its image.
+        let mut image_outline: Option<BezPath> = None;
+        for (i, fx) in chain.iter().enumerate() {
+            let before = bounds;
+            bounds = fx.spread(before, space.line);
+            let outline = image_outline.as_ref().map(|g| (g, FillRule::NonZero)).or(content.outline);
+            match fx {
+                RasterFx::GaussianBlur { radius, linear } => {
+                    #[cfg(test)]
+                    GAUSSIAN_BLUR_DRAWS.set(GAUSSIAN_BLUR_DRAWS.get() + 1);
+                    let blur = if *linear { effects::pixel::gaussian_rgba_linear } else { effects::pixel::gaussian_rgba };
+                    blur(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px)
+                }
+                RasterFx::Feather { radius } => {
+                    effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
+                    if let Some((g, rule)) = outline {
+                        self.clip_pixels(pm, frame, g, rule);
+                    }
+                }
+                RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
+                RasterFx::Rasterize(r) => {
+                    let bitmap = transparent_bitmap(r);
+                    let native = matches!((i, &grid), (0, SourceGrid::Image(..) | SourceGrid::Composed));
+                    match (i, &grid) {
+                        (0, SourceGrid::Image(image, rect)) => {
+                            let (pixels, cols, rows) = &**image;
+                            r.compose(pm.data_as_u8_slice_mut(), wz, hz, space, pixels, *cols, *rows, *rect);
+                        }
+                        (0, SourceGrid::Composed) => {}
+                        _ if bitmap && matches!(coverage, ChainCoverage::Apply(_)) => {
+                            r.apply_bitmap_coverage(pm.data_as_u8_slice_mut(), wz, hz, space, before, source_anti_alias);
+                        }
+                        _ => r.apply(pm.data_as_u8_slice_mut(), wz, hz, space, before, source_anti_alias),
+                    }
+                    if bitmap {
+                        coverage.bitmap_step(pm.data_as_u8_slice_mut(), native, r.cell(space.line) >= space.px);
+                    }
+                    if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
+                        self.clip_pixels(pm, frame, g, rule);
+                    }
+                    if r.white && !r.clipping_mask {
+                        image_outline = Some(bounds.to_path(0.1));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The content `paint` draws in `frame` as a `w` × `h` raster, without anti-aliasing when the
@@ -1184,10 +1406,10 @@ impl Renderer {
         (wu, hu): (u16, u16),
         space: &effects::PixelSpace,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
-    ) -> Option<Rasterized> {
+    ) -> Option<(Pixmap, SourceGrid)> {
         let rect = r.image(content.bounds.unwrap_or(content.reach), space.line);
         if let Some(image) = self.rasterize_kept_image(f, content, r, rect, paint) {
-            return Some(Rasterized::Image(image, rect));
+            return Some((Pixmap::new(wu, hu), SourceGrid::Image(image, rect)));
         }
         if self.rasterize_band.is_some() {
             // The nested image uses its band's grid, which can differ from another frame's grid.
@@ -1219,7 +1441,7 @@ impl Renderer {
         self.banded_pixels += band_pixels;
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
         let composed = self.rasterize_bands(f, r, rect, &bands, (pm.data_as_u8_slice_mut(), w, space), paint);
-        composed.then_some(Rasterized::Composed(pm))
+        composed.then_some((pm, SourceGrid::Composed))
     }
 
     /// Draw the image Effect › Rasterize `r` makes of the content `paint` draws into `data`,
@@ -1550,7 +1772,7 @@ impl Renderer {
         if f.opts.shadows_only {
             return;
         }
-        match item {
+        match crate::renderer::coverage_item(f, item).as_ref() {
             AppearanceItem::Fill(fl) => {
                 if fl.opacity <= 0.0 {
                     return;

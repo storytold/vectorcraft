@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn every_app_icon_draws_its_outline_at_the_catalog_width() {
         let mut off = Vec::new();
-        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS] {
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS, &crate::custom_toolbars::icons::COMMAND_ICONS] {
             let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
             for (name, bytes) in set.icons {
                 let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
@@ -504,7 +504,7 @@ mod tests {
     }
 
     /// An unresolved name draws the fallback square silently, and the registration only logs a refused
-    /// icon: this is what notices either.
+    /// icon: this is what notices either, for the command icon set too.
     #[test]
     fn every_name_tool_icon_returns_resolves_and_no_app_icon_is_refused() {
         for tool in vectorcraft_tools::catalog::all_tools() {
@@ -514,6 +514,13 @@ mod tests {
         let catalog = icon_names();
         for (name, _) in APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons) {
             assert!(!catalog.contains(name), "{name} is in the catalog: the app's copy is refused");
+        }
+        // The command icon set registers after the others, so a name they have would refuse its icon.
+        let earlier = || APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).chain(crate::cursors::CURSOR_ICONS.icons);
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in crate::custom_toolbars::icons::COMMAND_ICONS.icons {
+            assert!(!catalog.contains(name) && !earlier().any(|(n, _)| n == name), "{name} would be refused");
+            assert!(seen.insert(name), "{name} is in the command icon set twice");
         }
     }
 
