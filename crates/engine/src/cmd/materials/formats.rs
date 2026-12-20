@@ -309,7 +309,14 @@ fn gltf(bytes: &[u8], mut resolve: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> R
     let converted_material = craft_pbr::try_from_mesh(material).map_err(failure)?;
     let mut imported = converted(converted_material, |source| match source {
         TextureSource::Image(index) => {
-            scene.images.get(*index).and_then(|image| image.data.clone()).ok_or("The glTF texture image is missing".into())
+            let image = scene.images.get(*index).ok_or("The glTF texture image is missing")?;
+            if let Some(data) = &image.data {
+                Ok(data.clone())
+            } else if let Some(uri) = &image.uri {
+                resolve(uri)
+            } else {
+                Err("The glTF texture image is missing".into())
+            }
         }
         TextureSource::File(name) => resolve(name),
     })?;

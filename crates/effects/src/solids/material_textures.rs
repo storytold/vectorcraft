@@ -148,13 +148,14 @@ impl Textures {
 
     fn add_surface(&mut self, doc: Option<&Document>, surface: &SurfaceMaterial) -> Result<Slots, String> {
         let mut slots = Slots::default();
+        let tiling = surface.wrap.map(|mode| mode == MaterialWrap::Repeat);
         let base = load(doc, surface, Role::BaseColor)?;
         let opacity = load(doc, surface, Role::Opacity)?;
         if base.is_some() || opacity.is_some() {
             let (w, h) = same_size(&[base.as_ref(), opacity.as_ref()]);
             let combined = Image::try_generate_uv(w, h, Kind::Color, &limits(), |u, v| {
-                let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample(u, v, true));
-                pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_gray(u, v, true));
+                let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample_axes(u, v, tiling));
+                pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_axes(u, v, tiling)[0]);
                 pixel
             })
             .map_err(err)?;
@@ -169,7 +170,8 @@ impl Textures {
             // factors. Missing channels are therefore 1, so their factor is unchanged.
             let resize = |image: Option<Image>| -> Result<Image, String> {
                 match image {
-                    Some(image) => image.try_resize(w, h, true, &limits()).map_err(err),
+                    Some(image) if (image.width(), image.height()) == (w, h) => Ok(image),
+                    Some(image) => Image::try_generate_uv(w, h, Kind::Gray, &limits(), |u, v| image.sample_axes(u, v, tiling)).map_err(err),
                     None => Image::try_filled(w, h, Kind::Gray, [1.0; 4], &limits()).map_err(err),
                 }
             };
@@ -270,4 +272,66 @@ pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Ve
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{ImageBlob, MaterialMap};
+
+    fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: image::RgbaImage) {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let key = format!("{role:?}");
+        doc.images.insert(key.clone(), ImageBlob::png(bytes.into_inner()));
+        surface.maps.insert(role, MaterialMap { key, linear: true });
+    }
+
+    #[test]
+    fn material_combining_respects_the_wrap_of_each_axis() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        map(
+            &mut doc,
+            &mut surface,
+            Role::BaseColor,
+            image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([255 * (1 - x) as u8, 255 * (1 - y) as u8, 0, 255])),
+        );
+        map(&mut doc, &mut surface, Role::Opacity, image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])));
+        map(&mut doc, &mut surface, Role::Roughness, image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([255 * (1 - x) as u8; 4])));
+        map(&mut doc, &mut surface, Role::Metallic, image::RgbaImage::from_fn(4, 2, |_, y| image::Rgba([255 * (1 - y) as u8; 4])));
+        for (wrap, expected) in [
+            ([MaterialWrap::Repeat; 2], [0.75, 0.75]),
+            ([MaterialWrap::Clamp, MaterialWrap::Repeat], [1.0, 0.75]),
+            ([MaterialWrap::Repeat, MaterialWrap::Mirror], [0.75, 1.0]),
+            ([MaterialWrap::Clamp; 2], [1.0, 1.0]),
+        ] {
+            surface.wrap = wrap;
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let base = textures.pixels[textures.info[slots.base as usize].offset as usize];
+            let mr = textures.pixels[textures.info[slots.mr as usize].offset as usize];
+            assert_eq!([base[0], base[1]], expected, "base color edge for {wrap:?}");
+            assert_eq!(mr[1], expected[0], "roughness edge for {wrap:?}");
+        }
+    }
+
+    #[test]
+    fn smaller_opacity_and_metallic_maps_respect_the_surface_edge() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        map(&mut doc, &mut surface, Role::BaseColor, image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])));
+        map(&mut doc, &mut surface, Role::Opacity, image::RgbaImage::from_fn(1, 2, |_, y| image::Rgba([255 * (1 - y) as u8; 4])));
+        map(&mut doc, &mut surface, Role::Roughness, image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])));
+        map(&mut doc, &mut surface, Role::Metallic, image::RgbaImage::from_fn(1, 2, |_, y| image::Rgba([255 * (1 - y) as u8; 4])));
+        for (mode, expected) in [(MaterialWrap::Repeat, 0.75), (MaterialWrap::Clamp, 1.0), (MaterialWrap::Mirror, 1.0)] {
+            surface.wrap = [MaterialWrap::Repeat, mode];
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let base = textures.pixels[textures.info[slots.base as usize].offset as usize];
+            let mr = textures.pixels[textures.info[slots.mr as usize].offset as usize];
+            assert_eq!(base[3], expected, "opacity edge for {mode:?}");
+            assert_eq!(mr[2], expected, "metallic edge for {mode:?}");
+        }
+    }
 }

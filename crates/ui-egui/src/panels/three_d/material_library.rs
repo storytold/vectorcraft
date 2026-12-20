@@ -351,7 +351,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 super::finish(app);
                 run(app, "material.apply", json!({"name": name, "builtIn": builtin}));
             }
-            if clicked(&Button::new(tl!("Clear Material")).enabled(selected && super::target(app).is_some()).show(ui)) {
+            let can_clear =
+                app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(super::find).is_some()));
+            if clicked(&Button::new(tl!("Clear Material")).enabled(can_clear).show(ui)) {
                 super::finish(app);
                 run(app, "material.clear", json!({}));
             }
@@ -491,5 +493,27 @@ mod tests {
         assert_eq!(cleared["applied"][0]["effects"][0]["params"]["material"], json!({"roughness": 1.0, "metallic": 0.0}));
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+    }
+
+    #[test]
+    fn clear_material_accepts_a_selection_starting_with_a_plain_shape() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let plain = app.run("shape.rectangle", json!({"x":10,"y":10,"width":20,"height":20})).unwrap()["id"].clone();
+        let solid = app.run("shape.rectangle", json!({"x":40,"y":40,"width":40,"height":40})).unwrap()["id"].clone();
+        app.run("material.new", json!({"name":"Paint","surface":{"roughness":0.5,"metallic":0.2}})).unwrap();
+        app.run("material.apply", json!({"name":"Paint","ids":[solid]})).unwrap();
+        app.run("select.set", json!({"ids":[plain,solid]})).unwrap();
+        assert!(super::super::target(&app).is_none(), "plain shape starts the selection");
+        select_imported(&mut app, "Paint");
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 2400.0));
+        assert!(panel.enabled("Clear Material"));
+        panel.click("Clear Material");
+        let app = panel.app();
+        let doc = &app.session.doc().unwrap().doc;
+        assert!(doc.node(vectorcraft_doc::NodeId(plain.as_u64().unwrap())).unwrap().appearance.effects.is_empty());
+        let effect = &doc.node(vectorcraft_doc::NodeId(solid.as_u64().unwrap())).unwrap().appearance.effects[0];
+        assert_eq!(effect.params["material"], json!({"roughness":1.0,"metallic":0.0}));
     }
 }
