@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (in a clipping path: its flat outlines, by which it clips; with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -741,15 +741,12 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
 }
 
 /// Is this type drawn through its perspective projection when it is outlined?
-fn outline_on_plane(d: &Document, n: &mut Node) -> bool {
+fn outline_on_plane(n: &mut Node) -> bool {
     // Edit Text shows type in perspective flat; its outlines go on the plane.
     if let Some(a) = n.extras_if_any().and_then(|e| e.perspective.as_deref_mut()) {
         a.editing = false;
     }
-    n.projection().is_some()
-        && !super::flatten::in_clipping_path(d, n.id)
-        && !vectorcraft_render::effects::has_solid(n)
-        && !vectorcraft_render::effects::has_revolve(n)
+    n.projection().is_some() && !vectorcraft_render::effects::has_solid(n) && !vectorcraft_render::effects::has_revolve(n)
 }
 
 /// `outlines`, the flat outlines of type `n`, reshaped on its perspective plane
@@ -779,6 +776,7 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
         effects::reshape_type_checked(Some(d), n, outlines).ok_or_else(incomplete)?
     };
     g.extras_mut().type_outlines = true;
+    g.set_clipping_path(n.is_clipping_path());
     // Every piece has the id of the type, which seeds a random Transform effect left on its fills
     // and strokes.
     bake_random_transforms(d, &mut g)?;
@@ -837,6 +835,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
 }
 
 /// Outline projected type with visible object geometry effects before Expand Appearance can bake it.
+/// Expand Appearance bakes the region of type in a clipping path itself.
 pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
@@ -846,7 +845,8 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
             let Some(n) = d.node(*id) else { return false };
             matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_none())
                 && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
-                && outline_on_plane(d, &mut n.clone())
+                && !super::flatten::in_clipping_path(d, n.id)
+                && outline_on_plane(&mut n.clone())
         })
         .collect();
     if texts.is_empty() {
@@ -868,7 +868,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let threaded = super::threads::frames(d);
         for tid in texts {
             let Some(mut n) = d.node(tid).cloned() else { continue };
-            let on_plane = outline_on_plane(d, &mut n);
+            let on_plane = outline_on_plane(&mut n);
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             require_complete_ruby_layout(&lay)?;
