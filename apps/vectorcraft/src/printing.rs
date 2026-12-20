@@ -1,7 +1,7 @@
 //! Desktop printer transport. VectorCraft composes the sheets; craft-print owns discovery and spooling.
 //! CUPS jobs leave repeated copies to the queue. Windows and direct-PDF jobs embed every copy.
 use std::process::Command;
-use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer, PrinterLookup, PrinterOption, SharedPrinterOptionsFn};
 
 mod direct_pdf;
 
@@ -9,6 +9,7 @@ mod direct_pdf;
 pub struct SystemPrint {
     /// The paper-size lookup in flight, dropped when its worker answers or disconnects.
     papers: PaperLookup,
+    options: CatalogLookup<PrinterOption>,
     /// The settings chosen in the printer driver's own dialog with Setup… (Windows). They stay in memory for this
     /// session, and each job printed on the printer they were chosen for carries them.
     driver: KeptDriverSettings,
@@ -47,8 +48,16 @@ fn print_with_kept(job: &PrintJob, kept: &[craft::print::DriverSettings], defaul
     let kept: &[craft::print::DriverSettings] = if job.direct_pdf { &[] } else { kept };
     let printer = job_printer(job.printer, kept, default);
     let printer = printer.as_deref();
-    let job =
-        PrintJob { printer, title: job.title, pdf: job.pdf, copies: job.copies, collate: job.collate, paper: job.paper, direct_pdf: job.direct_pdf };
+    let job = PrintJob {
+        printer,
+        title: job.title,
+        pdf: job.pdf,
+        copies: job.copies,
+        collate: job.collate,
+        paper: job.paper,
+        direct_pdf: job.direct_pdf,
+        options: job.options,
+    };
     system::print(&job, printer.and_then(|p| kept_for(kept, p)))
 }
 
@@ -172,6 +181,16 @@ impl PrintService for SystemPrint {
     fn applies_paper(&self) -> bool {
         !cfg!(windows)
     }
+    fn printer_options(&mut self, printer: &str) -> Vec<PrinterOption> {
+        // CUPS (macOS, Linux): the printer's PPD with the queue's defaults; none on Windows.
+        craft::print::printer_options(printer)
+    }
+    fn shared_printer_options(&self) -> Option<SharedPrinterOptionsFn> {
+        Some(std::sync::Arc::new(craft::print::printer_options))
+    }
+    fn poll_printer_options(&mut self, printer: &str, fresh: bool) -> PrinterLookup<Vec<PrinterOption>> {
+        self.options.poll(printer, fresh, std::time::Instant::now(), |printer| craft::print::printer_options(&printer))
+    }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
@@ -224,7 +243,8 @@ fn choose_driver_settings(
 }
 
 /// A paper-size read that waits for the worker before it.
-type PaperRead = Box<dyn FnOnce(String) -> Vec<Paper> + Send>;
+type CatalogRead<T> = Box<dyn FnOnce(String) -> Vec<T> + Send>;
+type PaperLookup = CatalogLookup<Paper>;
 
 /// How long the newest still-running worker runs before a waiting read may start beside it, and how long a read waits
 /// when no worker may start before its printer is given no paper sizes.
@@ -236,12 +256,17 @@ const PAPER_WORKERS: usize = 4;
 /// The paper-size lookup: the printer it reads with its worker's channel, the read waiting to start with the time it
 /// began waiting, and the start times and completion flags of its workers. A read starts when no worker runs, or when
 /// the newest still-running worker has run [`PAPER_WAIT`] and fewer than [`PAPER_WORKERS`] are alive.
-#[derive(Default)]
-struct PaperLookup {
-    current: Option<(String, std::sync::mpsc::Receiver<Vec<Paper>>)>,
-    waiting: Option<(String, PaperRead, std::time::Instant)>,
+struct CatalogLookup<T> {
+    current: Option<(String, std::sync::mpsc::Receiver<Vec<T>>)>,
+    waiting: Option<(String, CatalogRead<T>, std::time::Instant)>,
     started: Vec<(std::time::Instant, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<T> Default for CatalogLookup<T> {
+    fn default() -> Self {
+        Self { current: None, waiting: None, started: Vec::new(), workers: Default::default() }
+    }
 }
 
 /// Marks a worker finished and counts it down when it ends, including when it panics.
@@ -254,13 +279,19 @@ impl Drop for WorkerDone {
     }
 }
 
-impl PaperLookup {
+impl<T: Send + 'static> CatalogLookup<T> {
     /// Poll the lookup of `printer`. A new lookup of `read` is wanted when `fresh` is set, when the one in flight or
     /// waiting reads another printer, or when none is in flight; the earlier one's answer is dropped. Only the newest
     /// waiting read starts, when the workers allow it at `now`. Each new or replacement read begins waiting at `now`.
     /// Finished workers do not delay a waiting read. A read that has waited [`PAPER_WAIT`] while
     /// [`PAPER_WORKERS`] workers stall is dropped, and the printer gets no paper sizes.
-    fn poll(&mut self, printer: &str, fresh: bool, now: std::time::Instant, read: impl FnOnce(String) -> Vec<Paper> + Send + 'static) -> Papers {
+    fn poll(
+        &mut self,
+        printer: &str,
+        fresh: bool,
+        now: std::time::Instant,
+        read: impl FnOnce(String) -> Vec<T> + Send + 'static,
+    ) -> PrinterLookup<Vec<T>> {
         let wanted = self.waiting.as_ref().map(|(p, ..)| p).or(self.current.as_ref().map(|(p, _)| p));
         if fresh || wanted.is_none_or(|p| p != printer) {
             self.current = None;
@@ -283,22 +314,22 @@ impl PaperLookup {
                 let _ = send.send(papers);
             });
             if spawned.is_err() {
-                return Papers::Ready(Vec::new());
+                return PrinterLookup::Ready(Vec::new());
             }
             self.started.push((now, running));
             self.current = Some((name, receive));
         }
         if let Some((.., since)) = &self.waiting {
             if now.saturating_duration_since(*since) < PAPER_WAIT {
-                return Papers::Pending;
+                return PrinterLookup::Pending;
             }
             self.waiting = None;
-            return Papers::Ready(Vec::new());
+            return PrinterLookup::Ready(Vec::new());
         }
         let result = match self.current.as_ref().map(|(_, receive)| receive.try_recv()) {
-            Some(Ok(papers)) => Papers::Ready(papers),
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Papers::Pending,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => Papers::Ready(Vec::new()),
+            Some(Ok(items)) => PrinterLookup::Ready(items),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return PrinterLookup::Pending,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => PrinterLookup::Ready(Vec::new()),
         };
         self.current = None;
         result
@@ -613,11 +644,13 @@ mod system {
     /// The spooler's settings for `job`. Layout, marks and color management are already in the PDF. Preserve
     /// its physical sheet size and the queue's duplex default. The queue makes the copies `job` leaves out of the
     /// PDF. The driver's paper keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
+    /// The driver options chosen in the dialog (the paper tray…) go with it too.
     /// The `driver` settings Setup… chose (Windows) go with a job on the printer they were chosen for; a job on
     /// another printer prints without them. A job on the default printer takes them, and craft-print drops them
     /// when the default printer is not the one they were chosen for.
     pub(crate) fn settings(job: &PrintJob, driver: Option<&craft::print::DriverSettings>) -> craft::print::Job {
-        let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
+        let mut options: Vec<_> = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
+        options.extend(job.options.iter().cloned());
         craft::print::Job {
             printer: job.printer.map(str::to_string),
             copies: job.copies,
@@ -764,6 +797,32 @@ mod tests {
         assert_eq!(cmd.get_program(), "explorer");
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["ms-settings:printers"]);
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::system::settings;
+    use vectorcraft_ui_egui::print::PrintJob;
+
+    /// The driver options chosen in the Print dialog reach the spooler's command line.
+    #[test]
+    fn the_chosen_driver_options_go_to_the_spooler() {
+        let options = [("InputSlot".to_string(), "Tray2".to_string()), ("MediaType".to_string(), "Glossy".to_string())];
+        let job = PrintJob {
+            printer: Some("Office"),
+            title: "Poster",
+            pdf: b"%PDF",
+            copies: 1,
+            collate: true,
+            paper: None,
+            direct_pdf: false,
+            options: &options,
+        };
+        let args = craft::print::lp_args(&settings(&job, None));
+        for wanted in ["InputSlot=Tray2", "MediaType=Glossy"] {
+            assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == wanted), "{wanted} in {args:?}");
+        }
     }
 }
 
@@ -1070,7 +1129,7 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false, options: &[] }
     }
 
     fn pdf_field<'a>(bytes: &'a mut [u8], open: &str, close: &str) -> &'a mut [u8] {

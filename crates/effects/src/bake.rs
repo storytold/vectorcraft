@@ -729,9 +729,11 @@ fn fresh_ids_in(
         seen.insert(n.id);
         renamed(old, n.id);
     }
-    for c in n.children_mut().into_iter().flatten() {
-        fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
-    }
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
+        }
+    });
     if masks.is_some()
         && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {

@@ -39,6 +39,14 @@ pub(crate) fn key_frame_output(app: &mut VectorcraftApp, ctx: &egui::Context, ev
     crate::testing::app_frame(app, ctx, raw)
 }
 
+/// Takes the typing in progress back out of the document, leaving its edit to be applied when it is kept.
+pub(crate) fn unapply_typing(app: &mut VectorcraftApp) {
+    let st = app.session.active_mut().unwrap();
+    let it = st.interaction.as_ref().unwrap();
+    st.doc = it.doc.clone();
+    st.revision = it.revision;
+}
+
 /// A document with one selected 10 × 10 square at (10, 10) → (app, its id).
 fn one_square() -> (VectorcraftApp, NodeId) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

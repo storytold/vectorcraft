@@ -162,13 +162,15 @@ fn renumber(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize
     if let (Some(art), Some(m)) = (mask, node.extras_if_any().and_then(|e| e.mask.as_mut())) {
         m.art = art;
     }
-    if let Some(children) = node.children_mut() {
-        for (i, c) in slots {
-            if let Some(slot) = children.get_mut(i) {
-                *slot = c;
+    node.remap_blend_child_ids(|node| {
+        if let Some(children) = node.children_mut() {
+            for (i, c) in slots {
+                if let Some(slot) = children.get_mut(i) {
+                    *slot = c;
+                }
             }
         }
-    }
+    });
     if !renamed.is_empty()
         && let Some(on_path) = node.extras_if_any().and_then(|e| e.objects_on_path.as_mut())
     {
@@ -396,9 +398,13 @@ impl Document {
     /// [`Self::renumber_stored_duplicates`] for the roots `pick` holds for only; the objects of the
     /// others still count as taken.
     fn renumber_duplicates_in(&mut self, pick: impl Fn(StoredRoot) -> bool) -> usize {
+        #[cfg(test)]
+        tests::REPAIR_LAYER_VISITS.with(|n| n.set(0));
         let mut seen: HashSet<NodeId> = HashSet::new();
         for l in &self.layers {
             l.walk(&mut |n| {
+                #[cfg(test)]
+                tests::REPAIR_LAYER_VISITS.with(|n| n.set(n.get() + 1));
                 seen.insert(n.id);
             });
         }
@@ -491,6 +497,49 @@ mod tests {
         assert_eq!(before.graph_designs[0].art.name, None, "the earlier document is unchanged");
         d.stored_node_mut(NodeId(11)).unwrap().name = Some("mask".into());
         assert_eq!(d.stored_node(NodeId(11)).unwrap().0.name.as_deref(), Some("mask"));
+    }
+
+    thread_local! {
+        pub(super) static REPAIR_LAYER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn fix_next_id_skips_duplicate_repair_for_layer_art_only() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        let mut children: Vec<Arc<Node>> = (100..356).map(|id| Arc::new(rect(id))).collect();
+        // Historically the repair leaves ordinary layer IDs alone, even malformed ones.
+        children.extend([Arc::new(rect(100)), Arc::new(rect(0)), Arc::new(rect(MAX_NEXT_ID))]);
+        *layer.children_mut().unwrap() = children;
+        d.next_id = 1;
+        let before = Arc::clone(&d.layers[0]);
+        REPAIR_LAYER_VISITS.with(|n| n.set(0));
+        d.fix_next_id();
+        assert_eq!(d.peek_next_id(), 356);
+        assert!(Arc::ptr_eq(&d.layers[0], &before));
+        assert_eq!(REPAIR_LAYER_VISITS.with(std::cell::Cell::get), 0, "ordinary art needs no stored duplicate repair");
+    }
+
+    #[test]
+    fn fix_next_id_repairs_masks_and_mounted_art_without_library_entries() {
+        for mask in [true, false] {
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            let art = if mask { masked(10, rect(10)) } else { rect(10) };
+            d.insert(Some(layer), 0, art).unwrap();
+            if !mask {
+                d.mounted_art = vec![(Arc::new(rect(10)), serde_json::json!({"kind":"brush"}))];
+            }
+            d.next_id = 1;
+            REPAIR_LAYER_VISITS.with(|n| n.set(0));
+            d.fix_next_id();
+            assert!(REPAIR_LAYER_VISITS.with(std::cell::Cell::get) > 0, "mask: {mask}");
+            let mut ids = vec![];
+            d.visit_stored(|node, _| ids.push(node.id.0));
+            assert_eq!(ids[1], 10);
+            assert_eq!(ids.len(), ids.iter().copied().collect::<HashSet<_>>().len(), "{ids:?}");
+            assert!(ids.iter().all(|id| *id < d.peek_next_id()));
+        }
     }
 
     #[test]

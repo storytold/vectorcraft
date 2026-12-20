@@ -154,7 +154,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
 /// of a blend, envelope, repeat or intertwine goes in on its own, without the art made from it. With
 /// `shown`, the layers and groups that hold the objects are visible, and those layers print and are
 /// not template layers.
-fn enclosed(doc: &Document, keep: &HashSet<NodeId>, shown: bool) -> Vec<Arc<Node>> {
+pub(super) fn enclosed(doc: &Document, keep: &HashSet<NodeId>, shown: bool) -> Vec<Arc<Node>> {
     let holders: HashSet<NodeId> = keep.iter().filter_map(|id| doc.ancestry(*id)).flatten().filter(|id| !keep.contains(id)).collect();
     let mut out = vec![];
     for l in &doc.layers {
