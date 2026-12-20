@@ -950,16 +950,16 @@ fn switching_back_restores_a_pattern_after_undo_of_its_stand_in_in_another_docum
 fn a_batch_step_after_undo_draws_without_the_undone_pattern() {
     let mut s = session();
     let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
     let r = run(
         &mut s,
         "command.batch",
         json!({"commands": [
-            {"command": "swatch.library.add", "params": {"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"}},
             {"command": "edit.undo"},
             {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
         ]}),
     );
-    let id = NodeId(r["results"][2]["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}")));
+    let id = NodeId(r["results"][1]["id"].as_u64().unwrap_or_else(|| panic!("{r}")));
     assert_eq!(node(&s, id).appearance.fill_paint(), white);
 }
 
@@ -1064,7 +1064,7 @@ fn a_failed_batch_or_a_canceled_preview_keeps_the_pattern_for_redo() {
     assert_eq!(s.paint.fill, white);
     assert!(s.execute("command.batch", &fails).is_err());
     s.begin_interaction("Fill").unwrap();
-    s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    s.preview("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
     s.cancel_interaction().unwrap();
     assert_eq!(s.paint.fill, white);
     run(&mut s, "edit.redo", json!({}));

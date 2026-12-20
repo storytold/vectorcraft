@@ -1194,6 +1194,15 @@ impl Session {
         r
     }
 
+    /// A live preview's document is on show again: follow its profiles and, when it is in front
+    /// (`active`), give new art back the pattern that only that document has.
+    fn sync_shown_preview(&mut self, active: bool) {
+        if active {
+            self.settle_new_art_patterns(true);
+        }
+        self.sync_front_profiles();
+    }
+
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
     /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
@@ -1323,10 +1332,7 @@ impl Session {
                 self.journal_in_undo_groups(Some(uid), &grouped, from);
             }
             if previewed {
-                if active {
-                    self.settle_new_art_patterns(true);
-                }
-                self.sync_front_profiles();
+                self.sync_shown_preview(active);
             }
             return;
         }
