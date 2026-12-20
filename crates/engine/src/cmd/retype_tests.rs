@@ -4062,6 +4062,16 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
 
 #[test]
 fn image_letters_preserve_tagged_working_rgb() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn image_letters_use_displayed_colors_of_other_rgb_profiles() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::SRGB);
+    image_letters_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+fn image_letters_tagged_rgb(working: &str) {
     use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
     use vectorcraft_color::{Paint, cms};
 
@@ -4075,10 +4085,10 @@ fn image_letters_preserve_tagged_working_rgb() {
             [255, 255, 255, 255]
         }
     });
-    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
     cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
         let mut s = session();
-        s.execute("edit.assignProfile", &json!({"rgb": cms::PROPHOTO_RGB})).unwrap();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
         let (id, _) = placed_image(&mut s, &png);
         let d = &s.doc().unwrap().doc;
         let n = d.node(NodeId(id)).unwrap();
