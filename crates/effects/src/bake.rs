@@ -325,9 +325,10 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
-                    let bent = bent.placed(p.xf);
-                    self.files.insert((p.key.clone(), bent))
-                        && p.art_read(Some(self.doc)).0.is_some_and(|read| self.holds(&read.art, false, bent, Some((&p, &read.doc))))
+                    p.art_read(Some(self.doc)).0.is_some_and(|read| {
+                        let bent = p.art_xf(read.frame).map_or(bent, |xf| bent.placed(xf));
+                        self.files.insert((p.key.clone(), bent)) && self.holds(&read.art, false, bent, Some((&p, &read.doc)))
+                    })
                 }
                 NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, bent.placed(*xf), within),
                 _ => is_distorted_repeater(n),
@@ -337,7 +338,9 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let inner = match &n.kind {
                 NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()),
                 NodeKind::Repeat(r) => Bent { uneven: bent.uneven || r.shears_copies(), ..bent.deeper() },
-                NodeKind::Blend { .. } | NodeKind::Intertwine { .. } => bent.deeper(),
+                // The steps between two transforms can be sheared, whatever the keys are.
+                NodeKind::Blend { .. } => Bent { uneven: true, ..bent.deeper() },
+                NodeKind::Intertwine { .. } => bent.deeper(),
                 _ => bent,
             };
             let (runs, type_path) = match &n.kind {

@@ -1940,10 +1940,29 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(instance(Affine::IDENTITY))], Arc::new(boundary));
         let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
         (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, 30.0, aspect);
-        grid.backdrop.sample =
-            Some(Arc::new(vectorcraft_doc::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+        grid.backdrop.sample = Some(Arc::new(vectorcraft_doc::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         Node::new(NodeId(867), NodeKind::Repeat(spec))
     };
+    // A file of 100 by 100 pt that shows the type, placed `width` wide.
+    let placed = |width: f64| {
+        let p = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/type.vectorcraft"),
+            key: format!("repeater-type-{width}"),
+            bounding: false,
+            page_box: Default::default(),
+            width,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut file = Document::new(0.0, 0.0);
+        file.patterns.clone_from(&d.patterns);
+        let art = Node::group(NodeId(0), vec![Arc::new(text(Paint::None, paint("Tile"), Affine::IDENTITY))]);
+        vectorcraft_doc::placed_document::prime(&p, Default::default(), (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        Node::new(NodeId(868), NodeKind::PlacedDocument(Box::new(p)))
+    };
+    assert!(!found(&d, &envelope(placed(100.0), true)), "in the stroke of type in a placed document");
+    assert!(found(&d, &envelope(placed(200.0), true)), "in the stroke of type in a placed document scaled unevenly");
     for (what, n, bent) in [
         ("the stroke of type in turned copies", turned(1.0), false),
         ("the stroke of type in sheared copies", turned(4.0), true),
