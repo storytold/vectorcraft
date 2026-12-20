@@ -209,8 +209,8 @@ impl Tool for CutTool {
         self.snap.clear();
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        // Deselecting with the keyboard need not send another pointer move.
-        if self.start.is_none() && cx.selection.is_empty() {
+        // Keyboard edits can change the art under a still pointer. A drag keeps its press targets.
+        if self.start.is_none() && (cx.selection.is_empty() || !self.snap.is_current(cx, &[])) {
             return vec![];
         }
         let mut out = self.snap.guides().to_vec();
@@ -314,7 +314,7 @@ mod tests {
         let empty = Selection::default();
         let deselected = cx(&d, &empty, &p);
         s.set([id]);
-        let cx = cx(&d, &s, &p);
+        let mut cx = cx(&d, &s, &p);
         let label = |o: &[Overlay], name: &str, at: Point| o.iter().any(|o| matches!(o, Overlay::Label { text, p, .. } if text == name && *p == at));
         t.pointer(&cx, &hover);
         assert!(label(&t.overlays(&cx), "anchor", Point::new(100.0, 100.0)));
@@ -325,12 +325,39 @@ mod tests {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 98.0, 102.0));
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 198.0, 125.0));
         assert_eq!(a[1], Action::Preview("path.lineCut".into(), json!({"from": [100.0, 100.0], "to": [200.0, 125.0]})));
+        cx.revision.1 += 1; // The preview changed the document.
         assert!(label(&t.overlays(&cx), "path", Point::new(200.0, 125.0)));
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 149.0, 151.0));
         assert!(label(&t.overlays(&cx), "center", Point::new(150.0, 150.0)));
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 149.0, 151.0));
         assert!(matches!(&a[..], [Action::Preview(_, v), Action::Commit] if v["to"] == json!([150.0, 150.0])));
         assert!(t.overlays(&cx).is_empty());
+    }
+
+    #[test]
+    fn line_cut_does_not_restore_a_deleted_anchor_on_reselection() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, id) = doc_with_rect();
+        let other = d.alloc_id();
+        let path = shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+        d.insert(Some(d.layers[0].id), 1, Node::path(other, path, Appearance::default_art())).unwrap();
+        let mut s = Selection::default();
+        s.set([id]);
+        let p = paint();
+        let mut t = CutTool::new("lineCut");
+        t.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Move, 98.0, 102.0));
+        assert!(!t.overlays(&cx(&d, &s, &p)).is_empty());
+
+        d.remove(id).unwrap();
+        s.clear();
+        assert!(t.overlays(&ToolContext { revision: (0, 1), ..cx(&d, &s, &p) }).is_empty());
+        s.set([other]);
+        let selected = ToolContext { revision: (0, 2), ..cx(&d, &s, &p) };
+        assert!(t.overlays(&selected).is_empty());
+        t.pointer(&selected, &PointerEvent::new(PointerKind::Move, 298.0, 302.0));
+        assert!(!t.overlays(&selected).is_empty());
     }
 
     #[test]
