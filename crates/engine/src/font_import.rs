@@ -74,6 +74,9 @@ impl FontOutlineBrowse {
         if bytes.len() > MAX_FONT_IMPORT_BYTES {
             return Err(bad(COVERAGE_CMD, "Choose a font file of at most 32 MiB."));
         }
+        if bytes.starts_with(b"wOF2") && bytes.get(4..8) == Some(&b"ttcf"[..]) {
+            return Err(bad(COVERAGE_CMD, STANDALONE));
+        }
         let faces = bytes.starts_with(b"ttcf").then(|| craft_font_store::list_collection_faces(&bytes)).transpose().map_err(|e| bad(COVERAGE_CMD, e.to_string()))?;
         Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces: faces.map(std::sync::Arc::new) })
     }
@@ -433,6 +436,14 @@ mod tests {
 
     fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         import_face(bytes, characters, None)
+    }
+
+    #[test]
+    fn coverage_rejects_woff2_collections_like_outline_import() {
+        let bytes = b"wOF2ttcf";
+        let result = FontOutlineBrowse::from_captured("Family.woff2".into(), bytes.to_vec());
+        assert!(result.is_err());
+        assert_eq!(import(bytes, "A").err().as_deref(), Some(STANDALONE));
     }
 
     #[test]
