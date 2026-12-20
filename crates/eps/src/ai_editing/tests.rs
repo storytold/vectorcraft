@@ -1517,29 +1517,43 @@ fn wrap_bounds_doc() -> Document {
 }
 
 /// The editing data reports a Repeater written without its distortion only when there was room for
-/// some of its art, not for its group alone.
+/// some of its copies, not for its group, its clipping path or the art around it alone, and only when
+/// the opacity mask that holds it is written.
 #[test]
 fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
-    for clipped in [false, true] {
+    for what in ["alone", "clipped", "after a path in a Grid Repeat", "in an opacity mask"] {
         let mut doc = Document::new(200.0, 200.0);
-        let mut repeater = crate::tests::distorted_repeater(&mut doc);
-        let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
-        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-        grid.clipped = clipped;
-        doc.insert(doc.default_layer(), 0, repeater).unwrap();
+        let mut n = crate::tests::distorted_repeater(&mut doc);
+        match what {
+            "clipped" => crate::tests::clip_copies(&mut n),
+            "after a path in a Grid Repeat" => n = crate::tests::after_a_path(&mut doc, n),
+            "in an opacity mask" => {
+                // The path after it in the mask can be the one that does not fit.
+                let [last, mut masked] = [(); 2].map(|()| square(&mut doc, Rect::new(50.0, 60.0, 150.0, 100.0), Color::BLACK));
+                let art = Node::group(doc.alloc_id(), vec![Arc::new(n), Arc::new(last)]);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                n = masked;
+            }
+            _ => {}
+        }
+        doc.insert(doc.default_layer(), 0, n).unwrap();
         // No allowance, so the Repeater stays live.
         let write = |max| vectorcraft_effects::with_repeater_allowance(0, || export_within(&doc, &opts(), max)).unwrap();
         let read = crate::import::objects_read(&write(crate::import::MAX_EDITING_OBJECTS).program).unwrap();
         let mut seen = [false; 2];
         for max in 1..=read {
             let out = write(max);
-            let mut drawn = false;
-            crate::ai_alone(&out.program).unwrap().0.walk(|n| drawn |= matches!(n.kind, NodeKind::Path { .. }));
+            let (back, mut drawn) = (crate::ai_alone(&out.program).unwrap().0, false);
+            let red = Color::rgb(1.0, 0.0, 0.0);
+            let copy = |i: &AppearanceItem| matches!(i.paint(), Paint::Solid { color, .. } if *color == red);
+            for layer in &back.layers {
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| drawn |= n.appearance.items.iter().any(copy));
+            }
             let warned = out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
-            assert_eq!(warned, drawn, "clipped: {clipped}, room for {max}: {:?}", out.warnings);
+            assert_eq!(warned, drawn, "{what}, room for {max}: {:?}", out.warnings);
             seen[usize::from(warned)] = true;
         }
-        assert_eq!(seen, [true; 2], "clipped: {clipped}: some limits leave the art out and some do not");
+        assert_eq!(seen, [true; 2], "{what}: some limits leave the copies out and some do not");
     }
 }
 

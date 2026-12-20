@@ -1516,30 +1516,51 @@ pub(crate) fn distorted_repeater(d: &mut Document) -> Node {
     Node::new(d.alloc_id(), NodeKind::Repeat(spec))
 }
 
+/// Clip the copies of Repeater `n` to its boundary.
+pub(crate) fn clip_copies(n: &mut Node) {
+    let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+}
+
+/// A Grid Repeat of one cell that shows a black path and then `n`.
+pub(crate) fn after_a_path(d: &mut Document, n: Node) -> Node {
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(black), Arc::new(n)], 0.0, 0.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a Grid Repeat") };
+    (*rows, *cols) = (1, 1);
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
 /// The page reports a Repeater written without its distortion only when it holds art of one: not
 /// when that art, or the object that the Repeater is in, is taken back at the page limit.
 #[test]
 fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
-    for clipped in [false, true] {
+    for what in ["alone", "clipped", "in a clipping group", "after a path in a Grid Repeat"] {
         let d = doc_with(|d| {
-            let n = distorted_repeater(d);
-            if !clipped {
-                return vec![n];
+            let mut n = distorted_repeater(d);
+            match what {
+                "clipped" => clip_copies(&mut n),
+                "in a clipping group" => {
+                    // The end of a clipping group can pass the limit after its art fit.
+                    let mut clip = red_rect(d);
+                    let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path") };
+                    *clipping = true;
+                    clip.appearance = Appearance::default().into();
+                    n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
+                }
+                "after a path in a Grid Repeat" => n = after_a_path(d, n),
+                _ => {}
             }
-            // The end of a clipping group can pass the limit after its art fit.
-            let mut clip = red_rect(d);
-            let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path") };
-            *clipping = true;
-            clip.appearance = Appearance::default().into();
-            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })]
+            vec![n]
         });
         let page = |max| crate::scene::Scene::new(&d, &opts(&d)).with_max_body(max).run();
         let warned = |p: &crate::scene::Page| p.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
         let full = page(usize::MAX);
-        assert!(warned(&full) && full.body.contains("1 0 0 rg\n"), "clipped: {clipped}: {}", full.body);
+        assert!(warned(&full) && full.body.contains("1 0 0 rg\n"), "{what}: {}", full.body);
         for max in 1..full.body.len() {
             let page = page(max);
-            assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "clipped: {clipped}, up to {max}: {:?}\n{}", page.warnings, page.body);
+            assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "{what}, up to {max}: {:?}\n{}", page.warnings, page.body);
         }
     }
 }

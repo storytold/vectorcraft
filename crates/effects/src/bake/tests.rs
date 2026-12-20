@@ -1933,7 +1933,10 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
     };
     let (even, uneven) = (Affine::scale(2.0), Affine::scale_non_uniform(2.0, 1.0));
     d.symbols.push(symbol("Type", text(Paint::None, paint("Tile"), Affine::IDENTITY)));
-    let instance = |xf| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+    d.symbols.push(symbol("Narrow type", text(Paint::None, paint("Tile"), uneven.inverse())));
+    let instance_of = |name: &str, xf| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf });
+    let instance = |xf| instance_of("Type", xf);
+    d.symbols.push(symbol("Stretched", instance_of("Narrow type", uneven)));
     // Copies that a black backdrop turns by 30° in grid axes stretched by `aspect`.
     let turned = |aspect| {
         let boundary = Node::path(NodeId(866), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
@@ -1968,6 +1971,10 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         ("the stroke of type in sheared copies", turned(4.0), true),
         ("the stroke of type in an instance", instance(even), false),
         ("the stroke of type in an instance scaled unevenly", instance(uneven), true),
+        ("the stroke of narrow type in an instance", instance_of("Narrow type", even), true),
+        ("the stroke of narrow type in an instance that undoes it", instance_of("Narrow type", uneven), false),
+        ("the stroke of narrow type in an instance that undoes it, in another", instance_of("Stretched", even), false),
+        ("the stroke of narrow type in an instance turned before it stretches", instance_of("Narrow type", uneven * Affine::rotate(0.5)), true),
         ("a fill", square(paint("Tile"), Paint::None, None), true),
         ("a stroke", square(Paint::None, paint("Tile"), None), true),
         ("a brushed stroke", square(Paint::None, paint("Tile"), Some("Pen")), false),

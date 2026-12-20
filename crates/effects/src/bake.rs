@@ -244,9 +244,21 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         depth: u32,
         /// How many patterns deep in one another: one for each envelope that bends tiles.
         tiles: u32,
-        /// Whether the object is placed by a transform that scales unevenly or shears, with which an
-        /// envelope takes the strokes of characters in as fills.
-        uneven: bool,
+        /// What places the object, which decides whether an envelope takes the strokes of characters
+        /// in as fills.
+        scale: Scale,
+    }
+    /// How the transforms around an object, put together, scale it.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+    enum Scale {
+        /// Alike in every direction.
+        #[default]
+        Even,
+        /// Unevenly or sheared: the bits of the linear part of the transform, which the object's own
+        /// can undo.
+        Uneven([u64; 4]),
+        /// Counted as uneven whatever the object's own transform is.
+        Varied,
     }
     impl Bent {
         /// The most envelopes in one another that are told apart.
@@ -259,7 +271,29 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
 
         /// Placed by `xf` too.
         fn placed(self, xf: Affine) -> Self {
-            Self { uneven: self.uneven || !crate::reshape::is_similarity(xf), ..self }
+            let around = match self.scale {
+                Scale::Even => Affine::IDENTITY,
+                Scale::Uneven(bits) => {
+                    let [a, b, c, d] = bits.map(f64::from_bits);
+                    Affine::new([a, b, c, d, 0.0, 0.0])
+                }
+                Scale::Varied => return self,
+            };
+            let all = around * xf;
+            let [a, b, c, d, ..] = all.as_coeffs();
+            let scale = if crate::reshape::is_similarity(all) { Scale::Even } else { Scale::Uneven([a, b, c, d].map(f64::to_bits)) };
+            Self { scale, ..self }
+        }
+
+        /// In art that transforms of its own place too: what scales it unevenly then counts whatever
+        /// the transforms in it are.
+        fn settled(self) -> Self {
+            if self.scale == Scale::Even { self } else { self.varied() }
+        }
+
+        /// In art that can be scaled unevenly or sheared in more than one way.
+        fn varied(self) -> Self {
+            Self { scale: Scale::Varied, ..self }
         }
 
         /// In a symbol, live object or pattern that the envelopes take in.
@@ -288,13 +322,22 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         patterns: HashSet<(Option<String>, String, Bent)>,
     }
     impl Walk<'_> {
+        /// The most symbols and placed documents looked through with their transforms told apart.
+        const TRANSFORMS: usize = 256;
+
+        /// `bent`, placed by `xf` too.
+        fn placed(&self, bent: Bent, xf: Affine) -> Bent {
+            let placed = bent.placed(xf);
+            if self.symbols.len() + self.files.len() < Self::TRANSFORMS { placed } else { placed.settled() }
+        }
+
         /// The art of the symbol named `name` as instance `n` paints it.
         fn symbol(&mut self, name: &str, n: &Node, bent: Bent, within: Within) -> bool {
             let doc = within.map_or(self.doc, |(_, read)| read);
             let extras = n.extras();
             let changed = format!("{:?}{}", extras.symbol_overrides, extras.repeater_color.is_some());
             // The parts between 9-slice guides are each scaled by their own factors.
-            let bent = Bent { uneven: bent.uneven || doc.symbol_nine_slice(name).is_some(), ..bent };
+            let bent = if doc.symbol_nine_slice(name).is_some() { bent.varied() } else { bent };
             bent.depth > 0
                 && self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), changed, bent))
                 && doc
@@ -306,7 +349,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
 
         /// The tiles of the pattern named `name`, placed by `xf`.
         fn pattern(&mut self, name: &str, xf: Affine, bent: Bent, within: Within) -> bool {
-            let bent = bent.placed(xf);
+            let bent = bent.settled().placed(xf).settled();
             let doc = within.map_or(self.doc, |(_, read)| read);
             let inner = Bent { tiles: bent.tiles.saturating_sub(1), ..bent.deeper() };
             self.patterns.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), bent))
@@ -328,21 +371,22 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                 NodeKind::PlacedDocument(p) => {
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
                     p.art_read(Some(self.doc)).0.is_some_and(|read| {
-                        let bent = p.art_xf(read.frame).map_or(bent, |xf| bent.placed(xf));
+                        let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
                         self.files.insert((p.key.clone(), bent)) && self.holds(&read.art, false, bent, Some((&p, &read.doc)))
                     })
                 }
-                NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, bent.placed(*xf), within),
+                NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
                 _ => is_distorted_repeater(n),
             };
             let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
             let hidden = blend || self.written.hidden;
             let inner = match &n.kind {
-                NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()),
-                NodeKind::Repeat(r) => Bent { uneven: bent.uneven || r.shears_copies(), ..bent.deeper() },
+                NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()).settled(),
+                NodeKind::Repeat(r) if r.shears_copies() => bent.deeper().varied(),
+                NodeKind::Repeat(_) => bent.deeper().settled(),
                 // The steps between two transforms can be sheared, whatever the keys are.
-                NodeKind::Blend { .. } => Bent { uneven: true, ..bent.deeper() },
-                NodeKind::Intertwine { .. } => bent.deeper(),
+                NodeKind::Blend { .. } => bent.deeper().varied(),
+                NodeKind::Intertwine { .. } => bent.deeper().settled(),
                 _ => bent,
             };
             let (runs, type_path) = match &n.kind {
@@ -353,7 +397,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let is_text = matches!(n.kind, NodeKind::Text(_));
             let stays_a_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if is_text || s.brush.is_some());
             // Type scaled unevenly or sheared has its characters' strokes as fills of their outlines.
-            let filled_strokes = matches!(&n.kind, NodeKind::Text(t) if bent.placed(t.xf).uneven);
+            let filled_strokes = matches!(&n.kind, NodeKind::Text(t) if bent.placed(t.xf).scale != Scale::Even);
             let characters =
                 runs.iter().flat_map(|r| [Some(&r.style.fill), (filled_strokes && r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
             // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
@@ -381,6 +425,44 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
     }
     let walk = &mut Walk { doc, written, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() };
     walk.holds(n, false, Bent::default(), None)
+}
+
+/// Where the copies of distorted Repeaters are in the expanded art of a live object
+/// ([`undistorted_copies`]), for a writer that can leave part of the art out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndistortedCopies {
+    /// There are none.
+    None,
+    /// In its groups that [`is_undistorted_group`] tells.
+    Groups,
+    /// Anywhere in the art: the object is a distorted Repeater, or the expansion kept no such group.
+    All,
+}
+
+/// Where `art`, live object `n` expanded, has the copies of the distorted Repeaters that
+/// [`holds_distorted_repeater`] finds in `n`.
+pub fn undistorted_copies(doc: &Document, n: &Node, written: WrittenArt, art: &Node) -> UndistortedCopies {
+    fn in_groups(n: &Node, written: WrittenArt) -> bool {
+        (written.hidden || n.visible)
+            && (written.clear || n.opacity > 0.0)
+            && (is_undistorted_group(n)
+                || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
+                || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
+    }
+    if !holds_distorted_repeater(doc, n, written) {
+        UndistortedCopies::None
+    } else if !is_distorted_repeater(n) && in_groups(art, written) {
+        UndistortedCopies::Groups
+    } else {
+        UndistortedCopies::All
+    }
+}
+
+/// Whether `n`, in the expanded art of a live object, is the group of a distorted Repeater's copies:
+/// it carries the boundary's effects, which baking takes off every other group. The art of a placed
+/// document is not baked, so a plain group with such effects there counts too.
+pub fn is_undistorted_group(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && has_geometry(&n.appearance.effects)
 }
 
 /// Runs `f` with the distorted Repeaters of each bake in it sharing at most `limit` generated
