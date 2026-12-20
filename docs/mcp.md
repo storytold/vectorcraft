@@ -13569,7 +13569,10 @@ order. Before each redirected export runs, Batch tries the unnumbered name, then
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
 names without case. It skips names reserved for saves
 or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
-linked images and image maps. An export that writes one file compares only that file's name, so after an export that
+linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
+URL and an Image Map shape; when Batch estimates names up front for an export that follows a step other than a save or
+an export, or for a document with data sets, it counts such an object anywhere in the document. An export that writes
+one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
 `document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
