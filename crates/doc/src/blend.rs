@@ -4049,9 +4049,9 @@ impl Lerp {
                 let (near, rule) = if t < 0.5 { (Side::A, rules.0) } else { (Side::B, rules.1) };
                 // Under the nonzero rule, a fill covers what the contours' directions say, so they
                 // follow the key that the fill rule comes from.
-                let filled = |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && !fill_source(f).is_none());
-                let keep_winding =
-                    source.is_some_and(|side| side != near) && rule == FillRule::NonZero && appearance.items.iter().any(filled);
+                let filled =
+                    |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && !fill_source(f).is_none());
+                let keep_winding = source.is_some_and(|side| side != near) && rule == FillRule::NonZero && appearance.items.iter().any(filled);
                 if let Some(side) = source {
                     pair.start_as_drawn(&mut path, side, !keep_winding);
                 }
@@ -8273,6 +8273,12 @@ mod tests {
         assert!(runs_alike(&blend.at_eased(0.75, 0.75)), "the second key's contours run its way");
         let blend = Lerp::new(&b, &a, (None, None));
         assert!(!runs_alike(&blend.at_eased(0.75, 0.25)), "the second key's nonzero rule needs its hole to run back");
+        // A fill that draws nothing leaves the directions to the stroke.
+        let [a, b] = [a, b].map(|mut n| {
+            n.appearance.fill_mut().unwrap().opacity = 0.0;
+            n
+        });
+        assert!(runs_alike(&Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75)), "a clear fill");
         // So does an exact key whose contours gained anchors, with the other key's stroke.
         let filled = |paths: [PathData; 2], hole_back: bool, rule: FillRule| {
             let [outline, mut hole] = paths.map(|p| p.subpaths[0].clone());
