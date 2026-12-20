@@ -11781,8 +11781,11 @@ move that anchor again: a grabbed arc end can finish away from a snap target, an
 anchor away from `(x, y)`. When the recut changes the anchor layout, all selected anchors of that path are remapped
 through their uncut outline anchors and its selected segments are cleared. An unchanged layout keeps the selection.
 A corner that a move straightens draws no arc but keeps its radius, so a later move that bends it again rounds it again.
-Anchor edits instead make the shape a plain path when no corner has a radius, when a live rectangle is sheared or
-unevenly scaled, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
+A sheared live rectangle's corners are cut on its sheared outline, so an anchor edit gives circular corners to one that
+an earlier version saved with skewed ones.
+Anchor edits instead make the shape a plain path when no corner has a radius, when a file kept an uneven scale in a live
+rectangle's transform, when a live rectangle is flattened, when one saved with skewed corners is sheared so far that its
+outline has no corner left to cut, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
 direct-selected anchors is other than a move. A nudge that changes nothing, including one that the pixel-grid snap of a
 pixel-aligned path takes back (objects selected whole beside the anchors included), records no undo step and leaves Live Corners as they are: a live rectangle stays a live
 rectangle. These fallbacks edit the drawn anchors rather than recutting the uncut outline.
