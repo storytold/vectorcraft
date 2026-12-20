@@ -615,16 +615,17 @@ impl CustomShape {
                     e.1 = EDITED.into();
                 }
             }),
-            None if Self::is_starlike_live(n) => n.edit_attrs(|a| a.data.push((KEY.into(), EDITED.into()))),
+            None if Self::is_live(n) => n.edit_attrs(|a| a.data.push((KEY.into(), EDITED.into()))),
             None => {}
         }
     }
 
-    /// Whether `n` is a live shape, drawn from its numbers, that can still look like a star once an
-    /// anchor is edited ([`CustomShape::detect_star_from_path`]): one with at least 6 anchors, which
-    /// a plain rectangle or ellipse does not have. Live Corners keep a path's own outline.
-    fn is_starlike_live(n: &Node) -> bool {
-        n.live_shape().is_some_and(|l| !matches!(l, LiveShape::Path { .. })) && n.path_data().is_some_and(|p| p.anchor_count() >= 6)
+    /// Whether `n` is a live shape whose path is drawn from its numbers. A rectangle is one too: with
+    /// an anchor added on each side, a square looks like a star
+    /// ([`CustomShape::detect_star_from_path`]). Live Corners keep a path's own outline, and a line
+    /// is open.
+    fn is_live(n: &Node) -> bool {
+        n.live_shape().is_some_and(|l| !matches!(l, LiveShape::Path { .. } | LiveShape::Line { .. }))
     }
 
     /// Give `n`, which takes the path of `from`, the stored shape of `from` too, or none when `from`
@@ -648,7 +649,7 @@ impl CustomShape {
             && was.path_data() == n.path_data()
             && match Self::entry(was) {
                 Some(text) => text != EDITED && n.live_shape().is_none_or(|l| was.live_shape() == Some(l)),
-                None => Self::is_starlike_live(was),
+                None => Self::is_live(was),
             }
     }
 

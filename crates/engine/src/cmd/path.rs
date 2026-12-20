@@ -1247,11 +1247,8 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut turned = Vec::new();
     for id in &ids {
-        let path = path_mut(&mut d, *id)?;
-        let flip = flip_of(path);
-        if !flip.contains(&true) {
-            continue;
-        }
+        // A path that keeps its direction keeps its live shape too.
+        let Some(flip) = d.node(*id).and_then(Node::path_data).map(&flip_of).filter(|f| f.contains(&true)) else { continue };
         // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);

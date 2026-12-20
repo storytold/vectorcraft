@@ -906,20 +906,49 @@ fn a_live_shape_without_stored_settings_stays_as_edited_by_its_anchors() {
     assert_eq!(configure(&mut s, id, &json!({"sides": 8})), 1);
 }
 
-/// A command that edits another path and leaves a shape as it was keeps the shape's live corners
-/// and settings: Reverse Path Direction to the direction the shape already has.
+/// A live square with an anchor added on each side looks like a star with 4 points, and stays as
+/// edited.
+#[test]
+fn a_live_square_with_an_anchor_added_on_each_side_is_no_star() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+    assert!(s.doc().unwrap().doc.node(id).unwrap().live_shape().is_some());
+    for segment in [0, 2, 4, 6] {
+        s.execute("path.insertAnchor", &json!({"id": id.0, "segment": segment, "t": 0.5})).unwrap();
+    }
+    let path = path_of(&s, id);
+    assert!(CustomShape::detect_star_from_path(&path).is_some(), "the outline looks like a star");
+    assert_eq!(configure(&mut s, id, &json!({"sides": 8})), 0);
+    assert_eq!(path_of(&s, id), path);
+}
+
+/// A command that leaves a shape as it was keeps the shape's live corners and settings: Reverse
+/// Path Direction to the direction the shape already has, while it turns another path, and
+/// `path.setAnchors` with the anchors the shape has.
 #[test]
 fn a_shape_that_an_anchor_command_leaves_as_it_was_stays_as_it_is() {
-    for (params, radius, change) in [
-        (json!({"cx": 100, "cy": 100, "radius": 60, "randomized": 0.2}), 4, json!({"randomized": 0.1})),
-        (json!({"cx": 100, "cy": 100, "radius": 60}), 4, json!({"sides": 8})),
-        (json!({"cx": 100, "cy": 100, "radius": 60}), 0, json!({"sides": 8})),
+    let polygon = json!({"cx": 100, "cy": 100, "radius": 60});
+    for (command, params, radius, change) in [
+        ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "randomized": 0.2}), 4, json!({"randomized": 0.1})),
+        ("addon.shapes.polygon", polygon.clone(), 4, json!({"sides": 8})),
+        ("addon.shapes.polygon", polygon, 0, json!({"sides": 8})),
+        ("addon.shapes.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 60}), 0, json!({"radius": 5})),
     ] {
         let mut s = new_session();
-        let id = id_of(&mut s, "addon.shapes.polygon", params.clone());
+        let id = id_of(&mut s, command, params.clone());
         if radius > 0 {
             s.execute("object.setLiveShape", &json!({"id": id.0, "radius": radius})).unwrap();
         }
+        let shape = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let anchors: Vec<_> = path_of(&s, id)
+            .anchors()
+            .map(|(_, _, a)| {
+                let smooth = a.kind != craft_geom::AnchorKind::Corner;
+                json!({"x": a.p.x, "y": a.p.y, "in": [a.h_in.x, a.h_in.y], "out": [a.h_out.x, a.h_out.y], "smooth": smooth})
+            })
+            .collect();
+        s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": [{"anchors": anchors, "closed": true}]})).unwrap();
+        assert_eq!(*s.doc().unwrap().doc.node(id).unwrap(), shape, "{params}: path.setAnchors");
         // One triangle of each direction, so that one of them turns.
         let others = ["M300,300 L350,320 L340,380 Z", "M300,300 L340,380 L350,320 Z"].map(|d| id_of(&mut s, "path.create", json!({"d": d})));
         let before = s.doc().unwrap().doc.node(id).unwrap().clone();
