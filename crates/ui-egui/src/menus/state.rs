@@ -401,6 +401,11 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
+    // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is
+    // selected or on the clipboard ([`crate::canvas::value_box::menu_takes`]).
+    if crate::canvas::value_box::menu_takes(app, id) {
+        return None;
+    }
     if SUBJECT_COMMANDS.contains(&id) {
         return (!has_subject(app)).then_some(None);
     }

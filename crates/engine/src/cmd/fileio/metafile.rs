@@ -59,6 +59,7 @@ pub(super) fn encode_flattening(
             doc,
             doc,
             &rects,
+            super::export::HiddenArtwork::Omitted,
             || flatten(doc),
             |_| None,
             |art| {

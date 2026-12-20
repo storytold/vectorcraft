@@ -8,6 +8,7 @@ use egui::Ui;
 use vectorcraft_doc::NodeKind;
 
 use super::document_sections::memoized;
+use super::selection_sections::previewing;
 use super::{dynamic_text, more_options, vertical_align};
 use crate::VectorcraftApp;
 use crate::dock::inputs::generation;
@@ -17,7 +18,8 @@ use crate::panels::{character, first_selected, paragraph};
 ///
 /// Each section shows in a `MemoView` keyed on what it shows ([`SectionInputs`]), so a pass that changes nothing in a
 /// section replays it. A character typed at the Type tool's caret runs the Character section, whose fields edit the text
-/// at the caret, and runs the Paragraph section only when it changes a value that section shows.
+/// at the caret, and runs the Paragraph section only when it changes a value that section shows. A drag on the canvas runs
+/// a section when it changes a value the section shows: one that moves the text runs neither.
 pub fn type_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !matches!(first_selected(app).as_deref().map(|n| &n.kind), Some(NodeKind::Text(_))) {
         Text::new(tl!("Select a text object")).shade(Shade::Muted).show(ui);
@@ -165,17 +167,16 @@ fn focus_off_canvas(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|focused| Some(focused) != canvas)
 }
 
-/// Whether a type section runs in every pass: while a gesture previews its edit (a scrubbed field, a font hover, a drag
-/// on the canvas), which can change what the section shows without a command. The Type tool's typing is not such a
-/// gesture: each typed character is a command, and [`SectionInputs`] follows what it changes.
+/// Whether a type section runs in every pass: while a scrubbed field, a font hover or a dialog previews its edit
+/// ([`previewing`]). The active tool's own gesture (a drag on the canvas, the Type tool's typing) is not such a preview:
+/// [`SectionInputs`] follows the values it changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Live(bool);
 
 impl Live {
     /// Whether the sections of `app` run in every pass now.
     fn of(app: &VectorcraftApp) -> Self {
-        let gesture = app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.label != "Typing");
-        Live(gesture || !app.edit_previews.is_empty() || !app.edit_scopes.is_empty())
+        Live(previewing(app))
     }
 }
 
@@ -193,8 +194,10 @@ impl MemoProps for Live {
 mod tests {
     use serde_json::json;
 
+    use super::super::selection_sections::tests::{pointer, start_drag};
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use vectorcraft_tools::PointerKind;
 
     thread_local! {
         /// How many times this thread ran the memoized Character section.
@@ -377,5 +380,122 @@ mod tests {
         // The toggles run the section while their pressed look animates.
         runs_in(&mut panel, 10);
         assert_eq!(runs_in(&mut panel, 3), (0, 0), "the frames after it replay both sections");
+    }
+
+    /// The whole Properties panel over the type that `text.create` makes from `create`, selected, after the frames that
+    /// settle it. With `block`, Dynamic Text is on.
+    fn selected_type(create: serde_json::Value, block: bool) -> Panel {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let text = app.run("text.create", create).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [text]})).unwrap();
+        if block {
+            app.run("type.dynamicText", json!({"on": true})).unwrap();
+        }
+        let mut panel = Panel::new(app, super::super::show);
+        panel.room(egui::vec2(400.0, 2000.0));
+        runs_in(&mut panel, 10);
+        panel
+    }
+
+    /// The point `reference` (0 to 8, row by row) of the selection's bounding box.
+    fn box_point(panel: &mut Panel, reference: usize) -> (f64, f64) {
+        let at = panel.app().selection_box().unwrap().reference_point(reference);
+        (at.x, at.y)
+    }
+
+    /// Drags the bottom right handle of the selected type's bounding box in six steps of one frame each, and checks after
+    /// each step that the Character section shows the size and leading the type has in the document and the Paragraph
+    /// section shows its Line Gap, if it has one. Undo after the drag shows the first size again. Returns the runs of the
+    /// sections in the steps.
+    fn runs_of_a_corner_drag(panel: &mut Panel) -> (u64, u64) {
+        let size = |panel: &Panel| panel.value("Font size");
+        let number = |text: Option<String>| text.and_then(|t| t.trim_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().ok());
+        let first = size(panel);
+        let (x, y) = box_point(panel, 8);
+        start_drag(panel, "selection", x, y);
+        let mut shown = vec![first.clone(), size(panel)];
+        let mut runs = (0, 0);
+        for step in 1..=6 {
+            let d = 12.0 + 15.0 * f64::from(step);
+            pointer(panel, PointerKind::Drag, x + d, y + d);
+            let (character, paragraph) = runs_in(panel, 1);
+            runs = (runs.0 + character, runs.1 + paragraph);
+            let values = character::shown_values(&mut panel.app());
+            let in_field = number(size(panel)).unwrap();
+            let in_document = f64::from(values.size.unwrap());
+            assert!((in_field - in_document).abs() < 0.01, "step {step}: the field shows {in_field} for a size of {in_document}");
+            if let Some(craft::text::ui::character::Leading::Fixed(leading)) = values.leading {
+                let in_field = number(panel.value("Leading")).unwrap();
+                assert!((in_field - f64::from(leading)).abs() < 0.01, "step {step}: the field shows {in_field} for a leading of {leading}");
+            }
+            let line_gap = dynamic_text::shown(&panel.app()).filter(|s| s.on == Some(true)).and_then(|s| s.line_gap);
+            assert_eq!(line_gap.is_some(), panel.shows("Line Gap"), "step {step}: the Line Gap row shows with Dynamic Text on");
+            shown.push(size(panel));
+        }
+        let steps = shown.len();
+        shown.dedup();
+        assert_eq!(shown.len(), steps, "every step shows another size: {shown:?}");
+        pointer(panel, PointerKind::Up, x + 102.0, y + 102.0);
+        runs_in(panel, 10);
+        assert_eq!(runs_in(panel, 3), (0, 0), "after the drag, idle frames replay both sections");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        runs_in(panel, 2);
+        assert_eq!(size(panel), first, "Undo shows the first size");
+        runs
+    }
+
+    /// A Selection tool drag that moves selected type changes nothing the type sections show: every move replays both,
+    /// while the Transform section shows the type's new place. It runs in a process of its own, as the tests above do.
+    #[test]
+    fn moving_the_type_replays_both_sections() {
+        if !crate::testing::in_own_process("panels::properties::type_sections::tests::moving_the_type_replays_both_sections") {
+            return;
+        }
+        let mut panel = selected_type(json!({"x": 40, "y": 140, "text": "HHHHHHHH", "size": 36}), false);
+        let (x, y) = box_point(&mut panel, 4);
+        start_drag(&mut panel, "selection", x, y);
+        let mut place = panel.value("X position");
+        let mut runs = (0, 0);
+        for step in 1..=10 {
+            let d = 12.0 + 3.0 * f64::from(step);
+            pointer(&mut panel, PointerKind::Drag, x + d, y + d * 0.5);
+            let (character, paragraph) = runs_in(&mut panel, 2);
+            runs = (runs.0 + character, runs.1 + paragraph);
+            let now = panel.value("X position");
+            assert_ne!(now, place, "move {step}: the Transform section shows where the type moved");
+            place = now;
+        }
+        eprintln!("perf moves=10 character_runs={} paragraph_runs={}", runs.0, runs.1);
+        assert_eq!(runs, (0, 0), "no move runs the Character or the Paragraph section");
+    }
+
+    /// A scale of point type by a handle of its bounding box changes its size: each step runs the Character section, which
+    /// shows the new size, and replays the Paragraph section. It runs in a process of its own, as the tests above do.
+    #[test]
+    fn a_scale_of_point_type_shows_its_size_at_each_step() {
+        if !crate::testing::in_own_process("panels::properties::type_sections::tests::a_scale_of_point_type_shows_its_size_at_each_step") {
+            return;
+        }
+        let mut panel = selected_type(json!({"x": 40, "y": 140, "text": "HHHH", "size": 36}), false);
+        let runs = runs_of_a_corner_drag(&mut panel);
+        eprintln!("perf steps=6 character_runs={} paragraph_runs={}", runs.0, runs.1);
+        assert_eq!(runs, (6, 0), "each step runs the Character section once and the Paragraph section never");
+    }
+
+    /// A drag of an area type frame's handle with Dynamic Text on fits the type to the frame again at each step: the
+    /// Character section shows the new size and leading, and the Paragraph section, whose gaps stay, replays. It runs in
+    /// a process of its own, as the tests above do.
+    #[test]
+    fn a_frame_drag_with_dynamic_text_shows_the_fitted_size_at_each_step() {
+        if !crate::testing::in_own_process(
+            "panels::properties::type_sections::tests::a_frame_drag_with_dynamic_text_shows_the_fitted_size_at_each_step",
+        ) {
+            return;
+        }
+        let mut panel = selected_type(json!({"x": 40, "y": 40, "text": "Panel", "size": 12, "area": {"width": 100, "height": 120}}), true);
+        let runs = runs_of_a_corner_drag(&mut panel);
+        eprintln!("perf steps=6 character_runs={} paragraph_runs={}", runs.0, runs.1);
+        assert_eq!(runs, (6, 0), "each step runs the Character section once and the Paragraph section never");
     }
 }

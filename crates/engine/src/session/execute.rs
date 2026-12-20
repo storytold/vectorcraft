@@ -720,6 +720,7 @@ impl Session {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
                 g.steps.retain(|&(n, _)| n < last);
+                g.history_moves.retain(|m| m.entry < last);
             }
         }
         Some(params)

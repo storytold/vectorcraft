@@ -105,6 +105,10 @@ pub enum CustomShape {
         radii_relative: bool,
         #[serde(default)]
         spoke_ratio: Option<f64>,
+        /// A polygon's ratio from when it was a star, which it takes again when it is made a star
+        /// without a new ratio. `None` on a star.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        star_ratio: Option<f64>,
         #[serde(default)]
         rounded: f64,
         #[serde(default)]
@@ -161,7 +165,7 @@ impl CustomShape {
             CustomShape::Ellipse { w, h, pie, arc_mode, xf } => {
                 shapes::ellipse_arc(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, *arc_mode).transformed(*xf)
             }
-            CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode } => {
+            CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode, .. } => {
                 let raw = match spoke_ratio {
                     Some(ratio) => {
                         // Any ratio a live star takes (0 to 1) draws as it is.
@@ -237,7 +241,9 @@ impl CustomShape {
             CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
             _ => false,
         };
-        self.to_live_shape().is_none() || angles
+        // A polygon's `LiveShape` keeps no star ratio either.
+        let star_ratio = matches!(self, CustomShape::Polygon { star_ratio: Some(_), .. });
+        self.to_live_shape().is_none() || angles || star_ratio
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -262,7 +268,7 @@ impl CustomShape {
     }
 
     /// Read a [`CustomShape`] from `n`: either from its `vc-shape-tools` attribute entry (synced with
-    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path.
+    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path when it has neither.
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = n
@@ -273,6 +279,9 @@ impl CustomShape {
             .filter(|(_, text)| text.len() <= MAX_STORED)
             .and_then(|(_, text)| serde_json::from_str::<CustomShape>(text).ok());
         match (stored, live.as_deref()) {
+            // A stored shape that has a live shape was written with it, so without one the path
+            // was expanded or edited and is not a shape any more, even when it still looks like a star.
+            (Some(s), None) if s.to_live_shape().is_some() => None,
             (Some(s), None) => Some(s),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
             (None, None) => Self::detect_star_from_path(path),
@@ -331,13 +340,26 @@ impl CustomShape {
                 Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf })
             }
             LiveShape::Polygon { radius, sides, xf, radii, kinds, radii_relative } => {
-                let (spoke_ratio, rounded, randomized, pie, arc_mode) = match stored {
-                    Some(CustomShape::Polygon { spoke_ratio, rounded, randomized, pie, arc_mode, .. }) => {
-                        (spoke_ratio, rounded, randomized, pie, arc_mode)
+                let (spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode) = match stored {
+                    Some(CustomShape::Polygon { spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode, .. }) => {
+                        (spoke_ratio, star_ratio.filter(|_| spoke_ratio.is_none()), rounded, randomized, pie, arc_mode)
                     }
-                    _ => (None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
+                    _ => (None, None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
                 };
-                Some(CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode })
+                Some(CustomShape::Polygon {
+                    radius,
+                    sides,
+                    xf,
+                    radii,
+                    kinds,
+                    radii_relative,
+                    spoke_ratio,
+                    star_ratio,
+                    rounded,
+                    randomized,
+                    pie,
+                    arc_mode,
+                })
             }
             LiveShape::Star { r1, r2, points, xf, radii, kinds, radii_relative } => {
                 let (rounded, randomized, pie, arc_mode) = match stored {
@@ -353,13 +375,15 @@ impl CustomShape {
                     kinds,
                     radii_relative,
                     spoke_ratio,
+                    star_ratio: None,
                     rounded,
                     randomized,
                     pie,
                     arc_mode,
                 })
             }
-            LiveShape::Line { .. } | LiveShape::Path { .. } => stored,
+            // A stored shape that has its own live shape was replaced by this one.
+            LiveShape::Line { .. } | LiveShape::Path { .. } => stored.filter(|s| s.to_live_shape().is_none()),
         }
     }
 
@@ -402,6 +426,7 @@ impl CustomShape {
             kinds: vec![],
             radii_relative: false,
             spoke_ratio: Some(ratio),
+            star_ratio: None,
             rounded: 0.0,
             randomized: 0.0,
             pie: (0.0, 360.0),
@@ -890,6 +915,7 @@ mod tests {
             kinds: vec![],
             radii_relative: false,
             spoke_ratio,
+            star_ratio: None,
             rounded: 0.0,
             randomized: 0.0,
             pie: (0.0, 360.0),
@@ -917,6 +943,34 @@ mod tests {
         assert_eq!(sides, 3);
         let Some(LiveShape::Star { points, .. }) = read_back(Some(0.5), 0).to_live_shape() else { panic!("a live star") };
         assert_eq!(points, 2);
+    }
+
+    /// A polygon's ratio from when it was a star is stored with it, since its live shape has no
+    /// place for it, and read back with that live shape.
+    #[test]
+    fn a_polygon_keeps_the_ratio_it_had_as_a_star() {
+        let mut shape = read_back(None, 5);
+        assert!(!shape.needs_extra_storage(), "a plain polygon needs only its live shape");
+        let CustomShape::Polygon { star_ratio, .. } = &mut shape else { panic!("a polygon") };
+        *star_ratio = Some(0.382);
+        assert!(shape.needs_extra_storage());
+        let text = serde_json::to_string(&shape).unwrap_or_default();
+        let live = shape.to_live_shape().unwrap_or_else(|| panic!("a live polygon"));
+        let back = CustomShape::from_live_shape(&live, serde_json::from_str(&text).ok());
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: None, star_ratio: Some(r), .. }) if r == 0.382), "{back:?}");
+
+        // Stored settings with both ratios are a star's, so the kept one is dropped.
+        let mut both = shape.clone();
+        let CustomShape::Polygon { spoke_ratio, .. } = &mut both else { panic!("a polygon") };
+        *spoke_ratio = Some(0.4);
+        let back = CustomShape::from_live_shape(&live, Some(both));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. }) if r == 0.4), "{back:?}");
+
+        // A star keeps only its own ratio.
+        let star = read_back(Some(0.4), 5);
+        let live = star.to_live_shape().unwrap_or_else(|| panic!("a live star"));
+        let back = CustomShape::from_live_shape(&live, Some(shape));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(_), star_ratio: None, .. })), "{back:?}");
     }
 
     /// A whole star draws every point whatever its pie angles hold, so it stays live.

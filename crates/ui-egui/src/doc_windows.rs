@@ -139,6 +139,9 @@ pub struct Windows {
     /// The last density the host read for the main window's display; the main window's views
     /// count from it while its display has not answered.
     pub(crate) main_read: Option<crate::ScreenPpi>,
+    /// The viewport that last received OS hovered/dropped files, cleared when a canvas or window
+    /// target takes the drop.
+    pub(crate) os_drop_viewport: Option<egui::ViewportId>,
 }
 
 impl Windows {
@@ -479,6 +482,9 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 show_document(app, &mut body, win, BodyKind::Live);
             } else {
                 pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
+            }
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+                crate::place::window_files(app, ui);
             }
             crate::canvas::panes::note_fits(app, &areas, &unfitted);
         });
