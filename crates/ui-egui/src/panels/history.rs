@@ -1181,18 +1181,21 @@ mod tests {
         assert!(marks(&app).is_empty());
     }
 
-    #[test]
-    fn adding_a_bookmark_to_a_state_to_redo_does_not_apply_a_pending_tool_edit() {
+    /// An app whose document has forty overlapping rectangles.
+    fn app_with_a_row_of_rectangles() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 800, "height": 200})).unwrap();
+        for x in (0..400).step_by(10) {
+            app.session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app
+    }
+
+    /// Clicks the art of [`app_with_a_row_of_rectangles`] with the Shape Builder tool, whose edit
+    /// then waits to be applied.
+    fn start_tool_edit(s: &mut vectorcraft_engine::Session) {
         use vectorcraft_tools::{PointerEvent, PointerKind};
 
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let s = &mut app.session;
-        s.execute("file.new", &json!({"width": 800, "height": 200})).unwrap();
-        for x in (0..400).step_by(10) {
-            s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
-        }
-        s.execute("edit.undo", &json!({})).unwrap();
-        let redo = s.active().unwrap().history.redo.last().unwrap().doc.clone();
         s.execute("select.all", &json!({})).unwrap();
         let view = vectorcraft_engine::ViewInfo::default();
         s.select_tool("shapeBuilder", view).unwrap();
@@ -1202,6 +1205,46 @@ mod tests {
         s.pointer(&PointerEvent::new(PointerKind::Up, 15.0, 10.0), view).unwrap();
         assert!(s.tool_waiting());
         assert!(!s.in_interaction());
+    }
+
+    /// The command checks that bookmarks can change before it applies the edit a tool computes.
+    #[test]
+    fn a_refused_add_bookmark_command_does_not_apply_a_pending_tool_edit() {
+        let mut app = app_with_a_row_of_rectangles();
+        app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        app.session.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        app.session.execute("document.activate", &json!({"index": 0})).unwrap();
+        start_tool_edit(&mut app.session);
+        let before = depth(&app);
+        let doc = app.session.active().unwrap().doc.clone();
+
+        let error = app.run("ui.history.addBookmark", json!({})).unwrap_err();
+        assert!(error.contains(bookmarks::CHANGE_BLOCKED), "{error}");
+        assert!(app.session.tool_waiting(), "the edit still waits");
+        assert_eq!(depth(&app), before);
+        assert!(Arc::ptr_eq(&app.session.active().unwrap().doc, &doc));
+    }
+
+    /// The command applies the edit a tool computes, then marks the state it leads to.
+    #[test]
+    fn the_add_bookmark_command_applies_a_pending_tool_edit_first() {
+        let mut app = app_with_a_row_of_rectangles();
+        start_tool_edit(&mut app.session);
+        let (undo, _) = depth(&app);
+
+        app.run("ui.history.addBookmark", json!({})).unwrap();
+        assert!(!app.session.tool_waiting());
+        let st = app.session.active().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert!(Arc::ptr_eq(&st.history.bookmarks()[0].state().unwrap(), &st.doc));
+    }
+
+    #[test]
+    fn adding_a_bookmark_to_a_state_to_redo_does_not_apply_a_pending_tool_edit() {
+        let mut app = app_with_a_row_of_rectangles();
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        let redo = app.session.active().unwrap().history.redo.last().unwrap().doc.clone();
+        start_tool_edit(&mut app.session);
 
         let error = add_bookmark(&mut app, Some(redo.clone())).unwrap_err();
         assert!(error.contains("keep or cancel the edit in progress first"), "{error}");
@@ -1530,6 +1573,8 @@ mod tests {
         }
 
         let mut app = app_with_two_rectangles();
+        // The app's scan of the installed fonts has ended: its end changes every picture's revision.
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         app.run("history.addBookmark", json!({"index": 0})).unwrap();
         app.run("history.addBookmark", json!({})).unwrap();
         let st = app.session.active().unwrap();
