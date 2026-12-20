@@ -1535,7 +1535,8 @@ impl Tool for QuickPenTool {
         let Some((id, sp)) = self.active(cx) else { return o };
         let end = if self.press.is_none() { self.hover_end(cx, &sp) } else { None };
         // The arc being drawn: the piece a press drags, or the piece the next click adds while the
-        // rubber band shows it.
+        // rubber band shows it. A dragged arc's protractor stays where the press found the path, also
+        // when the arc turns a blend key: the pointer snaps to its ticks there ([`Self::press_end`]).
         let arc = match self.press {
             Some(pr) if pr.begun => {
                 self.before_piece().zip(self.drawing.as_ref().and_then(|dr| dr.pieces.last())).and_then(|(sp, piece)| arc_circle(&sp, piece))
