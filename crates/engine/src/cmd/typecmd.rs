@@ -877,7 +877,12 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
 /// afterwards or `f` returns true for a change of its own elsewhere (a graph's kept label styles).
 /// When nothing changed, the document, its undo and redo steps and its saved state stay as they
 /// were. Only the objects are compared, not the whole document, whose embedded images can be large.
-fn edit_if_nodes_changed<T>(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document) -> Result<(T, bool)>) -> Result<T> {
+pub(crate) fn edit_if_nodes_changed<T>(
+    s: &mut Session,
+    label: &str,
+    ids: &[NodeId],
+    f: impl FnOnce(&mut Document) -> Result<(T, bool)>,
+) -> Result<T> {
     super::colorcmds::edit_if_changed(s, label, |before, d| {
         let (v, other) = f(d)?;
         let changed = other || ids.iter().any(|id| before.node(*id) != d.node(*id));
@@ -970,7 +975,7 @@ pub(crate) fn style_chars(t: &mut TextObject, range: Option<TextRange>, mut f: i
         Some(r) => {
             let (a, b) = r.bytes(t);
             if a < b {
-                vectorcraft_text::edit::style_range(&mut t.runs, a, b, f);
+                vectorcraft_text::edit::restyle_range(&mut t.runs, a, b, f);
             }
         }
     }

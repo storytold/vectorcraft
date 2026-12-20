@@ -609,17 +609,12 @@ pub const WARICHU_SCALE: std::ops::RangeInclusive<f64> = 10.0..=100.0;
 /// [`CharStyle::warichu_chars_after`]), in characters.
 pub const WARICHU_BREAK_CHARS: std::ops::RangeInclusive<u8> = 1..=10;
 
-/// Reads a whole number a byte may not hold as the nearest one it does: 0 for a negative number,
-/// 255 for one above it. Both ends are outside the ranges of the Warichu Settings counts, so
-/// [`CharStyle::keep_dimensions_in_range`] takes them into range when a file opens and
-/// [`CharStyle::check_ranges`] refuses them in a command. A fraction is refused.
+/// Reads a number as the nearest whole number a byte holds: 0 for a negative number, 255 for one
+/// above it. [`CharStyle::keep_dimensions_in_range`] then keeps it within the option's range when a
+/// file opens. Commands refuse such a number ([`CharStyle::check_whole_numbers`]).
 fn nearest_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-    let v = f64::deserialize(d)?;
-    if v.fract() != 0.0 {
-        return Err(serde::de::Error::invalid_value(serde::de::Unexpected::Float(v), &"a whole number"));
-    }
-    // A whole number within the u8 bounds after the clamp, so the cast keeps the value.
-    Ok(v.clamp(0.0, f64::from(u8::MAX)) as u8)
+    // Within the u8 bounds after the clamp, so the cast keeps the value.
+    Ok(f64::deserialize(d)?.round().clamp(0.0, f64::from(u8::MAX)) as u8)
 }
 
 fn one() -> u8 {

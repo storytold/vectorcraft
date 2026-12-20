@@ -2133,9 +2133,16 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
         assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
     }
     assert!(s.doc().unwrap().doc == before, "refused without an edit");
-    for (key, value) in [("warichuCharsBefore", json!(12)), ("warichuCharsAfter", json!(0))] {
+    for (key, value) in
+        [("warichuCharsBefore", json!(12)), ("warichuCharsAfter", json!(0)), ("warichuCharsBefore", json!(2.5)), ("warichuCharsAfter", json!(-1))]
+    {
         let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {key: value}})).unwrap_err();
         assert!(e.to_string().contains(&format!("`{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        let mut style = serde_json::to_value(&runs(&s)[0].style).unwrap();
+        style[key] = value.clone();
+        let p = json!({"id": id, "start": 0, "end": 1, "runs": [{"text": "x", "style": style}]});
+        let e = s.execute("text.editRange", &p).unwrap_err();
+        assert!(e.to_string().contains(&format!("bad `runs`: `{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
     }
     assert!(s.doc().unwrap().doc == before, "refused without an edit");
 

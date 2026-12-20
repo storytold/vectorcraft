@@ -15,7 +15,6 @@ use super::{
     CommandSpec, EngineError, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, finite_numbers, has_doc, has_selection,
     index, number_or, object_param, str_param, switch_or, targets, text_param,
 };
-use crate::session::EditValidation;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -288,7 +287,12 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
     let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
         None => None,
-        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?),
+        Some(v) => {
+            for style in v.as_array().into_iter().flatten().filter_map(|r| r.get("style")?.as_object()) {
+                CharStyle::check_whole_numbers(style).map_err(|e| bad(C, format!("bad `runs`: {e}")))?;
+            }
+            Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?)
+        }
     };
     let insert = text_param(p, "insert", C)?.unwrap_or("").to_string();
     let clear = clear_param(s, p, id, C)?;
@@ -1285,8 +1289,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     let protect = s.prefs.missing_glyph_protection && sets_font;
     // The fonts the styled characters are set in, for the warning.
     let mut set = std::collections::BTreeSet::new();
-    let changed = std::cell::Cell::new(false);
-    let style = |d: &mut vectorcraft_doc::Document, _: &mut _| {
+    let styled: Vec<NodeId> = parts.iter().map(|(f, ..)| *f).collect();
+    // Attributes the characters already have are no undo step.
+    let n = super::typecmd::edit_if_nodes_changed(s, "Character", &styled, |d| {
         let mut n = 0;
         for (f, change, a, b) in &parts {
             let (a, b) = (*a, *b);
@@ -1296,9 +1301,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 n = if *f == id { t.runs.len() } else { n };
                 continue;
             }
-            let before = t.clone();
-            edit::style_range(&mut t.runs, a, b, |st| change.apply(st));
-            let kept = if protect { protect_missing_glyphs(&before.runs, &mut t.runs) } else { vec![] };
+            let before = protect.then(|| t.runs.clone());
+            edit::restyle_range(&mut t.runs, a, b, |st| change.apply(st));
+            let kept = before.map(|before| protect_missing_glyphs(&before, &mut t.runs)).unwrap_or_default();
             if sets_font {
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
@@ -1309,17 +1314,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 Some((at, l)) => super::typecmd::refresh_with_leading(t, at, l),
                 None => refresh_bounds(t),
             }
-            changed.set(changed.get() || *t != before);
             n = if *f == id { t.runs.len() } else { n };
         }
-        Ok(n)
-    };
-    // Text that already has the attributes takes no undo step, as with `text.setFormat`.
-    let n = s.edit_validated("Character", style, |stage| {
-        if let EditValidation::BeforeCommit { commit, .. } = stage {
-            *commit = changed.get();
-        }
-        Ok(())
+        Ok((n, false))
     })?;
     let mut out = json!({"id": id.0, "runs": n});
     if let Some(w) = super::fonts::set_font_warning(set) {

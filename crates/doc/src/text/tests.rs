@@ -239,10 +239,10 @@ fn warichu_break_chars_are_saved_only_when_set_and_kept_in_range() {
     assert_eq!((kept("warichuCharsBefore"), kept("warichuCharsAfter"), kept("warichuLines")), (Some(3), Some(10), Some(1)));
 }
 
-/// A saved Warichu Lines or Line Breaking Option that a byte can't hold reads, and is then kept
-/// within the option's range; a fraction or a value that is not a number is refused.
+/// A saved Warichu Lines or Line Breaking Option that a byte can't hold, or with a fraction,
+/// reads, and is then kept within the option's range; a value that is not a number is refused.
 #[test]
-fn warichu_counts_too_large_for_a_byte_or_negative_are_read_and_kept_in_range() {
+fn damaged_warichu_counts_are_read_and_kept_in_range() {
     let read = |key: &str, value: serde_json::Value| {
         let mut saved = serde_json::to_value(CharStyle::default()).unwrap();
         saved[key] = value;
@@ -258,7 +258,17 @@ fn warichu_counts_too_large_for_a_byte_or_negative_are_read_and_kept_in_range() 
             style.keep_dimensions_in_range();
             assert_eq!(counts(&style)[i], want, "{key} {value}");
         }
-        for value in [serde_json::json!(2.5), serde_json::json!(-0.5), serde_json::json!("3"), serde_json::Value::Null] {
+        for (value, want) in [(2.6, 3), (0.2, 1), (-0.5, 1), (99.5, hi), (1e300, hi)] {
+            let mut style = read(key, value.into()).unwrap();
+            style.keep_dimensions_in_range();
+            assert_eq!(counts(&style)[i], want, "{key} {value}");
+        }
+        for (value, whole) in [(2.5, false), (-1.0, false), (0.0, false), (256.0, false), (3.0, true)] {
+            let attrs = serde_json::json!({key: value});
+            let checked = CharStyle::check_whole_numbers(attrs.as_object().unwrap());
+            assert_eq!(checked.map_err(|e| e.key), if whole { Ok(()) } else { Err(key.to_string()) }, "{key} {value}");
+        }
+        for value in [serde_json::json!("3"), serde_json::Value::Null] {
             assert!(read(key, value.clone()).is_err(), "{key} {value}");
         }
     }

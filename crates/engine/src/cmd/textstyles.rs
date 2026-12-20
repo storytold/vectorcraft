@@ -650,6 +650,7 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                             "`kerningBefore` belongs to a line's first character, not to a character style (text.setRangeStyle sets it)",
                         ));
                     }
+                    CharStyle::check_whole_numbers(m).map_err(|e| bad(&c, e.message))?;
                     let mut st = with_attrs(&CharStyle::default(), m, &c)?;
                     let changed = |key: &str| m.contains_key(key) && kept.and_then(|k| k.get(key)) != m.get(key);
                     st.check_ranges(changed).map_err(|e| bad(&c, e.message))?;
