@@ -49,6 +49,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "deleteKeepsPathsJoined",
                     "doubleClickAddsAnchorPoints",
                     "easeArcEnds",
+                    "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
                 ],
             ),
