@@ -768,7 +768,8 @@ impl Session {
     /// history outside script runs. During a script run, the run's own rollback restores it.
     /// The guard also restores the active document, drawing mode and Draw Inside target if that
     /// document is still open. If it stayed closed, the surviving active document can resume
-    /// Draw Inside.
+    /// Draw Inside. A `command.batch` rolls back before its panic gets here, so the documents its
+    /// steps closed are open again and the ones they opened are closed.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;
@@ -805,6 +806,8 @@ impl Session {
                     st.doc = doc;
                     st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
+                    // A batch can lock or hide guides and slices before a later step panics.
+                    crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
