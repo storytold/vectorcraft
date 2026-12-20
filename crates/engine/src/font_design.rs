@@ -350,6 +350,10 @@ pub(crate) fn validate_family(family: &str) -> Result<(), String> {
 
 pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
     validate_family(family)?;
+    validate_layout_settings(letters, pairs)
+}
+
+pub(crate) fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
     if letters.is_empty() || letters.len() > MAX_MAPPED_GLYPHS {
         return Err(GLYPH_LIMIT_ERROR.into());
     }

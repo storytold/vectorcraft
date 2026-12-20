@@ -1120,6 +1120,40 @@ fn swedish_startup_status_keeps_script_names_after_the_round() {
     assert!(hover.contains(&format!("• {shown}")), "{hover}");
 }
 
+/// A paste's message and its notes stay in English whatever the interface language, for the control
+/// channel and MCP, and the hover list shows the notes in the language it is drawn in. An unknown
+/// feature's name stays as it is, even when it reads like a message that has a translation.
+#[test]
+fn dropped_features_are_stored_in_english_and_translated_where_they_are_drawn() {
+    use crate::i18n::{Lang, set_current, tr};
+    use vectorcraft_engine::cmd::clipboard::{Clipboard, Feature, Report};
+    let language = |code: &str| Lang::from_code(code).expect("the language is bundled");
+    let (german, swedish) = (language("de"), language("sv"));
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut report = Report::default();
+    report.drop_feature(Feature::Opacity);
+    let name = "No matches found";
+    report.drop_feature(Feature::Other(name.into()));
+    let previous = crate::i18n::current();
+    set_current(german);
+    app.adopt_copy(Clipboard::default(), &report);
+    let notes = app.ui.status_notes.clone().expect("the notes are kept").1;
+    let in_german = super::status_bar::listed_notes(&app.ui, &notes, 5);
+    set_current(swedish);
+    let in_swedish = super::status_bar::listed_notes(&app.ui, &notes, 5);
+    set_current(previous);
+    assert_eq!(app.ui.status, "Pasted without 2 features: Opacity");
+    assert_eq!(notes, ["Opacity", "Unknown feature: No matches found"]);
+    assert_ne!(crate::i18n::message(german, name), name, "the catalog has the message");
+    for (lang, hover) in [(german, in_german), (swedish, in_swedish)] {
+        let label = tr(lang, "Opacity");
+        assert_ne!(label, "Opacity", "the catalog has the label");
+        let unknown = crate::i18n::message_keeping(lang, "Unknown feature: ", name, "");
+        assert!(unknown.contains(name), "{unknown}");
+        assert_eq!(hover, format!("• {label}\n• {unknown}"));
+    }
+}
+
 #[test]
 fn swedish_startup_notes_keep_a_scripts_authored_error() {
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());

@@ -345,16 +345,17 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
     let cap = |t: f64| cap_extent(st.cap, 2.0 * lay.half(t, false, VertexMark::default()));
     lay.ext = (cap(0.0).max(heads.0) + margin, cap(1.0).max(heads.1) + margin);
     let subs = subpaths(bp);
-    let count = subs.len();
+    let end_index = st.end_arrow_index(subs.len());
     let mut out = vec![];
     for (k, (range, closed)) in subs.into_iter().enumerate() {
         let segs = segments(&bp.elements()[range]);
         let flat = flatten(&segs, closed, tol.max(1e-4));
         let side = (st.align != StrokeAlign::Center && closed_path && closed)
             .then(|| band_on_left(bp, rule, &flat.pts, st.align, (4.0 * tol).min(hw / 2.0)));
-        // Arrowheads sit on the start of the first subpath and the end of the last one.
-        let heads = (if k == 0 { heads.0 } else { 0.0 }, if k + 1 == count { heads.1 } else { 0.0 });
-        let trims = (if k == 0 { trims.0 } else { 0.0 }, if k + 1 == count { trims.1 } else { 0.0 });
+        // Arrowheads sit on the start of the first subpath and the end of the last one, or of the
+        // stroke's `end_arrow_subpath`.
+        let heads = (if k == 0 { heads.0 } else { 0.0 }, if k == end_index { heads.1 } else { 0.0 });
+        let trims = (if k == 0 { trims.0 } else { 0.0 }, if k == end_index { trims.1 } else { 0.0 });
         let ribs = match flat.pts.len() {
             0 => continue,
             // A subpath of no length: a dot (round and projecting caps paint it).

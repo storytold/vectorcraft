@@ -1928,8 +1928,10 @@ fn effect_mask_angle_fixture() -> Document {
     doc
 }
 
+/// In Preview the mask's effect region (500 to 600) clips the edge. Outline view draws the whole edge,
+/// past the mask.
 fn assert_effect_mask_angle(lines: [Overlay; 2], outline: bool) {
-    let (left, right) = if outline { (400.0, 500.0) } else { (500.0, 600.0) };
+    let (left, right) = if outline { (350.0, 650.0) } else { (500.0, 600.0) };
     assert!(
         matches!(lines[1], Overlay::Line { a, b, .. }
         if (a.x - left).abs() < 1e-6 && (b.x - right).abs() < 1e-6),
