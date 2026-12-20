@@ -212,7 +212,7 @@ impl Session {
             ruler_origin: None,
             port_marks: Default::default(),
             font_search: None,
-            font_reflow_selection_lost: false,
+            font_reflow_selection_lost: HashSet::new(),
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
@@ -495,11 +495,16 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        let (_, waits, selection_lost) = self.poll_fonts_inner(true);
-        if selection_lost {
-            log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
+        // A batch can close a document temporarily and then restore it. Once it has ended,
+        // forget pending warnings for documents that really closed.
+        if self.batch_stash.is_none() {
+            self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
         }
-        self.font_reflow_selection_lost |= selection_lost;
+        let (_, waits, selection_lost) = self.poll_fonts_inner(true);
+        if selection_lost && let Some(uid) = self.active().map(|st| st.uid) {
+            log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
+            self.font_reflow_selection_lost.insert(uid);
+        }
         waits
     }
 
@@ -507,7 +512,7 @@ impl Session {
     /// window's automatic polling can show the same warning as Refresh Font List.
     pub fn poll_fonts_with_warning(&mut self) -> (bool, Option<&'static str>) {
         let waits = self.poll_fonts();
-        let selection_lost = std::mem::take(&mut self.font_reflow_selection_lost);
+        let selection_lost = self.active().map(|st| st.uid).is_some_and(|uid| self.font_reflow_selection_lost.remove(&uid));
         (waits, selection_lost.then_some(cmd::FONT_REFLOW_SELECTION_WARNING))
     }
 
@@ -764,6 +769,7 @@ impl Session {
         // In a batch, the jobs are dropped when the batch ends without an error.
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
+            self.font_reflow_selection_lost.remove(&uid);
         }
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {

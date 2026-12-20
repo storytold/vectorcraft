@@ -296,6 +296,77 @@ fn command_side_font_poll_retains_the_warning_after_an_array_reply() {
     check_command_side_font_warning("Refresh Selection Array Warning Sans", true);
 }
 
+fn arm_pending_font_warning(session: &mut Session, b: u64, c: u64, family: &str) {
+    session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    session.select_tool("type", Default::default()).unwrap();
+    let middle = text(session, b);
+    let word = middle.split_whitespace().last().unwrap();
+    let start = middle.find(word).unwrap();
+    session.execute("object.lock", &json!({"ids": [c]})).unwrap();
+    session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": start + word.len()}));
+    refresh(&mut Session::new(), family);
+    assert!(session.execute("document.inspect", &json!({})).unwrap()["warning"].is_null());
+    assert!(session.tool_options()["editing"].is_null());
+    assert!(text(session, c).contains(word));
+}
+
+fn check_pending_font_warning_on_document_switch(family: &str, close: bool) {
+    let (mut session, [_, b, c], _) = missing_font_story(family);
+    session.execute("file.new", &json!({})).unwrap();
+    session.execute("document.activate", &json!({"index": 0})).unwrap();
+    arm_pending_font_warning(&mut session, b, c, family);
+    let rectangle = json!({"x": 10, "y": 10, "width": 40, "height": 40});
+    if close {
+        assert!(session.close_document(0));
+        assert!(session.execute("shape.rectangle", &rectangle).unwrap()["warning"].is_null());
+        session.execute("file.new", &json!({})).unwrap();
+        assert_eq!(session.poll_fonts_with_warning().1, None);
+    } else {
+        let switched = session.execute("document.activate", &json!({"index": 1})).unwrap();
+        assert!(switched["warning"].is_null(), "the other document must not receive the warning");
+        assert!(session.execute("shape.rectangle", &rectangle).unwrap()["warning"].is_null());
+        assert_eq!(session.poll_fonts_with_warning().1, None);
+        let activated = session.execute("document.activate", &json!({"index": 0})).unwrap();
+        let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+        let delivered = session.poll_fonts_with_warning().1;
+        assert!(
+            (activated["warning"] == warning && delivered.is_none()) || (activated["warning"].is_null() && delivered == Some(warning)),
+            "returning to the originating document reports the warning once"
+        );
+        assert_eq!(session.poll_fonts_with_warning().1, None);
+    }
+}
+
+#[test]
+fn a_pending_font_warning_belongs_to_its_document() {
+    check_pending_font_warning_on_document_switch("Refresh Selection Document Switch Sans", false);
+}
+
+#[test]
+fn closing_the_origin_document_discards_its_pending_font_warning() {
+    check_pending_font_warning_on_document_switch("Refresh Selection Document Close Sans", true);
+}
+
+#[test]
+fn two_documents_retain_independent_pending_font_warnings() {
+    let first_family = "Refresh Selection First Pending Font Sans";
+    let second_family = "Refresh Selection Second Pending Font Sans";
+    let (mut session, [_, b, c], _) = missing_font_story(first_family);
+    let (second, [_, d, e], _) = missing_font_story(second_family);
+    assert_eq!(session.add_document(second.active().unwrap().doc.as_ref().clone(), None), 1);
+    assert!(session.set_active(0));
+    arm_pending_font_warning(&mut session, b, c, first_family);
+    assert!(session.set_active(1));
+    arm_pending_font_warning(&mut session, d, e, second_family);
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    assert_eq!(session.poll_fonts_with_warning().1, Some(warning));
+    assert_eq!(session.poll_fonts_with_warning().1, None);
+    assert!(session.set_active(0));
+    assert_eq!(session.poll_fonts_with_warning().1, Some(warning));
+    assert_eq!(session.poll_fonts_with_warning().1, None);
+}
+
 fn check_font_reflow_after_failed_batch(family: &str, locked: bool, open_group: bool) {
     let (mut session, [a, b, c], story) = missing_font_story(family);
     let group_rect = if open_group {

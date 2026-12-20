@@ -215,7 +215,8 @@ impl Session {
         // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
         // so even an object reply to a read must keep its exact schema.
         if self.depth == 0
-            && self.font_reflow_selection_lost
+            && let Some(uid) = self.active().map(|st| st.uid)
+            && self.font_reflow_selection_lost.contains(&uid)
             && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
@@ -243,7 +244,7 @@ impl Session {
                 {
                     details.push(Value::String(warning.into()));
                 }
-                self.font_reflow_selection_lost = false;
+                self.font_reflow_selection_lost.remove(&uid);
             }
         }
         r
