@@ -1676,7 +1676,7 @@ impl Writer<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                let written = vectorcraft_effects::WrittenArt { hidden: self.opts.hidden_layers, ..Default::default() };
+                let written = vectorcraft_effects::WrittenArt { hidden: self.opts.hidden_layers, masks: !self.tiny(), ..Default::default() };
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }

@@ -290,11 +290,14 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*repeater).clone(), true)));
     masked.remove(repeater.id).unwrap();
     masked.insert(Some(layer), 0, square).unwrap();
+    let mut clear = Document::clone(&doc);
+    clear.node_mut(repeater.id).unwrap().opacity = 0.0;
     let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
     for (what, doc, without) in [
         ("a placed document", &*doc, &[][..]),
-        ("a mask in a placed document", &masked, &["dxf", "emf", "wmf", "pict", "hpgl"][..]),
+        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..]),
         ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "hpgl"][..]),
     ] {
         std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
         let mut s = session();
@@ -302,9 +305,15 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
         let mut placed = 0;
         s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
         assert_eq!(placed, 1, "the document is placed as one object");
-        for format in ["svg", "pdf", "ai", "eps", "dxf", "emf", "wmf", "pict", "hpgl"] {
-            // In an EPS file, the art and the editing data both lose the distortion: one warning.
-            let out = s.execute("document.export", &json!({ "format": format, "editableEps": format == "eps" })).unwrap();
+        for format in ["svg", "tiny12", "pdf", "ai", "ai7", "eps", "dxf", "emf", "wmf", "pict", "hpgl"] {
+            let params = match format {
+                "tiny12" => json!({ "format": "svg", "profile": "tiny12" }),
+                "ai7" => json!({ "format": "ai", "aiVersion": "7" }),
+                // The art and the editing data both lose the distortion: one warning.
+                "eps" => json!({ "format": "eps", "editableEps": true }),
+                _ => json!({ "format": format }),
+            };
+            let out = s.execute("document.export", &params).unwrap();
             let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
             let expected = usize::from(!without.contains(&format));
             if warned != expected {

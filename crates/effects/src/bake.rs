@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::swatches::override_paints;
+use vectorcraft_doc::symbol_overrides::{self, SymbolOverride};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
@@ -196,11 +196,13 @@ pub const REPEATER_UNDISTORTED: &str =
     "a distorted Repeater was written without its boundary's distortion and any geometry effects or color adjustments of its own";
 
 /// The parts of evaluated art that a writer writes besides its shown objects
-/// ([`holds_distorted_repeater`]). By default it writes opacity masks and the tiles of patterns.
+/// ([`holds_distorted_repeater`]). By default it writes all but hidden objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrittenArt {
     /// Hidden objects.
     pub hidden: bool,
+    /// Objects at 0% opacity.
+    pub clear: bool,
     /// The art of opacity masks.
     pub masks: bool,
     /// The art of pattern tiles. A writer without it gives a pattern one color.
@@ -209,7 +211,7 @@ pub struct WrittenArt {
 
 impl Default for WrittenArt {
     fn default() -> Self {
-        Self { hidden: false, masks: true, patterns: true }
+        Self { hidden: false, clear: true, masks: true, patterns: true }
     }
 }
 
@@ -217,9 +219,10 @@ impl Default for WrittenArt {
 /// whose copies writers expand without the boundary's effects. Baking leaves one live when its
 /// copies do not fit in what the distorted Repeaters of the export may generate, and bakes nothing
 /// in the art of a placed document, which `doc` holds the read of. The art of the symbols that `n`
-/// shows counts, and that of its patterns, its opacity masks and its hidden members when the writer
-/// writes them (`written`). Hidden members count in a blend, whose steps show them, and patterns in
-/// an envelope that bends their tiles.
+/// shows counts, as each instance paints it, and that of its patterns, its opacity masks and its
+/// members that are hidden or at 0% opacity when the writer writes them (`written`). Those members
+/// count in a blend, whose steps can show them, and patterns in an envelope that bends their tiles.
+/// Of another Repeater's boundary only the opacity mask counts, when the boundary clips the copies.
 pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -> bool {
     /// The placed document whose art is looked through, and what it was read as.
     type Within<'a> = Option<(&'a PlacedDocument, &'a Document)>;
@@ -233,15 +236,22 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         written: WrittenArt,
         /// The keys of the placed documents whose art was looked through already, with its [`Tiles`].
         files: HashSet<(String, Tiles)>,
-        /// The symbols and patterns whose art was, each with the key of the placed document it is in.
-        symbols: HashSet<(Option<String>, String, Tiles)>,
+        /// The symbols and patterns whose art was, each with the key of the placed document it is in,
+        /// and a symbol's with the changes of the instance to it.
+        symbols: HashSet<(Option<String>, String, String, Tiles)>,
         patterns: HashSet<(Option<String>, String, Tiles)>,
     }
     impl Walk<'_> {
-        fn symbol(&mut self, name: &str, tiles: Tiles, within: Within) -> bool {
+        /// `changes`: what the instance changes in the symbol's art.
+        fn symbol(&mut self, name: &str, changes: &[SymbolOverride], tiles: Tiles, within: Within) -> bool {
             let doc = within.map_or(self.doc, |(_, read)| read);
-            self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), tiles))
-                && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| self.holds(&s.art, false, tiles, within))
+            let changed = if changes.is_empty() { String::new() } else { format!("{changes:?}") };
+            self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), changed, tiles))
+                && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| {
+                    let mut art = Node::clone(&s.art);
+                    symbol_overrides::apply(&mut art, changes);
+                    self.holds(&art, false, tiles, within)
+                })
         }
 
         /// `tiles`: the levels drawn in the pattern's art.
@@ -251,16 +261,19 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                 && doc.pattern(name).is_some_and(|p| p.art.iter().any(|art| self.holds(art, false, tiles, within)))
         }
 
-        /// `shown`: `n` is in a blend, whose steps show hidden members.
+        /// `shown`: `n` is in a blend, whose steps can show members that are hidden or at 0% opacity.
         fn holds(&mut self, n: &Node, shown: bool, tiles: Tiles, within: Within) -> bool {
+            if !(shown || self.written.clear || n.opacity > 0.0) {
+                return false;
+            }
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
                     self.files.insert((p.key.clone(), tiles))
                         && p.art_read(Some(self.doc)).0.is_some_and(|read| self.holds(&read.art, false, tiles, Some((&p, &read.doc))))
                 }
-                NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, tiles, within),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| self.symbol(&art.symbol, tiles, within)),
+                NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, &n.extras().symbol_overrides, tiles, within),
+                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| self.symbol(&art.symbol, &[], tiles, within)),
                 _ => is_distorted_repeater(n),
             };
             let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
@@ -274,16 +287,24 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             };
             let rows = n.appearance.items.iter().chain(type_path);
             let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), (r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
+            // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
+            let (members, clip) = match &n.kind {
+                NodeKind::Repeat(r) => {
+                    let clipped = matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped);
+                    (r.repeated(), r.boundary().filter(|_| clipped))
+                }
+                _ => (n.children().map_or(&[][..], Vec::as_slice), None),
+            };
+            let mut masks = std::iter::once(n).chain(clip.map(|c| &**c)).filter_map(|n| n.extras().mask.as_ref()).filter(|m| !m.disabled);
             of_kind
-                || n.children().is_some_and(|ch| ch.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, bent, within)))
+                || members.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, bent, within))
                 || (tiles > 0
                     && rows
                         .filter(|i| paints(i) && i.opacity() > 0.0)
                         .map(AppearanceItem::paint)
                         .chain(characters)
-                        .chain(override_paints(n))
                         .any(|paint| matches!(paint, Paint::Pattern { pattern, .. } if self.pattern(pattern, deeper, within))))
-                || (self.written.masks && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && self.holds(&m.art, false, tiles, within)))
+                || (self.written.masks && masks.any(|m| self.holds(&m.art, false, tiles, within)))
         }
     }
     let tiles = if written.patterns { EVERY_TILE } else { 0 };
