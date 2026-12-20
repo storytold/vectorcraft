@@ -735,13 +735,10 @@ fn encode_carrying_at(
             notes.push(Note::loss(GRADIENTS_RASTERIZED));
         }
     }
-    notes.extend(undecoded.map(Note::loss));
-    // The flattener, the editing data and the PDF pages can report the same fallback, and the
-    // flattener and the PDF pages the same image that couldn't be decoded.
-    for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {
-        if (warning != STROKE_OUTLINE_LOBES && undecoded != Some(warning.as_str())) || !notes.iter().any(|n| n.text == warning) {
-            notes.push(Note::loss(warning));
-        }
+    // The flattener, the editing data and the PDF pages can report the same loss.
+    let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
+    for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
+        super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);

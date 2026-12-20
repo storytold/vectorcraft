@@ -438,6 +438,11 @@ impl<'a> Writer<'a> {
             | NodeKind::Image(_) => {
                 self.warn(LIVE);
                 if self.nest < MAX_NEST {
+                    let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+                    let written = vectorcraft_effects::WrittenArt { hidden, clear: false, masks: false, patterns: true };
+                    if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                        self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                    }
                     let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                     self.nest += 1;
                     if let Some(children) = g.children() {

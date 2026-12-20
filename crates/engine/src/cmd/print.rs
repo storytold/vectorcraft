@@ -721,7 +721,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         let r = vectorcraft_pdf::print(printed, &PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), ..Default::default() })
             .map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options. Preparing the art and the
-        // PDF writer can both miss an image that couldn't be decoded.
+        // PDF writer can both report the same loss.
         for w in &prepared_losses {
             if !warnings.contains(w) {
                 warnings.push(w.clone());
