@@ -206,21 +206,21 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                 let Some(mut p) = eligible(near.t).or_else(|| eligible(near.t.clamp(2e-6, 1.0 - 2e-6))) else { continue };
                 if !click_cuts_at(cx, p) {
                     // A click on `p` is taken by an anchor instead (and may be refused
-                    // there): search the segment's click-eligible interval — just past
-                    // either end's anchor hit region, and the middle — for the nearest
-                    // point whose click cuts there.
+                    // there), or snapping moves it off the cut: search the segment's
+                    // click-eligible interval — just past either end's anchor hit region,
+                    // and the arclength middle — together with where snapping puts each
+                    // sample, for the nearest point whose click cuts there.
                     let total = c.arclen(1e-3);
                     let want = cx.point_tol() + cx.tol(0.5);
-                    let mut ts = vec![0.5];
+                    let mut ts = vec![c.inv_arclen(total / 2.0, 1e-3)];
                     if total > want {
                         ts.push(c.inv_arclen(want, 1e-3));
                         ts.push(c.inv_arclen(total - want, 1e-3));
                     }
-                    let valid = ts
-                        .iter()
-                        .filter_map(|t| eligible(*t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6))))
-                        .filter(|q| click_cuts_at(cx, *q))
-                        .min_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
+                    let mut samples: Vec<Point> = ts.iter().filter_map(|t| eligible(*t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6)))).collect();
+                    let snapped: Vec<Point> = samples.iter().map(|q| DrawSnap::default().press(cx, *q, &[], None)).collect();
+                    samples.extend(snapped);
+                    let valid = samples.into_iter().filter(|q| click_cuts_at(cx, *q)).min_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
                     match valid {
                         Some(q) => p = q,
                         None => continue,

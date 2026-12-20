@@ -1535,6 +1535,75 @@ fn scissors_pref_on_grid_snap_keeps_a_valid_raw_hit() {
     assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
 }
 
+/// On a short cubic whose controls bunch at one end, the highlighted point is the
+/// arclength middle (the click-eligible interval's middle), not the parameter middle.
+#[test]
+fn scissors_pref_on_nearest_point_on_a_nonuniform_short_cubic() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let sp = craft_geom::SubPath::new(
+        vec![
+            craft_geom::Anchor::with_handles(Point::new(100.0, 300.0), Point::new(100.0, 300.0), Point::new(100.0, 300.0)),
+            craft_geom::Anchor::with_handles(Point::new(109.2, 300.0), Point::new(100.0, 300.0), Point::new(109.2, 300.0)),
+        ],
+        false,
+    );
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art()))
+        .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.y == 300.0 && mark.x > 104.0 && mark.x < 105.2, "the mark is near the spatial middle: {mark:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// Under a forced grid, the highlighted point is one snapping leaves in place on the
+/// segment, so a click on it cuts there.
+#[test]
+fn scissors_pref_on_nearest_point_under_a_forced_grid() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(190.0, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_grid: true,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(
+        mark.y == 300.0 && mark.x > 100.0 && mark.x < 190.0 && (mark.x / 10.0).fract().abs() < 1e-9,
+        "the mark is a grid point on the segment: {mark:?}"
+    );
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
 /// On a segment shorter than twice an end's hit region, the highlighted point is the
 /// click-eligible middle, not an offset that lands inside the other end's region.
 #[test]
