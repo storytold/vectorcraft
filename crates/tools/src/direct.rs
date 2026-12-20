@@ -1877,8 +1877,7 @@ fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> 
     let lone = crate::select::lone_anchors(cx, || {
         let mut points = vec![];
         let editable = cx.doc.editable();
-        let reads =
-            |n: &Node| editable(n.id) && n.path_data().is_some_and(|path| path.subpaths.iter().any(|part| part.anchors.len() == 1));
+        let reads = |n: &Node| editable(n.id) && n.path_data().is_some_and(|path| path.subpaths.iter().any(|part| part.anchors.len() == 1));
         walk_drawn(cx.doc, cx.isolation, reads, |node, drawn, _| {
             if let Some(path) = drawn.path_data() {
                 points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| (node.id, part.anchors[0].p)));
@@ -2814,7 +2813,8 @@ impl DirectSelectionTool {
         let joins = |id: NodeId, any: bool| toggle && any && !cx.selection.contains(id) && in_selection(cx, id);
         if !self.group {
             let mut inside: Vec<(NodeId, usize)> = vec![];
-            walk_drawn(cx.doc, cx.isolation, |n| may_have_grid(n) && editable(n.id), |n, _, m| {
+            let meshes = |n: &Node| may_have_grid(n) && editable(n.id);
+            walk_drawn(cx.doc, cx.isolation, meshes, |n, _, m| {
                 if let Some(grid) = grid_drawn_by(n, m) {
                     inside.extend(grid.points.iter().enumerate().filter(|(_, q)| r.contains(q.p)).map(|(i, _)| (n.id, i)));
                 }
@@ -2888,7 +2888,8 @@ impl DirectSelectionTool {
         // selected, as a click on it selects it (#4654).
         let mut crossed: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
         if !self.group {
-            walk_drawn(cx.doc, cx.isolation, |n| pickable(n) && editable(n.id), |n, drawn, _| {
+            let paths = |n: &Node| pickable(n) && editable(n.id);
+            walk_drawn(cx.doc, cx.isolation, paths, |n, drawn, _| {
                 if let Some(path) = drawn.path_data() {
                     let segs = crossed_segments(path, r);
                     if !segs.is_empty() {

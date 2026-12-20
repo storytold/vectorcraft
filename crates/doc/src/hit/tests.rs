@@ -1973,7 +1973,8 @@ fn a_walk_gives_objects_where_they_are_drawn() {
         d.insert(Some(l), 0, art).unwrap();
         for (scope, expected) in [(None, &bars[..]), (Some(key), &bars[..3]), (Some(bars[1]), &bars[1..2]), (Some(NodeId(9999)), &bars[..0])] {
             let (mut seen, mut ends) = (vec![], vec![]);
-            walk_drawn(&d, scope, |_| true, |n, drawn, m| {
+            let every = |_: &Node| true;
+            walk_drawn(&d, scope, every, |n, drawn, m| {
                 assert_eq!(n.id, drawn.id);
                 assert_eq!(m, drawn_transform(&d, n.id), "{:?}", n.id);
                 seen.push(n.id);

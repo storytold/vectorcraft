@@ -117,8 +117,8 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // Anchors inside the loop for every editable path the Lasso may pick.
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
-    let pickable = |n: &Node| matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
-    walk_drawn(cx.doc, cx.isolation, |n| may_have_grid(n) || pickable(n), |n, drawn, m| {
+    let reads = |n: &Node| may_have_grid(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+    walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, m| {
         if let Some(grid) = grid_drawn_by(n, m) {
             inside.extend(grid.points.iter().enumerate().filter(|(_, q)| point_in_polygon(poly, q.p)).map(|(i, _)| (n.id, i)));
         }
