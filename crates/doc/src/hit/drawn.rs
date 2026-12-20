@@ -30,8 +30,9 @@ pub(super) fn lineage(doc: &Document, id: NodeId) -> Option<Vec<&Node>> {
 }
 
 /// `n` with the keys of every blend in it, itself included, where the blends draw them: `None` when
-/// no key moves. A blend's generated steps and an envelope's contents are not part of it.
-fn placed_within(n: &Node) -> Option<Node> {
+/// no key moves. A blend's generated steps and an envelope's contents are not part of it. `n` itself
+/// is taken to stand where it is drawn ([`drawn_object`] places it by the blends that hold it).
+pub fn placed_within(n: &Node) -> Option<Node> {
     if matches!(n.kind, NodeKind::Envelope { .. }) {
         return None;
     }

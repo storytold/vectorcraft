@@ -4,7 +4,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use vectorcraft_doc::hit::{drawn_transform, placed_keys};
+use vectorcraft_doc::hit::{drawn_transform, placed_keys, placed_within};
 
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
@@ -395,8 +395,9 @@ fn resize_moves_min_edge(handle: Handle, x: bool) -> Option<bool> {
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
 /// visible object on a layer as a whole (a group too), and inside a group holding some of the
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
-/// With `skip_guides`, guide objects are left out, and an object that holds some is measured without
-/// them ([`ArtWithoutGuides`]).
+/// The keys of a blend count where the blend draws them, also in a group ([`placed_within`]). With
+/// `skip_guides`, guide objects are left out, and an object that holds some is measured without them
+/// ([`ArtWithoutGuides`]).
 pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool) -> Vec<Rect> {
     fn push(nodes: &[Arc<Node>], moving: &HashSet<NodeId>, holders: &HashSet<NodeId>, mut art: Option<&mut ArtWithoutGuides>, out: &mut Vec<Rect>) {
         for n in nodes.iter().filter(|n| n.visible && !moving.contains(&n.id)) {
@@ -410,10 +411,11 @@ pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool)
                 Some(_) if n.is_layer() || holders.contains(&n.id) => {
                     with_drawn_children(n, |ch| push(ch, moving, holders, art.as_deref_mut(), out));
                 }
-                _ => match art.as_deref_mut().and_then(|art| art.of(n)) {
-                    Some(art) => out.extend(art.geometric_bounds()),
-                    None => out.extend(n.geometric_bounds()),
-                },
+                _ => {
+                    let without_guides = art.as_deref_mut().and_then(|art| art.of(n));
+                    let shown = without_guides.as_ref().unwrap_or(n);
+                    out.extend(placed_within(shown).as_ref().unwrap_or(shown).geometric_bounds());
+                }
             }
         }
     }
