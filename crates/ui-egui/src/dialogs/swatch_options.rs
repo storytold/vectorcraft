@@ -23,7 +23,7 @@ use craft::theme::{Channel, ColorModel, DefaultOn, HsbModel, LabModel, MAX_CHANN
 use craft::ui::choice::Swatch;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _, ShowContainer as _, announce};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -375,6 +375,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
                 let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 cms::with_active(profiles.clone(), || edit_gradient(ui, fields, &gradient, &profiles, &owner, &colors, &mut state))
             })
+            .on_set(set_gradient_draft)
             .full_width();
             launch(app, name, fields, vec![name_row(), editor])
         }
@@ -401,11 +402,21 @@ fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<
 }
 
 /// The opening gradient stays intact until the user edits a control. A draft is local to the dialog.
-fn gradient_draft(fields: &DialogFields) -> Option<GradientPaint> {
+fn gradient_draft(fields: &DialogFields) -> Result<Option<GradientPaint>, String> {
     match fields.get("gradient") {
-        Some(FieldValue::Json(value)) => serde_json::from_value(value.clone()).ok(),
-        _ => None,
+        None | Some(FieldValue::Json(Value::Null)) => Ok(None),
+        Some(FieldValue::Json(value)) => serde_json::from_value(value.clone()).map(Some).map_err(|_| tl!("Invalid gradient draft").into()),
+        _ => Err(tl!("Invalid gradient draft").into()),
     }
+}
+
+/// Refuse a malformed field without changing the existing draft. An explicit null clears it.
+fn set_gradient_draft(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if !value.is_null() && serde_json::from_value::<GradientPaint>(value.clone()).is_err() {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
 }
 
 /// The opening drawing's solid swatches, as choices for a local gradient stop.
@@ -419,14 +430,12 @@ impl GradientSwatchColor {
     fn choices(doc: &vectorcraft_doc::Document) -> Vec<Self> {
         // Resolve the same base colors as Document::tint_paint, once per global swatch. Tint choices
         // can then use their base without scanning the document's palette for each choice.
-        let bases: std::collections::HashMap<_, _> = doc.swatches_iter().filter_map(|swatch| match swatch.paint {
+        let swatches = || std::iter::once(vectorcraft_color::swatch::registration()).chain(doc.swatches_iter().filter(|swatch| swatch.name != vectorcraft_color::swatch::REGISTRATION));
+        let bases: std::collections::HashMap<_, _> = swatches().filter_map(|swatch| match swatch.paint {
             Paint::Solid { color, swatch: None, .. } if swatch.global => Some((swatch.name.as_str(), doc.linked_color(color, swatch.spot))),
             _ => None,
         }).collect();
-        doc.swatches_iter().filter_map(|swatch| {
-            if swatch.is_reserved() {
-                return None;
-            }
+        swatches().filter_map(|swatch| {
             let stored = swatch.paint.color()?;
             let link = swatch.tint_of().map(|(name, tint)| (name.to_owned(), tint))
                 .or_else(|| swatch.global.then(|| (swatch.name.clone(), 1.0)));
@@ -452,7 +461,7 @@ fn edit_gradient(
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
 ) -> egui::Response {
-    let mut draft = gradient_draft(fields).unwrap_or_else(|| opening.clone());
+    let mut draft = gradient_draft(fields).ok().flatten().unwrap_or_else(|| opening.clone());
     let before = draft.clone();
     let mut response = gradient_picture(ui, &draft, profiles);
     if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
@@ -666,6 +675,7 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         }
         open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
+        gradient_draft(&answer.fields)?;
         // A canvas gesture that took the preview off finishes before the swatch changes.
         if app.session.dialog_preview_suspended() {
             return Err(tl!("Finish the current edit before changing this swatch").into());
@@ -709,7 +719,7 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
 /// `swatch.edit` parameters from the fields, including a changed gradient draft.
 fn edit_params(swatch: &str, fields: &DialogFields) -> Value {
     let mut p = if fields.contains("color") { colour_params(fields) } else { json!({}) };
-    if let Some(draft) = gradient_draft(fields) {
+    if let Ok(Some(draft)) = gradient_draft(fields) {
         p["paint"] = crate::panels::swatch_paint_params(&Paint::Gradient(Box::new(draft)));
     }
     p["name"] = json!(swatch);
@@ -1042,6 +1052,61 @@ mod tests {
         (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
     }
 
+    #[test]
+    fn malformed_gradient_fields_are_rejected_without_discarding_the_draft() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
+            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+        ]}})).unwrap();
+        let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
+        let Paint::Gradient(gradient) = &original else { panic!("gradient swatch") };
+        let mut draft = gradient.as_ref().clone();
+        draft.gradient.stops[0].opacity = 0.4;
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("preview", json!(false)), ("gradient", json!(draft))]);
+        let id = dialog_id(KIND);
+        let host = app.dialogs().unwrap();
+        assert!(host.with(|host| host.set_json_field(&ctx, id, "gradient", json!({"bad": true}))).is_err());
+        assert_eq!(with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap(), Some(draft));
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+        // Even an internal invalid value that bypasses the field setter cannot falsely confirm a rename.
+        with_dialog(&app, id, |dialog| dialog.set_field("gradient", FieldValue::Json(json!({"bad": true})))).unwrap();
+        host.with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(with_dialog(&app, id, |_| ()).is_some(), "invalid gradient leaves the dialog open");
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+    }
+
+    #[test]
+    fn registration_is_available_as_a_gradient_stop_and_keeps_its_tint() {
+        let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = fixture.ctx().clone();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
+            {"offset": 0, "swatch": "[Registration]", "tint": 40}, {"offset": 1, "color": "#ffffff"}
+        ]}})).unwrap();
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("preview", json!(false))]);
+        fixture.settle();
+        let first = fixture.by_label("Color stop 1 of 2").unwrap();
+        fixture.click(&first).idle(2);
+        let selector = fixture.by_label("Color swatch").unwrap();
+        fixture.click(&selector).idle(2);
+        assert!(fixture.by_label("[Registration]").is_some(), "registration is a real choice");
+        fixture.key(egui::Key::Escape, egui::Modifiers::NONE).idle(2);
+        let tint = fixture.by_label("Tint").expect("registration has a tint");
+        fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Enter, egui::Modifiers::NONE).idle(2);
+        let id = dialog_id(KIND);
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().unwrap();
+        assert_eq!((draft.gradient.stops[0].swatch.as_deref(), draft.gradient.stops[0].tint), (Some("[Registration]"), 0.6));
+        assert_eq!(draft.gradient.stops[0].color, Color::cmyk(0.6, 0.6, 0.6, 0.6));
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(Box::new(draft)));
+    }
+
     /// Both gradient draft kinds commit in place as one edit, and cancelling keeps the original ink links and points.
     #[test]
     fn gradient_swatch_options_commit_and_cancel_a_gradient_draft() {
@@ -1124,7 +1189,7 @@ mod tests {
         let ink = fixture.by_label("Ink").expect("the spot swatch is offered");
         fixture.click(&ink).idle(2);
         let id = dialog_id(KIND);
-        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).flatten().expect("the keyboard edits the local draft");
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().expect("the keyboard edits the local draft");
         assert_eq!(draft.gradient.stops.len(), 3);
         assert_eq!(draft.gradient.stops[0].swatch.as_deref(), Some("Ink"));
         assert_eq!(draft.gradient.stops[0].color.model(), Model::Cmyk);
@@ -1157,7 +1222,7 @@ mod tests {
         let tint = fixture.by_label("Tint").expect("the linked ink's tint is editable");
         fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Enter, egui::Modifiers::NONE).idle(2);
         let id = dialog_id(KIND);
-        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).flatten().expect("the tint edits the local draft");
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().expect("the tint edits the local draft");
         let stop = &draft.gradient.stops[0];
         assert_eq!((stop.tint, stop.color, stop.plates), (0.6, Color::cmyk(0.3, 0.6, 0.0, 0.0), Some([0.3, 0.0, 0.0, 0.0])));
         assert_eq!(stop.swatch.as_deref(), Some("Ink"));
@@ -1194,7 +1259,7 @@ mod tests {
         let custom = fixture.by_label("Custom color").expect("an unavailable link can be explicitly detached");
         fixture.click(&custom).idle(2);
         let id = dialog_id(KIND);
-        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).flatten().unwrap();
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().unwrap();
         assert_eq!(draft.gradient.stops[0].color, color);
         assert_eq!(draft.gradient.stops[0].swatch, None);
         assert_eq!(draft.gradient.stops[0].plates, None);
@@ -1221,7 +1286,7 @@ mod tests {
         let duplicate = fixture.by_label("Duplicate color point").expect("the freeform point editor is accessible");
         fixture.click(&duplicate).idle(2);
         let id = dialog_id(KIND);
-        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).flatten().expect("the button edits the freeform draft");
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().expect("the button edits the freeform draft");
         let freeform = draft.freeform.as_ref().unwrap();
         assert_eq!(freeform.points.len(), 3);
         assert_eq!(freeform.lines, [vec![0, 1]], "existing freeform lines keep their identity");
