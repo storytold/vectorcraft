@@ -155,6 +155,10 @@ fn profiled_ink_color(
 ) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
+    let profiled = profile.needs_conversion();
+    const RUN: usize = 4096;
+    let mut pending = if profiled { Vec::with_capacity(RUN) } else { Vec::new() };
+    let mut scratch = vectorcraft_doc::source_icc::Scratch::default();
     for path in letters {
         vectorcraft_doc::cancel::check()?;
         let b = path.bounding_box();
@@ -175,32 +179,57 @@ fn profiled_ink_color(
                     if a < 128 || luma >= u32::from(threshold) {
                         continue;
                     }
-                    let add = |s: &mut [u64; 4]| {
-                        s[0] += u64::from(r);
-                        s[1] += u64::from(g);
-                        s[2] += u64::from(b);
-                        s[3] += 1;
-                    };
-                    add(&mut all);
-                    if luma < u32::from(threshold) / 2 {
-                        add(&mut solid);
+                    // The raw threshold still decides which pixels are ink and which are solid.
+                    // The fourth slot now records that solid flag, which ICC conversion preserves.
+                    let ink = [r, g, b, u8::from(luma < u32::from(threshold) / 2)];
+                    if profiled {
+                        pending.push(ink);
+                        if pending.len() == RUN {
+                            flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
+                        }
+                    } else {
+                        add_ink(ink, &mut all, &mut solid);
                     }
                 }
             }
         }
+    }
+    if !pending.is_empty() {
+        flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
     }
     let [r, g, b, count] = if solid[3] > 0 { solid } else { all };
     if count == 0 {
         return Ok(Color::rgb8(0, 0, 0));
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
-    // Keep the tracer's original ink threshold and mean; convert the resulting ink to its
-    // displayed color, without changing which marks are recognized as letters.
-    let mut sample = [[mean(r), mean(g), mean(b), 255]];
-    profile.convert_rgba(&mut sample, &mut Default::default());
-    let [[r, g, b, _]] = sample;
     let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
-    Ok(space.color([r, g, b].map(|v| f32::from(v) / 255.0)))
+    Ok(space.color([mean(r), mean(g), mean(b)].map(|v| f32::from(v) / 255.0)))
+}
+
+fn add_ink([r, g, b, is_solid]: [u8; 4], all: &mut [u64; 4], solid: &mut [u64; 4]) {
+    let add = |s: &mut [u64; 4]| {
+        s[0] += u64::from(r);
+        s[1] += u64::from(g);
+        s[2] += u64::from(b);
+        s[3] += 1;
+    };
+    add(all);
+    if is_solid != 0 {
+        add(solid);
+    }
+}
+
+fn flush_profiled_ink(
+    profile: &vectorcraft_doc::source_icc::SampleProfile,
+    scratch: &mut vectorcraft_doc::source_icc::Scratch,
+    pending: &mut Vec<[u8; 4]>,
+    all: &mut [u64; 4],
+    solid: &mut [u64; 4],
+) {
+    profile.convert_rgba(pending, scratch);
+    for ink in pending.drain(..) {
+        add_ink(ink, all, solid);
+    }
 }
 
 /// Edges ordered by their first scan row, with only crossing edges kept active.

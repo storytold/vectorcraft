@@ -57,7 +57,8 @@ impl SampleProfile {
         self.working
     }
 
-    pub(crate) fn needs_conversion(&self) -> bool {
+    /// Whether the source has a nonmatching profile that needs display conversion.
+    pub fn needs_conversion(&self) -> bool {
         self.source.is_some()
     }
 
