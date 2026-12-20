@@ -11217,6 +11217,16 @@ keeps the source object. It warns if other objects expand and fails with
 "Expand Appearance: the pattern nesting limit prevented a complete render" if nothing expands and
 no stroke was too complex to outline.
 Expand and legacy `.ai` export also report this reason when their appearance expansion step skips an object.
+Expand Appearance also keeps an object as it is, with its effects, when a geometry effect on it or in it can't be
+applied in full: the result passes VectorCraft's own limits (2 million anchors or 8 million lines drawn, fewer for
+Pathfinder, Trap, Dashes and Simplify), a Transform effect can't make all the copies it asks for, a live-effect plug-in
+fails, is missing or is turned off, or a linked opacity mask can't take the effect. Effects that space their points
+further apart to stay within the limits, such as Roughen and Zig Zag, count as applied in full. A group with such an
+effect of its own stays whole. If other objects expand, the
+result includes "Expand Appearance left some objects as they were because a geometry effect could not be applied in
+full". If nothing expands and no other reason above applies except the raster limit, the command fails with
+"Expand Appearance: a geometry effect could not be applied in full".
+Expand and legacy `.ai` export report this reason too.
 A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
@@ -11225,10 +11235,15 @@ an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), a
 `object`, `fill` and `stroke` all false; `object.expand` itself still bakes
 effects and outlines strokes in one step. When a path's stroke is too complex to outline, `object.path.outlineStroke` and
 `object.expand` with `stroke` on fail with "Outline Stroke: the stroke is too complex to outline" and leave the art
-unchanged. With `object` on and `stroke` off, Expand forwards the Expand Appearance warning if any step changes the
-art. Later steps can still change objects skipped by Expand Appearance. If a stroke blocked Expand Appearance and
-no step changes the art, Expand returns
-"Expand Appearance: the stroke is too complex to outline".
+unchanged. They fail with "Outline Stroke: a geometry effect could not be applied in full" when a path with strokes has
+such an effect. With `object` on and `stroke` off, Expand forwards the Expand Appearance warning if any step changes the
+art. Later steps can still change objects skipped by Expand Appearance, but a path whose geometry effects can't be
+applied in full keeps its gradient and pattern fills. With `object` off, that gives the warning "Expand left some
+gradient and pattern fills as they were because a geometry effect could not be applied in full", or the error
+"Expand: a geometry effect could not be applied in full" when nothing else changes. If a stroke or a geometry effect blocked Expand Appearance and
+no step changes the art, Expand returns the Expand Appearance error:
+"Expand Appearance: the stroke is too complex to outline" or
+"Expand Appearance: a geometry effect could not be applied in full".
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -11507,7 +11522,8 @@ strokes (brushed ones included) and geometry effects of the tiles' paths become 
 become plain paths, in their opacity masks too. A path in the tile art with a Transform effect set to Random, or with
 a brush that varies at random (a calligraphic or scatter brush with Random variation, or a bristle brush), becomes
 filled art first, so every tile shows the one result the canvas draws. A pattern fill stays a pattern fill when
-placing its tiles needs the outline of a stroke that is too complex to outline. It also stays as it is when it lays no
+placing its tiles needs the outline of a stroke that is too complex to outline, or when a geometry effect of its
+path or of a tile's path can't be applied in full. It also stays as it is when it lays no
 tiles there (as when the box would take more than 250,000 tile positions), when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds
 a symbol instance (the canvas scales the instance's strokes with the tile), and when the pattern is rotated,
@@ -20880,8 +20896,8 @@ Both reset when a module is installed under the plug-in's id again, including th
 id `plugin.<id>`: `effect.apply`, `effect.setParams` and `effect.expandAppearance` work as for built-in effects, and
 `effect.list` lists it. One whose manifest declares `paintOutput` (at plug-in API level 2; `plugin.list` gives `api`
 and `paintOutput: true`) draws the pieces it returns with paints of their own, and `effect.expandAppearance` writes them
-as ordinary paths with those paints; a result it refuses is drawn as if the effect weren't there, and `plugin.info`'s
-`lastError` names the plug-in and the refused field. One that also declares `appearanceOutput` (at plug-in API level 3;
+as ordinary paths with those paints; a result it refuses is drawn as if the effect weren't there (`effect.expandAppearance`
+leaves such an object as it is), and `plugin.info`'s `lastError` names the plug-in and the refused field. One that also declares `appearanceOutput` (at plug-in API level 3;
 `plugin.list` gives `appearanceOutput: true`) may give each piece, fill and stroke an `opacity` from 0 to 1, a `blend`
 and built-in `effects` (16 at most in one list, 4,096 in one result, no plug-in effect), drawn and expanded with the
 piece; see `docs/plugins.md`. While the app draws a document on screen, the live-effect plug-ins
@@ -21674,7 +21690,7 @@ back in a group that has the envelope's id, effects and transparency. `object.en
 opacity mask and object attributes (text wrap included). `object.envelope.expand` keeps the envelope's effects live on
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
-that is too complex to outline.
+that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

@@ -340,15 +340,21 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
 pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
 
+/// The error for an envelope whose content has a geometry effect that could not be applied in full.
+pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
+
 /// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
 /// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
 /// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
-/// Appearance needs the outline of a stroke too complex to outline completely.
+/// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
+/// effect that the distorted content replaces could not be applied in full.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let doc = &*d;
-    let mut g = vectorcraft_render::effects::try_live_outlines(|| vectorcraft_render::effects::expanded_live_group(Some(doc), &n))
-        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?;
+    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
+        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
     keep_own_look(&n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
