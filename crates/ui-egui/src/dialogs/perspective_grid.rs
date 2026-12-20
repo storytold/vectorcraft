@@ -527,7 +527,7 @@ impl Pass<'_> {
         }
         let label = word("Viewing Angle:");
         row(ui, &label, "angle", |ui| {
-            let field = NumberField::new(label.clone(), Bind::given(draft.def.angle)).unit_kind(UnitKind::Degrees);
+            let field = NumberField::named(label.clone(), Bind::given(draft.def.angle)).unit_kind(UnitKind::Degrees);
             if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.events.landed().copied() {
                 draft.def.angle = v;
             }
@@ -538,7 +538,7 @@ impl Pass<'_> {
         row(ui, &label, "third-vp", |ui| {
             Row::new().id_salt("third-vp-row").show(ui, |ui, _| {
                 for (i, axis) in ["X:", "Y:"].into_iter().enumerate() {
-                    let field = NumberField::length(word(axis), Bind::given(draft.def.third_vp[i]), lengths).enabled(kind == 3);
+                    let field = NumberField::named(word(axis), Bind::given(draft.def.third_vp[i])).lengths(lengths).enabled(kind == 3);
                     if let Some(v) = field.show(ui).edit.events.landed().copied() {
                         draft.def.third_vp[i] = v;
                     }
@@ -574,7 +574,7 @@ fn choose<T: craft::behavior::Value>(ui: &mut egui::Ui, name: &str, salt: &str, 
 fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: LengthUnits) {
     let label = word(name);
     row(ui, &label, salt, |ui| {
-        if let Some(v) = NumberField::length(label.clone(), Bind::given(*value), lengths).show(ui).edit.events.landed().copied() {
+        if let Some(v) = NumberField::named(label.clone(), Bind::given(*value)).lengths(lengths).show(ui).edit.events.landed().copied() {
             *value = v;
         }
     });
