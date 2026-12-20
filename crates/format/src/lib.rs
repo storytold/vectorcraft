@@ -26,7 +26,11 @@
 //! compressed; v4 may keep large data (images, placed documents, the PDF, profiles of at least
 //! [`INLINE_MAX`] bytes) after the JSON instead of in it: the JSON is followed by [`BLOB_MAGIC`] and
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
-//! `data`. Every version loads, and [`save_with`] writes any of them for older apps (under the
+//! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
+//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
+//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
+//! standard one, so apps that read version 5 open it. Every
+//! version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
 //!
@@ -67,15 +71,10 @@ use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, is_compressed,
-    json_part, sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
+    PREVIEW_MAX, VERSION, is_compressed, json_part, sniff,
 };
 use stream::Out;
-
-/// The newest version VectorCraft reads and writes: documents with live stars. Version 6 of the
-/// format is for documents on an infinite canvas, and reading one would remove its art beyond
-/// [`vectorcraft_doc::MAX_COORD`], so [`load_file`] refuses it ([`FormatError::TooNew`]).
-pub const VERSION: u32 = LIVE_STAR_SINCE;
 
 /// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
@@ -153,6 +152,8 @@ pub enum FormatError {
     BadVersion(u32),
     #[error("version {0} files can't be compressed: only version {COMPRESSED_SINCE} and later open compressed files")]
     CompressedTooOld(u32),
+    #[error("an infinite canvas can't be saved as version {0}: only version {INFINITE_CANVAS_SINCE} and later open it")]
+    InfiniteCanvasTooOld(u32),
     #[error("the compressed file unpacks to more than VectorCraft reads ({} MB of document, {} MB per image)", MAX_JSON >> 20, MAX_BLOB >> 20)]
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
@@ -240,8 +241,9 @@ impl SaveOptions {
     }
 
     /// The defaults for saving `doc` to disk: pretty when small (see [`Self::pretty_fits`]).
+    /// The version is [`version_for`] the document.
     pub fn for_doc(doc: &Document) -> Self {
-        let o = Self::default();
+        let o = Self { version: version_for(doc), ..Self::default() };
         Self { pretty: o.pretty_fits(doc), ..o }
     }
 
@@ -290,9 +292,13 @@ struct Body {
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
 /// documents as their art for older versions, path geometry rounded to `o.precision`, and its
-/// images taken out.
+/// images taken out. An infinite canvas is refused for a version older than
+/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art.
 fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let version = o.version;
+    if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
+        return Err(FormatError::InfiniteCanvasTooOld(version));
+    }
     let mut d = doc.without_edit_modes().into_owned();
     // Ruler guides are saved in the document's `guides` list, as before they were nodes, so every
     // version reads them.
@@ -372,10 +378,17 @@ pub fn placed_as_groups(d: &mut Document) {
     });
 }
 
-/// Serialize a document (pretty = human-diffable) in the current version. Editing-mode working
+/// Serialize a document (pretty = human-diffable) in [`version_for`] it. Editing-mode working
 /// copies are left out ([`Document::without_edit_modes`]).
 pub fn save(doc: &Document, pretty: bool) -> Vec<u8> {
-    save_with(doc, &SaveOptions { pretty, ..SaveOptions::default() }).unwrap_or_default()
+    save_with(doc, &SaveOptions { pretty, version: version_for(doc), ..SaveOptions::default() }).unwrap_or_default()
+}
+
+/// The version a save writes `doc` in when no version is asked for: [`INFINITE_CANVAS_SINCE`] for
+/// a document on an infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which
+/// holds everything such a document has and which apps that read version 5 open.
+pub fn version_for(doc: &Document) -> u32 {
+    if doc.canvas.is_infinite() { INFINITE_CANVAS_SINCE } else { LIVE_STAR_SINCE }
 }
 
 /// Documents up to this many objects are saved pretty-printed (readable, diffable); larger ones
@@ -557,9 +570,10 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
-    /// Written by an older version or under the former name: saving rewrites it in today's format.
+    /// Written by a version older than any [`version_for`] gives, or under the former name: saving
+    /// rewrites it in today's format.
     pub fn is_old(&self) -> bool {
-        self.legacy || self.version < VERSION
+        self.legacy || self.version < LIVE_STAR_SINCE
     }
 }
 
@@ -624,7 +638,6 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         }
         Err(e) => return Err(read_error(e)),
     };
-    check(&f.format, f.version)?;
     let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
@@ -683,12 +696,13 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.tidy_ruler_guides();
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
+    // The canvas is the document's own: an infinite canvas keeps art a standard one removes.
     let had_artboards = !doc.artboards.is_empty();
     let beyond = doc.drop_beyond_canvas();
     if had_artboards && doc.artboards.is_empty() {
         return Err(FormatError::NotVectorcraft(format!(
             "its artboards all lie beyond the canvas (more than {} pt from the origin)",
-            vectorcraft_doc::MAX_COORD
+            doc.coord_limit()
         )));
     }
     depth_notes.extend(beyond.note());
@@ -1137,17 +1151,8 @@ fn last_preview_member(json: &[u8]) -> Result<Option<&serde_json::value::RawValu
     let mut de = serde_json::Deserializer::from_slice(json);
     let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
     de.end().map_err(invalid)?;
-    check(&format, version)?;
+    craft_vectorcraft_format::check(&format, version)?;
     Ok(preview)
-}
-
-/// Is `format` a native format name, and `version` one VectorCraft reads (at most [`VERSION`])?
-fn check(format: &str, version: u32) -> Result<(), FormatError> {
-    craft_vectorcraft_format::check(format, version)?;
-    if version > VERSION {
-        return Err(FormatError::TooNew(version));
-    }
-    Ok(())
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -1662,12 +1667,17 @@ mod tests {
     fn file_info_tells_old_files() {
         let d = Document::new(10.0, 10.0);
         let current = save(&d, false);
-        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: VERSION, legacy: false, pdf_compatible: false, has_preview: false });
+        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: LIVE_STAR_SINCE, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(!load_info(&current).unwrap().1.is_old());
         let text = String::from_utf8(current).unwrap();
         let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
         assert!(load_info(legacy.as_bytes()).unwrap().1.is_old());
-        let v1 = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":1", 1);
+        // A version 6 file is current too.
+        let v6 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), &format!("\"version\":{VERSION}"), 1);
+        assert!(!load_info(v6.as_bytes()).unwrap().1.is_old());
+        let v4 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), "\"version\":4", 1);
+        assert!(load_info(v4.as_bytes()).unwrap().1.is_old());
+        let v1 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), "\"version\":1", 1);
         assert_eq!(load_info(v1.as_bytes()).unwrap().1, FileInfo { version: 1, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(load_info(v1.as_bytes()).unwrap().1.is_old());
     }
@@ -2165,10 +2175,10 @@ mod tests {
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
     }
 
-    /// Files are saved as version 5, which VectorCraft 0.25 and 0.26 read, and a version 6 file
-    /// (an infinite canvas) is refused by every reader instead of losing its far art.
+    /// A standard canvas is saved as version 5, which VectorCraft 0.25 and 0.26 read, and a
+    /// version 6 file reads, in each form a reader takes, with every version newer than 6 refused.
     #[test]
-    fn files_are_version_5_and_version_6_files_are_refused() {
+    fn standard_files_are_version_5_and_version_6_files_read() {
         let d = Document::new(10.0, 10.0);
         let pretty = save_file(&d);
         let compact = save(&d, false);
@@ -2176,7 +2186,8 @@ mod tests {
         for bytes in [&pretty, &compact, &compressed] {
             assert_eq!(load_info(bytes).unwrap().1.version, 5);
         }
-        assert!(matches!(save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }), Err(FormatError::BadVersion(6))));
+        assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
+        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
 
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
@@ -2188,10 +2199,13 @@ mod tests {
         v["pdfCompatible"] = "yes".into();
         let second_pass = serde_json::to_vec(&v).unwrap();
         for bytes in [&infinite, &infinite_array, &second_pass] {
-            let e = load(bytes).unwrap_err();
-            assert_eq!(e.to_string(), "file version 6 is newer than this VectorCraft supports (5)");
-            assert!(matches!(preview_checked(bytes), Err(FormatError::TooNew(6))));
+            assert_eq!(load_info(bytes).unwrap().1.version, 6);
+            assert!(preview_checked(bytes).is_ok());
         }
+        v["version"] = 7.into();
+        let newer = serde_json::to_vec(&v).unwrap();
+        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
+        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
     }
 
     #[test]

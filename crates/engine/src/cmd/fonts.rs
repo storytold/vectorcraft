@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Refresh Font List",
             [],
             None,
-            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web) → {families, faces} (families listed, installed faces found)",
+            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web). The Type tool's caret or selected range follows the same characters in a threaded story. A partial range that can no longer be edited within one frame ends the selection, with a warning asking for a new selection → {families, faces, warning?} (families listed, installed faces found)",
             always,
             rescan
         ),
@@ -1774,6 +1774,7 @@ fn fonts_changed() {
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    let before = super::font_reflow_selection(s);
     let db = vectorcraft_text::FontDb::global();
     #[cfg(not(target_arch = "wasm32"))]
     let faces = db.load_system_fonts();
@@ -1785,10 +1786,17 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // back later (Undo, Redo, a canceled preview) once it is current.
     fonts_changed();
     // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
-    if s.measure_type_in_fonts_now(false).0 {
+    let selection_lost = if s.measure_type_in_fonts_now(false).0 {
         s.notify_text_tool("text.relayout");
+        super::restore_font_reflow_selection(s, before)
+    } else {
+        false
+    };
+    let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
+    if selection_lost {
+        report["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
     }
-    Ok(json!({ "families": db.menu_family_list().len(), "faces": faces }))
+    Ok(report)
 }
 
 #[cfg(test)]

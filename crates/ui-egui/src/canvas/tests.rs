@@ -5370,7 +5370,7 @@ fn view_actual_size_follows_display_print_size() {
         app.run("view.actualSize", json!({})).unwrap();
         frame(app, &ctx, vec![]);
         let view = app.canvas_view().unwrap();
-        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor());
+        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor(), app.canvas_of(None));
         (view.zoom, scheme.percent(craft::behavior::canvas::zoom::device(&view, ctx.pixels_per_point())))
     };
     let (off, off_percent) = actual(&mut app);
@@ -5378,6 +5378,109 @@ fn view_actual_size_follows_display_print_size() {
     let (on, on_percent) = actual(&mut app);
     assert!(on > off, "an inch at 96 screen points shows the document larger: {off} → {on}");
     assert!((off_percent - 100.0).abs() < 1e-9 && (on_percent - 100.0).abs() < 1e-9, "both read 100%: {off_percent}, {on_percent}");
+}
+
+#[test]
+fn canvas_keeps_print_size_zoom_within_the_window_range() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+
+    let win = crate::doc_windows::current(&app).unwrap();
+    let canvas = app.canvas_of(Some(win));
+    let native_ppp = ctx.pixels_per_point() / ctx.zoom_factor();
+    let standard_max = canvas.zoom_range().1;
+    // 64,000% with 100% at 96 screen points for a document inch (72 pt).
+    let print_max = 640.0 * 96.0 / 72.0;
+    let zoom = (standard_max + print_max) / 2.0;
+    assert!(zoom > standard_max && zoom < print_max);
+    app.view_mut().unwrap().zoom = zoom;
+    frame(&mut app, &ctx, vec![]);
+    assert!((app.view().unwrap().zoom - zoom).abs() < 1e-9, "the frame keeps a valid print-size zoom");
+
+    app.session.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    app.view_mut().unwrap().zoom = 5000.0;
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.view().unwrap().zoom > print_max, "the infinite canvas can zoom past the standard range");
+
+    app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let shown = app.view().unwrap().zoom;
+    assert!((shown - print_max).abs() < 1e-9, "switching to standard brings the zoom to the window's largest: {shown}");
+
+    assert!(app.set_screen_ppi(Some(40.0)));
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas);
+    app.run("view.setZoom", json!({"zoom": 100_000})).unwrap();
+    let zoom = app.view().unwrap().zoom;
+    assert!(zoom < standard_max && zoom * f64::from(native_ppp) > scheme.max_device());
+    frame(&mut app, &ctx, vec![]);
+    assert!((app.view().unwrap().zoom - zoom).abs() < 1e-9, "the frame keeps the zoom set for a low-density display");
+}
+
+/// A document's saved view counts as shown on the canvas it was saved for: a canvas made standard
+/// before the first frame still brings the zoom into the window's range.
+#[test]
+fn a_saved_infinite_view_is_clamped_when_the_canvas_turns_standard_before_its_first_frame() {
+    for zoom in [5000.0, 12.0] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
+        app.set_screen_ppi(Some(144.0));
+        app.session.execute("file.new", &json!({"width": 200, "height": 100, "canvas": "infinite"})).unwrap();
+        let saved = vectorcraft_engine::doc::SavedView { name: "View".into(), center: craft_geom::Point::new(50.0, 50.0), zoom, rotation: 0.0 };
+        app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+        *app.view_mut().unwrap() = crate::state::View::saved(&saved, vectorcraft_doc::CanvasKind::Infinite).unwrap();
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let shown = app.view().unwrap().zoom;
+        // 64,000% with 100% at 144 screen points for a document inch (72 pt).
+        let max = 640.0 * 144.0 / 72.0;
+        assert!((shown - zoom.min(max)).abs() < 1e-9, "saved at {zoom}, shown at {shown}");
+    }
+}
+
+/// A zoom set on a new infinite document before its first frame comes into a standard canvas's range
+/// when the canvas is made standard, also before that frame; one already in the range stays.
+#[test]
+fn a_zoom_set_before_the_first_frame_is_clamped_when_the_canvas_turns_standard() {
+    for (percent, shown) in [(500_000, 640.0), (1_200, 12.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+        app.session.execute("file.new", &json!({"width": 200, "height": 100, "canvas": "infinite"})).unwrap();
+        app.run("view.setZoom", json!({"zoom": percent})).unwrap();
+        assert_eq!(app.view().unwrap().zoom, f64::from(percent) / 100.0);
+        app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let zoom = app.view().unwrap().zoom;
+        assert!((zoom - shown).abs() < 1e-9, "set to {percent}%, shown at {zoom}");
+    }
+}
+
+#[test]
+fn an_empty_infinite_canvas_pans_farther_than_a_standard_canvas() {
+    let pan_distance = |canvas| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 200, "height": 100, "canvas": canvas})).unwrap();
+        let ctx = crate::testing::ui_context();
+        for _ in 0..3 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let before = app.canvas_view().unwrap();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -8.0 * before.rect.height()),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::default(),
+            source: egui::MouseWheelSource::Unknown,
+        };
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(before.rect.center()), wheel]);
+        (app.canvas_view().unwrap().center - before.center).length()
+    };
+    let standard = pan_distance("standard");
+    let infinite = pan_distance("infinite");
+    assert!(standard > 0.0 && infinite > 2.0 * standard, "the wheel pans farther on the infinite canvas: {infinite} vs. {standard}");
 }
 
 /// #9051: with Display Print Size on, Actual Size shows a document inch in an inch of the display
@@ -5470,7 +5573,11 @@ fn space_types_a_space_while_editing_text_and_does_not_pan() {
     assert_ne!(shown(&mut app), editing, "Cmd+Space shows the magnifier");
     typing_frame(&mut app, &ctx, vec![button(at, true, Modifiers::COMMAND)]);
     typing_frame(&mut app, &ctx, vec![button(at, false, Modifiers::COMMAND)]);
-    assert_eq!(app.view().unwrap().zoom, crate::state::next_zoom(before.zoom, true, app.print_ppi()), "Cmd+Space click zooms in");
+    assert_eq!(
+        app.view().unwrap().zoom,
+        crate::state::next_zoom(before.zoom, true, app.print_ppi(), app.canvas_of(None)),
+        "Cmd+Space click zooms in"
+    );
     typing_frame(&mut app, &ctx, vec![space(false, Modifiers::COMMAND), Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(plain(&app, id), "a ", "the text is as typed");
 }
@@ -10137,7 +10244,7 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
 
     app.run("view.setZoom", json!({"zoom": 200, "center": [30, 40]})).unwrap();
     app_step(&mut app, &ctx, vec![]);
-    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let scheme = crate::app::view::zoom_scheme(None, 1.0, vectorcraft_doc::CanvasKind::Standard);
     let size = |app: &mut VectorcraftApp| {
         let win = crate::doc_windows::current(app).unwrap();
         super::view_target(app, win, &scheme).document

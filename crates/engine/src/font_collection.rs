@@ -93,8 +93,11 @@ pub fn export_collection(session: &crate::Session, format: &str, documents: Opti
     Ok(FontCollection { bytes, documents, styles })
 }
 
-pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+/// Checks the format, `acknowledgeLoss` and `documents` that `p` gives, as the command does before
+/// it reads any drawing, and returns the format and the listed drawing indices.
+fn options(p: &Value) -> crate::Result<(&str, Option<Vec<usize>>)> {
     let format = p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(CMD, "Specify a font collection format."))?;
+    face_format(format).map_err(|e| bad(CMD, e))?;
     if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(CMD, "acknowledgeLoss must be a boolean."));
     }
@@ -116,6 +119,16 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
             Ok(indices)
         })
         .transpose()?;
+    Ok((format, documents))
+}
+
+/// Checks the options a batch step gives before the batch opens a source file or selects a data set.
+pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
+    options(p).map(|_| ())
+}
+
+pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    let (format, documents) = options(p)?;
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;

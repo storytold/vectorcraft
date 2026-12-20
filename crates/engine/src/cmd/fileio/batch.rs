@@ -217,6 +217,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    // A font scan may reflow the Type selection into another frame. On error the old drawing
+    // comes back, but the available fonts do not. Keep the original tool range for that rollback.
+    let font_selection = if cmds.iter().any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles")))
+        && super::super::font_reflow_selection(s).is_some()
+    {
+        Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
+    } else {
+        None
+    };
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
@@ -251,6 +260,19 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             }
             // The documents the steps opened are closed again: plug-ins are not told of them.
             s.forget_plugin_opens_since(opens);
+            if let Some((tool, selection, generation)) = font_selection
+                && generation != super::super::fonts::generation()
+                && s.tool_id() == tool
+                && (tool == "eyedropper" || s.tool_options()["editing"] != selection["editing"])
+            {
+                // The Type tool's rollback notice restores its history and offsets when it edits
+                // the original frame again. The next font poll can then reflow that original range.
+                s.active = active;
+                s.set_tool_option("textSelection", &selection);
+                if tool != "eyedropper" {
+                    s.set_tool_option("prevTool", &selection["prevTool"]);
+                }
+            }
             s.notify_text_tool("batch.rollBack");
             s.active = active;
             s.sync_front_profiles();
