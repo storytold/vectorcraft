@@ -237,13 +237,19 @@ fn align_reference(s: &Session, p: &Value, ids: &[NodeId], m: Measure, own: Opti
     Ok((r, true, true))
 }
 
-/// Bounds of the selected ruler guides (each guide is a zero-thickness line), for Align to
-/// Selection when no objects are selected.
+/// Bounds of the selected ruler guides, for Align to Selection when no objects are selected: x from
+/// the first vertical guide to the last, y from the first horizontal guide to the last. An axis
+/// without guides is 0. `None` without a vertical or horizontal guide.
 fn selected_guides_bounds(st: &crate::DocState) -> Option<Rect> {
-    st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i).filter(|g| g.slant().is_none())).fold(None, |acc: Option<Rect>, g| {
-        let r = if g.vertical { Rect::new(g.pos, 0.0, g.pos, 0.0) } else { Rect::new(0.0, g.pos, 0.0, g.pos) };
-        Some(acc.map(|a| a.union(r)).unwrap_or(r))
-    })
+    let span = |vertical: bool| {
+        let guides = st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i));
+        let across = guides.filter(|g| g.slant().is_none() && g.vertical == vertical).map(|g| (g.pos, g.pos));
+        across.reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+    };
+    let (x, y) = (span(true), span(false));
+    x.or(y)?;
+    let ((x0, x1), (y0, y1)) = (x.unwrap_or_default(), y.unwrap_or_default());
+    Some(Rect::new(x0, y0, x1, y1))
 }
 
 fn reference_rect(s: &Session, p: &Value, ids: &[NodeId], m: Measure) -> Result<Rect> {
@@ -387,7 +393,8 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, center: Point, h: Option<&str>, 
     let to = align_to(s, p);
     let move_guides = match to {
         Some("key" | "artboard") => true,
-        Some("selection") => st.selection.is_empty(),
+        // Without a key, an omitted `to` is the selection.
+        None | Some("selection") => st.selection.is_empty(),
         _ => false,
     };
     if !move_guides {
