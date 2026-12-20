@@ -1249,6 +1249,25 @@ mod tests {
     }
 
     #[test]
+    fn candidate_artboards_reuse_the_layers_render_work() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (mut layers, boards, ids) = squares(2, 20.3, None);
+        layers.node_mut(ids[0]).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "threeD.extrude".into(),
+            params: serde_json::json!({"depth": 20.0, "position": "isometricTop"}),
+            visible: true,
+        });
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let first = comparison.difference(boards[0]);
+        assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate");
+        assert!(comparison.layer_renderer.stats.three_d_built > 0, "the first comparison built the solid");
+        comparison.difference(boards[1]);
+        assert_eq!(comparison.difference(boards[0]), first);
+        assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate again");
+        assert_eq!(comparison.layer_renderer.stats.three_d_built, 0, "the solid's geometry was kept between candidates");
+    }
+
+    #[test]
     fn candidate_differences_match_fresh_renderers() {
         let (visible, page, _) = squares(1, 0.0, None);
         let (layers, boards, _) = squares(3, 20.3, Some(1));
