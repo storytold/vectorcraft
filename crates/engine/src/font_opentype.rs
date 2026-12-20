@@ -1236,7 +1236,7 @@ impl Features {
     }
 
     /// Check the preview settings, the italic angle and the metadata, which need no glyph mapping.
-    pub(crate) fn validate_values(&self) -> Result<(), String> {
+    fn validate_variation_values(&self) -> Result<(), String> {
         let mut variation_pairs = BTreeSet::new();
         for sequence in &self.variation_sequences {
             if !craft_font_cmap::is_variation_selector(sequence.selector) || craft_font_cmap::is_variation_selector(sequence.base) {
@@ -1250,6 +1250,11 @@ impl Features {
                 return Err(format!("Duplicate Unicode variation sequence.\n{} U+{:04X}", sequence.base, u32::from(sequence.selector)));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_values(&self) -> Result<(), String> {
+        self.validate_variation_values()?;
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
@@ -1267,6 +1272,22 @@ impl Features {
         self.metadata.validate()
     }
 
+    pub(crate) fn check_variation_mappings(&self, nominal: impl Fn(char) -> bool, named: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.validate_variation_values()?;
+        for sequence in &self.variation_sequences {
+            match &sequence.glyph {
+                Some(name) if !named(name) => {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
+                None if !nominal(sequence.base) && !matches!(sequence.base, ' ' | '\u{a0}') => {
+                    return Err(format!("Map a nominal glyph before declaring a default variation sequence.\n{}", sequence.base));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
         self.validate_values()?;
         let glyph = |s: &str| -> Result<char, String> {
@@ -1275,17 +1296,7 @@ impl Features {
         self.font_metrics.validate(letters.baseline)?;
         let mut plan = Plan { font_metrics: self.font_metrics, ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
-        for sequence in &self.variation_sequences {
-            match &sequence.glyph {
-                Some(name) if !letters.named_glyphs.contains_key(name) => {
-                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
-                }
-                None if !letters.contains_key(&sequence.base) && !matches!(sequence.base, ' ' | '\u{a0}') => {
-                    return Err(format!("Map a nominal glyph before declaring a default variation sequence.\n{}", sequence.base));
-                }
-                _ => {}
-            }
-        }
+        self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
         plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
         // shaper finds it for Hebrew text whenever the font positions marks.

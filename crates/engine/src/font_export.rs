@@ -2,7 +2,7 @@ use crate::cmd::{
     bad, fileio,
     newdoc::{side_error, side_in_range},
 };
-pub use crate::font_audit::{OutlineAudit, OutlineIssue, outline_audit};
+pub use crate::font_audit::{NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
@@ -2348,7 +2348,7 @@ enum FamilyContours {
     Resolved(BezPath),
 }
 
-fn resolved_fill(ch: impl std::fmt::Display, paths: &[(PathData, FillRule)]) -> Result<BezPath, String> {
+pub(crate) fn resolved_fill(ch: impl std::fmt::Display, paths: &[(PathData, FillRule)]) -> Result<BezPath, String> {
     let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
     craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
         .map(|fill| fill.to_bezpath())
@@ -2585,7 +2585,7 @@ fn collect_glyph_shapes<K: Copy + Ord + std::fmt::Display>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GlyphIdentity<'a> {
+pub(crate) enum GlyphIdentity<'a> {
     Nominal(char),
     Named(&'a str),
 }

@@ -495,6 +495,10 @@ Named glyphs retain their separate outlines and advances and may be used by more
 than one sequence. Export TTF, OTF, WOFF or WOFF2 to preserve the Unicode variation
 mappings. The nominal character map remains separate; a named alternate is
 accessible through the declared sequence.
+**Check Outlines** also lists issues on named artboards and variation rules. The
+`document.auditFontOutlines` result includes `namedIssues` and `variationError`
+when applicable.
+
 ### Family styles and named weights
 
 Use the same **Family** for related drawings. Choose **Regular**, **Italic**,

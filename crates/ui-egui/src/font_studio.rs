@@ -1959,7 +1959,7 @@ fn finish_edits_before_glyph_artboards(app: &mut VectorcraftApp, command: &str) 
 
 /// The audit found no issues and every check ran.
 fn audit_passed(audit: &vectorcraft_engine::font_export::OutlineAudit) -> bool {
-    audit.issues.is_empty() && audit.weight_error.is_none() && audit.component_error.is_none()
+    audit.issues.is_empty() && audit.named_issues.is_empty() && audit.variation_error.is_none() && audit.weight_error.is_none() && audit.component_error.is_none()
 }
 
 /// Lists the outline check's findings one glyph per row and returns the artboard to open.
@@ -1978,17 +1978,27 @@ fn show_outline_audit(
             _ => glyphs.push((issue.character, issue.index, vec![issue])),
         }
     }
+    let mut named: Vec<(&str, usize, Vec<&vectorcraft_engine::font_export::NamedOutlineIssue>)> = Vec::new();
+    for issue in &audit.named_issues {
+        match named.last_mut() {
+            Some((name, _, issues)) if *name == issue.glyph => issues.push(issue),
+            _ => named.push((&issue.glyph, issue.index, vec![issue])),
+        }
+    }
+    let total_glyphs = glyphs.len() + named.len();
+    let total_issues = audit.issues.len() + audit.named_issues.len();
     let summary = if audit_passed(audit) {
         Some((Tone::Good, tr("No outline issues found.").to_owned()))
-    } else if glyphs.is_empty() {
+    } else if total_glyphs == 0 {
         // The notices below say which checks could not run.
         None
     } else {
-        Some((Tone::Neutral, format!("{} {}. {} {}.", tr("Glyphs with outline issues"), glyphs.len(), tr("Outline issues"), audit.issues.len())))
+        Some((Tone::Neutral, format!("{} {}. {} {}.", tr("Glyphs with outline issues"), total_glyphs, tr("Outline issues"), total_issues)))
     };
     let mut notices: Vec<_> = summary.into_iter().collect();
     for (error, heading) in [
         (&audit.weight_error, "Correct the weight master rules to compare master contours."),
+        (&audit.variation_error, "Correct the Unicode variation sequence mappings."),
         // The error can come from a recipe, an anchor or custom glyph metrics, and says what to correct.
         (&audit.component_error, "Some checks of the font settings did not finish."),
     ] {
@@ -2008,21 +2018,31 @@ fn show_outline_audit(
     }
     let mut jump = None;
     ui.push_id("outline-audit", |ui| {
-        let range = glyph_page(ui, glyphs.len(), page, lang);
-        for (ch, index, issues) in &glyphs[range] {
-            ui.horizontal_wrapped(|ui| {
-                if glyph_button(ui, *ch, tr("Go to glyph artboard"), true).clicked() {
-                    jump = Some(*index);
-                }
-                let text: Vec<_> = issues
-                    .iter()
-                    .map(|issue| {
+        let range = glyph_page(ui, total_glyphs, page, lang);
+        for row in range {
+            if let Some((ch, index, issues)) = glyphs.get(row) {
+                ui.horizontal_wrapped(|ui| {
+                    if glyph_button(ui, *ch, tr("Go to glyph artboard"), true).clicked() {
+                        jump = Some(*index);
+                    }
+                    let text: Vec<_> = issues.iter().map(|issue| {
                         let message = crate::i18n::tr(lang, &issue.message);
                         if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
-                    })
-                    .collect();
-                ui.label(text.join(" "));
-            });
+                    }).collect();
+                    ui.label(text.join(" "));
+                });
+            } else if let Some((name, index, issues)) = named.get(row - glyphs.len()) {
+                ui.horizontal_wrapped(|ui| {
+                    if Button::new(format!("{name} {}", tr("Go to glyph artboard"))).show(ui).clicked() {
+                        jump = Some(*index);
+                    }
+                    let text: Vec<_> = issues.iter().map(|issue| {
+                        let message = crate::i18n::tr(lang, &issue.message);
+                        if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                    }).collect();
+                    ui.label(text.join(" "));
+                });
+            }
         }
     });
     jump
