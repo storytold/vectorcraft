@@ -1047,6 +1047,36 @@ mod tests {
     }
 
     #[test]
+    fn audit_command_checks_saved_and_explicit_variation_mappings() -> crate::Result<()> {
+        let doc = glyph_doc(
+            &["A", "glyph:A.alt"],
+            vec![shapes::rectangle(Rect::new(100., 100., 300., 300.)), shapes::rectangle(Rect::new(740., 100., 940., 300.))],
+        )?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"variationSequences": [{"base": "A", "selector": "\u{FE01}", "glyph": "A.alt"}]});
+        session.execute("document.setFontSettings", &json!({"family": "Variation Audit", "features": features}))?;
+        assert!(session.execute("document.auditFontOutlines", &json!({}))?["variationError"].is_null());
+        session.edit("Rename alternate", |doc, _| {
+            doc.artboards[1].name = "glyph:A.renamed".into();
+            Ok(())
+        })?;
+        let saved = session.execute("document.auditFontOutlines", &json!({}))?;
+        assert!(saved["variationError"].as_str().is_some_and(|error| error.contains("A.alt")));
+        let explicit = session.execute("document.auditFontOutlines", &json!({"features": {
+            "variationSequences": [{"base": "A", "selector": "\u{FE01}", "glyph": "A.renamed"}]
+        }}))?;
+        assert!(explicit["variationError"].is_null());
+        let missing_base = session.execute("document.auditFontOutlines", &json!({"features": {
+            "variationSequences": [{"base": "Z", "selector": "\u{FE00}"}]
+        }}))?;
+        assert!(missing_base["variationError"].is_string());
+        assert!(session.execute("document.auditFontOutlines", &json!({"features": {}}))?["variationError"].is_null());
+        assert!(session.execute("document.auditFontOutlines", &json!({"features": {"variationSequences": "invalid"}})).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn glyph_filters_reuse_outline_findings_and_weight_master_comparison() -> crate::Result<()> {
         let square = |x: f64| shapes::rectangle(Rect::new(x + 100., 100., x + 300., 300.));
         let doc = glyph_doc(

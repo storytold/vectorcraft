@@ -4780,6 +4780,22 @@ mod tests {
         panel
     }
 
+    #[test]
+    fn check_outlines_reports_draft_variation_mapping_errors() {
+        let mut panel = studio_with_a_clean_glyph();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.features.variation_sequences = vec![vectorcraft_engine::font_export::VariationSequence {
+                base: 'A', selector: '\u{FE01}', glyph: Some("missing".into()),
+            }];
+        }
+        panel.frame();
+        panel.click("Check Outlines");
+        panel.frame();
+        let audit = panel.app().ui.font_studio.as_ref().and_then(|studio| studio.audit.as_ref().map(|(_, audit)| audit.clone()));
+        assert!(audit.and_then(|audit| audit.variation_error).is_some_and(|error| error.contains("missing")));
+        assert!(!panel.shows("No outline issues found."));
+    }
+
     /// Each outline check is announced, also when the report keeps its text.
     #[test]
     fn every_outline_check_is_announced() {
