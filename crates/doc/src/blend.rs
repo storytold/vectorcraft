@@ -3635,6 +3635,31 @@ fn contour_members(n: &Node) -> Vec<NodeId> {
 }
 
 impl Lerp {
+    /// How much this prepared pair holds, counted in anchors, mesh points, gradient stops, width
+    /// points and samples of pen recordings, with 64 for the rest of each pair of objects in it.
+    fn held_points(&self) -> usize {
+        let stops = |p: &Paint| if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 };
+        let own = |n: &Node| {
+            let mesh = if let NodeKind::Mesh(m) = &n.kind { m.points.len() } else { 0 };
+            let rows = n.appearance.items.iter().map(|it| match it {
+                AppearanceItem::Fill(f) => stops(&f.paint),
+                AppearanceItem::Stroke(s) => {
+                    let width = s.profile.as_ref().map_or(0, |p| p.points.len());
+                    let pen = [&s.pressure, &s.tilt, &s.wheel].into_iter().flatten().map(|p| p.points.len()).sum::<usize>();
+                    stops(&s.paint) + width + pen + [&s.bearing, &s.rotation].into_iter().flatten().map(|p| p.points.len()).sum::<usize>()
+                }
+            });
+            mesh + rows.sum::<usize>() + n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum())
+        };
+        let shape = match &self.shape {
+            Shape::Group { children, .. } => children.iter().map(Self::held_points).sum(),
+            Shape::Path { pair, .. } => pair.a.iter().chain(&pair.b).map(|sp| sp.anchors.len()).sum::<usize>(),
+            _ => 0,
+        };
+        let samples = self.profiles.iter().flatten().map(|p| p.samples.len()).sum::<usize>();
+        64 + own(&self.a) + own(&self.b) + shape + samples
+    }
+
     /// Objects a generated step carries from the nearer key, including descendant masks.
     fn step_objects(&self, first: bool) -> usize {
         let base = if first { &self.a } else { &self.b };
@@ -5357,7 +5382,22 @@ fn profile_step_tuples(p: &WidthProfile) -> usize {
     n
 }
 
+/// Whether two width profiles of `points` points together are too short to pass the free tuples,
+/// even with 8 samples from each place to the next and a place at either end for a key without a
+/// profile.
+fn profiles_cost_nothing(points: usize) -> bool {
+    points.saturating_add(2).saturating_mul(8) <= 2 * MAX_BLEND_PROFILE_POINTS
+}
+
+/// Step weight of the width profiles in a step between keys drawn as `a` and `b`, read as the keys
+/// store them.
 fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure)) -> usize {
+    profile_weight(a, b, closure, closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open)
+}
+
+/// [`appearance_profile_weight`], where `folds` says whether an open front key's profile is still
+/// to run out and back against a closed back key. It already does in a pair prepared for its steps.
+fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure), folds: bool) -> usize {
     let stroke_cost = |x: &StrokeLayer, y: &StrokeLayer| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
         let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
@@ -5365,17 +5405,12 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
         // copied whole into every step, and a back key's stroke is hidden in the nearer key's row.
         match painted_against_none(source_paint(x), source_paint(y), 0.5) {
             // An open front key blended with a closed one runs its stroke out and back, doubling it.
-            Some(Side::B) => {
-                let folds = closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open;
-                return profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny });
-            }
+            Some(Side::B) => return profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny }),
             Some(Side::A) => return profile_tuple_weight(nx.max(ny)),
             None => {}
         }
         let sum = nx.saturating_add(ny);
-        // Too few points to pass the free tuples, even with 8 samples from each place to the next
-        // and a place at either end for a key without a profile.
-        if sum.saturating_add(2).saturating_mul(8) <= 2 * MAX_BLEND_PROFILE_POINTS {
+        if profiles_cost_nothing(sum) {
             return 0;
         }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
@@ -5411,7 +5446,6 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
             (Some(x), Some(y)) => stroke_cost(x, y),
             (None, Some(y)) => {
                 let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
-                let folds = closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open;
                 profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny })
             }
             _ => 0,
@@ -5437,6 +5471,136 @@ fn copied_profile_weight(ap: &Appearance) -> usize {
     profile_tuple_weight(tuples)
 }
 
+/// Whether keys `a` and `b` can hold a width profile that costs a step more or less once its stroke
+/// is turned along the pair's contours ([`reorient_strokes`]), so their steps are counted from the
+/// prepared pair. Only strokes of paths turn. Starting a closed contour elsewhere makes at most 8
+/// points of each point and 32 more for each key ([`reorient_profile_points`]). An open contour
+/// against a closed one first runs out and back ([`fold_stroke`]), so it makes at most 16 and 64.
+/// Reversing an open contour only moves its points. False for profiles that stay too short to cost
+/// anything, as the width presets do between closed keys.
+fn turning_can_cost(a: &Node, b: &Node) -> bool {
+    let contours = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    match (&a.kind, &b.kind) {
+        (NodeKind::Group { .. }, _) | (_, NodeKind::Group { .. }) => member_pairs_of(a, b).is_some_and(|pairs| {
+            pairs.into_iter().any(|pair| match pair {
+                (Some(x), Some(y)) => turning_can_cost(x, y),
+                (Some(x), None) | (None, Some(x)) => turning_can_cost(x, x),
+                (None, None) => false,
+            })
+        }),
+        _ if contours(a) && contours(b) => {
+            let keys = [a, b].map(|n| {
+                let strokes = n.appearance.items.iter().filter_map(|it| match it {
+                    AppearanceItem::Stroke(s) => s.profile.as_ref(),
+                    _ => None,
+                });
+                (strokes.fold(0usize, |n, p| n.saturating_add(p.points.len())), StrokeClosure::of(n))
+            });
+            let open = keys.iter().all(|k| k.1 == StrokeClosure::Open);
+            let turned = keys.map(|(points, closure)| match closure {
+                _ if open || points == 0 => points,
+                StrokeClosure::Closed => points.saturating_mul(8).saturating_add(32),
+                StrokeClosure::Open | StrokeClosure::Mixed => points.saturating_mul(16).saturating_add(64),
+            });
+            !profiles_cost_nothing(turned[0].saturating_add(turned[1]))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a closed contour of key `a`, and of key `b`, can start elsewhere in some copy of the pair
+/// ([`PathPair`]): the first key's only where an anchor of it is picked, and the second's also
+/// where it is matched again at each scale. Two keys of one contour each with a pick or a stored
+/// match keep their starts.
+fn can_start_elsewhere(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), stored: Option<&BlendPairMatches>) -> (bool, bool) {
+    let picked = |s: Option<usize>| s.is_some_and(|s| s > 0);
+    let one = |n: &Node| n.path_data().filter(|p| p.subpaths.len() == 1).and_then(|p| p.subpaths.first().cloned());
+    let kept = one(a).zip(one(b)).is_some_and(|(x, y)| {
+        let counts = match_counts([x.anchors.len(), y.anchors.len()]);
+        let winding = [&x, &y].map(|p| (p.area() > 0.0) as i8 - (p.area() < 0.0) as i8);
+        let explicit = [(starts.0, &x), (starts.1, &y)].iter().any(|(s, p)| s.is_some_and(|s| s < p.anchors.len()));
+        explicit
+            || stored.is_some_and(|pair| {
+                pair.layout == [counts]
+                    && pair.members.is_empty()
+                    && matches!(pair.contours.as_slice(), [m] if m.contour == 0
+                        && m.start == 0
+                        && m.picked == [None; 2]
+                        && m.anchors == counts
+                        && counts[0] == counts[1]
+                        && m.winding == Some(winding)
+                        && m.reversed == (winding[0] * winding[1] < 0)
+                        && m.fold.is_none()
+                        && m.parts.is_empty())
+            })
+    });
+    (picked(starts.0), picked(starts.1) || !kept)
+}
+
+/// The most the width profiles in a step between copies of keys `a` and `b` can weigh, at any scale.
+/// A copy scaled unevenly starts its contours at other places along them, so its turned profiles
+/// can need samples that the keys' own do not. `cut`: the keys whose closed contours can start
+/// elsewhere ([`can_start_elsewhere`]).
+fn scaled_profile_weight(a: &Node, b: &Node, cut: (bool, bool)) -> usize {
+    let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
+    let own = appearance_profile_weight(&a.appearance, &b.appearance, closure);
+    let contours = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    if !contours(a) || !contours(b) || !turning_can_cost(a, b) {
+        return own;
+    }
+    let closed = closure == (StrokeClosure::Closed, StrokeClosure::Closed);
+    if closure == (StrokeClosure::Open, StrokeClosure::Open) || (closed && cut == (false, false)) {
+        // Contours that keep their starts can only run the other way, which moves the points of a
+        // profile.
+        let mut reversed = a.appearance.clone();
+        for item in &mut reversed.items {
+            if let AppearanceItem::Stroke(s) = item {
+                s.dash = None;
+                reorient_stroke(s, Orient { reversed: true, closed, ..Orient::default() }, &[]);
+            }
+        }
+        return own.max(appearance_profile_weight(&reversed, &b.appearance, closure));
+    }
+    // Turning samples a profile at up to 8 points for each of its own and up to 256 in all, or keeps
+    // a longer one's own, and adds fewer than 40 where it is cut ([`reorient_profile_points`]).
+    let cut_points = |points: usize| points.max(256.min(points.saturating_mul(8))).saturating_add(40);
+    let turned = |s: Option<&StrokeLayer>, closure: StrokeClosure, cut: bool| match s.and_then(|s| s.profile.as_ref()).map(|p| p.points.len()) {
+        None => 2,
+        Some(points) if closure == StrokeClosure::Closed && !cut => points,
+        Some(points) if closure == StrokeClosure::Closed => cut_points(points),
+        Some(points) => cut_points(points.saturating_add(1).saturating_mul(2)),
+    };
+    let weigh = |x: Option<&StrokeLayer>, y: Option<&StrokeLayer>| {
+        let points = turned(x, closure.0, cut.0).saturating_add(turned(y, closure.1, cut.1));
+        // At most 8 samples from each place to the next, as many as fit 4096, and a second one at
+        // each step ([`unlimited_profile_samples`]).
+        profile_tuple_weight(points.saturating_mul(8).min(points.max(4096).saturating_add(points / 2)))
+    };
+    let turned = if appearance_stacks_match(&a.appearance, &b.appearance) {
+        let rows = a.appearance.items.iter().zip(&b.appearance.items);
+        rows.map(|row| match row {
+            (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) if x.profile.is_some() || y.profile.is_some() => weigh(Some(x), Some(y)),
+            _ => 0,
+        })
+        .fold(0, usize::saturating_add)
+    } else {
+        weigh(a.appearance.stroke(), b.appearance.stroke())
+    };
+    own.max(turned)
+}
+
+/// Which strokes [`StepCount::step`] weighs.
+#[derive(Clone, Copy)]
+enum StepStrokes<'a> {
+    /// The keys' own, where turning them costs nothing.
+    Own,
+    /// Those of the pair prepared for its steps, turned as the steps read them.
+    Turned(&'a Lerp),
+    /// The most a copy of the keys can draw at any scale ([`scaled_profile_weight`]), and the keys
+    /// whose closed contours can start elsewhere in it.
+    Scaled((bool, bool)),
+}
+
 /// Counts the steps blends make in all ([`MAX_BLEND_STEPS`]), each object counted once by its
 /// address while the count runs.
 #[derive(Default)]
@@ -5456,7 +5620,7 @@ impl StepCount {
         }
         let count = match &n.kind {
             NodeKind::Blend { children, spec } if copy => self.most(children, spec),
-            NodeKind::Blend { children, spec } => self.blend(children, spec, Rail::new(children, spec).as_ref()).1,
+            NodeKind::Blend { children, spec } => self.blend(children, spec, Rail::new(children, spec).as_ref(), |_, _| ()).1,
             // Each instance draws the source again.
             NodeKind::Repeat(r) => r.instances(None).saturating_mul(self.nodes(&r.source, copy)),
             _ => {
@@ -5475,46 +5639,74 @@ impl StepCount {
     /// What one step between keys `a` and `b` makes: itself and the steps of the blends in it.
     /// Keys that blend member by member pair as [`member_pairing`] pairs them. For other pairs,
     /// conservatively count the larger of the two keys as a copy, allowing for interpolated profiles.
-    fn step(&mut self, a: &Node, b: &Node) -> usize {
+    fn step(&mut self, a: &Node, b: &Node, strokes: StepStrokes) -> usize {
         let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
         let inner = match member_pairing(a, b) {
             Some((_, pairs)) => {
                 let (ga, gb) = (group_appearance(a), group_appearance(b));
                 // The steps near a key keep its rows, a hidden stroke's profile included.
                 let prof = appearance_profile_weight(ga, gb, closure).max(copied_profile_weight(ga)).max(copied_profile_weight(gb));
+                let member = |k: usize| match strokes {
+                    StepStrokes::Turned(Lerp { shape: Shape::Group { children, .. }, .. }) => {
+                        children.get(k).map_or(StepStrokes::Own, StepStrokes::Turned)
+                    }
+                    StepStrokes::Scaled(cut) => StepStrokes::Scaled(cut),
+                    _ => StepStrokes::Own,
+                };
                 pairs
                     .into_iter()
-                    .map(|(i, j)| match (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
-                        (Some(x), Some(y)) => self.step(x, y).saturating_sub(1),
-                        (Some(x), None) | (None, Some(x)) => self.node(x, true),
-                        (None, None) => 0,
+                    .enumerate()
+                    .map(|(k, (i, j))| match (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j)), member(k)) {
+                        (Some(x), Some(y), strokes) => self.step(x, y, strokes).saturating_sub(1),
+                        (Some(x), None, StepStrokes::Own) | (None, Some(x), StepStrokes::Own) => self.node(x, true),
+                        // A member without a counterpart blends with a collapsed copy of itself.
+                        (Some(x), None, strokes) | (None, Some(x), strokes) => self.step(x, x, strokes).saturating_sub(1),
+                        (None, None, _) => 0,
                     })
                     .fold(prof, usize::saturating_add)
             }
             None => {
-                let prof = appearance_profile_weight(&a.appearance, &b.appearance, closure);
+                let prof = match strokes {
+                    StepStrokes::Own => appearance_profile_weight(&a.appearance, &b.appearance, closure),
+                    StepStrokes::Turned(pair) => profile_weight(&pair.a.appearance, &pair.b.appearance, pair.closure, false),
+                    StepStrokes::Scaled(cut) => scaled_profile_weight(a, b, cut),
+                };
                 self.node(a, true).max(self.node(b, true)).saturating_add(prof.saturating_sub(node_profile_weight(a).max(node_profile_weight(b))))
             }
         };
         inner.saturating_add(1)
     }
 
-    /// What each step between each pair of `keys` makes ([`Self::step`]).
-    fn steps(&mut self, keys: &[Arc<Node>]) -> Vec<usize> {
+    /// What each step between each pair of `keys` makes ([`Self::step`]), `want[i]` of them asked for
+    /// between pair `i`. `keep` gets each pair prepared to weigh its turned strokes, with its place.
+    /// A pair is not prepared when it makes no steps, as it has none asked for or the `inside` steps
+    /// its keys make fill the budget, or when its turned strokes cost nothing.
+    fn steps(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, want: &[usize], inside: usize, mut keep: impl FnMut(usize, Lerp)) -> Vec<usize> {
+        let stored = stored_matches(keys, spec);
         keys.windows(2)
-            .map(|w| match w {
-                [a, b] => self.step(a, b),
+            .enumerate()
+            .map(|(i, w)| match w {
+                [a, b] => {
+                    let drawn = inside < MAX_BLEND_STEPS && want.get(i).is_some_and(|&n| n > 0);
+                    let turned = (drawn && turning_can_cost(a, b)).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                    let made = self.step(a, b, turned.as_ref().map_or(StepStrokes::Own, StepStrokes::Turned));
+                    if let Some(pair) = turned {
+                        keep(i, pair);
+                    }
+                    made
+                }
                 _ => 1,
             })
             .collect()
     }
 
     /// The steps between each pair of keys a blend makes ([`fit_steps`]), and the steps it makes
-    /// in all, its keys' included.
-    fn blend(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> (Vec<usize>, usize) {
+    /// in all, its keys' included. `keep` as in [`Self::steps`].
+    fn blend(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, keep: impl FnMut(usize, Lerp)) -> (Vec<usize>, usize) {
         let inside = self.nodes(keys, false);
-        let each = self.steps(keys);
-        let kept = fit_steps(&requested_steps(keys, spec, rail), &each, inside);
+        let want = requested_steps(keys, spec, rail);
+        let each = self.steps(keys, spec, &want, inside, keep);
+        let kept = fit_steps(&want, &each, inside);
         let total = kept.iter().zip(&each).map(|(&n, &c)| n.saturating_mul(c)).fold(inside, usize::saturating_add);
         (kept, total)
     }
@@ -5523,12 +5715,15 @@ impl StepCount {
     /// with [`most_steps`] between each pair, before rounding.
     fn most(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
         let inside = self.nodes(keys, true);
-        let each = self.steps(keys);
-        let most = keys.windows(2).map(|w| match w {
-            [a, b] => most_steps(a, b, spec.spacing),
+        let stored = stored_matches(keys, spec);
+        let pairs = keys.windows(2).enumerate().map(|(i, w)| match w {
+            [a, b] => {
+                let cut = can_start_elsewhere(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
+                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(most_steps(a, b, spec.spacing))
+            }
             _ => 0,
         });
-        let demand = each.iter().zip(most).map(|(&c, m)| c.saturating_mul(m)).fold(0, usize::saturating_add);
+        let demand = pairs.fold(0, usize::saturating_add);
         inside.saturating_add(demand.min(MAX_BLEND_STEPS.saturating_sub(inside)))
     }
 }
@@ -5537,7 +5732,39 @@ impl StepCount {
 /// spacing asks for, fewer when they and the steps of the blends nested in them would pass
 /// [`MAX_BLEND_STEPS`] ([`blend_expand`] makes these).
 pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
-    StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref()).0
+    StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
+}
+
+/// The steps a blend makes ([`blend_steps`]), with what counting them prepared, so drawing them
+/// ([`blend_expand_with`]) does not turn the keys' strokes again.
+pub(crate) struct CountedBlend {
+    rail: Option<Rail>,
+    /// The steps between each pair of keys.
+    pub(crate) steps: Vec<usize>,
+    /// The pairs of keys the count prepared for their steps, by place, as many as fit
+    /// [`Self::MAX_POINTS`].
+    pairs: HashMap<usize, Lerp>,
+}
+
+impl CountedBlend {
+    /// Most points ([`Lerp::held_points`]) the prepared pairs kept from the count until the steps
+    /// are drawn hold together, so a blend of many or large keys does not hold them all at once.
+    /// Other pairs are prepared again.
+    const MAX_POINTS: usize = 1 << 16;
+
+    pub(crate) fn new(keys: &[Arc<Node>], spec: &BlendSpec) -> Self {
+        let rail = Rail::new(keys, spec);
+        let mut pairs = HashMap::new();
+        let mut room = Self::MAX_POINTS;
+        let keep = |i, pair: Lerp| {
+            if let Some(left) = room.checked_sub(pair.held_points()) {
+                room = left;
+                pairs.insert(i, pair);
+            }
+        };
+        let (steps, _) = StepCount::default().blend(keys, spec, rail.as_ref(), keep);
+        Self { rail, steps, pairs }
+    }
 }
 
 /// Most steps the blends in `n` and its subtree make in all when drawn: a step that copies a
@@ -5667,6 +5894,8 @@ fn same_members(a: &Node, b: &Node, stored: &[[Option<NodeId>; 2]], current: &[[
 /// Prepare a pair of keys and record its matches. If the traversal finds a different layout or
 /// different group members, prepare the entire pair again with fresh matches.
 fn matched_pair<'a>(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), stored: Option<&'a BlendPairMatches>) -> (Lerp, Matcher<'a>) {
+    #[cfg(test)]
+    PREPARED_PAIRS.with(|pairs| pairs.set(pairs.get() + 1));
     let stored = stored.filter(|pair| !pair.layout.is_empty() && !pair.contours.is_empty());
     let mut matcher = stored.map_or_else(Matcher::default, |pair| Matcher::with_stored(&pair.contours));
     let mut lerp = Lerp::matched(a, b, starts, false, &mut matcher);
@@ -5717,12 +5946,18 @@ pub fn blend_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<BlendPairMatch
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
-    blend_expand_with(keys, spec, None).unwrap_or_default()
+    blend_expand_with(keys, spec, None, None).unwrap_or_default()
 }
 
 /// Evaluate with an optional placement budget, charging each key and step before copying it.
-pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: Option<fn(usize) -> bool>) -> Option<Vec<Node>> {
-    if let Some(reserve) = reserve
+/// `counted`: the steps of this blend, when they are already counted and its keys charged.
+pub(crate) fn blend_expand_with(
+    keys: &[Arc<Node>],
+    spec: &BlendSpec,
+    counted: Option<CountedBlend>,
+    reserve: Option<fn(usize) -> bool>,
+) -> Option<Vec<Node>> {
+    if let Some(reserve) = reserve.filter(|_| counted.is_none())
         && !reserve(keys.iter().fold(0usize, |n, k| n.saturating_add(k.count_with_masks())))
     {
         return None;
@@ -5731,8 +5966,7 @@ pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: O
     if k < 2 {
         return Some(keys.iter().map(|n| (**n).clone()).collect());
     }
-    let rail = Rail::new(keys, spec);
-    let (counts, _) = StepCount::default().blend(keys, spec, rail.as_ref());
+    let CountedBlend { rail, steps: counts, mut pairs } = counted.unwrap_or_else(|| CountedBlend::new(keys, spec));
     let stored = stored_matches(keys, spec);
     let mut out = Vec::new();
     for (i, a) in keys.iter().enumerate() {
@@ -5746,7 +5980,8 @@ pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: O
         if n == 0 {
             continue;
         }
-        let (lerp, _) = matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
+        let prepared = pairs.remove(&i);
+        let lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
         let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
         for j in 1..=n {
             // Even position of the step, then where the easing puts its shape and its colours.
@@ -5774,6 +6009,7 @@ pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: O
 #[cfg(test)]
 std::thread_local! {
     static EXPANDED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREPARED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -10218,6 +10454,255 @@ mod tests {
         let (x, y) = (dense(60, 5.0), dense(61, 5.0));
         assert_eq!(weight(&x, &y), 0);
         assert_eq!(profile_tuple_weight(PreparedProfile::new(Some(&x), Some(&y), None).samples.len()), 0);
+    }
+
+    /// A closed square in a row of keys, its stroke's width profile started at `start`.
+    fn profiled_square(i: usize, profile: &WidthProfile, start: f64) -> Node {
+        let x = 100.0 * i as f64;
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        let stroke = appearance.stroke_mut().unwrap();
+        stroke.profile = Some(profile.clone());
+        stroke.profile_start = start;
+        Node::path(NodeId(i as u64 + 1), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance)
+    }
+
+    /// `count` width points evenly along a path, every other one twice as wide.
+    fn zigzag_profile(count: usize) -> WidthProfile {
+        WidthProfile { points: (0..count).map(|i| (i as f64 / (count - 1) as f64, 1.0 + (i % 2) as f64, 1.0)).collect() }
+    }
+
+    /// 1000 steps between each pair of keys, every other key started at its second anchor.
+    fn turned_spec(keys: usize) -> BlendSpec {
+        BlendSpec { spacing: BlendSpacing::Steps(1000), starts: (0..keys).map(|i| Some((i % 2) as u32)).collect(), ..Default::default() }
+    }
+
+    /// The width points of the first step between `a` and `b`, each started where `turned_spec`
+    /// starts it.
+    fn turned_step_points(a: &Node, b: &Node) -> usize {
+        Lerp::new(a, b, (Some(0), Some(1))).at(0.5).appearance.stroke().unwrap().profile.as_ref().unwrap().points.len()
+    }
+
+    /// What one step between each pair of `keys` is charged, itself included.
+    fn step_costs(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
+        StepCount::default().steps(keys, spec, &vec![1; keys.len() - 1], 0, |_, _| ())
+    }
+
+    /// A key started elsewhere gets width points where its profile is cut, and each step samples
+    /// between them. Profiles that cost nothing unturned are charged for these.
+    #[test]
+    fn the_step_budget_counts_the_points_a_turned_key_gains() {
+        let keys: Vec<Arc<Node>> = (0..5).map(|i| Arc::new(profiled_square(i, &zigzag_profile(100), 0.0))).collect();
+        let cost = 1 + profile_tuple_weight(turned_step_points(&keys[0], &keys[1]));
+        assert_eq!(appearance_profile_weight(&keys[0].appearance, &keys[1].appearance, (StrokeClosure::Closed, StrokeClosure::Closed)), 0);
+        assert!(cost > 40, "{cost}");
+        let spec = turned_spec(5);
+        let share = MAX_BLEND_STEPS * 1000 / (4000 * cost);
+        assert!(share < 1000, "{share}");
+        assert_eq!(blend_steps(&keys, &spec), vec![share; 4]);
+        assert_eq!(blend_expand(&keys, &spec).len(), 5 + 4 * share);
+        // Started alike, the keys' points stay at the same places and every step is kept.
+        assert_eq!(blend_steps(&keys, &BlendSpec { starts: vec![], ..spec.clone() }), vec![1000; 4]);
+
+        // Members of a group are charged the same, as are a member without a counterpart (a group is
+        // not shared) and a path that blends to every member of a group.
+        let group = |members: Vec<Node>| Arc::new(Node::group(NodeId(90), members.into_iter().map(Arc::new).collect()));
+        let groups: Vec<Arc<Node>> = keys.iter().map(|k| group(vec![(**k).clone()])).collect();
+        assert_eq!(step_costs(&groups, &spec), vec![cost; 4]);
+        fn drawn_weight(n: &Node) -> usize {
+            let own = n.appearance.stroke().and_then(|s| s.profile.as_ref()).map_or(0, |p| profile_tuple_weight(p.points.len()));
+            own + n.children().into_iter().flatten().map(|c| drawn_weight(c)).sum::<usize>()
+        }
+        let long = profiled_square(4, &zigzag_profile(2 * MAX_BLEND_PROFILE_POINTS), 0.0);
+        assert_eq!(node_profile_weight(&long), 0);
+        let nested = |n: Node| (*group(vec![n])).clone();
+        let alone = [group(vec![nested((*keys[0]).clone())]), group(vec![nested((*keys[1]).clone()), nested(long)])];
+        let shared = [keys[0].clone(), group(vec![(*keys[1]).clone(), (*keys[2]).clone()])];
+        for (pair, weight) in [(alone, 1), (shared, cost - 1)] {
+            let drawn = drawn_weight(&Lerp::new(&pair[0], &pair[1], (None, Some(5))).at(0.5));
+            assert_eq!(drawn, weight);
+            assert_eq!(step_costs(&pair, &BlendSpec { starts: vec![None, Some(5)], ..spec.clone() }), vec![1 + drawn]);
+        }
+    }
+
+    /// A step that copies a blend of turned keys is charged for the steps of that copy at any scale:
+    /// width points that line up in the blend itself can be apart in a copy scaled unevenly.
+    #[test]
+    fn a_copied_blend_of_turned_keys_is_charged_for_any_scale() {
+        for count in [4, 10, 40, 101, 400, 1200] {
+            // The places of 101 points line up where the second key's start cuts them.
+            let inner = |i: usize| {
+                let children = (0..2).map(|j| Arc::new(profiled_square(10 * i + j, &zigzag_profile(count), 0.0))).collect();
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(20), ..turned_spec(2) };
+                Arc::new(Node::new(NodeId(100 + i as u64), NodeKind::Blend { children, spec: Box::new(spec) }))
+            };
+            let blend = inner(1);
+            let charged = step_costs(&[blend.clone(), inner(2)], &BlendSpec::default())[0];
+            assert!(count > 4 || charged == 21, "a few points cost nothing at any scale: {charged}");
+            for wide in [1.0, 1.7, 3.0] {
+                let mut copy = (*blend).clone();
+                copy.transform(Affine::scale_non_uniform(wide, 1.0), false);
+                let keys = copy.children().unwrap();
+                let made = 1 + 20 * (1 + profile_tuple_weight(turned_step_points(&keys[0], &keys[1])));
+                assert!(made <= charged, "{count} points {wide} times as wide: {made} > {charged}");
+            }
+        }
+    }
+
+    /// A copied blend whose closed keys start at their own first anchors at every scale, by a pick
+    /// or by the match stored when it was made, is not charged for points no copy gains.
+    #[test]
+    fn a_copied_blend_of_keys_that_keep_their_starts_is_charged_for_its_own_points() {
+        let charged = |spec: &dyn Fn(&[Arc<Node>]) -> BlendSpec| {
+            let inner = |i: usize| {
+                let children: Vec<_> = (0..2).map(|j| Arc::new(profiled_square(10 * i + j, &zigzag_profile(101), 0.0))).collect();
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(20), ..spec(&children) };
+                Arc::new(Node::new(NodeId(100 + i as u64), NodeKind::Blend { children, spec: Box::new(spec) }))
+            };
+            step_costs(&[inner(1), inner(2)], &BlendSpec::default())[0]
+        };
+        assert_eq!(charged(&|_| BlendSpec { starts: vec![Some(0), Some(0)], ..Default::default() }), 21);
+        assert_eq!(charged(&|keys| BlendSpec { matches: blend_matches(keys, &BlendSpec::default()), ..Default::default() }), 21);
+        // A pick past the anchors is no pick, and without either the keys are matched at each scale.
+        assert!(charged(&|_| BlendSpec { starts: vec![Some(9), None], ..Default::default() }) > 21);
+        assert!(charged(&|_| BlendSpec::default()) > 21);
+    }
+
+    /// Open keys can only be reversed. Even points stay at the same places then and cost nothing in
+    /// a copied blend, while uneven ones are charged for the samples between them.
+    #[test]
+    fn a_copied_blend_of_open_keys_is_charged_for_either_direction() {
+        let uneven = WidthProfile { points: zigzag_profile(128).points.iter().map(|&(t, l, r)| (t * t, l, r)).collect() };
+        for (profile, even) in [(zigzag_profile(128), true), (uneven, false)] {
+            let inner = |i: usize| {
+                let open = |j: usize| {
+                    let mut key = profiled_square(10 * i + j, &profile, 0.0);
+                    if let NodeKind::Path { path, .. } = &mut key.kind {
+                        path.subpaths[0].closed = false;
+                    }
+                    Arc::new(key)
+                };
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(20), ..Default::default() };
+                Arc::new(Node::new(NodeId(100 + i as u64), NodeKind::Blend { children: vec![open(0), open(1)], spec: Box::new(spec) }))
+            };
+            let charged = step_costs(&[inner(1), inner(2)], &BlendSpec::default())[0];
+            assert_eq!(charged == 21, even, "{charged}");
+        }
+    }
+
+    /// Starting keys elsewhere can also bring their profiles to different starts, which are thinned
+    /// to fewer points than the keys' own places would make: every step is then kept.
+    #[test]
+    fn the_step_budget_keeps_every_step_when_turning_thins_the_profiles() {
+        let mut smooth = zigzag_profile(MAX_BLEND_PROFILE_POINTS);
+        WidthProfile::snap_seam(&mut smooth.points);
+        let own = zigzag_profile(MAX_BLEND_PROFILE_POINTS);
+        let keys: Vec<Arc<Node>> = (0..3).map(|i| Arc::new(profiled_square(i, if i % 2 == 0 { &own } else { &smooth }, 0.25))).collect();
+        assert_eq!(profile_tuple_weight(turned_step_points(&keys[0], &keys[1])), 0);
+        let spec = turned_spec(3);
+        assert!(blend_steps(&keys, &BlendSpec { starts: vec![], ..spec.clone() })[0] < 1000, "started alike, the samples between are charged");
+        assert_eq!(blend_steps(&keys, &spec), vec![1000; 2]);
+    }
+
+    /// Drawing a blend prepares each pair of keys once, the count of its steps included, also when
+    /// the caller is charged for the steps before they are made. Counting the steps of keys whose
+    /// width profiles are too short to cost anything prepares none.
+    #[test]
+    fn drawing_a_blend_of_turned_keys_prepares_each_pair_once() {
+        let prepared = |run: &dyn Fn()| {
+            PREPARED_PAIRS.with(|pairs| pairs.set(0));
+            run();
+            PREPARED_PAIRS.with(std::cell::Cell::get)
+        };
+        let keys = |profile: &WidthProfile| (0..3).map(|i| Arc::new(profiled_square(i, profile, 0.0))).collect::<Vec<_>>();
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..turned_spec(3) };
+        let dense = keys(&zigzag_profile(100));
+        let blend = Node::new(NodeId(9), NodeKind::Blend { children: dense.clone(), spec: Box::new(spec.clone()) });
+        assert_eq!(prepared(&|| assert_eq!(blend_steps(&dense, &spec), vec![4, 4])), 2);
+        assert_eq!(prepared(&|| assert_eq!(blend_expand(&dense, &spec).len(), 11)), 2);
+        let charged = std::cell::Cell::new(0);
+        let charge = |cost: usize| {
+            charged.set(charged.get() + cost);
+            true
+        };
+        let hooks = crate::live::Hooks { reserve: Some(&charge), ..Default::default() };
+        assert_eq!(prepared(&|| assert_eq!(crate::live::expanded_group_hooks(&blend, hooks).children().unwrap().len(), 11)), 2);
+        assert!(charged.get() >= 11, "{}", charged.get());
+        let lens = keys(&WidthProfile::lens());
+        assert_eq!(prepared(&|| assert_eq!(blend_steps(&lens, &spec), vec![4, 4])), 0);
+        assert_eq!(profile_tuple_weight(turned_step_points(&lens[0], &lens[1])), 0);
+        // Pairs that make no steps are not prepared: none asked for, or no room beside the keys' own.
+        let far = BlendSpec { spacing: BlendSpacing::Distance(500.0), ..spec.clone() };
+        assert_eq!(prepared(&|| assert_eq!(blend_expand(&dense, &far).len(), 3)), 0);
+        assert_eq!(prepared(&|| drop(StepCount::default().steps(&dense, &spec, &[4, 4], MAX_BLEND_STEPS, |_, _| ()))), 0);
+        // A caller without room for the keys prepares none.
+        let refuse = |cost| cost == 0;
+        let hooks = crate::live::Hooks { reserve: Some(&refuse), ..Default::default() };
+        assert_eq!(prepared(&|| assert_eq!(crate::live::expanded_group_hooks(&blend, hooks).children().unwrap().len(), 0)), 0);
+        // Nor does one whose placement budget has no room for them, and the keys are charged to that
+        // budget once.
+        let hooks = crate::live::Hooks { reserve: Some(&|_| true), ..Default::default() };
+        let placed = |mut left: usize, hooks: crate::live::Hooks| {
+            let expand = || (crate::live::expanded_group_hooks(&blend, hooks).children().unwrap().len(), 0);
+            let made = crate::live::with_placement_work(&mut left, expand).map(|(made, _)| made);
+            (made, left)
+        };
+        assert_eq!(prepared(&|| assert_eq!(placed(2, hooks).0, None)), 0);
+        assert_eq!(placed(64, hooks).0, Some(11));
+        assert_eq!(placed(64, hooks), placed(64, crate::live::Hooks::default()));
+        // The pairs kept between the count and the steps hold a limited number of points together.
+        let pairs = 300;
+        let many: Vec<_> = (0..=pairs).map(|i| Arc::new(profiled_square(i, &zigzag_profile(200), 0.0))).collect();
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..turned_spec(many.len()) };
+        let kept = CountedBlend::new(&many, &spec).pairs;
+        assert!(kept.values().map(Lerp::held_points).sum::<usize>() <= CountedBlend::MAX_POINTS);
+        assert!(!kept.is_empty() && kept.len() < pairs, "{}", kept.len());
+        assert_eq!(prepared(&|| assert_eq!(blend_expand(&many, &spec).len(), 2 * pairs + 1)), 2 * pairs - kept.len());
+        // A pen recording counts, so a pair with a recording too long to hold is prepared again.
+        let mut pen = (*dense[1]).clone();
+        let samples = (0..=CountedBlend::MAX_POINTS).map(|i| (i as f64 / CountedBlend::MAX_POINTS as f64, 1.0)).collect();
+        pen.appearance.stroke_mut().unwrap().pressure = Some(PressureProfile { points: samples });
+        let keys = [dense[0].clone(), Arc::new(pen)];
+        assert!(CountedBlend::new(&keys, &turned_spec(2)).pairs.is_empty());
+    }
+
+    /// The profile of an open key against a closed one, which already runs out and back in the
+    /// prepared pair, is charged for those points once.
+    #[test]
+    fn a_folded_profile_is_charged_once() {
+        let mut back = profiled_square(0, &zigzag_profile(2), 0.0);
+        let stroke = back.appearance.stroke_mut().unwrap();
+        stroke.paint = Paint::None;
+        stroke.profile = None;
+        let points = 3 * MAX_BLEND_PROFILE_POINTS;
+        let mut front = profiled_square(1, &zigzag_profile(points), 0.0);
+        if let NodeKind::Path { path, .. } = &mut front.kind {
+            path.subpaths[0].closed = false;
+        }
+        let step = Lerp::new(&back, &front, (None, None)).at(0.5);
+        let drawn = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        assert!((2 * points..2 * points + 100).contains(&drawn), "{drawn}");
+        let cost = profile_tuple_weight(drawn);
+        assert_eq!(step_costs(&[Arc::new(back), Arc::new(front)], &BlendSpec::default()), vec![1 + cost]);
+    }
+
+    /// A short profile of an open key gains points both when it runs out and back against a closed
+    /// key and when that key's start cuts it, which together can cost something.
+    #[test]
+    fn a_short_folded_profile_is_charged_for_the_points_it_gains() {
+        let mut closed = profiled_square(0, &zigzag_profile(2), 0.0);
+        closed.appearance.stroke_mut().unwrap().profile = None;
+        let profile = WidthProfile { points: (1..=7).map(|i| (f64::from(i) / 8.0, 1.0 + f64::from(i % 2), 1.0)).collect() };
+        let mut open = profiled_square(1, &profile, 0.0);
+        // Its ends are away from the closed key's start, so the folded path starts along it.
+        if let NodeKind::Path { path, .. } = &mut open.kind {
+            let around = [(110.0, 10.0), (110.0, 0.0), (100.0, 0.0), (100.0, 10.0), (109.0, 10.0)];
+            *path = PathData::single(SubPath::polyline(&around.map(Point::from), false));
+        }
+        let step = Lerp::new(&closed, &open, (None, None)).at(0.5);
+        let drawn = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        let cost = profile_tuple_weight(drawn);
+        assert!(cost > 0, "{drawn}");
+        assert_eq!(step_costs(&[Arc::new(closed), Arc::new(open)], &BlendSpec::default()), vec![1 + cost]);
     }
 
     #[test]
