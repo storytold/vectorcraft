@@ -21497,7 +21497,11 @@ click when the pointer went no farther during the drag.
 With `pickColorFrom` `swatches`, the run takes the current fill as its stroke. The tool sends `openFilledAsClosed`,
 `pickColorFrom`, the gap length (`gap`, 0 with Gap Detection off) and, for such a click, `splitStroke: true` with
 `shapeBuilder.merge`, which takes them all as params, and `shapeBuilder.regions` takes `openFilledAsClosed` and `gap`.
-`shapeBuilder.merge` with `splitStroke` returns the run's id as `split`.
+`shapeBuilder.merge` with `splitStroke` returns the run's id as `split`. A closed path that crosses itself is cut along
+its own outline, so each area its lines enclose is a region, and a merge keeps its lines outside the merged regions.
+When the selected paths have more than 65,536 segments together, a path's own crossings do not divide its filled area.
+What is left of a path whose outline winds round its areas in more than 256 different ways keeps its filled area, but
+not its own lines between the areas past that many. The reply then has a `warning`.
 
 ```json
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"shapeBuilder","values":{"selection":"straightLine","pickColorFrom":"swatches"}}}}
