@@ -73,6 +73,7 @@ pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod kept_patterns;
 mod readout;
 
 pub use context::{
@@ -82,6 +83,7 @@ pub use context::{
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
+pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).

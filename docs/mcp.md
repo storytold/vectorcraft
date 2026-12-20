@@ -10021,6 +10021,10 @@ swatch in the library panel does). The pattern libraries Geometric Patterns (`ge
 (`optical-effects`: VectorCraft's own black wave, ring, warped-check, pinched-stripe, chevron and lens tiles),
 category `patterns`, hold pattern swatches drawn in code; adding one also adds its pattern, as pasting art painted with it does
 (the same pattern the document has is reused, and a name another pattern or swatch has gets a number).
+New art takes no pattern that the document in front lacks. After an `edit.undo` that removes the pattern, or a switch to
+a document without it, the fill or stroke for new art is the last one before it that the document can draw (no paint
+when there was none). `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
+chosen, or taken from a selected object, in the meantime.
 `swatch.resetDefaults {replace?}` brings back the missing default swatches.
 
 ```json

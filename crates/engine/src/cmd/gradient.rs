@@ -1473,11 +1473,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             }) {
                 s.remember_paint(&shown);
             }
-            if stroke {
-                s.paint.stroke = new_default;
-            } else {
-                s.paint.fill = new_default;
-            }
+            s.paint.choose(!stroke, new_default);
         }
         return Ok(json!({"ids": type_paths.iter().filter(|id| rows.contains_key(*id)).map(|i| i.0).collect::<Vec<_>>()}));
     }
@@ -1574,11 +1570,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(shown) = shown {
         s.remember_paint(&shown);
     }
-    if stroke {
-        s.paint.stroke = new_default;
-    } else {
-        s.paint.fill = new_default;
-    }
+    s.paint.choose(!stroke, new_default);
     Ok(answer)
 }
 
