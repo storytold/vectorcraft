@@ -98,9 +98,9 @@ pub struct RenderOptions {
     pub smooth_images: bool,
     /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
     /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
-    /// images are. Images stacked on one pixel grid follow their stack's rule either way. The
-    /// import's page checks turn it off: the page they compare with draws a PostScript image mask
-    /// as a plain image, which is smoothed.
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way.
+    /// Import comparison can pair an editable mask with a flattened image; it turns this off
+    /// to sample both representations consistently.
     pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).

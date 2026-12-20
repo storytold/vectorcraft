@@ -305,6 +305,105 @@ fn docked_toolbars_and_strips_replay_until_the_tool_changes() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// The floating window of the Pen group's strip and the rects of the tool buttons drawn inside it in the last frame,
+/// top to bottom and left to right.
+fn pen_strip(h: &Harness) -> (Rect, Vec<Rect>) {
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "pen");
+    let window = crate::panel_docking::layout_of(&h.app.ui).location(&strip).ok().and_then(|l| l.floating).expect("the Pen strip floats");
+    let buttons = h.nodes.iter().filter_map(|(_, node)| {
+        let b = node.bounds()?;
+        let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+        let tool = vectorcraft_tools::catalog::all_tools().any(|tool| node.label() == Some(tl!(tool.label)));
+        (tool && node.role() == egui::accesskit::Role::Button && window.contains(rect.center())).then_some(rect)
+    });
+    let mut buttons: Vec<Rect> = buttons.collect();
+    buttons.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    (window, buttons)
+}
+
+/// How many tools the Tools panel's Pen group has.
+fn pen_tools(h: &Harness) -> usize {
+    crate::toolbar::slots(&h.app).iter().find(|(_, tools)| tools.first() == Some(&"pen")).expect("the toolbar has a Pen group").1.len()
+}
+
+/// Whether `buttons` lie side by side in one row, left to right, without overlapping, inside `window`.
+fn in_one_row(window: Rect, buttons: &[Rect]) -> bool {
+    buttons.windows(2).all(|pair| (pair[0].top() - pair[1].top()).abs() < 0.5 && pair[0].right() <= pair[1].left())
+        && buttons.iter().all(|b| window.contains_rect(*b))
+}
+
+/// Whether `buttons` lie one under another in one column, top to bottom, without overlapping, inside `window`.
+fn in_one_column(window: Rect, buttons: &[Rect]) -> bool {
+    buttons.windows(2).all(|pair| (pair[0].left() - pair[1].left()).abs() < 0.5 && pair[0].bottom() <= pair[1].top())
+        && buttons.iter().all(|b| window.contains_rect(*b))
+}
+
+/// With User Interface › Torn-Off Tool Groups in a Row on, a group torn off the Tools panel opens as one row of its
+/// tools in a window wider than it is tall; off, as one column. A strip already open keeps its layout when the
+/// preference changes, and the next tear-off follows the preference.
+#[test]
+fn a_torn_off_group_opens_in_a_row_under_the_preference() {
+    let mut h = settled();
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    h.frames(15);
+    let (window, column) = pen_strip(&h);
+    assert_eq!(column.len(), pen_tools(&h), "the Pen strip shows its group's tools: {column:?}");
+    assert!(in_one_column(window, &column), "off, the strip is a column: {window:?} {column:?}");
+    let last = column[column.len() - 1];
+    assert!(window.bottom() - last.bottom() < last.height(), "the window ends under the last tool, with no empty room: {window:?} {last:?}");
+
+    pref(&mut h, "toolStripsInRow", json!(true));
+    h.frames(15);
+    let (window, kept) = pen_strip(&h);
+    assert_eq!(kept.len(), column.len(), "the open strip keeps its tools");
+    assert!(in_one_column(window, &kept), "the open strip keeps its column: {kept:?}");
+
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": false}));
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    h.frames(15);
+    let (window, row) = pen_strip(&h);
+    assert_eq!(row.len(), column.len(), "the row shows every tool of the group");
+    assert!(in_one_row(window, &row), "on, the strip is a row: {window:?} {row:?}");
+    assert!(window.width() > window.height(), "the window fits the row: {window:?}");
+
+    // Off again, the row stays, also when it hides and shows with the Tools panel; a new tear-off is a column.
+    pref(&mut h, "toolStripsInRow", json!(false));
+    for shown in [false, true] {
+        crate::toolbar::set_shown(&mut h.app, shown);
+        h.frames(15);
+    }
+    let (window, kept) = pen_strip(&h);
+    assert_eq!(kept.len(), row.len(), "the row keeps its tools");
+    assert!(in_one_row(window, &kept), "the open strip keeps its row: {window:?} {kept:?}");
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": false}));
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    h.frames(15);
+    let (window, column) = pen_strip(&h);
+    assert_eq!(column.len(), row.len(), "the column shows every tool of the group");
+    assert!(in_one_column(window, &column), "off again, a new strip is a column: {window:?} {column:?}");
+}
+
+/// A group dragged off its flyout by the tear-off bar follows the preference too, and the strip follows the held press.
+#[test]
+fn a_group_dragged_off_its_flyout_opens_in_a_row_under_the_preference() {
+    let mut h = settled();
+    pref(&mut h, "toolStripsInRow", json!(true));
+    h.frames(2);
+    let pen = h.named("Pen Tool", egui::accesskit::Role::Button).expect("the Tools panel shows the Pen tool").center();
+    h.frame(vec![Event::PointerMoved(pen), button(pen, true)]);
+    h.frames(20);
+    h.frame(vec![button(pen, false)]);
+    h.frames(2);
+    let bar = h.named("Tear Off Group", egui::accesskit::Role::Button).expect("the held press opens the flyout").center();
+    let drop = h.canvas().center();
+    h.drag(bar, drop);
+    h.frames(15);
+    let (window, row) = pen_strip(&h);
+    assert_eq!(row.len(), pen_tools(&h), "the strip shows its group's tools: {row:?}");
+    assert!(in_one_row(window, &row), "the strip is a row: {window:?} {row:?}");
+    assert!(window.distance_to_pos(drop) < row[0].height(), "the strip follows the press to {drop:?}: {window:?}");
+}
+
 /// After each of a long series of changes in a mixed order, the replayed rail is what a fresh run shows, in every frame:
 /// with the replay audit on, a frame that would replay the rail runs it too and compares the two.
 #[test]
