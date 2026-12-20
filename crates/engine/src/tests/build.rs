@@ -90,15 +90,12 @@ fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
         let r = s.execute("shapeBuilder.merge", &params).unwrap();
         assert_eq!(r["regions"], 1);
         if n > 256 {
-            assert_eq!(
-                r["warnings"],
-                json!(["Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times."])
-            );
+            assert_eq!(r["warning"], "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.");
             s.execute("edit.undo", &json!({})).unwrap();
             let ui = s.apply_actions(vec![vectorcraft_tools::Action::Exec("shapeBuilder.merge".into(), params)]).unwrap();
-            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warnings"][0].as_str())));
+            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warning"].as_str())));
         } else {
-            assert!(r.get("warnings").is_none());
+            assert!(r.get("warning").is_none());
         }
     }
 }

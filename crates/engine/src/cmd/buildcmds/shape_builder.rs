@@ -187,7 +187,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         out["split"] = json!(e.0);
     }
     if winding_limited {
-        out["warnings"] = json!([WINDING_WARNING]);
+        out["warning"] = json!(WINDING_WARNING);
     }
     Ok(out)
 }

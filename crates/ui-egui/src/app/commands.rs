@@ -20,7 +20,6 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// template and Revert replies list import and color-policy warnings. Link updates and paste commands list
 /// image and swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width
 /// Tab Titles setting. Direct saves include warnings from the save and any omitted draft.
-/// Shape Builder warns when the remaining artwork loses edges at the winding level limit.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -33,7 +32,6 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.revert"
             | "links.update"
             | "prefs.import"
-            | "shapeBuilder.merge"
     ) || id.starts_with("edit.paste")
     {
         warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
@@ -63,15 +61,7 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
 #[test]
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
-    for id in [
-        "cut.export",
-        "file.newProfiles.applyDefaults",
-        "links.update",
-        "edit.paste",
-        "edit.pasteInPlace",
-        "edit.pasteOnAllArtboards",
-        "shapeBuilder.merge",
-    ] {
+    for id in ["cut.export", "file.newProfiles.applyDefaults", "links.update", "edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
         assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["Preview warning", "Profile warning", "Font warning"], id)));
     }
 }

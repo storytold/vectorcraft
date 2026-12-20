@@ -924,7 +924,8 @@ fn windings_measure_each_point_against_the_segments_level_with_it() {
         );
         let middles: Vec<Option<Point>> = (0..n).rev().map(|k| Some(point(5.0, k as f64 * 20.0 + 5.0))).collect();
         let before = WINDING_SEGMENTS.with(std::cell::Cell::get);
-        assert!(windings(&squares.to_bezpath(), &middles).iter().all(|w| w.is_some_and(|w| w != 0)));
+        let outline = squares.to_bezpath();
+        assert_eq!(windings(&outline, &middles), middles.iter().map(|p| p.map(|p| outline.winding(p))).collect::<Vec<_>>());
         let measured = WINDING_SEGMENTS.with(std::cell::Cell::get) - before;
         assert!(measured <= 5 * n, "{measured} candidates for {n} squares (row={row})");
     }
