@@ -2282,14 +2282,14 @@ fn stands_in_for_group(lone: &Node, group: &Node) -> bool {
 
 /// The indexes of the members of key `n` that a [`member_pairing`] pairs, in stacking order. The
 /// members of a group that a step must not draw are left out: hidden ones, guides and the original
-/// shapes a Shaper group keeps. A clipping group counts every member, so its first stays its clip.
+/// shapes a Shaper group keeps. An Image Trace object's view is for the screen only, so its hidden
+/// source image is left out in every view. A clipping group counts every member, so its first
+/// stays its clip.
 fn paired_members(n: &Node) -> Vec<usize> {
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
-            // The drawn children are some of `children`, in the same order.
-            let mut drawn = n.drawn_children().peekable();
-            let takes_part = |c: &Arc<Node>| drawn.next_if(|d| Arc::ptr_eq(d, c)).is_some() && !c.is_guide();
-            children.iter().map(takes_part).enumerate().filter_map(|(i, part)| part.then_some(i)).collect()
+            let sources = children.len().saturating_sub(n.editing_children().len());
+            children.iter().enumerate().skip(sources).filter(|(_, c)| c.visible && !c.is_guide()).map(|(i, _)| i).collect()
         }
         _ => (0..members_of(n)).collect(),
     }
@@ -2310,12 +2310,19 @@ fn member_group(n: &Node) -> Node {
 /// only the other group has grows from: the center of the whole group when it clips or none does.
 fn members_center(n: &Node) -> Point {
     let drawn = match &n.kind {
-        NodeKind::Group { clip: false, .. } => {
-            paired_members(n).into_iter().filter_map(|i| member_node(n, i)).fold(None, |r, m| craft_geom::union_opt(r, m.geometric_bounds()))
-        }
+        NodeKind::Group { clip: false, .. } => members_box(n),
         _ => None,
     };
     drawn.map_or_else(|| center_of(n), |r| r.center())
+}
+
+/// The geometric box of `n`, which measures only the members that take part ([`paired_members`])
+/// of each group in it that does not clip.
+fn members_box(n: &Node) -> Option<Rect> {
+    if !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+        return n.geometric_bounds();
+    }
+    paired_members(n).into_iter().filter_map(|i| member_node(n, i)).fold(None, |r, m| craft_geom::union_opt(r, members_box(m)))
 }
 
 /// The members of key `n` in a [`member_pairing`]: its children when it is a group, else `n`.
@@ -9869,7 +9876,8 @@ mod tests {
         for (key, seen) in [(&unseen, &line), (&line, &line)] {
             assert_eq!(Lerp::new(&other, key, (None, None)).at(0.75), Lerp::new(&other, seen, (None, None)).at(0.75));
         }
-        // An Image Trace group keeps its source image hidden, and draws it when its view shows it.
+        // Printing and exports draw the traced shapes whatever the view of an Image Trace group is,
+        // so they pair in every view, without the hidden source image.
         let source = crate::ImageObject {
             key: "source".into(),
             width: 2,
@@ -9882,9 +9890,9 @@ mod tests {
         let mut source = Node::new(NodeId(4), NodeKind::Image(Box::new(source)));
         source.visible = false;
         let mut trace = group_of(vec![source, line.clone()]);
-        for (view, want) in [("tracingResult", vec![1]), ("split", vec![0, 1])] {
-            trace.extras_mut().trace = Some(Box::new(serde_json::json!({ "view": view })));
-            assert_eq!(paired_members(&trace), want, "{view}");
+        for view in crate::TraceView::ALL {
+            trace.extras_mut().trace = Some(Box::new(serde_json::json!({ "view": view.id() })));
+            assert_eq!(paired_members(&trace), [1], "{view:?}");
         }
         // A member with no counterpart grows out of the center of the members that are drawn.
         let mut far = filled_square(900.0, 900.0, 10.0);
@@ -9892,7 +9900,10 @@ mod tests {
         let two = group_of(vec![line.clone(), line.clone()]);
         let inner = group_of(vec![filled_square(200.0, 0.0, 10.0)]);
         let step = |one: Vec<Node>| Lerp::new(&two, &group_of(one), (None, None)).at(0.75);
-        assert_eq!(step(vec![inner.clone(), far]), step(vec![inner]));
+        assert_eq!(step(vec![inner.clone(), far.clone()]), step(vec![inner.clone()]));
+        // That holds for a member hidden deeper in the group as well.
+        let with_far = group_of(vec![filled_square(200.0, 0.0, 10.0), far]);
+        assert_eq!(members_center(&group_of(vec![with_far])), members_center(&group_of(vec![inner])));
         // A group that draws nothing has no member to pair with the line.
         let undrawn = group_of(vec![hidden]);
         assert!(member_pairing(&undrawn, &line).is_none());
