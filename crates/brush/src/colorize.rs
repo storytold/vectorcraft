@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Paint, hsb_to_rgb};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
 
 use crate::Colorization;
@@ -62,7 +62,7 @@ fn map_color(c: &Color, mode: Colorization, key: &Color) -> Color {
             if (c.to_rgb().iter().zip(art_key.to_rgb()).map(|(a, b)| (a - b).abs()).sum::<f32>()) < 0.02 {
                 return *key;
             }
-            Color::from_hsb((h + th - kh).rem_euclid(360.0), s, v)
+            Color::from_display_rgb(hsb_to_rgb([(h + th - kh).rem_euclid(360.0), s, v]))
         }
     }
 }

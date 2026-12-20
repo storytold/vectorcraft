@@ -200,6 +200,22 @@ pub fn style_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: imp
     normalize(runs);
 }
 
+/// [`style_range`], leaving the runs as they were when `f` changes no style of the range. Splitting
+/// a run that holds a glyph choice leaves two runs [`normalize`] doesn't join, which is no change
+/// to the text.
+pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: impl FnMut(&mut CharStyle)) {
+    let before = runs.clone();
+    let mut changed = false;
+    style_range(runs, start, end, |st| {
+        let old = st.clone();
+        f(st);
+        changed |= *st != old;
+    });
+    if !changed {
+        *runs = before;
+    }
+}
+
 /// Styled copy of `start..end` (for copy/cut with formatting).
 pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
     let mut out = vec![];

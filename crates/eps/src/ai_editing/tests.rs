@@ -16161,6 +16161,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             winding: None,
             fold: None,
             parts: vec![],
+            splits: Default::default(),
         }];
         vec![vectorcraft_doc::BlendPairMatches { keys: [vectorcraft_doc::NodeId(0); 2], layout: vec![[4, 4]], members: vec![], contours }]
     }

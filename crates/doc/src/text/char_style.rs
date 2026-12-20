@@ -180,7 +180,7 @@ pub struct CharStyle {
     pub warichu: bool,
     /// Warichu Settings › Lines: how many lines a warichu block is stacked on, within
     /// [`WARICHU_LINES`]. Saved only when not 2.
-    #[serde(default = "two", rename = "warichuLines", skip_serializing_if = "is_two")]
+    #[serde(default = "two", rename = "warichuLines", skip_serializing_if = "is_two", deserialize_with = "nearest_count")]
     pub warichu_lines: u8,
     /// Warichu Settings › Line Gap, in points from 0 to [`MAX_WARICHU_GAP`]: the space between the
     /// lines of a warichu block. Saved only when not 0.
@@ -193,6 +193,16 @@ pub struct CharStyle {
     /// Warichu Settings › Alignment: how the lines of a warichu block line up along the block.
     #[serde(default, rename = "warichuAlign", skip_serializing_if = "crate::skip::is_default")]
     pub warichu_align: WarichuAlign,
+    /// Warichu Settings › Line Breaking Options › Characters Before Break: the fewest characters
+    /// a warichu line holds before the text breaks to the block's next line, within
+    /// [`WARICHU_BREAK_CHARS`]. Saved only when not 1.
+    #[serde(default = "one", rename = "warichuCharsBefore", skip_serializing_if = "is_one", deserialize_with = "nearest_count")]
+    pub warichu_chars_before: u8,
+    /// Warichu Settings › Line Breaking Options › Characters After Break: the fewest characters a
+    /// warichu line holds after the text breaks to it from the line before, within
+    /// [`WARICHU_BREAK_CHARS`]. Saved only when not 1.
+    #[serde(default = "one", rename = "warichuCharsAfter", skip_serializing_if = "is_one", deserialize_with = "nearest_count")]
+    pub warichu_chars_after: u8,
     /// Digits (Character panel menu, Middle Eastern options): the numeral system the digits of
     /// these characters are drawn in, whatever digits were typed.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -595,6 +605,26 @@ pub const MAX_WARICHU_GAP: f64 = 100.0;
 /// The Warichu Settings Scale ([`CharStyle::warichu_scale`]) range, in percent of the size.
 pub const WARICHU_SCALE: std::ops::RangeInclusive<f64> = 10.0..=100.0;
 
+/// The Warichu Settings Line Breaking Options range ([`CharStyle::warichu_chars_before`] and
+/// [`CharStyle::warichu_chars_after`]), in characters.
+pub const WARICHU_BREAK_CHARS: std::ops::RangeInclusive<u8> = 1..=10;
+
+/// Reads a number as the nearest whole number a byte holds: 0 for a negative number, 255 for one
+/// above it. [`CharStyle::keep_dimensions_in_range`] then keeps it within the option's range when a
+/// file opens. Commands refuse such a number ([`CharStyle::check_whole_numbers`]).
+fn nearest_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    // Within the u8 bounds after the clamp, so the cast keeps the value.
+    Ok(f64::deserialize(d)?.round().clamp(0.0, f64::from(u8::MAX)) as u8)
+}
+
+fn one() -> u8 {
+    1
+}
+
+fn is_one(v: &u8) -> bool {
+    *v == 1
+}
+
 fn two() -> u8 {
     2
 }
@@ -720,6 +750,8 @@ impl Default for CharStyle {
             warichu_gap: 0.0,
             warichu_scale: 50.0,
             warichu_align: WarichuAlign::Auto,
+            warichu_chars_before: 1,
+            warichu_chars_after: 1,
             small_caps: None,
             digits: Digits::Default,
             diacritic_horizontal: 0.0,
@@ -744,8 +776,8 @@ impl CharStyle {
     /// baseline shift that is not a number becomes 0. The Tate-chu-yoko Up/Down and Left/Right
     /// offsets are kept as the baseline shift is. Insert Aki Left and Right are kept from 0 to
     /// [`MAX_AKI`], and one that is not a number becomes 0; Tsume is kept from 0 to [`MAX_TSUME`] the
-    /// same way. The Warichu Settings Lines and Scale
-    /// are kept to [`WARICHU_LINES`] and [`WARICHU_SCALE`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
+    /// same way. The Warichu Settings Lines, Scale and Line Breaking Options
+    /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
     /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0.
@@ -768,6 +800,8 @@ impl CharStyle {
         self.diacritic_horizontal = diacritic(self.diacritic_horizontal);
         self.diacritic_vertical = diacritic(self.diacritic_vertical);
         self.warichu_lines = self.warichu_lines.clamp(*WARICHU_LINES.start(), *WARICHU_LINES.end());
+        self.warichu_chars_before = self.warichu_chars_before.clamp(*WARICHU_BREAK_CHARS.start(), *WARICHU_BREAK_CHARS.end());
+        self.warichu_chars_after = self.warichu_chars_after.clamp(*WARICHU_BREAK_CHARS.start(), *WARICHU_BREAK_CHARS.end());
         self.warichu_gap = if self.warichu_gap.is_nan() { default.warichu_gap } else { self.warichu_gap.clamp(0.0, crate::MAX_COORD) };
         self.warichu_scale =
             if self.warichu_scale.is_nan() { default.warichu_scale } else { self.warichu_scale.clamp(*WARICHU_SCALE.start(), *WARICHU_SCALE.end()) };
