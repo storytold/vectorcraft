@@ -143,7 +143,9 @@ pub(crate) fn ask(
 }
 
 /// Like [`ask`], but delivers picker failures without checking or activating the owning drawing.
-/// An unavailable picker produces a localized `Picked::Failed` answer.
+/// An unavailable picker produces a localized `Picked::Failed` answer, and so does a document-owned
+/// request whose drawing was closed or reverted before the answer came: the answer carries the
+/// status bar's message.
 pub(crate) fn ask_with_picker_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -316,10 +318,25 @@ pub(crate) fn open_params(picked: &Picked) -> Option<Map<String, Value>> {
     Some(params)
 }
 
+/// What the status bar says when the drawing a file dialog was asked for was reverted before it answered.
+pub(crate) fn reverted() -> &'static str {
+    tl!("The drawing was reverted while its file dialog was open")
+}
+
+/// Why a request for drawing `uid` at revert count `reverts` can no longer receive its answer: the
+/// drawing is closed or was reverted since. `None` while it is still open at that revert count.
+fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str> {
+    match app.session.documents().iter().find(|d| d.uid == uid) {
+        None => Some(closed()),
+        Some(d) if d.reverts != reverts => Some(reverted()),
+        Some(_) => None,
+    }
+}
+
 /// Make the original drawing active before running a continuation. The status bar explains why
 /// a closed drawing or a different loaded generation cannot receive the result.
 fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> bool {
-    back_to(app, uid, generation, closed(), tl!("The drawing was reverted while its file dialog was open"))
+    back_to(app, uid, generation, closed(), reverted())
 }
 
 /// Makes drawing `uid` active again, at its revert count `generation` when one is given. When the
@@ -369,7 +386,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         if w.current.is_some_and(|current| !current(app)) {
             continue;
         }
-        let picked = match picked {
+        let mut picked = match picked {
             Picked::Cancelled => continue,
             Picked::Failed(error) if matches!(w.reply, PickReply::Save) => {
                 // The file service already had the bytes. It can report a failure without a drawing.
@@ -388,7 +405,15 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             }
             picked => picked,
         };
-        let report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        let mut report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        if !report_failure
+            && matches!(w.reply, PickReply::OpenWithPickerFailures)
+            && let Some(why) = w.doc.and_then(|(uid, reverts)| retired(app, uid, reverts))
+        {
+            // A requester that takes picker failures also hears why its drawing retired the request, so it can show it.
+            picked = Picked::Failed(why.into());
+            report_failure = true;
+        }
         if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }

@@ -351,6 +351,7 @@ impl Studio {
         }
         if action == "import" {
             app.ui.font_import_error = self.build(app, action).err();
+            app.ui.font_import_error_export = None;
             return;
         }
         let result = if action == "settings" { self.store(&mut app.session) } else { self.build(app, action) };
@@ -389,7 +390,7 @@ impl Studio {
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
             file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Free, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
-                show_in_panel(app, "document.exportFont", &error);
+                show_in_panel(app, "document.exportFont", export_name("csv"), &error);
                 Err(error)
             });
             return Ok(());
@@ -419,6 +420,7 @@ impl Studio {
                     && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
                 {
                     app.ui.font_import_error = Some(error.clone());
+                    app.ui.font_import_error_export = None;
                 }
                 result
             });
@@ -537,6 +539,7 @@ impl Studio {
         };
         app.ui.font_import_error = None;
         let command = if ext == "pdf" { SPECIMEN_COMMAND } else { "document.exportFont" };
+        let label = export_name(ext);
         let exporting = app.session.active().map(|st| st.uid);
         let specimen_export = self.specimen_export;
         if app.files_host().files().browser_saves() {
@@ -560,7 +563,7 @@ impl Studio {
             // The bytes are already built, so the save does not depend on the active drawing.
             file_asks::save_with_failures(app, request, bytes, Owner::Free, move |app, picked| {
                 if let Picked::Failed(error) = picked {
-                    show_in_panel(app, command, &error);
+                    show_in_panel(app, command, label, &error);
                     return Err(error);
                 }
                 if matches!(picked, Picked::Saved { .. } | Picked::Downloaded(_))
@@ -591,7 +594,7 @@ impl Studio {
                 Owner::Document,
                 (if ext == "web" { "zip" } else { ext }.to_string(), |_| false),
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
-                Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, error)),
+                Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, label, error)),
                 move |app, path| {
                     if app.session.tool_editing() {
                         return Err("Finish the current tool edit before working with the font.".into());
@@ -650,12 +653,13 @@ impl Studio {
             .filter("Font Collection", &[ext]);
         app.ui.font_import_error = None;
         let command = "document.exportFontCollection";
+        let export = export_name(ext);
         if app.files_host().files().browser_saves() {
             let collection = export_collection(&app.session, ext, None)?;
             // A failed save also shows in the panel, which stays readable when the status bar is hidden.
             file_asks::save_with_failures(app, request, collection.bytes, Owner::Free, move |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
-                show_in_panel(app, command, &error);
+                show_in_panel(app, command, export, &error);
                 Err(error)
             });
             return Ok(());
@@ -672,7 +676,7 @@ impl Studio {
         // The collection names its drawings, so the request outlives a change of the active drawing.
         file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
             if let Picked::Failed(error) = picked {
-                show_in_panel(app, command, &error);
+                show_in_panel(app, command, export, &error);
                 return Err(error);
             }
             let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
@@ -686,7 +690,7 @@ impl Studio {
                 }
             };
             if let Err(error) = &result {
-                show_in_panel(app, command, error);
+                show_in_panel(app, command, export, error);
             }
             result
         });
@@ -694,13 +698,44 @@ impl Studio {
     }
 }
 
-/// Shows a save error and scrolls it into view in the open Create Font panel. The message leaves out the command's
-/// parameter-error prefix so the panel can translate it. Cancellation stays silent.
-fn show_in_panel(app: &mut VectorcraftApp, command: &str, error: &str) {
+/// The English name the panel gives the export that the action `ext` saves.
+fn export_name(ext: &str) -> &'static str {
+    match ext {
+        "ttf" => "TTF font",
+        "otf" => "OTF font",
+        "woff" => "WOFF font",
+        "woff2" => "WOFF2 font",
+        "svg" => "SVG font",
+        "ufoz" => "UFOZ font source",
+        "png" => "PNG proof",
+        "csv" => "CSV spacing proof",
+        "pdf" => "PDF specimen",
+        "web" => "Web font package",
+        "ttc" => "TTC collection",
+        "otc" => "OTC collection",
+        _ => "Font",
+    }
+}
+
+/// Shows the error of the save named `export` and scrolls it into view in the open Create Font panel. The message
+/// leaves out the command's parameter-error prefix so the panel can translate it. Cancellation stays silent.
+fn show_in_panel(app: &mut VectorcraftApp, command: &str, export: &'static str, error: &str) {
     if error != "cancelled" && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
         let prefix = vectorcraft_engine::EngineError::BadParams { cmd: command.into(), msg: String::new() }.to_string();
         app.ui.font_import_error = Some(error.strip_prefix(prefix.as_str()).unwrap_or(error).to_owned());
+        app.ui.font_import_error_export = Some(export);
         app.ui.scroll_to_font_import_error = true;
+    }
+}
+
+/// The panel's text for `error`, led by the name of the failed export when `export` gives one.
+fn panel_error_text(lang: crate::i18n::Lang, export: Option<&str>, error: &str) -> String {
+    let error = error_text(lang, error);
+    match export {
+        Some(export) => {
+            crate::i18n::tr(lang, "{export} export failed: {error}").replace("{export}", crate::i18n::tr(lang, export)).replace("{error}", &error)
+        }
+        None => error,
     }
 }
 
@@ -780,7 +815,11 @@ fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked
 }
 
 fn show_error(ui: &mut egui::Ui, lang: crate::i18n::Lang, error: &str) -> egui::Response {
-    Notice::new(Tone::Bad, error_text(lang, error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui).response
+    show_error_text(ui, error_text(lang, error))
+}
+
+fn show_error_text(ui: &mut egui::Ui, text: String) -> egui::Response {
+    Notice::new(Tone::Bad, text).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui).response
 }
 
 /// Scrolls the Create Font body `ui` to the control that took the focus, starting the frame after the focus moved.
@@ -1284,7 +1323,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             });
             let scroll_to_error = std::mem::take(&mut app.ui.scroll_to_font_import_error);
             if let Some(error) = &app.ui.font_import_error {
-                let response = show_error(ui, lang, error);
+                let response = show_error_text(ui, panel_error_text(lang, app.ui.font_import_error_export, error));
                 if scroll_to_error {
                     response.scroll_to_me(None);
                 }
@@ -3796,6 +3835,79 @@ mod tests {
         Ok(())
     }
 
+    /// A browser save that fails after a later export saved names its own export in the panel.
+    #[test]
+    fn late_save_failure_names_its_export_in_the_panel() -> Result<(), String> {
+        use crate::i18n::Lang;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted_browser(&mut app);
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+
+        studio.perform_action(&mut app, "pdf");
+        studio.perform_action(&mut app, "ttf");
+        assert_eq!(picker.requests().len(), 2, "both saves wait");
+        picker.answer_saved("Poster-Regular.ttf", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Poster-Regular.ttf").is_some(), "the later TTF export saved");
+        picker.fail("Could not save the file.");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error_export, Some("PDF specimen"), "the earlier specimen save failed");
+        let error = app.ui.font_import_error.as_deref().ok_or("Missing panel error")?;
+        assert_eq!(panel_error_text(Lang::EN, app.ui.font_import_error_export, error), "PDF specimen export failed: Could not save the file.");
+
+        studio.perform_action(&mut app, "ttf");
+        assert!(app.ui.font_import_error.is_none(), "a new export clears the error");
+        picker.fail("Could not save the file.");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error_export, Some("TTF font"));
+
+        // An import error names no export.
+        studio.import_characters.clear();
+        studio.perform_action(&mut app, "import");
+        let error = app.ui.font_import_error.as_deref().ok_or("Missing import error")?;
+        assert_eq!(app.ui.font_import_error_export, None);
+        assert_eq!(panel_error_text(Lang::EN, None, error), "Enter 1 to 256 characters to import.");
+        Ok(())
+    }
+
+    /// A desktop save whose drawing was closed or reverted while its save dialog was open shows why in the panel,
+    /// with the status bar hidden, and exports nothing.
+    #[test]
+    fn retired_desktop_save_shows_why_in_the_panel() -> Result<(), String> {
+        for close in [true, false] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let other = app.session.add_document(Document::new(100., 100.), None);
+            let mut studio = family_drawing(&mut app, "regular")?;
+            let original = app.session.active_index().ok_or("Missing font drawing")?;
+            let picker = crate::tests::picks::scripted(&mut app);
+            app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+            app.ui.status_bar = false;
+
+            studio.perform_action(&mut app, "pdf");
+            assert!(studio.error.is_empty(), "{}", studio.error);
+            let why = if close {
+                app.run("document.activate", serde_json::json!({ "index": other }))?;
+                assert!(app.session.close_document(original));
+                file_asks::closed()
+            } else {
+                app.session.active_mut().ok_or("Missing font drawing")?.reverts += 1;
+                file_asks::reverted()
+            };
+            let dir = vectorcraft_testkit::TempDir::new("font-retired-save");
+            let path = dir.join("Poster-specimen.pdf");
+            picker.answer_saved(&path.to_string_lossy(), None);
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error.as_deref(), Some(why), "close={close}");
+            assert_eq!(app.ui.font_import_error_export, Some("PDF specimen"), "close={close}");
+            assert!(app.ui.scroll_to_font_import_error, "close={close}");
+            assert_eq!(app.ui.status, why, "close={close}");
+            assert!(!path.exists(), "close={close}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn save_failure_scrolls_the_font_error_into_view_once() -> Result<(), String> {
         use crate::tests::{panel_harness::Panel, picks};
@@ -3823,13 +3935,14 @@ mod tests {
         panel.click(export);
         assert_eq!(picker.requests().len(), 1);
 
-        let error = "Could not show the save dialog.";
-        picker.fail(error);
+        picker.fail("Could not show the save dialog.");
         file_asks::poll(&mut panel.app());
         panel.frame_with(vec![egui::Event::PointerGone]);
         panel.advance(1.);
         panel.frame();
         panel.frame();
+        // The alert names the export that failed.
+        let error = "PDF specimen export failed: Could not show the save dialog.";
         assert!(panel.shows_assertive_alert(error));
         assert!(fully_visible(&panel, error), "the whole error is inside the Create Font window's visible area");
 

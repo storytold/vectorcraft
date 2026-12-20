@@ -625,6 +625,9 @@ pub struct UiState {
     /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
     #[serde(skip)]
     pub(crate) font_import_error: Option<String>,
+    /// The name of the export that `font_import_error` comes from, in English; `None` for an import error.
+    #[serde(skip)]
+    pub(crate) font_import_error_export: Option<&'static str>,
     #[serde(skip)]
     pub(crate) scroll_to_font_import_error: bool,
     /// How many PDF specimen exports the Create Font window has started, which numbers each one.
@@ -1715,6 +1718,7 @@ impl Default for UiState {
             font_studio: None,
             font_drafts: Default::default(),
             font_import_error: None,
+            font_import_error_export: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
             font_export_warnings: Default::default(),
