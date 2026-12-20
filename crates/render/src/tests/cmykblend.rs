@@ -1538,3 +1538,46 @@ fn pattern_text_overprint_cache_follows_discard_white_setting() {
     document.setup.discard_white_overprint = false;
     assert_eq!(light(&mut renderer, &document), honored);
 }
+
+#[test]
+fn pattern_inline_mask_cache_matches_each_proof_mode() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+    document.setup.discard_white_overprint = false;
+    let area = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let text = TextObject::point(
+        craft_geom::Point::new(20.0, 60.0),
+        "H",
+        CharStyle { size: 50.0, fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() },
+    );
+    let white = Node::new(document.alloc_id(), NodeKind::Text(Box::new(text)));
+    let mask = Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+    let mut art = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let mut pattern = PatternDef::new("Masked type", vec![Arc::new(art)]);
+    pattern.tile = area;
+    document.patterns.push(pattern);
+    let mut owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Masked type"), Paint::None, 0.0));
+    owner.appearance.effects.push(transparent_bitmap());
+    add(&mut document, owner);
+    let overprint = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+    let separate = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 100, 80, Affine::IDENTITY, options).pixels;
+    let expected_overprint = draw(&mut Renderer::new(), &overprint);
+    let expected_separate = draw(&mut Renderer::new(), &separate);
+    assert_ne!(expected_overprint, expected_separate, "the mask coverage differs between proof modes");
+    let mut renderer = Renderer::new();
+    assert_eq!(draw(&mut renderer, &overprint), expected_overprint);
+    assert_eq!(draw(&mut renderer, &separate), expected_separate, "separation must use its own tile");
+    let mut renderer = Renderer::new();
+    assert_eq!(draw(&mut renderer, &separate), expected_separate);
+    assert_eq!(draw(&mut renderer, &overprint), expected_overprint, "overprint must use its own tile");
+}
