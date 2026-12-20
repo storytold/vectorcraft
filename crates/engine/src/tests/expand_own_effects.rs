@@ -196,9 +196,7 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 16, "vSpacing": 12})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
     let outer = id_of(&s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 35})).unwrap());
-    let draw = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 340, 290, Affine::IDENTITY, &Default::default())
-    };
+    let draw = |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 340, 290, Affine::IDENTITY, &Default::default());
     let before = draw(&s);
     let steps = undo_steps(&s);
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
