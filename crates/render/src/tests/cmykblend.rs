@@ -1413,3 +1413,59 @@ fn display_inks_matches_canvas_between_table_nodes() {
         assert_eq!(&centre(&d)[..3], &expected);
     }
 }
+
+#[test]
+fn transparent_bitmap_pattern_source_preserves_white_overprint() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::AppearanceItem;
+
+    for discard_white in [false, true] {
+        let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        document.setup.discard_white_overprint = discard_white;
+        let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mut white = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        *white.appearance.items[0].overprint_mut() = true;
+        let mut pattern = PatternDef::new("Overprint tile", vec![Arc::new(black), Arc::new(white)]);
+        pattern.tile = area;
+        document.patterns.push(pattern);
+        let mut owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Overprint tile"), Paint::None, 0.0));
+        let AppearanceItem::Fill(fill) = &mut owner.appearance.items[0] else { panic!("pattern fill") };
+        fill.effects.push(transparent_bitmap());
+        add(&mut document, owner);
+        let opts = RenderOptions {
+            background: None,
+            artboards: false,
+            overprint_preview: true,
+            proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+            ..Default::default()
+        };
+        let actual = Renderer::new().render(&document, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+        assert_eq!(actual[3], if discard_white { 0 } else { 255 }, "pattern Bitmap, discard white={discard_white}");
+    }
+}
+
+#[test]
+fn separation_masks_keep_original_overprinting_symbol_luminance() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    document.setup.discard_white_overprint = false;
+    let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut white = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    *white.appearance.items[0].overprint_mut() = true;
+    let art = Arc::new(Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]));
+    document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mask source".into(), art });
+    let mask = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask source".into(), xf: Affine::IDENTITY });
+    let mut owner = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    add(&mut document, owner);
+    let opts = RenderOptions { artboards: false, background: None, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let expected = renderer.render(&document, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    assert_eq!(expected[3], 255, "white mask makes its owner opaque");
+    let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
+    assert_eq!(renderer.render(&document, 20, 20, Affine::IDENTITY, &separated).pixel(10, 10)[3], expected[3]);
+}
