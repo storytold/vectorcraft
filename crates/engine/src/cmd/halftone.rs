@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::Node;
 use vectorcraft_render::effects::addons::halftone::{
-    DotShape, Halftone, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, Screening, ScreeningSettings, art_outline, dot_nodes,
-    style, style_ids,
+    DotShape, Halftone, INKS, Ink, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, Screening, ScreeningSettings, art_outline,
+    dot_nodes, ink_keys, style, style_ids,
 };
 
 use super::edit::selected_roots;
@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Vector Halftone…",
         ["Object"],
         None,
-        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode?: \"mono\"|\"cmyk\" (mono), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says)}",
+        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: each ink's screen turns from it by that ink's own angle), mode?: \"mono\"|\"cmyk\" (mono), cyanAngle?: deg clockwise from angle (−30; CMYK), magentaAngle?: deg clockwise from angle (30; CMYK), yellowAngle?: deg clockwise from angle (−45; CMYK), blackAngle?: deg clockwise from angle (0; CMYK), cyanVisible?: bool (true; CMYK: false leaves out the cyan dots), magentaVisible?: bool (true; CMYK: false leaves out the magenta dots), yellowVisible?: bool (true; CMYK: false leaves out the yellow dots), blackVisible?: bool (true; CMYK: false leaves out the black dots; CMYK screens require at least one visible ink), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says)}",
         has_selection,
         halftone
     )]
@@ -61,6 +61,26 @@ pub(crate) fn screening_param(id: &str, p: &Value) -> Result<Screening> {
     Screening::parse(name, ScreeningSettings { min_dot, spread, seed }).ok_or_else(unknown)
 }
 
+/// Reads the ink settings in `p` ([`INKS`]) for `id`. Each `<ink>Angle` must be finite and each
+/// `<ink>Visible` must be a boolean. Omitted settings use [`Ink::defaults`]. CMYK screens require
+/// at least one visible ink. The check matches `cmyk` in any letter case and defaults to Mono.
+pub(crate) fn inks_param(id: &str, p: &Value) -> Result<[Ink; 4]> {
+    let mut inks = Ink::defaults();
+    for (ink, (name, ..)) in inks.iter_mut().zip(INKS) {
+        let (angle, visible) = ink_keys(name);
+        ink.angle = number_or(p, &angle, ink.angle, id)?;
+        if !ink.angle.is_finite() {
+            return Err(bad(id, format!("`{angle}` must be a finite number of degrees")));
+        }
+        ink.visible = switch_or(p, &visible, true, id)?;
+    }
+    let cmyk = p.get("mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("cmyk"));
+    if cmyk && inks.iter().all(|ink| !ink.visible) {
+        return Err(bad(id, "at least one of cyanVisible, magentaVisible, yellowVisible and blackVisible must be true"));
+    }
+    Ok(inks)
+}
+
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.vectorHalftone";
     let styled = match p.get("style") {
@@ -94,7 +114,8 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (invert, clip, keep) = (switch_or(p, "invert", false, C)?, switch_or(p, "clip", true, C)?, switch_or(p, "keepOriginal", false, C)?);
     let screening = screening_param(C, p)?;
-    let ht = Halftone { shape, frequency, angle, mono, color, from_art: false, invert, clip, screening };
+    let inks = inks_param(C, p)?;
+    let ht = Halftone { shape, frequency, angle, mono, color, from_art: false, invert, clip, screening, inks };
 
     let roots = selected_roots(s)?;
     let st = s.doc()?;
@@ -121,6 +142,15 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     let samples = samples.ok_or_else(|| EngineError::Other("the art could not be sampled".into()))?;
     let (layers, dots) = ht.layers(&samples, b, outline.as_ref());
     if layers.is_empty() {
+        // Hidden inks that would have dots are named rather than the tone. Each hidden ink's screen
+        // is made on its own, and the check stops at the first one with dots.
+        let hidden_has_dots = |k: usize| {
+            let only = Halftone { inks: std::array::from_fn(|i| Ink { visible: i == k, ..inks[i] }), ..ht.clone() };
+            !only.layers(&samples, b, outline.as_ref()).0.is_empty()
+        };
+        if !mono && (0..inks.len()).any(|k| !inks[k].visible && hidden_has_dots(k)) {
+            return Err(EngineError::Other("the shown inks have no dots for this art: show another ink".into()));
+        }
         return Err(EngineError::Other("the art is too light for any dots".into()));
     }
     let top = *roots.last().ok_or_else(|| bad(C, "nothing selected"))?;

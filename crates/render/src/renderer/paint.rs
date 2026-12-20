@@ -4,12 +4,23 @@ use super::{
     rects_overlap,
 };
 use crate::frame::{MovedKey, MovedSliceKey, StrokeKey};
-use crate::paint;
+use crate::{guard, paint};
+use std::cell::OnceCell;
+
+/// The fill or stroke to paint, with positive opacity normalized for a coverage draw.
+pub(crate) fn coverage_item<'a>(f: &Frame, item: &'a AppearanceItem) -> std::borrow::Cow<'a, AppearanceItem> {
+    let mut item = std::borrow::Cow::Borrowed(item);
+    if f.opts.coverage_opacity && item.opacity() > 0.0 {
+        vectorcraft_doc::coverage::normalize_item(item.to_mut());
+    }
+    item
+}
 
 impl Renderer {
-    /// The object opacity `n` is drawn with (full while it is drawn as its knockout shape).
-    pub(crate) fn opacity_of(&self, n: &Node) -> f32 {
-        if self.is_shape(n) { 1.0 } else { n.opacity }
+    /// The object's opacity and blend as drawn, including coverage and knockout shape draws.
+    pub(crate) fn object_composite(&self, f: &Frame, n: &Node) -> (f32, vectorcraft_color::BlendMode) {
+        let opacity = if self.is_shape(n) { 1.0 } else { n.opacity };
+        if f.opts.coverage_opacity { vectorcraft_doc::coverage::composite(opacity, n.blend) } else { (opacity, n.blend) }
     }
 
     pub(crate) fn hairline(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rgba: [u8; 4]) {
@@ -22,39 +33,83 @@ impl Renderer {
     }
 
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
-    /// glyph of live type ([`Self::outline_type`]).
+    /// glyph of live type ([`Self::outline_type`]). Both paths use the band without stroke reach
+    /// when the shape extends far past the view.
     pub(crate) fn outline_shape(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
+        let bands = guard::needs_cut(bp.control_box(), f.view).then(|| {
+            #[cfg(test)]
+            SHAPES_CUT.with(|c| c.set(c.get() + 1));
+            let band = guard::band(f.visible, 0.0);
+            CutBands { fill: band, stroke: band, tol: cut_tolerance(f) }
+        });
+        self.outline_paths(ctx, f, &ShapePaths::new(bp, bands), rule);
+    }
+
+    /// Draw the hairline along the stroke centerline, computing the fill path only when
+    /// painting live type. The paths differ for a shape cut to the guard band.
+    fn outline_paths(&mut self, ctx: &mut RenderContext, f: &Frame, p: &ShapePaths<'_>, rule: FillRule) {
         if self.outline_type {
-            let mut screen = bp.clone();
+            let mut screen = p.fill().clone();
             screen.apply_affine(f.view);
             ctx.set_transform(Affine::IDENTITY);
             ctx.set_paint(f.editor_paint([0, 0, 0, 255]));
             ctx.set_fill_rule(fill_rule(rule));
             ctx.fill_path(&screen);
         }
-        self.hairline(ctx, f, bp, [0, 0, 0, 255]);
+        self.hairline(ctx, f, p.line(), [0, 0, 0, 255]);
     }
 
     pub(super) fn draw_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
-        if !drawable(self.control_box(n, bp), f.view, n) {
+        let control = self.control_box(n, bp);
+        if !drawable(control, f.view, n) {
             return;
         }
         if fx::has_fx(n) {
             return self.draw_shape_fx(ctx, f, n, bp, rule);
         }
+        // A shape reaching far past the view is cut to the guard band first, in f64: the part that
+        // shows, to a fraction of a pixel ([`guard`]). Other shapes take the path below unchanged.
+        if guard::needs_cut(control, f.view) {
+            return self.draw_cut_shape(ctx, f, n, bp, rule);
+        }
         if f.opts.outline {
-            self.outline_shape(ctx, f, bp, rule);
+            self.outline_paths(ctx, f, &ShapePaths::new(bp, None), rule);
             return;
         }
-        // Bounds only matter to gradients and patterns (their geometry is relative to the object).
+        self.draw_items(ctx, f, n, rule, ShapePaths::new(bp, None));
+    }
+
+    /// [`Self::draw_shape`] for a shape whose control points reach past [`guard::TRIGGER_PX`]: its
+    /// fill path and expanded stroke outlines are cut to the fill band around the view. The
+    /// stroke band adds stroke reach for cutting the centerline before expansion. Strokes that
+    /// depend on the whole centerline expand it before clipping (see [`draws_cut_line`]).
+    fn draw_cut_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
+        #[cfg(test)]
+        SHAPES_CUT.with(|c| c.set(c.get() + 1));
+        let fill = guard::band(f.visible, 0.0);
+        let stroke = if f.opts.outline { fill } else { guard::band(f.visible, stroke_reach(n, f)) };
+        let bands = CutBands { fill, stroke, tol: cut_tolerance(f) };
+        let paths = ShapePaths::new(bp, Some(bands));
+        if f.opts.outline {
+            self.outline_paths(ctx, f, &paths, rule);
+            return;
+        }
+        self.draw_items(ctx, f, n, rule, paths);
+    }
+
+    /// Paint the fills and strokes of `n` over the paths of `p`.
+    fn draw_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, rule: FillRule, p: ShapePaths<'_>) {
+        // Bounds only matter to gradients and patterns (their geometry is relative to the whole
+        // object, also when it was cut).
         let solid = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::None);
         let needs_bounds = n.appearance.items.iter().any(|i| match i {
             AppearanceItem::Fill(fl) => !solid(&fl.paint),
             AppearanceItem::Stroke(st) => !solid(&st.paint),
         });
+        let bp = p.whole;
         let bounds = if needs_bounds { bp.bounding_box() } else { Rect::ZERO };
         for item in &n.appearance.items {
-            match item {
+            match coverage_item(f, item).as_ref() {
                 AppearanceItem::Fill(fl) => {
                     if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
@@ -72,7 +127,7 @@ impl Renderer {
                     } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f, &mut self.stats.contour_fallbacks) {
                         self.fold_alpha(ctx, f.ink, &fl.paint);
                         ctx.set_fill_rule(fill_rule(rule));
-                        ctx.fill_path(bp);
+                        ctx.fill_path(p.fill());
                     }
                     if layered {
                         ctx.pop_layer();
@@ -85,9 +140,35 @@ impl Renderer {
                     if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st) {
                         continue;
                     }
-                    self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds);
+                    match p.bands {
+                        None => self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds),
+                        // The cut line changes as the view pans, so no stroke cache keeps its outline.
+                        Some(bands) if draws_cut_line(st) => {
+                            let cur = self.cur.take();
+                            let kept = self.band.replace((bands.fill, bands.tol));
+                            self.draw_stroke(ctx, f, Affine::IDENTITY, p.line(), rule, st, None, bounds);
+                            self.band = kept;
+                            self.cur = cur;
+                        }
+                        // Dashes, width profiles, arrowheads and gradients along the path are laid
+                        // out on the whole path; its outlines are cut instead.
+                        Some(bands) => {
+                            let kept = self.band.replace((bands.fill, bands.tol));
+                            self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds);
+                            self.band = kept;
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// `path` clipped to the fill band while drawing a cut shape's stroke
+    /// ([`Self::draw_cut_shape`]); `path` itself otherwise.
+    fn banded<'p>(&self, path: &'p BezPath) -> std::borrow::Cow<'p, BezPath> {
+        match self.band {
+            Some((band, tol)) => std::borrow::Cow::Owned(guard::clip_fill(path, band, tol)),
+            None => std::borrow::Cow::Borrowed(path),
         }
     }
 
@@ -158,7 +239,7 @@ impl Renderer {
         let inside = st.align == StrokeAlign::Inside && closed;
         if inside {
             ctx.set_fill_rule(fill_rule(rule));
-            ctx.push_clip_layer(bp);
+            ctx.push_clip_layer(&self.banded(bp));
         }
         // One paint box for the line and the heads, so a gradient runs on into the heads.
         let paint_bounds = bounds.inflate(st.width / 2.0, st.width / 2.0);
@@ -184,9 +265,9 @@ impl Renderer {
             if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, &mut self.stats.contour_fallbacks) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
                 ctx.set_fill_rule(peniko::Fill::NonZero);
-                ctx.fill_path(&line);
+                ctx.fill_path(&self.banded(&line));
                 for head in &pieces.heads {
-                    ctx.fill_path(&head.outline);
+                    ctx.fill_path(&self.banded(&head.outline));
                 }
             }
         }
@@ -198,7 +279,7 @@ impl Renderer {
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::DestOut));
             ctx.set_paint(peniko::Color::BLACK);
             ctx.set_fill_rule(fill_rule(rule));
-            ctx.fill_path(bp);
+            ctx.fill_path(&self.banded(bp));
             ctx.set_blend_mode(BlendMode::default());
         }
         if layered {
@@ -327,6 +408,8 @@ impl Renderer {
         };
         ctx.set_fill_rule(peniko::Fill::NonZero);
         for clip in std::iter::once(&*line).chain(pieces.heads.iter().map(|h| &h.outline)) {
+            let clip = self.banded(clip);
+            let clip = &*clip;
             let cb = clip.bounding_box();
             if clip.elements().is_empty() || !cb.is_finite() {
                 continue;
@@ -340,12 +423,12 @@ impl Renderer {
                 }
                 if by == kurbo::Vec2::ZERO {
                     if paint::set_paint(ctx, paint, b, f, &mut self.stats.contour_fallbacks) {
-                        ctx.fill_path(shape);
+                        ctx.fill_path(&self.banded(shape));
                     }
                 } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, &mut self.stats.contour_fallbacks) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
-                    ctx.fill_path(&shape);
+                    ctx.fill_path(&self.banded(&shape));
                 }
             }
             ctx.set_blend_mode(BlendMode::default());
@@ -561,6 +644,89 @@ impl Renderer {
 /// ([`crop_line`]).
 pub(crate) const CROP_ELEMENTS: usize = 1024;
 
+/// The target flattening tolerance for guard-band clipping, in device pixels along the view's greatest stretch.
+const CUT_TOLERANCE: f64 = 0.05;
+
+/// The clipping tolerance in document units, based on the view's largest stretch.
+fn cut_tolerance(f: &Frame) -> f64 {
+    let [a, b, c, d, _, _] = f.view.as_coeffs();
+    // The largest singular value of the linear part.
+    let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
+    if stretch.is_finite() && stretch > 0.0 { CUT_TOLERANCE / stretch } else { f.px * CUT_TOLERANCE }
+}
+
+/// The fill and stroke guard bands and their shared flattening tolerance in document units.
+#[derive(Clone, Copy)]
+struct CutBands {
+    fill: Rect,
+    stroke: Rect,
+    tol: f64,
+}
+
+/// The paths used to paint a shape in regular and Outline views.
+struct ShapePaths<'p> {
+    /// The shape's whole path: its paint bounds, brushes and the strokes laid out along it.
+    whole: &'p BezPath,
+    /// The fill path cut to the band without stroke reach, computed on first use.
+    fill: OnceCell<BezPath>,
+    /// The stroke centerline cut to the band with stroke reach, computed on first use.
+    line: OnceCell<BezPath>,
+    /// The guard bands and their tolerance, for a shape cut to them.
+    bands: Option<CutBands>,
+}
+
+impl<'p> ShapePaths<'p> {
+    fn new(whole: &'p BezPath, bands: Option<CutBands>) -> Self {
+        Self { whole, fill: OnceCell::new(), line: OnceCell::new(), bands }
+    }
+
+    fn fill(&self) -> &BezPath {
+        match self.bands {
+            Some(bands) => self.fill.get_or_init(|| guard::clip_fill(self.whole, bands.fill, bands.tol)),
+            None => self.whole,
+        }
+    }
+
+    fn line(&self) -> &BezPath {
+        match self.bands {
+            Some(bands) => self.line.get_or_init(|| guard::clip_stroke(self.whole, bands.stroke, bands.tol)),
+            None => self.whole,
+        }
+    }
+}
+
+/// Does stroke `st` look the same drawn along a shape cut to the guard band as along the whole
+/// shape, near the view? Not when it is laid out along the whole path: dashes, a width profile,
+/// arrowheads at its ends, a gradient along or across it, or a contour gradient; nor when it is
+/// aligned inside or outside, which depends on whether the whole path is closed.
+fn draws_cut_line(st: &StrokeLayer) -> bool {
+    let contour = matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some());
+    st.align == StrokeAlign::Center
+        && st.dash.is_none()
+        && st.profile.is_none()
+        && st.start_arrow.is_none()
+        && st.end_arrow.is_none()
+        && st.path_gradient().is_none()
+        && !contour
+}
+
+/// Guard-band allowance for the visible strokes of `n`, in document units. Use the larger of
+/// the stored width and the frame's minimum display width, then double it to account for stroke
+/// alignment and allow for joins and caps ([`crop_reach`]).
+fn stroke_reach(n: &Node, f: &Frame) -> f64 {
+    n.appearance
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
+                let width = st.width.max(min_display_width(st, f.px, Affine::IDENTITY));
+                Some(crop_reach(st, width * 2.0, 0.0, 0.0))
+            }
+            _ => None,
+        })
+        .fold(0.0, f64::max)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Whether long strokes are outlined near the view only on this thread ([`crop_line`]).
@@ -573,6 +739,9 @@ thread_local! {
     /// How many shapes' control boxes [`Renderer::draw_shape`] has measured from their path on this
     /// thread.
     pub(crate) static CONTROL_BOXES_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many shapes [`Renderer::draw_cut_shape`] and [`Renderer::outline_shape`] have cut to
+    /// the guard band on this thread.
+    pub(crate) static SHAPES_CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Paint `p` of a slice ([`Slices`]) moved by `by`: a gradient's start, end and focal point moved.

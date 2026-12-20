@@ -513,8 +513,10 @@ pub(crate) fn chain(
                     None
                 }
             }
-            (Some((_, steps)), None) => steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit)),
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
+            (Some((_, steps)), None) => {
+                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+            }
+            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
         };
         if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {
@@ -539,9 +541,20 @@ pub fn apply_geometry_bez(effects: &[Effect], path: &BezPath, bounds: Rect, ctx:
 }
 
 /// Geometry effect `id` with params `p` on `path`, whose reference box is `b`; `None` when its
-/// result would not fit `budget` (the effects that multiply anchors build within its anchors).
-pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget) -> Option<PathData> {
-    let out = apply_unchecked(id, p, path, b, ctx, budget.anchors);
+/// result would not fit `budget` (the effects that multiply anchors build within its anchors),
+/// or a plug-in fails to return geometry when `strict`.
+pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    let out = if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
+        crate::params::check_returned_effects();
+        let paints = Paints { at: ctx.stage, ..ctx.paints() };
+        match vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc) {
+            Some(out) => out,
+            None if strict => return None,
+            None => path.clone(),
+        }
+    } else {
+        apply_unchecked(id, p, path, b, ctx, budget.anchors)
+    };
     let cost = Budget::of(&out);
     if budget.fits(cost) {
         return Some(out);
@@ -562,6 +575,51 @@ thread_local! {
     pub(crate) static OFFSET_SUBPATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Whether the current caller requires complete live stroke outlines, and whether one failed.
+    static LIVE_OUTLINE_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Is this thread evaluating an edit that requires complete live stroke outlines?
+/// Shared render caches must allow it to check the source geometry.
+pub fn requires_complete_outlines() -> bool {
+    LIVE_OUTLINE_FAILED.get().is_some()
+}
+
+/// Evaluate live geometry for an edit that requires complete outlines. Report failures from the
+/// geometry pass itself, including effects evaluated inside transformed copies.
+pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::TooComplex> {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_OUTLINE_FAILED.set(self.0);
+        }
+    }
+
+    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(Some(false)));
+    let output = evaluate();
+    if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
+}
+
+/// Has a live stroke outline failed in the current evaluation that requires complete outlines
+/// ([`try_live_outlines`])? `false` outside one.
+pub fn live_outlines_failed() -> bool {
+    LIVE_OUTLINE_FAILED.get() == Some(true)
+}
+
+/// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
+/// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
+/// is reported as a failure of the enclosing evaluation.
+pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
+    if !requires_complete_outlines() {
+        return stroke::outline_region(path, rule, st);
+    }
+    stroke::try_outline_region(path, rule, st).unwrap_or_else(|_| {
+        LIVE_OUTLINE_FAILED.set(Some(true));
+        PathData::default()
+    })
+}
+
 /// Does geometry effect `id` build within the anchors it is given?
 fn builds_within(id: &str) -> bool {
     matches!(id, "distort.freeDistort" | "distort.roughen" | "distort.transform" | "distort.twist" | "distort.zigZag") || id.starts_with("warp.")
@@ -570,11 +628,6 @@ fn builds_within(id: &str) -> bool {
 /// [`apply_one`] whose result may pass `max` when the effect doesn't build within it.
 fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, max: usize) -> PathData {
     use util::{join, num};
-    if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
-        crate::params::check_returned_effects();
-        let paints = Paints { at: ctx.stage, ..ctx.paints() };
-        return vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc).unwrap_or_else(|| path.clone());
-    }
     match id {
         "distort.freeDistort" => distort::free_distort(path, b, p, max),
         "distort.puckerBloat" => distort::pucker_bloat(path, b, num(p, "amount", 0.0)),
@@ -611,7 +664,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             if st.width.is_nan() || st.width <= 0.0 {
                 return path.clone();
             }
-            stroke::outline_region(path, ctx.rule, &st)
+            live_outline_region(path, ctx.rule, &st)
         }
         "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => stylize::convert_to_shape(id, b, p),
         "stylize.roundCorners" => stylize::round_corners(path, num(p, "radius", 10.0)),

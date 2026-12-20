@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "All",
             ["Select"],
             Some("Cmd+A"),
-            "{} → {count}; while the Type tool edits text, all of that text instead → {editing, start, end} (byte offsets); in a frame of threaded text, the whole story: the tool edits the thread's first frame that holds text (selected when it was not) with the text of every frame selected → {editing, start, end, story: [id…] (the frames in thread order)}",
+            "{editing?: true or the id of a type object (the journal gives it for a Select All of the text being edited; with no text being edited, true leaves the selection as it is and an id selects that frame; omitted or null: every object)} → {count}; while the Type tool edits text, all of that text instead → {editing, start, end} (byte offsets); in a frame of threaded text, the whole story: the tool edits the thread's first frame that holds text (selected when it was not) with the text of every frame selected → {editing, start, end, story: [id…] (the frames in thread order)}",
             has_doc,
             all
         ),
@@ -242,8 +242,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} select objects that share the first selected object's graphic style. Compound members match by the style that draws them, except that paths in an isolated compound path match by their own links.",
-            has_selection,
+            "{} select objects that share the graphic style of the targeted layer or, when no layer is targeted, the first eligible selected object. Compound members match by the style that draws them, except that paths in an isolated compound path match by their own links.",
+            has_style_reference,
             same_graphic_style
         ),
         cmd!(
@@ -260,8 +260,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Similar Objects",
             [],
             None,
-            "{by?: \"all\"|\"fillColor\"|\"fillAndStroke\"|\"strokeColor\"|\"strokeWeight\"|\"opacity\"|\"blendingMode\"|\"appearance\"|\"graphicStyle\"|\"shapeType\"|\"symbolInstance\"} the Control bar's Select Similar Objects button and its menu: selects the objects like the first selected object by `by`, running the select.same command of that name; `all` selects the objects with its fill and stroke colours, stroke weight, opacity and blending mode (tints, compound paths and Live Paint faces as select.same.fillColor). A `by` given is kept for the session once the selection is made; without it, the kept one (`all` until one is given). Any other `by` is an error that keeps the selection and the kept attribute → {count, by}",
-            has_selection,
+            "{by?: \"all\"|\"fillColor\"|\"fillAndStroke\"|\"strokeColor\"|\"strokeWeight\"|\"opacity\"|\"blendingMode\"|\"appearance\"|\"graphicStyle\"|\"shapeType\"|\"symbolInstance\"} the Control bar's Select Similar Objects button and its menu: runs the select.same command named by `by`. `all` selects the objects matching the first selected object by fill and stroke colors, stroke weight, opacity and blending mode (tints, compound paths and Live Paint faces as select.same.fillColor). A `by` given is kept for the session once the selection is made. An omitted `by` uses the kept one (`all` until one is given). Any other `by` is an error that keeps the selection and the kept attribute → {count, by}",
+            has_style_reference,
             similar
         ),
     ]
@@ -463,7 +463,21 @@ pub(crate) fn first_selectable(st: &DocState) -> Option<&Node> {
     st.selection.objects.iter().find(|id| is_selectable(&st.doc, st.isolation, &locks, **id)).and_then(|id| st.doc.node(*id))
 }
 
-fn all(s: &mut Session, _: &Value) -> Result<Value> {
+fn all(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.all";
+    // A journaled Select All of the text being edited: true, or the frame of threaded text it selected.
+    let of_text = match p.get("editing") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(None),
+        Some(v @ Value::Number(_)) => {
+            let id = checked_id(s, v, C)?;
+            if !matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+                return Err(bad(C, format!("`editing` {v} is not a type object")));
+            }
+            Some(Some(id))
+        }
+        Some(v) => return Err(bad(C, format!("`editing` must be true or the id of a type object, not {v}"))),
+    };
     // While the Type tool edits text, Select All takes all of that text and leaves the art
     // selection as it is (Illustrator: text cursor in a text object).
     if s.tool_wants_text() {
@@ -486,6 +500,8 @@ fn all(s: &mut Session, _: &Value) -> Result<Value> {
             if !selected {
                 s.select(|_, sel| sel.set([first]))?;
             }
+            // A replay has no text being edited: it selects the frame this selected.
+            s.note_journal("editing", if selected { json!(true) } else { json!(first.0) });
             let end = match s.doc()?.doc.node(first).map(|n| &n.kind) {
                 Some(NodeKind::Text(t)) => t.plain_text().len(),
                 _ => 0,
@@ -493,6 +509,7 @@ fn all(s: &mut Session, _: &Value) -> Result<Value> {
             return Ok(json!({ "editing": first.0, "start": 0, "end": end, "story": ids }));
         }
         s.set_tool_option("selectAll", &json!(true));
+        s.note_journal("editing", json!(true));
         let editing = s.tool_options()["editing"].clone();
         let id = editing.as_u64().map(NodeId);
         let end = id.and_then(|id| match &s.doc().ok()?.doc.node(id)?.kind {
@@ -500,6 +517,13 @@ fn all(s: &mut Session, _: &Value) -> Result<Value> {
             _ => None,
         });
         return Ok(json!({ "editing": editing, "start": 0, "end": end.unwrap_or(0) }));
+    }
+    // Replayed with no text being edited: the art selection stays, or becomes the frame.
+    if let Some(of_text) = of_text {
+        if let Some(frame) = of_text {
+            s.select(|_, sel| sel.set([frame]))?;
+        }
+        return Ok(json!({ "count": s.doc()?.selection.len() }));
     }
     let st = s.doc()?;
     let ids = selectable(&st.doc, st.isolation);
@@ -532,12 +556,18 @@ fn none(s: &mut Session, _: &Value) -> Result<Value> {
 fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let Some(last) = st.last_selection_cmd.clone() else { return ok() };
+    // A failed replay also puts back the current layer and the highlighted rows that the restored
+    // reference changed.
+    let (active_layer, rows) = (st.active_layer, st.layer_rows.clone());
     // After Deselect, a Same command takes its reference again from the objects that were selected
     // when it ran, those still there (#903), with their target and Appearance context.
     let restore = st.selection.objects.is_empty() && st.selection.target.is_none() && restore_reselect_source(s, &last)?;
     let r = s.execute(&last.command, &last.params);
     if restore && r.is_err() {
         s.select(|_, sel| sel.clear())?;
+        let st = s.doc_mut()?;
+        st.active_layer = active_layer;
+        st.layer_rows = rows;
     }
     r
 }
@@ -547,25 +577,23 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     let d = &st.doc;
     let locks = d.locked_artboards();
     let target = last.target.filter(|id| d.is_editable_with(&locks, *id) && super::layer::in_isolation(d, st.isolation, *id));
-    let ids: Vec<_> = last
+    // Saved type paths that are hidden, locked or outside the isolated group are left out.
+    let kept: Vec<&Node> = last
         .objects
         .iter()
-        .copied()
-        .filter(|id| {
-            d.node(*id).is_some_and(|n| {
-                !last.type_paths
-                    || (n.extras().perspective.is_none()
-                        && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
-                        && d.is_editable_with(&locks, *id)
-                        && is_selectable(d, st.isolation, &locks, *id))
-            })
-        })
+        .filter_map(|id| d.node(*id))
+        .filter(|n| !last.type_paths || (d.is_editable_with(&locks, n.id) && is_selectable(d, st.isolation, &locks, n.id)))
         .collect();
+    // Type that can no longer have a type path (attached to a perspective plane, or no longer area
+    // or path type) comes back as the type object itself, with the rest of the saved objects.
+    let type_paths = last.type_paths
+        && kept.iter().all(|n| n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some()));
+    let ids: Vec<_> = kept.iter().map(|n| n.id).collect();
     if ids.is_empty() && target.is_none() {
         return Ok(false);
     }
     s.select(|_, sel| {
-        if last.type_paths {
+        if type_paths {
             sel.set_type_paths(ids);
         } else {
             sel.set(ids);
@@ -575,19 +603,24 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     let st = s.doc()?;
     let sel = &st.selection;
     // The saved row goes back only on the object the command takes its reference from again: the
-    // equal row wherever the stack holds it now, else the row at the saved place while it is still
-    // of the same kind (a fill or stroke edited in place).
+    // equal row wherever the stack holds it now, else the row at the saved place while the stack
+    // still holds the same fills and strokes in the same order (rows edited in place). A row that
+    // moved into the place of a deleted one is not the saved row, and neither is a row of another
+    // object's stack (a path that became a compound path's member shows the compound's).
     let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
-    if let Some((index, row)) = &last.appearance_item
-        && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
+    if let Some((index, owner, saved)) = &last.appearance_item
+        && let Some(row) = saved.get(*index)
+        && refn.is_some_and(|n| Some(n.id) == last.reference)
         && sel.target == last.target
         && sel.is_type_paths() == last.type_paths
         && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
+        && let Some((now_owner, rows)) = indexed_rows(s)
+        && now_owner == *owner
     {
-        let rows = &refn.appearance.items;
+        let edited_in_place = || rows.len() == saved.len() && rows.iter().zip(saved).all(|(now, was)| now.is_fill() == was.is_fill());
         let at = match rows.get(*index) {
             Some(r) if r == row => Some(*index),
-            r => rows.iter().position(|x| x == row).or(r.filter(|r| r.is_fill() == row.is_fill()).map(|_| *index)),
+            _ => rows.iter().position(|x| x == row).or_else(|| edited_in_place().then_some(*index)),
         };
         if let Some(index) = at {
             s.reactivate_appearance_item(index);
@@ -1658,20 +1691,42 @@ pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Do
 pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
     let st = s.doc()?;
     let sel = &st.selection;
-    // The active row as Select Same reads it: at its index in the reference object's own stack.
     let refn = same_reference(st, cmd).ok().map(|(n, _)| n);
     let last = LastSelectionCommand {
         command: cmd.to_string(),
         params: selection_params(p),
         objects: sel.objects.clone(),
         target: sel.target,
+        undone_target: None,
         type_paths: sel.is_type_paths(),
         reference: refn.map(|n| n.id),
-        appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
+        // Save the active row's index with the object whose stack it indexes and the whole stack.
+        appearance_item: s
+            .appearance_item()
+            .and_then(|i| refn.and(indexed_rows(s)).filter(|(_, rows)| i < rows.len()).map(|(owner, rows)| (i, owner, rows.to_vec()))),
     };
     s.select(|_, sel| sel.set(ids))?;
-    s.doc_mut()?.last_selection_cmd = Some(last);
+    let st = s.doc_mut()?;
+    if let Some(group) = &mut st.undo_group {
+        group.undone_target = None;
+        group.reselect_changed = true;
+    }
+    st.last_selection_cmd = Some(last);
     Ok(())
+}
+
+/// The stack the active Appearance row indexes ([`Session::appearance_item`]): the stack the panel
+/// lists for the first subject, or that type path's own stack while type paths are selected, with
+/// the object that holds it.
+fn indexed_rows(s: &Session) -> Option<(NodeId, &[vectorcraft_doc::AppearanceItem])> {
+    let type_paths = s.active()?.selection.is_type_paths();
+    let n = s.first_appearance_subject()?;
+    let rows = match &n.kind {
+        NodeKind::Text(t) if type_paths => &t.type_path_paint.as_deref()?.items,
+        _ if type_paths => return None,
+        _ => &n.appearance.items,
+    };
+    Some((n.id, rows))
 }
 
 /// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside
@@ -1688,16 +1743,31 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
     ids
 }
 
+fn targeted_style_layer(st: &DocState) -> Option<&Node> {
+    st.selection.target.and_then(|id| st.doc.node(id)).filter(|n| n.is_layer())
+}
+
+fn has_style_reference(s: &Session) -> std::result::Result<(), String> {
+    if s.active().and_then(targeted_style_layer).is_some() { Ok(()) } else { has_selection(s) }
+}
+
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
-    let (refn, members) = same_reference(st, cmd)?;
-    // Graphic styles follow the drawing owner even when a member's type path is selected.
-    let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
+    let (owner, own_links) = if let Some(layer) = targeted_style_layer(st) {
+        if !(st.editable_in_isolation())(layer.id) {
+            return Err(bad(cmd, "the targeted layer is unavailable"));
+        }
+        (layer, false)
+    } else {
+        let (refn, members) = same_reference(st, cmd)?;
+        let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
+        (owner, members)
+    };
     let id = super::style::linked_style(&st.doc, owner).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
     let target = st.selection.target;
     select_where(s, cmd, &json!({}), |d, n, _| {
-        let n = if members || target == Some(n.id) { n } else { d.appearance_owner(n) };
+        let n = if own_links || target == Some(n.id) { n } else { d.appearance_owner(n) };
         n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some()
     })
 }
@@ -1720,10 +1790,15 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     // Inside an isolated compound path, a given row is the member's own.
     let own_stack = members && (explicit.is_some() || item.is_none());
     let listed = if own_stack { refn } else { s.appearance_subject(refn.id).unwrap_or(refn) };
-    let row = item.and_then(|i| match &listed.kind {
-        NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
-        _ => listed.appearance.items.get(i),
-    });
+    // For a targeted layer or object, the active row indexes the target's own stack, which the panel
+    // lists, rather than its first selected object's.
+    let row = match (explicit, item) {
+        (None, Some(i)) if st.selection.target.is_some() => indexed_rows(s).and_then(|(_, rows)| rows.get(i)),
+        _ => item.and_then(|i| match &listed.kind {
+            NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
+            _ => listed.appearance.items.get(i),
+        }),
+    };
     let ap = if members { &refn.appearance } else { &listed.appearance };
     let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),

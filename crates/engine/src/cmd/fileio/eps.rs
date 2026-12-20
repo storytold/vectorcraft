@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
-use vectorcraft_render::Rendered;
+use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
@@ -293,7 +293,8 @@ fn fit(rect: Rect, max: f64) -> f64 {
 fn render(r: &mut vectorcraft_render::Renderer, doc: &Document, rect: Rect, max: f64, transparent: bool) -> Result<Rendered> {
     let scale = fit(rect, max);
     vectorcraft_render::raster_size(rect, scale).map_err(|e| bad(C, e))?;
-    Ok(r.render_region(doc, rect, scale, !transparent))
+    let opts = RenderOptions { background: (!transparent).then_some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    Ok(r.render_region_with(doc, rect, scale, &opts))
 }
 
 /// `img` as the writer takes it: straight RGBA.
@@ -353,14 +354,35 @@ pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
     encode_document(doc, p, true)
 }
 
+pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
+    let set = parse(p)?;
+    check_artwork_scope(doc, p, true)?;
+    set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?;
+    Ok(())
+}
+
+fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
+    check_editable_scope(doc, p)?;
+    if saving && bool_or(p, "selectedOnly", false) {
+        return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
+    }
+    Ok(())
+}
+
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !out.warnings.iter().any(|note| note == w)
+    {
+        out.warnings.push(w.into());
     }
     Ok(out)
 }
@@ -370,10 +392,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
-    check_editable_scope(doc, p)?;
-    if saving && bool_or(p, "selectedOnly", false) {
-        return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
-    }
+    check_artwork_scope(doc, p, saving)?;
     let original = doc;
     let (full, warnings) = crate::cmd::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
@@ -401,7 +420,20 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
-    let (flat, gradients) = flatten_expanded_noting_in(source, &set.flatten, &regions)?;
+    // The flattener prepares the raster effects of all the art; the band warning covers the art
+    // over the pages.
+    let (flat, band) = super::export::with_band_warning_over(
+        source,
+        source,
+        &regions,
+        super::export::HiddenArtwork::Omitted,
+        || flatten_expanded_noting_in(source, &set.flatten, &regions),
+        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |art| {
+            let _ = flatten_expanded_noting_in(art, &set.flatten, &regions);
+        },
+    );
+    let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn =
         super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
@@ -409,8 +441,12 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }
-    if gradients {
+    if flat_notes.gradients {
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
+    }
+    // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
+    if flat_notes.undecoded {
+        enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
@@ -419,7 +455,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         let editable = if set.editable {
             let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
             let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
-            enc.warnings.extend(warnings);
+            for w in warnings {
+                if !enc.warnings.contains(&w) {
+                    enc.warnings.push(w);
+                }
+            }
             Some(editing)
         } else {
             None
@@ -455,7 +495,12 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
+    enc.warnings.extend(band.map(str::to_owned));
     Ok(enc)
 }
 

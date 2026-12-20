@@ -888,6 +888,54 @@ fn per_fill_offset_path_renders() {
     assert!(px[0] > 200 && px[3] > 200, "{px:?}");
 }
 
+/// A negative Offset Path keeps a ring whose counter is narrower than twice the offset (#12686).
+#[test]
+fn negative_offset_path_keeps_a_ring_with_a_narrow_counter() {
+    let mut s = session();
+    let ring = "M100 100L200 100L200 140L100 140ZM120 118L120 122L180 122L180 118Z";
+    let id = NodeId(run(&mut s, "path.create", json!({"d": ring}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": -5}, "item": null}));
+    let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+    // The walls above and below the counter were 18 high and are now 8 high.
+    for (y, alpha) in [(102, 0), (109, 255), (116, 0), (120, 0), (124, 0), (131, 255), (138, 0)] {
+        assert_eq!(pixels.pixel(150, y)[3], alpha, "row {y}");
+    }
+    // The walls beside it were 20 wide and are now 10 wide.
+    for (x, alpha) in [(102, 0), (110, 255), (118, 0), (182, 0), (190, 255), (198, 0)] {
+        assert_eq!(pixels.pixel(x, 120)[3], alpha, "column {x}");
+    }
+}
+
+/// A small negative Offset Path thins a letter that has a counter and does not remove it (#12686).
+#[test]
+fn small_negative_offset_path_keeps_letters_with_counters() {
+    let inked = |offset: Option<f64>| {
+        let mut s = session();
+        let text = json!({"x": 100, "y": 200, "text": "g", "size": 72, "font": "Source Sans 3"});
+        let id = NodeId(run(&mut s, "text.create", text)["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        if let Some(offset) = offset {
+            run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": offset}, "item": null}));
+        }
+        let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+        (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| pixels.pixel(x, y)[3] > 0).collect::<Vec<(u32, u32)>>()
+    };
+    let plain = inked(None);
+    let mut last = plain.clone();
+    for inset in [0.5, 1.0, 1.5_f64] {
+        let left = inked(Some(-inset));
+        assert!(left.len() < last.len() && left.iter().all(|p| last.contains(p)), "an inset of {inset} thins the letter");
+        // No part of the letter is gone: each of its pixels is near one that is left.
+        let reach = inset.ceil() as u32 + 2;
+        let lost = plain.iter().find(|p| !left.iter().any(|q| p.0.abs_diff(q.0) <= reach && p.1.abs_diff(q.1) <= reach));
+        assert_eq!(lost, None, "an inset of {inset} removes the letter there");
+        last = left;
+    }
+}
+
 #[test]
 fn text_fill_items_composite_with_their_opacity() {
     let mut s = session();
@@ -1613,23 +1661,45 @@ fn select_child_before_group() -> (Session, NodeId, NodeId, NodeId) {
 }
 
 #[test]
-fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
+fn aligned_edits_use_the_first_effective_group_when_its_child_was_selected_first() {
     let (mut s, child, group, other) = select_child_before_group();
     let before = s.doc().unwrap().doc.clone();
     let steps = history(&s);
-    for (command, params) in [
-        ("appearance.removeItem", json!({"index": 0, "aligned": true})),
-        ("appearance.setItem", json!({"index": 0, "opacity": 40, "aligned": true})),
-        ("effect.apply", json!({"effect": "distort.twist", "item": null, "aligned": true})),
-        ("effect.remove", json!({"index": 0, "item": null, "aligned": true})),
-        ("paint.setFill", json!({"item": 0, "color": "#ff0000", "aligned": true})),
-        ("transparency.set", json!({"item": 0, "opacity": 40, "aligned": true})),
+    for (command, params, message) in [
+        ("appearance.removeItem", json!({"index": 0, "aligned": true}), "no appearance item 0"),
+        ("appearance.setItem", json!({"index": 0, "opacity": 40, "aligned": true}), "no appearance item 0"),
+        ("effect.remove", json!({"index": 0, "item": null, "aligned": true}), "no effect at index 0"),
+        ("paint.setFill", json!({"item": 0, "color": "#ff0000", "aligned": true}), "no appearance item 0"),
+        ("transparency.set", json!({"item": 0, "opacity": 40, "aligned": true}), "no appearance item 0"),
     ] {
         let err = s.execute(command, &params).unwrap_err();
-        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
+        assert!(err.to_string().contains(message), "{command}: {err}");
         assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
         assert_eq!(history(&s), steps, "{command} changed history");
     }
+
+    let effect = run(&mut s, "effect.apply", json!({"effect": "stylize.feather", "item": null, "aligned": true}));
+    assert_eq!(effect["ids"], json!([group.0, other.0]));
+    assert_eq!(effect["index"], json!(0));
+    run(&mut s, "effect.remove", json!({"index": 0, "item": null, "aligned": true}));
+    assert!(node(&s, group).appearance.effects.is_empty());
+    let other_node = node(&s, other);
+    let other_effects: Vec<_> = other_node.appearance.effects.iter().map(|effect| effect.id.as_str()).collect();
+    assert_eq!(other_effects, ["distort.twist"]);
+
+    run(&mut s, "appearance.addStroke", json!({"id": group.0}));
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
+    run(&mut s, "appearance.setItem", json!({"id": group.0, "index": 0, "color": "#008800", "weight": 7}));
+    run(&mut s, "appearance.setItem", json!({"id": group.0, "index": 1, "color": "#ffffff"}));
+    run(&mut s, "appearance.setItem", json!({"index": 1, "opacity": 60, "aligned": true}));
+    assert_eq!(node(&s, group).appearance.fill_at(Some(1)).unwrap().opacity, 0.6);
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.6);
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    assert_eq!(node(&s, group).appearance.fill_at(Some(1)).unwrap().opacity, 0.4);
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
+    assert_eq!(node(&s, child).appearance, before.node(child).unwrap().appearance);
 
     run(&mut s, "select.set", json!({"ids": [group.0, other.0]}));
     run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 60, "target": "contents", "aligned": true}));
@@ -1637,8 +1707,9 @@ fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
 }
 
 #[test]
-fn aligned_active_paint_requires_the_listed_anchor() {
-    let (mut s, child, _, other) = select_child_before_group();
+fn aligned_active_paint_uses_the_effective_group_anchor() {
+    let (mut s, child, group, other) = select_child_before_group();
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
     run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
     let before = s.doc().unwrap().doc.clone();
     let steps = history(&s);
@@ -1651,11 +1722,15 @@ fn aligned_active_paint_requires_the_listed_anchor() {
     ] {
         let mut aligned = params.clone();
         aligned["aligned"] = json!(true);
-        let err = s.execute(command, &aligned).unwrap_err();
-        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
-        assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
-        assert_eq!(history(&s), steps, "{command} changed history");
+        run(&mut s, command, aligned);
+        assert_eq!(
+            node(&s, group).appearance.fill_paint(),
+            node(&s, other).appearance.fill_paint(),
+            "{command} must edit corresponding group and peer rows"
+        );
+        assert_eq!(node(&s, child).appearance, before.node(child).unwrap().appearance, "{command} changed the covered child");
     }
+    assert!(history(&s).0 > steps.0);
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     assert_eq!(node(&s, other).appearance.fill_paint(), Paint::solid(Color::rgb8(255, 0, 0)));
     run(&mut s, "paint.setFill", json!({"color": "#00ff00", "item": null, "aligned": true}));
@@ -1663,15 +1738,17 @@ fn aligned_active_paint_requires_the_listed_anchor() {
 }
 
 #[test]
-fn aligned_active_transparency_requires_the_listed_anchor() {
-    let (mut s, _, _, other) = select_child_before_group();
+fn aligned_active_transparency_uses_the_effective_group_anchor() {
+    let (mut s, child, group, other) = select_child_before_group();
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
     run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
     let before = s.doc().unwrap().doc.clone();
     let steps = history(&s);
-    let err = s.execute("transparency.set", &json!({"opacity": 40, "aligned": true})).unwrap_err();
-    assert!(err.to_string().contains("first selected appearance object"), "{err}");
-    assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(history(&s), steps);
+    run(&mut s, "transparency.set", json!({"opacity": 40, "aligned": true}));
+    assert_eq!(node(&s, group).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
+    assert_eq!(node(&s, child).appearance, before.node(child).unwrap().appearance);
+    assert_eq!(history(&s).0, steps.0 + 1);
     // Isolation is object-level and does not read the active row.
     run(&mut s, "transparency.set", json!({"isolate": true, "aligned": true}));
     assert!(node(&s, other).isolate);
@@ -1687,6 +1764,7 @@ fn aligned_active_transparency_treats_null_opacity_and_blend_as_omitted() {
         json!({"blend": null, "aligned": true, "isolate": true}),
     ] {
         let (mut s, _, group, other) = select_child_before_group();
+        run(&mut s, "appearance.addFill", json!({"id": group.0}));
         run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
         let rows = [group, other].map(|id| node(&s, id).appearance);
         let steps = history(&s).0;
@@ -1700,19 +1778,21 @@ fn aligned_active_transparency_treats_null_opacity_and_blend_as_omitted() {
 
 #[test]
 fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
-    let (mut s, child, _, other) = select_child_before_group();
+    let (mut s, child, group, other) = select_child_before_group();
     let before = s.doc().unwrap().doc.clone();
     let err = s.execute("transparency.set", &json!({"item": 0, "opacity": 40, "aligned": true})).unwrap_err();
-    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert!(err.to_string().contains("no appearance item 0"), "{err}");
     assert_eq!(s.doc().unwrap().doc, before);
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
     // Isolation and knockout are object-level, so an explicit row does not need the listed anchor.
     run(&mut s, "transparency.set", json!({"item": 0, "isolate": true, "aligned": true}));
     assert!(node(&s, other).isolate);
     run(&mut s, "transparency.set", json!({"item": 0, "knockout": "on", "aligned": true}));
     assert_eq!(node(&s, other).knockout, vectorcraft_doc::Knockout::On);
 
-    let index = node(&s, child).appearance.items.len();
+    let index = node(&s, group).appearance.items.len();
     run(&mut s, "appearance.addFill", json!({"id": child.0}));
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
     run(&mut s, "transparency.set", json!({"item": index, "knockoutShape": true, "aligned": true}));
     assert!(node(&s, other).knockout_shape);
     let err = s.execute("transparency.set", &json!({"item": index + 1, "knockoutShape": false, "aligned": true})).unwrap_err();
@@ -1721,7 +1801,7 @@ fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
 }
 
 #[test]
-fn unaligned_effect_lookup_uses_the_remaining_target_when_the_listed_child_is_dropped() {
+fn effect_lookup_uses_the_effective_group_when_its_child_is_selected_first() {
     let mut s = session();
     let (child, sibling) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
     run(&mut s, "select.set", json!({"ids": [child.0, sibling.0]}));
@@ -1734,14 +1814,11 @@ fn unaligned_effect_lookup_uses_the_remaining_target_when_the_listed_child_is_dr
     assert_eq!(s.appearance_item(), Some(0));
     let before = s.doc().unwrap().doc.clone();
 
-    assert!(s.appearance_effect_target(&json!({"aligned": true})).is_none());
-    let err = s.execute("effect.setParams", &json!({"index": 0, "aligned": true, "visible": false})).unwrap_err();
-    assert!(err.to_string().contains("first selected appearance object"), "{err}");
-    assert_eq!(s.doc().unwrap().doc, before);
-
-    let result = run(&mut s, "effect.setParams", json!({"index": 0, "aligned": false, "visible": false}));
+    assert!(s.appearance_effect_target(&json!({"aligned": true})).is_some());
+    let result = run(&mut s, "effect.setParams", json!({"index": 0, "aligned": true, "visible": false}));
     assert_eq!(result["ids"], json!([group.0]));
-    for params in [json!({}), json!({"aligned": false})] {
+    assert_eq!(node(&s, child).appearance, before.node(child).unwrap().appearance);
+    for params in [json!({}), json!({"aligned": false}), json!({"aligned": true})] {
         let (target, effects) = s.appearance_effect_target(&params).expect("the remaining target has an effect on the active row");
         assert_eq!(target["ids"], json!([group.0]));
         assert_eq!(target["item"], json!(0));
@@ -2227,6 +2304,25 @@ fn mixed_circles(s: &mut Session, extra_fill: bool) -> (NodeId, NodeId) {
     (a, b)
 }
 
+#[test]
+fn overprint_uses_the_equal_active_stroke_without_editing_an_unmatched_stroke() {
+    let mut s = session();
+    let (a, b) = mixed_circles(&mut s, true);
+    run(&mut s, "appearance.addStroke", json!({"ids": [b.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [b.0], "index": 3, "weight": 13}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    for (command, params) in [("object.setOverprint", json!({"stroke": true})), ("attributes.set", json!({"overprintStroke": true}))] {
+        run(&mut s, command, params);
+        assert!(stroke(&node(&s, a), 1).overprint, "{command}");
+        assert!(stroke(&node(&s, b), 2).overprint, "{command}");
+        assert!(!stroke(&node(&s, b), 3).overprint, "{command} must leave the unmatched stroke alone");
+        assert_eq!(run(&mut s, "attributes.info", json!({}))["overprintStroke"], true, "reads and writes must address the same shared row");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(!stroke(&node(&s, a), 1).overprint);
+        assert!(!stroke(&node(&s, b), 2).overprint);
+    }
+}
+
 /// The shared stroke row edits the stroke of both circles, whatever its index in each, as one undo
 /// step, leaving their fills alone; undo restores both.
 #[test]
@@ -2443,6 +2539,28 @@ fn displayed_target_contents_selects_members_of_a_selected_layer() {
 
     run(&mut s, "appearance.targetContents", json!({"displayed": true}));
     assert_eq!(s.doc().unwrap().selection.objects, [child]);
+}
+
+#[test]
+fn the_appearance_selection_lists_several_layers_selected_by_id() {
+    let mut s = session();
+    let a = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    rect(&mut s, 10.0);
+    let b = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    rect(&mut s, 30.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert_eq!(s.doc().unwrap().selection.target, None);
+
+    let listed: Vec<_> = s.appearance_selection().map(|n| n.id).collect();
+    assert_eq!(listed, [a, b]);
+    assert_eq!(s.first_appearance_subject().map(|n| n.id), Some(a));
+
+    // A sublayer selected with its parent is left out, as appearance.targetContents leaves it out.
+    let sublayer = NodeId(run(&mut s, "layer.newSublayer", json!({"parent": a.0}))["id"].as_u64().unwrap());
+    rect(&mut s, 50.0);
+    run(&mut s, "select.set", json!({"ids": [sublayer.0, a.0]}));
+    let listed: Vec<_> = s.appearance_selection().map(|n| n.id).collect();
+    assert_eq!(listed, [a]);
 }
 
 #[test]

@@ -534,11 +534,16 @@ impl Exporter<'_> {
                 // Placing through 9-slice guides needs room for the most objects it can make
                 // (`NineSliceMap::most_placed`), and the objects it makes count.
                 // A dynamic symbol's instance shows its own appearance changes, and the instance's
-                // fill stains its art, as on the canvas.
+                // fill stains its art. Generated Repeater colors also replace its paints, and an
+                // instance that scales its art's strokes draws them scaled, as on the canvas.
                 let doc = self.doc;
                 if let Some(sym) = self.symbols.symbol(symbol) {
                     let changed;
-                    let art: &Node = if n.extras().symbol_overrides.is_empty() && vectorcraft_doc::symbol_overrides::stain(n).is_none() {
+                    let art: &Node = if n.extras().symbol_overrides.is_empty()
+                        && n.extras().repeater_color.is_none()
+                        && vectorcraft_doc::symbol_overrides::stain(n).is_none()
+                        && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+                    {
                         &sym.art
                     } else {
                         changed = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
@@ -589,6 +594,9 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
                     let g = expanded.unwrap_or_else(|| {
                         vectorcraft_doc::symbol_overrides::with_source_inks(|| {
@@ -661,7 +669,8 @@ impl Exporter<'_> {
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
+        let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));
@@ -699,7 +708,7 @@ impl Exporter<'_> {
             let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
             let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect()
+            page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
         });
         let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
@@ -1034,7 +1043,7 @@ impl Exporter<'_> {
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
-        let w = stroke::for_writer(bp, st);
+        let w = stroke::for_writer(bp, r, st);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1283,6 +1292,7 @@ enum SharedArt {
     Symbol,
     Pattern,
     Dynamic,
+    SampledSolid,
 }
 
 /// A search for the brushed strokes drawing an object draws, whose brush art can hold many more
@@ -1367,13 +1377,18 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                // A dynamic symbol's instance draws its art with its own appearance changes: the
-                // art is copied once for each set of changes, counted before it is copied.
+                // Instances can replace pattern paints through overrides or a sampled color.
+                // Count the art before copying it, once for each set of changes.
                 match self.symbols.symbol(symbol) {
-                    Some(s) if !n.extras().symbol_overrides.is_empty() => {
-                        let key = format!("{symbol}\u{0}{:?}", n.extras().symbol_overrides);
-                        self.shared(SharedArt::Dynamic, &key, |search| {
-                            !search.spend_tree(&s.art) || search.node(&vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n), true, depth)
+                    Some(s) if !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() => {
+                        let e = n.extras();
+                        let (kind, key) = match e.repeater_color.as_deref() {
+                            // A solid sample replaces the same paints at every shade.
+                            Some(Paint::Solid { .. }) => (SharedArt::SampledSolid, format!("{symbol}\u{0}{:?}", e.symbol_overrides)),
+                            paint => (SharedArt::Dynamic, format!("{symbol}\u{0}{:?}\u{0}{paint:?}", e.symbol_overrides)),
+                        };
+                        self.shared(kind, &key, |search| {
+                            !search.spend_tree(&s.art) || search.node(&vectorcraft_doc::symbol_overrides::instance_art(&s.art, n), true, depth)
                         })
                     }
                     _ => self.symbol(symbol, depth),
@@ -1590,6 +1605,38 @@ mod tests {
         assert!(!search.exhausted);
         // The group, the 1,000 instances, and one copy of the art counted and looked through.
         assert_eq!(MAX_KNOCKOUT_MASK_OBJECTS - search.left, 1 + 1000 + 101 + 101);
+    }
+
+    #[test]
+    fn sampled_shades_share_knockout_brush_search_work() {
+        let (mut d, brushed, _) = brushed_art();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Brushed Tile", vec![Arc::new(brushed)]));
+        let mut square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default_art());
+        square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Brushed Tile"));
+        let square = Arc::new(square);
+        d.symbols.push(Symbol { dynamic: true, name: "Dots".into(), art: Arc::new(Node::group(NodeId(0), vec![square; 256])) });
+        let instance = || {
+            let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }];
+            n
+        };
+        let copies = (0..256)
+            .map(|i| {
+                let mut n = instance();
+                n.extras_mut().repeater_color = Some(Box::new(Paint::solid(vectorcraft_color::Color::Gray { k: i as f32 / 255.0 })));
+                Arc::new(n)
+            })
+            .collect();
+        let mut group = Node::group(NodeId(0), copies);
+        let symbols = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let below = &d.symbols[0].art.children().unwrap()[0];
+        let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
+        let masks = |group: &Node| knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]);
+        assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
+
+        group.children_mut().unwrap().push(Arc::new(instance()));
+        assert_eq!(masks(&group), Err(KNOCKOUT_BRUSHES), "an otherwise identical unsampled copy still draws the brushed paint");
     }
 
     /// A placed file read as one square with a 3 pt brushed stroke.

@@ -1179,3 +1179,84 @@ fn perspective_match_plane_and_edit_text_use_the_first_selected_object() {
     app.run("select.set", json!({"ids": [text, plain]})).unwrap();
     assert_eq!(listed_of(&mut app, commands), commands);
 }
+
+/// The Tools submenu of Add to Quick Actions adds a button that chooses the tool, after the defaults, and the
+/// preferences keep it for that kind of selection.
+#[test]
+fn an_added_tool_chooses_the_tool_and_comes_back_after_a_restart() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let defaults = default_ids(&mut app);
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.click("More Quick Actions");
+    for row in ["Add to Quick Actions", "Tools", "Pen Tool"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    assert_eq!(panel.app().ui.quick_actions.get("path").and_then(|l| l.last()).map(String::as_str), Some("tool:pen"));
+    assert!(panel.shows("Pen Tool"), "the panel shows the added button: {:?}", panel.texts());
+    panel.click("Pen Tool");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_id(), "pen");
+
+    let mut app = new_app();
+    app.ui = restarted(&panel.app());
+    front_rect(&mut app);
+    let mut expected = defaults;
+    expected.push("tool:pen".to_string());
+    assert_eq!(ids(&mut app), expected, "added at the end, kept after a restart");
+    let listed = app.run(LIST, json!({})).unwrap();
+    let pen = listed["tools"].as_array().unwrap().iter().find(|t| t["command"] == "tool:pen").unwrap().clone();
+    assert_eq!((pen["shown"].clone(), pen["addable"].clone()), (json!(true), json!(false)));
+    // Another kind of selection keeps its default Quick Actions.
+    let a = rect(&mut app, 100.0);
+    let b = rect(&mut app, 200.0);
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    assert_eq!(ids(&mut app), default_ids(&mut app));
+}
+
+/// `tool.select` with a tool is the same button as `tool:` and the tool's id; a tool shown already, an unknown tool
+/// and a tool param that is no tool are refused and change nothing; a tool button moves and goes out as any other.
+#[test]
+fn tools_are_added_once_by_either_id_and_unknown_tools_are_refused() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let added = app.run(ADD, json!({"command": "tool.select {\"tool\":\"curvature\"}"})).unwrap();
+    assert_eq!(added["actions"].as_array().unwrap().last().unwrap(), &json!({"command": "tool:curvature", "label": "Curvature Tool"}));
+    let saved = app.ui.quick_actions.clone();
+    for refused in ["tool:curvature", "tool.select {\"tool\":\"curvature\"}", "tool:noSuchTool", "tool.select {\"tool\":\"noSuchTool\"}"] {
+        assert!(app.run(ADD, json!({"command": refused})).is_err(), "{refused}");
+        assert_eq!(app.ui.quick_actions, saved, "{refused}");
+    }
+    let listed = app.run(LIST, json!({})).unwrap();
+    assert!(listed["tools"].as_array().unwrap().iter().any(|t| t["command"] == "tool:pen" && t["addable"] == true));
+    let shown_ids = ids(&mut app);
+    let before = shown_ids[shown_ids.len() - 2].clone();
+    app.run(MOVE, json!({"command": "tool:curvature", "by": -1})).unwrap();
+    let moved = ids(&mut app);
+    assert_eq!(moved[moved.len() - 2..], ["tool:curvature".to_string(), before]);
+    app.run(REMOVE, json!({"command": "tool.select {\"tool\":\"curvature\"}"})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id.starts_with("tool:")));
+}
+
+/// A tool kept in the preferences by the id of a menu item that chooses it (`tool.select` with the tool) is the tool's
+/// button: it shows once, is not added again, and moves and goes out by its `tool:` id.
+#[test]
+fn a_tool_kept_by_its_menu_item_id_is_the_tools_button() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let mut kept = default_ids(&mut app);
+    kept.push("tool.select {\"tool\":\"pen\"}".to_string());
+    app.ui.quick_actions.insert("path".to_string(), kept);
+    let shown_ids = ids(&mut app);
+    assert_eq!(shown_ids.last().map(String::as_str), Some("tool:pen"));
+    let saved = app.ui.quick_actions.clone();
+    assert!(app.run(ADD, json!({"command": "tool:pen"})).is_err());
+    assert_eq!(app.ui.quick_actions, saved);
+    app.run(MOVE, json!({"command": "tool:pen", "by": -1})).unwrap();
+    let moved = ids(&mut app);
+    assert_eq!(moved[moved.len() - 2], "tool:pen");
+    app.run(REMOVE, json!({"command": "tool:pen"})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == "tool:pen"));
+    assert!(!app.ui.quick_actions.get("path").is_some_and(|list| list.iter().any(|id| id.contains("pen"))));
+}

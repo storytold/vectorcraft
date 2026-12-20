@@ -1274,6 +1274,11 @@ pub fn is_combining_mark(c: char) -> bool {
     matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
 }
 
+pub fn is_nonspacing_mark(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark)
+}
+
 /// Complex multiply: `z` (a scaled turn) applied to `p`.
 fn mul(z: (f64, f64), p: Point) -> Point {
     Point::new(z.0 * p.x - z.1 * p.y, z.1 * p.x + z.0 * p.y)

@@ -228,6 +228,13 @@ pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
     }
 }
 
+/// Run `write` (a whole PDF of `doc`) with `doc`'s color spaces ([`document_cms`]) as the active
+/// ones, so colors worked out while it writes, as between two gradient stops, are in the space
+/// [`ColorOut`] reads them in.
+pub(crate) fn in_document_spaces<T>(doc: &Document, write: impl FnOnce() -> T) -> T {
+    cms::with_active(document_cms(doc).0, write)
+}
+
 /// The profile of `set`'s destination and its colour model; `None` without conversion. A blank
 /// destination is the profile of a document in colour mode `mode`. PDF/X-1a files always convert,
 /// to a CMYK destination: blank, their output intent's profile ([`crate::pdfx::cmyk_destination`]).
@@ -258,6 +265,16 @@ fn destination(set: &PdfSettings, mode: ColorMode, source: &Cms) -> Result<Optio
         return Err(PdfError::BadSetting(format!("output.destination: {} files are CMYK, and “{name}” is an RGB profile", set.standard.label())));
     }
     Ok(Some((info.name, model)))
+}
+
+/// Whether `set` writes the CMYK colours of `doc` with their own numbers as DeviceCMYK, so each
+/// one prints only on the process plates it uses: no conversion, or a CMYK destination whose
+/// numbers are kept, with colours untagged or CMYK written as DeviceCMYK in the output intent's
+/// profile ([`ColorOut::device_cmyk`]). False when they are converted (to another CMYK profile or
+/// to RGB), when CMYK colours are tagged with an ICC profile (a RIP can convert them to the output
+/// intent), or when the destination can't be used.
+pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
+    ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
 }
 
 /// The colour profiles the settings checks ask about: the app's colour settings in effect and the
@@ -404,6 +421,19 @@ impl ColorOut {
             }
             c => c,
         }
+    }
+
+    /// Color `c`, as [`Self::color`] gives it (with the same `convert`), in the RGB that writes
+    /// among the RGB colors beside it: sRGB when those are tagged with it, else the destination's
+    /// or the source's own numbers.
+    pub(crate) fn in_rgb(&self, c: &Color, convert: bool) -> Color {
+        if matches!(c, Color::Rgb { .. }) {
+            return *c;
+        }
+        let dest = self.dest.as_ref().filter(|_| convert).map(|d| &d.cms);
+        let srgb = dest.unwrap_or(&self.source).display_rgb(c);
+        let [r, g, b] = if self.srgb_note.is_some() { srgb } else { dest.unwrap_or(&self.source).srgb_to_rgb(srgb) };
+        Color::Rgb { r, g, b }
     }
 
     /// Ink values of `c` in the CMYK space of the output (a spot colour's alternate).

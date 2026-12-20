@@ -12,6 +12,7 @@ fn extras_are_written_flat_in_order() {
         let mut e = n.extras_mut();
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
+        e.auto_layer_name = Some(6);
         e.series_index = Some(2);
         e.graph_design_art = true;
         e.type_outlines = true;
@@ -21,6 +22,7 @@ fn extras_are_written_flat_in_order() {
         e.perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 1.0)));
         e.live_paint_gaps = Some(Box::default());
         e.colorize_opaque = true;
+        e.colorize_clear_on_screen = true;
         e.compound_shape = true;
         e.shape_mode = crate::ShapeMode::Exclude;
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
@@ -60,6 +62,7 @@ fn extras_are_written_flat_in_order() {
         "appearance",
         "mask",
         "trace",
+        "auto_layer_name",
         "series_index",
         "graph_design_art",
         "type_outlines",
@@ -71,6 +74,7 @@ fn extras_are_written_flat_in_order() {
         "perspective",
         "live_paint_gaps",
         "colorize_opaque",
+        "colorize_clear_on_screen",
         "compound_shape",
         "shape_mode",
         "envelope_edit_margin",
@@ -81,6 +85,7 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(keys, order);
     assert_eq!(v["shape_mode"], "exclude");
     assert_eq!(v["colorize_opaque"], true);
+    assert_eq!(v["colorize_clear_on_screen"], true);
     assert_eq!(v["pixel_aligned"], true);
     assert_eq!(v["warp_piece"], true);
     assert_eq!(v["clip_pieces"], true);
@@ -344,8 +349,15 @@ fn assert_round_corners(n: &Node, back: Affine, r: f64) {
     }
 }
 
-const KEEP_CORNERS: Scaling =
-    Scaling { strokes: false, effects: None, keep_type_strokes: false, keep_corners: true, patterns: false, keep_fit_when_flat: false };
+const KEEP_CORNERS: Scaling = Scaling {
+    strokes: false,
+    effects: None,
+    keep_type_strokes: false,
+    symbol_art_strokes: false,
+    keep_corners: true,
+    patterns: false,
+    keep_fit_when_flat: false,
+};
 
 #[test]
 fn uneven_scales_keep_live_corners_circular() {
@@ -416,16 +428,24 @@ fn rotated_and_reflected_live_rectangles_scale_along_their_own_sides() {
 }
 
 #[test]
-fn shears_and_moves_keep_the_old_transform() {
-    // Scaling a rotated rectangle along the page axes shears it: `xf` takes it all, as before.
+fn shears_cut_corners_in_the_document_and_moves_keep_the_transform() {
+    // Scaling a rotated rectangle along the page axes shears it: its corners are cut on its
+    // outline in the document, with its radii scaled by the mean scale (#12608).
     let rot = Affine::rotate(30f64.to_radians());
     let mut n = live_rect(100.0, 50.0, 10.0, rot);
-    let before = n.clone();
     let a = Affine::scale_non_uniform(2.0, 1.0);
     n.transform(a, Scaling::default());
+    let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("not live") };
     assert_eq!(live_of(&n), (100.0, 50.0, [10.0; 4], a * rot));
-    let (NodeKind::Path { path, .. }, NodeKind::Path { path: old, .. }) = (&n.kind, &before.kind) else { panic!() };
-    assert_eq!(*path, old.transformed(a));
+    assert_eq!(*path, live.to_path());
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0 * 2f64.sqrt()), 4);
+    let mut kept = live_rect(100.0, 50.0, 10.0, rot);
+    kept.transform(a, KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
+    kept.transform(Affine::scale_non_uniform(1.5, 1.0), KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
     // A file saved with an uneven scale in `xf` keeps its exact geometry when moved...
     let legacy = Affine::translate((5.0, 5.0)) * Affine::scale_non_uniform(2.0, 1.0);
     let mut n = live_rect(100.0, 100.0, 20.0, legacy);
@@ -601,6 +621,59 @@ fn type_path_gradients_follow_rotation() {
                 assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed}: {moved:?}");
             }
             assert_eq!(after.appearance.gradients().count(), geoms.len());
+        }
+    }
+}
+
+/// Gradients kept for a print plate follow a rotation and a move when the fills and strokes
+/// themselves have no gradient, on an object and on a type path, placed or fitted to the bounds.
+#[test]
+fn plate_source_gradients_alone_follow_transforms() {
+    use crate::appearance::AppearanceItem;
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let grad = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let keep_sources = |ap: &mut Appearance| {
+        for item in &mut ap.items {
+            match item {
+                AppearanceItem::Fill(f) => f.plate_source = Some(Box::new(std::mem::replace(&mut f.paint, Paint::None))),
+                AppearanceItem::Stroke(s) => s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::solid(Color::BLACK)))),
+            }
+        }
+    };
+    for a in [Affine::rotate(std::f64::consts::FRAC_PI_2), Affine::translate((40.0, 30.0))] {
+        for placed in [false, true] {
+            for type_path in [false, true] {
+                let mut n = if type_path {
+                    gradient_type_path_node(false, placed)
+                } else {
+                    let mut ap = Appearance::basic(grad(), grad(), 8.0);
+                    if placed {
+                        ap.pin_gradients(Rect::new(-80.0, -60.0, -10.0, -20.0));
+                    }
+                    Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), ap)
+                };
+                // The object its fills and strokes paint: the type path, or the path itself.
+                let painted = |n: &Node| if type_path { n.type_path_shape().unwrap() } else { n.clone() };
+                match &mut n.kind {
+                    NodeKind::Text(t) => keep_sources(t.type_path_paint.as_deref_mut().unwrap()),
+                    _ => keep_sources(&mut n.appearance),
+                }
+                let drawn = |n: &Node| {
+                    let shape = painted(n);
+                    let bounds = shape.geometric_bounds().unwrap();
+                    let stroke_bounds = shape.appearance.stroke().unwrap().paint_bounds(bounds);
+                    assert_eq!(shape.appearance.gradients().count(), 0, "only the plate sources are gradients");
+                    shape.appearance.drawing_gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect::<Vec<_>>()
+                };
+                let before = drawn(&n);
+                n.transform(a, false);
+                let after = drawn(&n);
+                assert_eq!((before.len(), after.len()), (2, 2));
+                for (old, new) in before.iter().zip(&after) {
+                    assert!(new.start.distance(a * old.start) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                    assert!(new.end.distance(a * old.end) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                }
+            }
         }
     }
 }
@@ -976,6 +1049,39 @@ fn fields_before_the_type_are_buffered_within_the_value_budget() {
     let written = serde_json::to_string(&Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), vec![]))])).unwrap();
     assert!(with_buffered_value_budget(0, || read(&written)).is_ok(), "a saved object buffers nothing: {written}");
     assert!(read(reordered).is_ok(), "no budget outside a read");
+}
+
+#[test]
+fn repeat_kind_rejects_duplicate_type_tags() {
+    let read = serde_json::from_str::<crate::RepeatKind>;
+    assert!(matches!(read(r#"{"hSpacing":1,"vSpacing":2,"type":"grid","futureField":true}"#).unwrap(), crate::RepeatKind::Grid { .. }));
+    for json in [
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"type":"mirror"}"#,
+        r#"{"hSpacing":1,"type":"grid","type":"grid","vSpacing":2}"#,
+        r#"{"type":"repeater","type":"grid"}"#,
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"typ\u0065":"mirror"}"#,
+    ] {
+        let why = read(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
+#[test]
+fn node_kind_rejects_duplicate_type_tags() {
+    let json = r#"{"id":1,"kind":{"type":"group","children":[],"type":"compound"}}"#;
+    let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+    assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+}
+
+#[test]
+fn reordered_node_rejects_duplicate_type_tags_in_buffered_maps() {
+    for json in [
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"group","children":[],"type":"compound"}}],"type":"group"}}"#,
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"repeat","kind":{"type":"mirror","hSpacing":1,"vSpacing":2,"type":"grid"},"source":[]}}],"type":"group"}}"#,
+    ] {
+        let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
 }
 
 /// A compound path's path is its members' paths one after another, open and closed, empty
@@ -1486,4 +1592,60 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+/// A copy of a node is equal to it until any one field changes, and copies that share their
+/// children are compared without reading the children.
+#[test]
+fn nodes_are_equal_until_a_field_changes_and_shared_children_are_not_read() {
+    let child = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art()));
+    let group = Node::group(NodeId(1), vec![child]);
+    let compared = || NODES_COMPARED.with(std::cell::Cell::get);
+    let before = compared();
+    assert_eq!(group, group.clone());
+    assert_eq!(compared(), before + 1, "the group, not its shared child");
+    let mut unshared = group.clone();
+    if let Some(children) = unshared.children_mut() {
+        children[0] = Arc::new(Node::clone(&children[0]));
+    }
+    let before = compared();
+    assert_eq!(group, unshared);
+    assert_eq!(compared(), before + 2, "the group and its child");
+
+    type Change = fn(&mut Node);
+    let changes: [(&str, Change); 14] = [
+        ("id", |n| n.id = NodeId(9)),
+        ("name", |n| n.name = Some("n".into())),
+        ("visible", |n| n.visible = !n.visible),
+        ("locked", |n| n.locked = !n.locked),
+        ("opacity", |n| n.opacity = 0.5),
+        ("blend", |n| n.blend = BlendMode::Multiply),
+        ("isolate", |n| n.isolate = !n.isolate),
+        ("knockout", |n| n.knockout = Knockout::On),
+        ("knockout_shape", |n| n.knockout_shape = !n.knockout_shape),
+        ("appearance", |n| n.appearance = Appearance::default_art().into()),
+        ("kind", |n| n.children_mut().unwrap().clear()),
+        ("a child", |n| Arc::make_mut(&mut n.children_mut().unwrap()[0]).opacity = 0.5),
+        ("bbox_angle", |n| n.bbox_angle = 30.0),
+        ("extras", |n| n.extras_mut().pixel_aligned = true),
+    ];
+    for (field, change) in changes {
+        let mut changed = group.clone();
+        change(&mut changed);
+        assert_ne!(group, changed, "{field}");
+    }
+}
+
+#[test]
+fn automatic_layer_names_read_the_previous_wire_key() {
+    let mut layer = Node::layer(NodeId(1), "Layer 1", crate::LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
+    let mut wire = serde_json::to_value(layer).unwrap();
+    let previous = wire.as_object_mut().unwrap().remove("auto_layer_name").unwrap();
+    wire.as_object_mut().unwrap().insert("eps_page_layer".into(), previous);
+    let read: Node = serde_json::from_value(wire).unwrap();
+    assert_eq!(read.extras().auto_layer_name, Some(1));
+    let saved = serde_json::to_value(read).unwrap();
+    assert_eq!(saved["auto_layer_name"], 1);
+    assert!(saved.get("eps_page_layer").is_none());
 }

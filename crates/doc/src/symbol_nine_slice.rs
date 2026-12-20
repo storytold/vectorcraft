@@ -390,6 +390,12 @@ impl NineSliceMap {
         b
     }
 
+    /// How much the map stretches the most stretched direction of the art in any of the nine cells.
+    pub(crate) fn max_stretch(&self) -> f64 {
+        let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
+        cells.fold(0.0, f64::max)
+    }
+
     /// The guides in symbol space: the two x values and the two y values.
     fn cuts(&self) -> ([f64; 2], [f64; 2]) {
         let inv = self.natural.inverse();
@@ -525,7 +531,7 @@ impl NineSliceMap {
     }
 
     /// This map placing without clip groups, as [`Self::place_unclipped`] does.
-    pub(crate) fn unclipped(&self) -> Self {
+    pub fn unclipped(&self) -> Self {
         Self { clips: false, ..*self }
     }
 
@@ -826,11 +832,18 @@ impl Document {
     /// it has them ([`NineSliceMap::place`]), otherwise by `xf`. `None` when placing it through
     /// the guides could make more than [`MAX_SYMBOL_NODES`] objects ([`NineSliceMap::most_placed`]).
     pub fn place_symbol_art(&self, name: &str, art: &Node, xf: Affine) -> Option<Node> {
+        self.place_symbol_art_reserving(name, art, xf, |_| true)
+    }
+
+    /// Like [`Self::place_symbol_art`], checking the caller's capacity for sliced pieces before
+    /// placing them.
+    pub fn place_symbol_art_reserving(&self, name: &str, art: &Node, xf: Affine, reserve_slices: impl FnOnce(u64) -> bool) -> Option<Node> {
         let boxes = self.symbol_boxes().quick();
-        match boxes.slice_map(name, xf) {
-            Some(m) if m.most_placed_with(art, &boxes) > MAX_SYMBOL_NODES => None,
-            Some(m) => Some(m.place_with(art, &boxes)),
-            None => Some(transformed(art, xf)),
+        if let Some(map) = boxes.slice_map(name, xf) {
+            let most = map.most_placed_with(art, &boxes);
+            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))
+        } else {
+            Some(transformed(art, xf))
         }
     }
 

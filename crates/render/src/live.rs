@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
@@ -51,7 +51,7 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// strokes follow its pixels.
 pub(crate) struct LiveCache {
     pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found, bool)>,
-    meshes: FrameCache<(usize, usize), MeshEntry>,
+    meshes: FrameCache<(usize, usize, bool), MeshEntry>,
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
@@ -521,6 +521,7 @@ impl Renderer {
     pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
         let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
+        let cache = cache && !crate::effects::requires_complete_outlines();
         // An evaluation the cache does not keep is made without the key, so the copy that
         // `draw_live_node` makes is not walked.
         let resources = cache.then(|| self.live_found(symbols, a));
@@ -541,7 +542,7 @@ impl Renderer {
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
         let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
-            None => Arc::new(crate::effects::expand_live(Some(doc), a).into_iter().map(Arc::new).collect()),
+            None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
         });
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
@@ -574,9 +575,9 @@ impl Renderer {
 
     /// The quads of mesh `a` (`m`) at subdivision `level`, kept while the node and the color
     /// settings that colored them ([`GradientMesh::color_at`]) stay the same.
-    fn mesh_quads(&mut self, doc: &Document, a: &Arc<Node>, m: &GradientMesh, level: usize, cache: bool) -> Arc<Vec<MeshQuad>> {
-        let key = (Arc::as_ptr(a) as usize, level);
-        let inputs = self.doc_inputs(doc);
+    fn mesh_quads(&mut self, f: &Frame, a: &Arc<Node>, m: &GradientMesh, level: usize, cache: bool) -> Arc<Vec<MeshQuad>> {
+        let key = (Arc::as_ptr(a) as usize, level, f.opts.coverage_opacity);
+        let inputs = self.doc_inputs(f.doc);
         if cache
             && let Some(e) = self.live.meshes.get(&key, self.stamp)
             && Arc::ptr_eq(&e.0, a)
@@ -598,17 +599,17 @@ impl Renderer {
 
     /// Draw a live node reached through the tree walk (handles its transparency group).
     pub(crate) fn draw_live(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        let opacity = self.opacity_of(a);
+        let (opacity, blend) = self.object_composite(f, a);
         // A knockout blend's steps knock each other out, as in the exports (opaque ones can't show it).
         let knockout = !f.opts.outline
             && matches!(a.kind, NodeKind::Blend { .. })
             && a.knockout.resolve(self.knockout)
             && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
+        if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.blends_through(a);
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
+            let comp = crate::group::Composite { blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_live_body(c, fr, a, true));
         } else {
             self.draw_live_body(ctx, f, a, true);
@@ -637,6 +638,9 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                // Outline view evaluates the object from sources without their effects.
+                let plain = self.sources_plain_in(self.outline_for(f, a), a);
+                let a = plain.as_ref().unwrap_or(a);
                 let type_outer = self.outline_type_ids.len();
                 // In Outline view, a copy whose converted type is marked as such is made, and
                 // evaluated, again each frame.
@@ -677,7 +681,13 @@ impl Renderer {
         }
         let Some(b) = m.bounds() else { return };
         let level = mesh_level(m, b.width().max(b.height()) / f.px.max(1e-12));
-        let quads = self.mesh_quads(f.doc, a, m, level, cache);
+        let normalized = f.opts.coverage_opacity.then(|| {
+            let mut mesh = m.clone();
+            vectorcraft_doc::coverage::normalize_mesh(&mut mesh);
+            mesh
+        });
+        let m = normalized.as_ref().unwrap_or(m);
+        let quads = self.mesh_quads(f, a, m, level, cache);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
         if draw_mesh_raster(ctx, f, m, &quads, alpha) {
@@ -746,6 +756,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::Document;
 
     #[test]
     fn placing_the_same_read_with_scoped_brushes_changes_the_live_cache_key() {

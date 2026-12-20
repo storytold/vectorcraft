@@ -33,6 +33,7 @@ use crate::dialogs::three_d_materials as materials;
 
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
+mod material_library;
 pub(crate) mod raster;
 
 /// The panel's id (`window.panel`).
@@ -53,6 +54,7 @@ const EDIT_BEVELS: &str = "__editBevels";
 pub(crate) struct Model {
     /// The page the rows show (`rotation`, `materials`, `lighting`); empty until one is picked.
     page: String,
+    library: material_library::Model,
     /// The selected light of the Lighting page.
     light: usize,
     /// What the gesture in progress goes to, taken when it began.
@@ -398,6 +400,12 @@ pub(crate) fn open_materials(app: &mut VectorcraftApp) -> Result<Value, String> 
     Ok(result)
 }
 
+/// Select a material imported through File Open and show its panel.
+pub(crate) fn opened_material(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
+    material_library::select_imported(app, name);
+    open_materials(app)
+}
+
 /// The 3D and Materials panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let target = target(app);
@@ -435,6 +443,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(action) = out.values.as_ref().and_then(action_of) {
             run_action(app, action);
         }
+        material_library::show(app, ui);
         export_button(app, ui);
         return;
     };
@@ -476,6 +485,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if let Some(action) = action {
         run_action(app, action);
+    }
+    if app.three_d.page == "materials" {
+        material_library::show(app, ui);
     }
     export_button(app, ui);
 }

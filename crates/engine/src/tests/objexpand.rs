@@ -2372,7 +2372,7 @@ fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
     assert_eq!(shadow(moved.effects()), (10.0, 5.0, 4.0), "the fill's shadow");
     let mut stroke = Node::path(NodeId(3), path.clone(), basic);
     *stroke.appearance.items[1].effects_mut() = effects();
-    let outlined = crate::cmd::pathops::outline_strokes(&mut d, &[], &stroke).unwrap();
+    let outlined = crate::cmd::pathops::try_outline_strokes(&mut d, &[], &stroke).unwrap().unwrap();
     let mut drawn = vec![];
     outlined.walk(&mut |n| {
         for item in &n.appearance.items {

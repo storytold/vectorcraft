@@ -12,6 +12,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod bitmap;
+mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
@@ -39,6 +40,7 @@ pub mod test_fonts;
 pub mod thread;
 
 pub use bitmap::GlyphImage;
+pub use by_run::ByRun;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
@@ -46,24 +48,27 @@ pub use craft_fonts::{SERVED_FONTS, ServedFace};
 pub use features::{
     EXTRA_FEATURES, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES, OtFeatures, explicit_ligatures, ligatures_suppressed_by,
 };
-pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, build_file_font};
+pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, MAX_MERGED_NAMES, build_file_font, build_merged_file_font};
 pub use fontdb::{
-    CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES,
-    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts,
-    MAX_FILE_FACES, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution,
-    SubstitutionKind, UnloadedFile, WantedFont, WantedFonts, app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
-    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
-    user_font_dirs,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,
+    FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
+    JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OutlineFormat, PlatformFontFiles,
+    RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, UnavailableFonts, UnloadedFile, WantedFont,
+    WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files,
+    set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
 pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 
-pub use kept::{KeptLayoutsFrame, LayoutStamp, keep_layout, take_kept_layout};
+pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
-pub use shape::{aki_space, drawn_chars, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
+pub use shape::{
+    aki_space, cased_chars, drawn_chars, drawn_clusters, inseparable, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts,
+    spacing_scale,
+};
 pub use vectorcraft_doc::TextObject;
 
 pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
@@ -430,6 +435,9 @@ pub struct TextLayout {
     /// True if area text did not fit its frame (the red overflow "+" marker), or on-path text ran
     /// past the end of the path.
     pub overflow: bool,
+    /// True if Ruby annotations were omitted because their layout work exceeded the safety bound.
+    /// The base text and stored annotations remain available.
+    pub ruby_omitted: bool,
     /// True for type on a path (glyphs have individual `angle`s).
     pub on_path: bool,
     /// Area type: the frame cells text flowed into (one per row/column).
@@ -463,6 +471,7 @@ impl Default for TextLayout {
             bounds: Rect::ZERO,
             run_ink_bounds: Vec::new(),
             overflow: false,
+            ruby_omitted: false,
             on_path: false,
             frames: Vec::new(),
             fit_scale: 1.0,

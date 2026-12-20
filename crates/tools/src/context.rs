@@ -30,6 +30,9 @@ pub struct PaintDefaults {
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
+    /// The patterns taken out of these paints while the document in front lacks them
+    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
@@ -45,6 +48,7 @@ impl Default for PaintDefaults {
             style: None,
             style_doc: None,
             inherited: false,
+            patterns: Default::default(),
         }
     }
 }
@@ -60,9 +64,17 @@ pub struct ScreenFrame {
     pub down: Vec2,
     /// The window's size in screen pixels.
     pub size: (f64, f64),
+    /// The widths of the strips the window's scroll bars take along its right and bottom edges, in
+    /// screen pixels (zero without scroll bars).
+    pub bars: (f64, f64),
 }
 
 impl ScreenFrame {
+    /// The window's size in screen pixels without the scroll bars' strips.
+    pub fn clear_size(&self) -> (f64, f64) {
+        ((self.size.0 - self.bars.0).max(0.0), (self.size.1 - self.bars.1).max(0.0))
+    }
+
     /// The document point `x`, `y` screen pixels from the window's top-left corner.
     pub fn at(&self, x: f64, y: f64) -> Point {
         self.origin + self.right * x + self.down * y
@@ -232,7 +244,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
-    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
+    /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
@@ -266,6 +279,10 @@ pub struct ToolContext<'a> {
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.
     pub shape_widgets: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats shows a handle at the center of a
+    /// selected radial repeat's circle when the radius is above 0. Dragging it moves the center
+    /// while keeping the instance count and radius the same ([`crate::repeat_radial`]).
+    pub radial_repeat_center: bool,
     /// Which paint proxy is in front (true = Fill): the one the Gradient tool edits.
     pub fill_active: bool,
     /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator. For
@@ -327,6 +344,13 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
+    /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
+    /// modifying an unselected path's variable-width stroke with the Width tool selects it.
+    pub select_width_edited_paths: bool,
+    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
+    /// width profile, which drags where the profile starts.
+    pub width_start_arrow: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
@@ -351,6 +375,9 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
+    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
+    pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.
@@ -399,10 +426,16 @@ pub struct ToolContext<'a> {
     /// two other objects in its row or column, or evenly between its two neighbours, and the
     /// equal gaps show.
     pub spacing_guides: bool,
+    /// Whether the drawing gesture can snap to equal spacing.
+    pub drawing_spacing_guides: bool,
     /// Smart Guides → Invoke Distance Guides: with the Selection tool, Alt/Option held over another
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
     pub distance_guides: bool,
+    /// Smart Guides → Angle Ticks While Rotating: with Smart Guides on, a rotation drag (the
+    /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
+    /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
+    pub rotation_angle_ticks: bool,
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
@@ -413,6 +446,10 @@ pub struct ToolContext<'a> {
     /// as seen on the page) of the lines through the point a drawn point leaves from, onto which a
     /// point near one lands ([`guides::construction_angles`]); none with the option off.
     pub construction_angles: &'static [f64],
+    /// Smart Guides → Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of
+    /// type on a circle or an ellipse shows angle ticks around it and snaps the bracket to them
+    /// ([`crate::pathtype::BracketDrag`]). Off by default.
+    pub type_path_angle_ticks: bool,
     /// The document window (none headless): screen-fixed widgets sit in it.
     pub screen: Option<ScreenFrame>,
     /// Where the Plane Switching Widget sits (Perspective Grid Options); None while it's hidden.

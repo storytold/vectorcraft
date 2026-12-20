@@ -5,7 +5,7 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling_options, transform_node, transforms_objects,
+    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
 };
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
@@ -15,6 +15,10 @@ use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     let fit = bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)?;
+    // Replaying a size that scales nothing here can scale objects of another size.
+    if fit.sizing.is_some() {
+        scaling(s, p);
+    }
     apply_bounds_transform(s, fit.ids, fit.xf, p, fit.anchors, warns_on_snap(p))
 }
 
@@ -394,14 +398,16 @@ fn fitted_size(
     // With Use Preview Bounds the values measure the visual box as drawn, whose margins around the
     // geometric box (left, top, right, bottom) scale with the strokes or stay. The margins of
     // `vs`, the visual box without the strokes in symbols' art, scale; those strokes keep their
-    // weight when an instance scales, so the rest of the margins stay. Type measured by its glyphs
-    // is measured as drawn after each scale tried instead (below).
+    // weight when an instance scales, so the rest of the margins stay, unless the scale scales the
+    // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
+    // each scale tried instead (below).
+    let options = scaling_options(s, p);
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
         v
     } else {
-        with_anchors(scaling_box(d, ids, &frame)?).unwrap_or(g)
+        with_anchors(scaling_box(d, ids, &frame, options.symbol_art_strokes)?).unwrap_or(g)
     };
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
@@ -409,7 +415,6 @@ fn fitted_size(
     let fixed_margins = [all[0] - m[0] + (all[2] - m[2]), all[1] - m[1] + (all[3] - m[3])];
     let to = frame.to_local(target);
     let to_local = frame.to_doc().inverse();
-    let options = scaling_options(s, p);
     // Only directly transformed area type outside perspective can reflow in apply_transform.
     // A normal transform models every other root, including groups containing area type.
     let resize_areas = anchors.is_none() && transforms_objects(p) && bool_or(p, "typeAreas", false);
@@ -435,11 +440,22 @@ fn fitted_size(
             })
             .is_break()
         });
+    // Spans keep the strokes in symbol art at the weight the symbol gives them. Measure resized art
+    // when this scale or an earlier one scales them: a different object of the art, or of an
+    // instance nested in it, can set an edge at each scale.
+    let scales_art_strokes = || {
+        use std::ops::ControlFlow::{Break, Continue};
+        use vectorcraft_doc::{Node, NodeKind::SymbolInstance};
+        let has_instance =
+            |n: &Node| n.try_walk(&mut |part| if matches!(part.kind, SymbolInstance { .. }) { Break(()) } else { Continue(()) }).is_break();
+        roots().any(|n| options.symbol_art_strokes && has_instance(n) || symbols.scales_art_strokes(n))
+    };
     // A scale can also tighten or open up a curve enough to change whether its stroke loses an
     // inner lobe, so such art is measured as drawn after each scale tried.
     let drawn = || {
         by_glyphs
             || preview_rebuilds_symbol
+            || scales_art_strokes()
             || roots().any(|n| {
                 effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
@@ -608,7 +624,10 @@ fn fitted_size(
             let closed = closed_fit(sx, sy);
             // Different margins can require a fit per object. Measure the art after each scale
             // when the drawn geometry or the stroke margins can change.
-            let preview_fit = s.prefs.use_preview_bounds && w >= 0.0 && h >= 0.0;
+            let preview_fit = s.prefs.use_preview_bounds;
+            let mirrors = std::array::from_fn::<_, 2, _>(|axis| requested[axis] < 0.0 && scalable_axis(axis));
+            // An axis with nothing to scale has nothing to turn over.
+            let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
                 // Page sizing adds a drawn fit for fixed strokes whose margins can change.
                 page && !strokes
@@ -625,13 +644,28 @@ fn fitted_size(
             // scaling that axis. The geometric span solver leaves such an axis fixed.
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
-            if measure_art {
+            let fitted = if measure_art {
                 let free = std::array::from_fn(scalable_axis);
-                fit_drawn_size(measure, refi, drawn_target, v, free, least, closed).unwrap_or(closed)
+                fit_drawn_size(measure, refi, size, v, free, least, closed)
             } else if preview_fit {
-                spans()?.refit(rp, refi, requested, closed).unwrap_or(closed)
+                spans()?.refit(rp, refi, size, closed)
             } else {
-                closed
+                None
+            };
+            match fitted {
+                // Box sizing turns art that keeps its layout over about the geometric reference, as the
+                // closed form places it. Art that no scale makes as small as asked keeps the closed
+                // scales, so it turns over instead of collapsing.
+                Some((sx, sy, at)) if !page && !reflows_area && !rebuild_fit && mirrors.contains(&true) => {
+                    if mirrors[0] && sx == 0.0 || mirrors[1] && sy == 0.0 {
+                        closed
+                    } else {
+                        let turned = closed_fit(sx, sy).2;
+                        (sx, sy, Point::new(if mirrors[0] { turned.x } else { at.x }, if mirrors[1] { turned.y } else { at.y }))
+                    }
+                }
+                Some(fit) => fit,
+                None => closed,
             }
         }
     };
@@ -720,16 +754,27 @@ fn fixed_stroke_span_fits(n: &vectorcraft_doc::Node, to_local: Affine) -> bool {
 }
 
 /// The initial scale along each axis, accounting for stroke margins and margins that stay fixed.
+/// A negative size gives a negative scale whose magnitude fits the size [`drawn_size`] gives.
 fn unlinked_scales(size: [f64; 2], g: Rect, vs: Rect, scaling: [f64; 2], fixed: [f64; 2], strokes: bool) -> [f64; 2] {
     let geo = [g.width(), g.height()];
     let span = [vs.width(), vs.height()];
     let ratio = |size, now: f64| if now > 1e-9 { size / now } else { 1.0 };
-    let [x, y] = std::array::from_fn(|i| if geo[i] > 1e-9 { ratio(size[i] - fixed[i], span[i]) } else { 1.0 });
+    let drawn: [f64; 2] = std::array::from_fn(|i| drawn_size(size[i], scaling[i], fixed[i], strokes));
+    // Margins reach past both ends of the geometry, whichever way round it is.
+    let inside = |i: usize, margin: f64| if size[i] < 0.0 { drawn[i] + margin } else { size[i] - margin };
+    let [x, y] = std::array::from_fn(|i| if geo[i] > 1e-9 { ratio(inside(i, fixed[i]), span[i]) } else { 1.0 });
     let stroke_scale = if strokes { (x * y).abs().sqrt() } else { 1.0 };
     std::array::from_fn(|i| {
-        let scale = ratio(size[i] - (scaling[i] * stroke_scale + fixed[i]), geo[i]);
+        let scale = ratio(inside(i, scaling[i] * stroke_scale + fixed[i]), geo[i]);
         let stays = if strokes { fixed[i] } else { scaling[i] + fixed[i] };
-        if scale < 0.0 && size[i] >= 0.0 && stays > 0.0 { 0.0 } else { scale }
+        if size[i] < 0.0 && geo[i] > 1e-9 && scale >= 0.0 {
+            // The margins at this stroke scale are wider than the size: scale the whole box to it.
+            ratio(drawn[i], span[i])
+        } else if scale < 0.0 && size[i] >= 0.0 && stays > 0.0 {
+            0.0
+        } else {
+            scale
+        }
     })
 }
 
@@ -1024,11 +1069,13 @@ fn reference_index(p: &Value) -> Result<usize> {
     Ok(reference.min(8.0) as usize)
 }
 
-/// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it, with
-/// symbol instances measured without the strokes in their art
-/// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
-fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Option<Rect>> {
-    let symbols = d.symbol_boxes().with_exact_geometry().without_art_strokes();
+/// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the
+/// part of it that scales with the strokes. Symbol instances are measured without the strokes in
+/// their art ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]) unless `art_strokes`, when
+/// the scale scales those strokes too.
+fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, art_strokes: bool) -> Result<Option<Rect>> {
+    let symbols = d.symbol_boxes().with_exact_geometry();
+    let symbols = if art_strokes { symbols } else { symbols.without_art_strokes() };
     let to_local = frame.to_doc().inverse();
     ids.iter().filter_map(|id| d.node(*id)).try_fold(None, |acc, n| {
         let b = n.transform_bounds_in(&symbols, to_local, true);

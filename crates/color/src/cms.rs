@@ -963,7 +963,7 @@ impl Cms {
         match space {
             CmykSpace::Generic(g) => g.from_srgb(srgb, intent, bpc),
             CmykSpace::Device => naive_rgb_to_cmyk(srgb),
-            CmykSpace::Icc(p) => p.from_srgb(srgb, intent).map(|v| [v[0], v[1], v[2], v[3]]).unwrap_or_else(|| naive_rgb_to_cmyk(srgb)),
+            CmykSpace::Icc(p) => p.from_srgb_with_bpc(srgb, intent, bpc).map(|v| [v[0], v[1], v[2], v[3]]).unwrap_or_else(|| naive_rgb_to_cmyk(srgb)),
         }
     }
 

@@ -116,10 +116,10 @@ fn add_command_finds_the_menu_bars_items() {
 /// given with Rename Button… shows in the icon's place, and a command with no icon shows its label.
 #[test]
 fn a_button_shows_its_commands_icon() {
-    let mut panel = shown(&["object.group", "object.path.outlineStroke"], draw);
-    assert!(icon("object.group", ToolIcons::Classic).is_some() && icon("object.path.outlineStroke", ToolIcons::Classic).is_none());
+    let mut panel = shown(&["object.group", "help.safeMode"], draw);
+    assert!(icon("object.group", ToolIcons::Classic).is_some() && icon("help.safeMode", ToolIcons::Classic).is_none());
     assert!(panel.shows("Group") && panel.painted("Group").is_empty(), "Group shows its icon alone");
-    assert_eq!(panel.painted("Outline Stroke").len(), 1, "a command with no icon shows its label");
+    assert_eq!(panel.painted("Safe Mode").len(), 1, "a command with no icon shows its label");
     panel.app().run("toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Grp"})).unwrap();
     panel.frame();
     assert_eq!(panel.painted("Grp").len(), 1, "a label of its own shows");
@@ -422,15 +422,20 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     assert!(!items.items.iter().any(|item| fonts(&item)), "Type › Font is not");
 }
 
-/// Each icon in the table is one the app has, stands for a command a toolbar can hold, and is no
-/// other's in the table.
+/// Each icon in the table is one the app has (the command icon set's are drawings it holds, which
+/// this test leaves unregistered), stands for a command a toolbar can hold, and is no other's in the
+/// table.
 #[test]
 fn the_icons_are_the_apps() {
     crate::icons::register();
+    let lazy = |name: &str| super::super::icons::COMMAND_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| String::from_utf8_lossy(svg));
     let mut seen = HashSet::new();
     for (id, name) in ICONS {
         assert!(can_hold(id), "{id}");
-        assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}");
+        match lazy(name) {
+            Some(svg) => assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{id}: {name} does not draw"),
+            None => assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}"),
+        }
         assert!(seen.insert(*name), "{name} is used twice");
         assert_eq!(icon(id, ToolIcons::Current), Some(*name));
     }

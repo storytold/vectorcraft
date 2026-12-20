@@ -155,6 +155,13 @@ pub fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     (plain && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]).then_some((Vec2::new(x, y), copies))
 }
 
+/// The displacement and copy count of a visible Transform that only translates its artwork.
+pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, usize)> {
+    (effect.visible && effect.id == "distort.transform")
+        .then(|| crate::merged_params(&effect.id, &effect.params))
+        .and_then(|params| transform_move(&params))
+}
+
 /// The offsets at which Transform effects with params `ps`, applied in order, place `path`, the
 /// original's place first, when each of them only moves it ([`transform_move`]): each effect moves
 /// every place it is given, or with copies keeps them and adds each copy's. `None` when one of

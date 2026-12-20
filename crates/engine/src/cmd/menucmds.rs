@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
             has_selection,
             transform_each
         ),
@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rasterize…",
             ["Object"],
             None,
-            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\" (as raster exports say) or a stroke outline was too complex to trim}",
+            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say) or a stroke outline was too complex to trim, joined by \"; \", warningDetails?: the same warnings as separate strings}",
             has_selection,
             rasterize
         ),
@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Image",
             ["Object"],
             None,
-            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: the image couldn't be decoded, as object.rasterize says)}",
+            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: the image couldn't be decoded, or a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says), warningDetails?: the same warnings as separate strings}",
             has_image,
             crop_image
         ),
@@ -631,7 +631,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let random = switch_or(p, "random", false, "object.transformEach")?;
     let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
-    check_switches(p, &["strokes", "corners", "objects", "patterns"], "object.transformEach")?;
+    check_switches(p, &["strokes", "corners", "objects", "patterns", "symbolArtStrokes"], "object.transformEach")?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
@@ -710,8 +710,11 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     })?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
-        st.last_transform = Some(crate::LastTransform::Each(p.clone()));
-        st.last_perspective = None;
+        let mut params = p.clone();
+        if sc.strokes {
+            params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+        }
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -742,16 +745,15 @@ pub(crate) fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
     }
 }
 
-/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA; the
-/// background of `opts`, when it has one, is opaque and under all of `region`), with the note
-/// that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
+/// `doc` rendered over `region` with `opts` in color model `color` (premultiplied RGBA).
+/// The background of `opts`, when present, is opaque and under all of `region`.
 fn render_pixels(
     doc: &vectorcraft_doc::Document,
     region: Rect,
     scale: f64,
     opts: &vectorcraft_render::RenderOptions,
     color: RasterColorModel,
-) -> Result<(vectorcraft_render::Rendered, Option<&'static str>)> {
+) -> Result<vectorcraft_render::Rendered> {
     // No side longer than the renderer draws: it would cut the image off there. The sides are
     // measured in the renderer's whole pixels.
     let side = vectorcraft_render::MAX_RASTER_SIDE;
@@ -760,23 +762,28 @@ fn render_pixels(
         return Err(EngineError::Other("image would be too large; lower the resolution".into()));
     }
     let mut r = vectorcraft_render::Renderer::new();
-    let failed = vectorcraft_render::decode_failures();
     let mut img = r.render_region_with(doc, region, scale, opts);
-    let warning = super::rasterfx::undecoded_warning(failed);
     color.convert_pixels(&mut img.pixels, opts.background.is_some());
-    Ok((img, warning))
+    Ok(img)
 }
 
-/// [`render_pixels`] as a PNG, with its width and height.
+/// The warnings from drawing a raster image.
+fn raster_warnings(failed: u64, band_fallbacks: u64) -> Vec<&'static str> {
+    super::rasterfx::undecoded_warning(failed).into_iter().chain(super::rasterfx::rasterize_band_warning(band_fallbacks)).collect()
+}
+
+/// [`render_pixels`] as a PNG, with its width, height, and drawing warnings.
 fn render_png(
     doc: &vectorcraft_doc::Document,
     region: Rect,
     scale: f64,
     opts: &vectorcraft_render::RenderOptions,
     color: RasterColorModel,
-) -> Result<(Vec<u8>, u32, u32, Option<&'static str>)> {
-    let (img, warning) = render_pixels(doc, region, scale, opts, color)?;
-    Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, warning))
+) -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
+    let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let img = render_pixels(doc, region, scale, opts, color)?;
+    Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, raster_warnings(failed, band_fallbacks)))
 }
 
 /// `doc` over `region` as a CMYK image of its ink amounts (as CMYK exports draw them), with the
@@ -830,8 +837,8 @@ pub(crate) struct Rasterized {
     xf: Affine,
     /// The art's outline, with Create Clipping Mask.
     clip: Option<(PathData, craft_geom::FillRule)>,
-    /// The note that an image in the art couldn't be decoded ([`render_png`]).
-    warning: Option<&'static str>,
+    /// The drawing warnings for this image.
+    warnings: Vec<&'static str>,
 }
 
 impl Rasterized {
@@ -965,7 +972,9 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         }
     }
     let opts = raster.render_options(RasterFormat::Png);
-    let (img, warning) = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
+    let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let img = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
     let png =
         |bytes: std::result::Result<Vec<u8>, String>| bytes.map(|b| vectorcraft_doc::ImageBlob::new("image/png", b)).map_err(EngineError::Other);
     let (blob, alpha) = match look.color_model {
@@ -978,8 +987,9 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
+    let warnings = raster_warnings(failed, band_fallbacks);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
-    Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warning })
+    Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
 }
 
 /// The objects `ids` names for Rasterize, in paint order: each an object of the active document,
@@ -1071,8 +1081,8 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
-    let image = rasterize_art(&st.doc, nodes, p, C, true)?;
-    let (w, h, warning) = (image.width, image.height, image.warning);
+    let mut image = rasterize_art(&st.doc, nodes, p, C, true)?;
+    let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));
     }
@@ -1091,8 +1101,9 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((id, image_id))
     })?;
     let mut out = json!({ "id": id.0, "imageId": image_id.0, "width": w, "height": h });
-    if let Some(w) = warning {
-        out["warning"] = json!(w);
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }
@@ -1235,7 +1246,8 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
     let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
-    let raster = vectorcraft_trace::Raster::decode(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let (raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let space = super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), !layout.is_gray());
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
     // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
     let mut quads = Vec::with_capacity(colors.len());
@@ -1264,9 +1276,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
                 let quad = quads[(r * cols + c) as usize];
                 let color = if gray {
                     let l = (0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32) / 255.0;
-                    Color::rgb(l, l, l)
+                    space.color([l, l, l])
                 } else {
-                    Color::rgb(cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
+                    space.color([cr, cg, cb].map(|v| f32::from(v) / 255.0))
                 };
                 let mut tile = Node::path(d.alloc_id(), polygon_path(&quad), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
                 if ca < 255 {
@@ -1582,7 +1594,7 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * bi.xf;
     }
     let tmp = isolated_doc(&st.doc, vec![bare]);
-    let (png, w, h, warning) =
+    let (png, w, h, warnings) =
         render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
     // At a resolution asked for, the drawing is resampled to the box's size at that resolution and
     // fitted to the box, so the image keeps its size.
@@ -1607,8 +1619,9 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let mut out = json!({ "id": id.0, "width": w, "height": h });
-    if let Some(w) = warning {
-        out["warning"] = json!(w);
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }

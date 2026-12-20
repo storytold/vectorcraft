@@ -159,6 +159,45 @@ fn the_drawer_labels_its_show_toggles() {
     assert!(label.left() < first.left(), "the Show label in {label:?} comes before the toggles {first:?}");
 }
 
+#[test]
+fn home_refuses_to_open_the_drawer_of_a_hidden_floating_tools_palette() {
+    for closed in [false, true] {
+        let mut app = app();
+        app.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+        app.run("app.home", json!({})).unwrap();
+        if closed {
+            app.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+            assert!(!crate::toolbar::shown(&app.ui));
+            assert!(app.ui.dock_workspace.hidden().iter().any(|(id, place)| id == "tools" && place.floating.is_some()));
+        }
+        let workspace = serde_json::to_value(&app.ui.dock_workspace).unwrap();
+        let reason = app.run("window.editToolbar", json!({"open": true})).unwrap_err();
+        assert!(reason.contains("Home hides the floating Tools panel"), "{reason}");
+        assert_eq!(app.run("window.editToolbar", json!({})).unwrap_err(), reason);
+        assert!(!app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+        assert_eq!(serde_json::to_value(&app.ui.dock_workspace).unwrap(), workspace, "a refusal keeps the palette's placement");
+
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"toolbar": "Mine", "open": true})).unwrap(), json!(true));
+        let workspace = serde_json::to_value(&app.ui.dock_workspace).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"open": true})).unwrap_err(), reason);
+        assert_eq!(app.run("window.editToolbar", json!({})).unwrap_err(), reason);
+        assert!(app.ui.tools_drawer, "the custom toolbar keeps its drawer");
+        assert_eq!(app.ui.drawer_toolbar.as_deref(), Some("Mine"));
+        assert_eq!(serde_json::to_value(&app.ui.dock_workspace).unwrap(), workspace);
+        assert_eq!(app.run("window.editToolbar", json!({"toolbar": "Mine"})).unwrap(), json!(false));
+        assert!(!app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+
+        app.run("file.new", json!({})).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"open": true})).unwrap(), json!(true));
+        assert!(app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+        assert!(crate::toolbar::shown(&app.ui), "opening a document lets the drawer reveal Tools again");
+    }
+}
+
 /// Every tool is listed once, under a heading; the Basic toolbar's groups come first, in its order.
 #[test]
 fn every_tool_is_listed_once_under_a_heading() {
@@ -627,6 +666,54 @@ fn basic_or_advanced_takes_the_drawer_to_the_tools_panel() {
         assert!(crate::toolbar::shown(&app.ui), "the Tools panel shows beside the drawer");
     }
     assert_eq!(crate::custom_toolbars::find(&app.ui, "Mine").unwrap().slots, [["pen"]], "Mine as it was");
+}
+
+/// The drawer's menu names its layout rows Basic and Advanced and checks the one the Tools panel
+/// has, also while the drawer edits a toolbar made with New Toolbar; picking the other row switches
+/// the Tools panel and moves the check.
+#[test]
+fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    const MENU: &str = "Drawer Menu";
+    let mut app = app();
+    app.session.prefs.interface_language = "en".into();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    app.run("window.editToolbar", json!({"toolbar": "Mine", "open": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    for (shown, pick) in [(false, "Advanced"), (true, "Basic"), (false, "Advanced")] {
+        window.click(MENU);
+        assert_eq!((window.count_named("Basic"), window.count_named("Advanced")), (1, 1), "one row for each layout, with Advanced {shown}");
+        let checks = (window.toggled("Basic"), window.toggled("Advanced"));
+        assert_eq!(checks, (Some(Mixed::Same(!shown)), Some(Mixed::Same(shown))), "only the layout shown is checked");
+        window.click(pick);
+        {
+            let app = window.app();
+            assert_eq!(app.ui.toolbar_advanced, !shown, "{pick} switches the Tools panel");
+            assert!(app.ui.tools_drawer, "{pick} keeps the drawer open");
+            assert_eq!(crate::custom_toolbars::drawer_target(&app.ui), None, "{pick} takes the drawer to the Tools panel");
+        }
+        window.frame();
+    }
+}
+
+/// `window.toolbarAdvanced` is checked by its `advanced` param against the Tools panel's layout, by
+/// the layout alone without one (Window › Toolbars › Advanced), and never with a param the command
+/// rejects.
+#[test]
+fn the_advanced_item_is_checked_by_its_layout_param() {
+    let mut app = app();
+    for advanced in [false, true] {
+        app.run("window.toolbarAdvanced", json!({ "advanced": advanced })).unwrap();
+        let checked = |p: Value| crate::menus::checked(&app, "window.toolbarAdvanced", &p);
+        assert_eq!(checked(json!({})), Some(advanced), "no param follows the layout");
+        assert_eq!(checked(json!({ "advanced": null })), Some(advanced), "null is no param");
+        assert_eq!(checked(json!({ "advanced": advanced })), Some(true), "the layout shown");
+        assert_eq!(checked(json!({ "advanced": !advanced })), Some(false), "the other layout");
+        assert_eq!(checked(json!({ "advanced": "true" })), Some(false), "a param the command rejects");
+        assert!(app.run("window.toolbarAdvanced", json!({ "advanced": "true" })).is_err());
+        assert_eq!(app.ui.toolbar_advanced, advanced, "a rejected param leaves the layout");
+    }
 }
 
 /// A toolbar edited and saved before the Trim at Crossings Tool joined the Scissors group keeps

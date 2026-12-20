@@ -108,16 +108,22 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
             // Area type and type on a path: does the text fit (the red overflow "+")? Area type
             // also reports its fit (`block` for Dynamic Text's Block) and Shrink Text's factor (1
             // unshrunk), and type on a path its factor (1 when off); both report Dynamic Text.
-            if !matches!(t.kind, vectorcraft_doc::TextKind::Point) {
+            let is_point = matches!(t.kind, vectorcraft_doc::TextKind::Point);
+            if !is_point || !t.ruby.is_empty() {
                 let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-                v["overflow"] = json!(lay.overflow);
-                if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
-                    v["fit"] = json!(crate::cmd::typecmd::fit_id(t));
-                    v["fitScale"] = json!(lay.fit_scale);
-                    v["dynamicText"] = json!(t.dynamic_text);
-                } else {
-                    v["dynamicText"] = json!(t.dynamic_text);
-                    v["fitScale"] = json!(lay.fit_scale);
+                if lay.ruby_omitted {
+                    v["rubyOmitted"] = json!(true);
+                }
+                if !is_point {
+                    v["overflow"] = json!(lay.overflow);
+                    if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
+                        v["fit"] = json!(crate::cmd::typecmd::fit_id(t));
+                        v["fitScale"] = json!(lay.fit_scale);
+                        v["dynamicText"] = json!(t.dynamic_text);
+                    } else {
+                        v["dynamicText"] = json!(t.dynamic_text);
+                        v["fitScale"] = json!(lay.fit_scale);
+                    }
                 }
             }
         }
@@ -319,6 +325,8 @@ fn document_base(s: &Session) -> Value {
         "keyAnchor": st.selection.key_anchor.map(|(id, (si, ai))| json!({"id": id.0, "anchor": [si, ai]})),
         "history": st.history.undo.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "redo": st.history.redo.iter().rev().map(|h| h.label.clone()).collect::<Vec<_>>(),
+        "historyNames": st.history.undo.iter().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
+        "redoNames": st.history.redo.iter().rev().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
         "objects": d.node_count(),
         "tool": s.tool_id(),
         "paint": {"fill": s.paint.fill.label(), "stroke": s.paint.stroke.label(), "strokeWidth": s.paint.stroke_width, "fillActive": s.fill_active, "appearanceItem": s.appearance_item()},
@@ -524,7 +532,8 @@ pub(crate) fn scale_layer(st: &mut StrokeLayer, s: f64) {
 
 /// A stroke's options in `stroke.set` terms: cap, join, miterLimit, align, dash (null when
 /// solid), dashOffset, alignDashes, startArrow/endArrow (null for none), arrowAlign and profile,
-/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform)
+/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform),
+/// profileStart: where the width profile starts on closed subpaths (`0..1`, `0` when uniform),
 /// and gradientMode: how a gradient lies on it (`paint.editGradient` strokeMode).
 pub fn stroke_options(st: &StrokeLayer) -> Value {
     json!({
@@ -540,6 +549,7 @@ pub fn stroke_options(st: &StrokeLayer) -> Value {
         "arrowAlign": if st.arrow_align == ArrowAlign::Tip { "tip" } else { "extend" },
         "profile": WidthProfile::id_of(st.profile.as_ref()),
         "widthPoints": st.profile.as_ref().map(|p| &p.points),
+        "profileStart": st.profile_start_norm(),
         "gradientMode": st.gradient_mode.name(),
     })
 }
