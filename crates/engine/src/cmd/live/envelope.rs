@@ -464,14 +464,13 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.edit("Move Envelope Point", |d, _| {
+        let n = d.node(id).ok_or_else(|| bad(C, "not a mesh envelope point"))?;
+        let grid = envelope_edit_grid(n, C).ok_or_else(|| bad(C, "not a mesh envelope point"))??;
         // A warp's first edited point makes it a mesh envelope on its grid, in the same step.
-        if let Some(n) = d.node(id)
-            && matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { .. }))
+        if let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind)
+            && matches!(**kind, EnvelopeKind::Warp { .. })
         {
-            let grid = envelope_edit_grid(n, C).ok_or_else(|| bad(C, "not a mesh envelope point"))??;
-            if let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-                **kind = mesh_envelope(&grid);
-            }
+            **kind = mesh_envelope(&grid);
         }
         let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind) else {
             return Err(bad(C, "not a mesh envelope point"));

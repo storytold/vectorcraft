@@ -6861,10 +6861,11 @@ overrides selected anchors or guides. Every explicit id is validated before any 
 or unknown id leaves the document unchanged. An empty `ids` array does nothing. Layers themselves
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
-Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove, by default
-those picked with the active tool on a selected envelope; the envelope keeps its other anchors and stays selected, while
-the rest of the selection is deleted in the same undo step. `points` together with `ids` is an error, and so is an
-envelope in `points` that is inside a selected object.
+Without `ids`, `points: [{id, index | points}…]` names points of gradient meshes and envelopes to remove, by default
+those picked with the active tool on a selected one; the object stays selected, while the rest of the selection is
+deleted in the same undo step. A gradient mesh or a mesh or warp envelope loses the mesh lines through the points (see
+Picking several mesh points), and a top object envelope loses those anchors of its outline (see Editing envelopes).
+`points` together with `ids` is an error, and so is an object in `points` that is inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -22019,7 +22020,8 @@ here). While the contents are edited, clicks hit the content where it sits undis
 it. A mesh envelope's points have bezier handles (`kind.handles`, offsets
 right/left/down/up; none stored means the smooth mesh through the points, as older files have):
 `object.envelope.setMeshPoint {id, index, x, y, handle?}` and `object.mesh.movePoint`, `object.mesh.addLine` and
-`object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each). On the canvas a selected envelope
+`object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
+edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
 adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
@@ -22084,7 +22086,8 @@ drag of mesh points or handles. `command.batch` keeps a drag in progress as its 
 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
 object envelope's outline. A click picks one point
-(its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points
+(its handles show); Shift-click adds a point or takes a picked one away. A Mesh tool click on a point of a mesh or
+envelope that is not selected selects it (Shift adds it to the selection). Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them
@@ -22093,7 +22096,18 @@ and the arrow keys nudge them by the keyboard increment. The active tool lists t
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
 the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
 tool one of them lends; any other tool, Group Selection included, drops them. A plain Lasso click away from the art
-(`select.none`) unpicks them. The Eyedropper's options list them too.
+(`select.none`) unpicks them, and so do the commands that find the objects to select, which select them whole:
+`select.all`, `select.allOnArtboard`, `select.inverse`, `select.nextAbove`, `select.nextBelow`, `select.same.*`,
+`select.object.*` and the others `select.reselect` repeats. The Eyedropper's options list them too.
+
+Delete (`edit.clear`) with points picked removes the row and the column of mesh lines through each of them and leaves
+the mesh or envelope selected, in one undo step: a point on an edge has one line to remove, and a warp becomes a mesh
+envelope. The help page linked in Editing envelopes describes deleting anchor points of an envelope's mesh grid this
+way. These are VectorCraft's own rules: a gradient mesh does the same; with every point
+picked, as when a 1×1 mesh has its four corners picked, Delete deletes the object; and otherwise a picked corner has no
+line to remove, so with only corners picked Delete is an error that changes nothing. `points` of `edit.clear` never
+deletes the object.
+
 While a selected, editable mesh has
 points picked, an Eyedropper click or Shift-click on an image or other art samples the color under the pointer into
 those points alone as `paint.sampleColor {color, stroke: false, ids}` with the meshes that have points picked: one undo

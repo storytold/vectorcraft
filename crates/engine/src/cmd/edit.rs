@@ -9,6 +9,7 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+use vectorcraft_tools::meshedit::EditPoints;
 
 use super::clipboard::SwatchChoices;
 use super::{
@@ -252,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear",
             ["Edit"],
             Some("Delete"),
-            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: anchors of top object envelopes' outlines to remove, numbered as in object.mesh.movePoint; default: those picked with the active tool on a selected envelope, unless all of its anchors are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; a top object envelope with anchors in `points` loses those anchors, its neighbors joined, and stays selected; at least 3 must be left in its outline, and an envelope inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected",
+            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; default: those picked with the active tool on a selected one, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in `points` stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined, of which at least 3 must be left; one inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected",
             has_selection_or_guides,
             clear
         ),
@@ -1567,9 +1568,9 @@ pub(super) fn release_empty_clips(d: &mut Document, ids: BTreeSet<NodeId>) {
     }
 }
 
-/// A top object envelope and the anchors of its outline to remove, by number
-/// ([`vectorcraft_doc::live::outline_anchor`]).
-pub(super) type OutlinePicks = (NodeId, BTreeSet<usize>);
+/// A gradient mesh or an envelope and its points to remove, by number
+/// ([`EditPoints`]).
+pub(super) type PointPicks = (NodeId, BTreeSet<usize>);
 
 /// A proper selected ancestor that Clear deletes with its contents.
 fn inside_selected_object(st: &crate::doc_state::DocState, id: NodeId) -> bool {
@@ -1582,62 +1583,62 @@ fn inside_selected_object(st: &crate::doc_state::DocState, id: NodeId) -> bool {
         .any(|a| st.selection.objects.contains(a) && st.doc.node(*a).is_some_and(|n| !n.is_layer()))
 }
 
-/// The anchors of top object envelopes' outlines that Clear removes, leaving the envelopes: its
-/// `points`, else those picked with the active tool on selected, editable envelopes. An envelope
-/// with every anchor picked is not among them, so Clear deletes it whole. When any selected
-/// envelope has an outline, the anchors to remove (an empty list if none) are noted in the journal,
-/// so a replay removes the same anchors regardless of the active point selection.
-fn outline_picks(s: &mut Session, p: &Value) -> Result<Vec<OutlinePicks>> {
+/// The points of gradient meshes and envelopes that Clear removes, leaving the objects: its
+/// `points`, else those picked with the active tool on selected, editable objects. An object with
+/// every point picked is not among them, so Clear deletes it whole. When any selected object has
+/// such points, those to remove (an empty list if none) are noted in the journal, so a replay
+/// removes the same points regardless of the active point selection.
+fn point_picks(s: &mut Session, p: &Value) -> Result<Vec<PointPicks>> {
     if p.get("points").is_some_and(|v| !v.is_null()) {
         let picks = super::live::mesh_point_items(&json!({"items": p["points"]}), "edit.clear")?;
         if picks.iter().any(|(_, v)| v.is_empty()) {
-            return Err(bad("edit.clear", "`points` names an envelope without an anchor"));
+            return Err(bad("edit.clear", "`points` names an object without a point"));
         }
         let st = s.doc()?;
         if picks.iter().any(|(id, _)| inside_selected_object(st, *id)) {
-            return Err(bad("edit.clear", "`points` names an envelope inside a selected object"));
+            return Err(bad("edit.clear", "`points` names an object inside a selected object"));
         }
         return Ok(picks);
     }
     let (st, picked) = (s.doc()?, s.tool_mesh_points());
-    let mut has_outline = false;
-    let mut picks: Vec<OutlinePicks> = vec![];
+    let mut has_points = false;
+    let mut picks: Vec<PointPicks> = vec![];
     for id in st.selection.objects.iter().copied() {
-        let Some(outline) = st.doc.node(id).and_then(vectorcraft_doc::live::envelope_outline) else { continue };
-        has_outline = true;
-        let Some(picked) = picked else { continue };
-        let count = outline.anchor_count();
+        let Some(n) = st.doc.node(id).filter(|n| EditPoints::may_be_on(n)) else { continue };
+        has_points = true;
+        let Some(picked) = picked.filter(|v| v.range((id, 0)..=(id, usize::MAX)).next().is_some()) else { continue };
+        let Some(count) = EditPoints::of(n).map(|points| points.count()) else { continue };
         let points: BTreeSet<usize> = picked.range((id, 0)..(id, count)).map(|(_, i)| *i).collect();
         if !points.is_empty() && points.len() < count && st.doc.is_editable(id) && !inside_selected_object(st, id) {
             picks.push((id, points));
         }
     }
-    if has_outline {
+    if has_points {
         let items: Vec<Value> = picks.iter().map(|(id, v)| json!({"id": id.0, "points": v})).collect();
         s.note_journal("points", Value::Array(items));
     }
     Ok(picks)
 }
 
-/// Remove the anchors `picks` names from the outlines of their top object envelopes.
-pub(super) fn remove_outline_picks(d: &mut Document, picks: &[OutlinePicks]) -> Result<()> {
+/// Remove the points `picks` names from their gradient meshes and envelopes.
+pub(super) fn remove_point_picks(d: &mut Document, picks: &[PointPicks]) -> Result<()> {
     for (id, points) in picks {
-        super::live::remove_outline_anchors(d, *id, points, "edit.clear")?;
+        super::live::remove_mesh_points(d, *id, points, "edit.clear")?;
     }
     Ok(())
 }
 
-/// Delete objects or the selection, or the anchors picked in a top object envelope's outline.
+/// Delete objects or the selection, or the points picked on a gradient mesh or an envelope.
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("ids").is_some() && p.get("points").is_some_and(|v| !v.is_null()) {
         return Err(bad("edit.clear", "`points` goes without `ids`"));
     }
-    let outlines = if p.get("ids").is_some() { vec![] } else { outline_picks(s, p)? };
-    clear_with(s, p, &outlines)
+    let picks = if p.get("ids").is_some() { vec![] } else { point_picks(s, p)? };
+    clear_with(s, p, &picks)
 }
 
-/// [`clear`], removing the anchors `outlines` names instead of their envelopes, which stay selected.
-fn clear_with(s: &mut Session, p: &Value, outlines: &[OutlinePicks]) -> Result<Value> {
+/// [`clear`], removing the points `picks` names instead of their objects, which stay selected.
+fn clear_with(s: &mut Session, p: &Value, picks: &[PointPicks]) -> Result<Value> {
     let guides = switch_or(p, "guides", false, "edit.clear")?;
     let keep_empty = switch_or(p, "keepEmpty", false, "edit.clear")?;
     switch_or(p, "keepJoined", false, "edit.clear")?;
@@ -1649,10 +1650,10 @@ fn clear_with(s: &mut Session, p: &Value, outlines: &[OutlinePicks]) -> Result<V
     // Direct-selected anchors or segments: remove those, and any objects selected whole with them.
     if explicit.is_none() && (!s.doc()?.selection.anchors.is_empty() || !s.doc()?.selection.segments.is_empty()) {
         let keep_joined = keeps_paths_joined(s, p)?;
-        return super::path::delete_anchors_joined(s, p, keep_joined, outlines);
+        return super::path::delete_anchors_joined(s, p, keep_joined, picks);
     }
     // Selected ruler guides (selected on their own).
-    if explicit.is_none() && outlines.is_empty() && s.doc()?.selection.is_empty() {
+    if explicit.is_none() && picks.is_empty() && s.doc()?.selection.is_empty() {
         return super::docmenu::guide_remove(s, &json!({}));
     }
     let st = s.doc()?;
@@ -1663,18 +1664,18 @@ fn clear_with(s: &mut Session, p: &Value, outlines: &[OutlinePicks]) -> Result<V
     let targets = explicit.unwrap_or_else(|| st.selection.in_paint_order(&st.doc));
     // Keep the selected ids themselves, without promoting compound members. Delete a selected
     // ancestor just once; its selected descendants leave with it. Layers themselves are kept.
-    let reshaped = |id: NodeId| outlines.iter().any(|(o, _)| *o == id);
+    let reshaped = |id: NodeId| picks.iter().any(|(o, _)| *o == id);
     let targets: BTreeSet<_> = targets.into_iter().filter(|id| !reshaped(*id) && st.doc.node(*id).is_some_and(|n| !n.is_layer())).collect();
     let ids: Vec<_> = targets
         .iter()
         .copied()
         .filter(|id| !st.doc.ancestry(*id).unwrap_or_default().iter().rev().skip(1).any(|ancestor| targets.contains(ancestor)))
         .collect();
-    if ids.is_empty() && outlines.is_empty() {
+    if ids.is_empty() && picks.is_empty() {
         return ok();
     }
     s.edit("Clear", |d, sel| {
-        remove_outline_picks(d, outlines)?;
+        remove_point_picks(d, picks)?;
         let clipped = clipped_ancestors(d, ids.iter().copied());
         let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
         // A compound path inside another emptied one leaves with it.
@@ -1695,7 +1696,7 @@ fn clear_with(s: &mut Session, p: &Value, outlines: &[OutlinePicks]) -> Result<V
             sel.prune(d);
         } else {
             sel.clear();
-            sel.objects.extend(outlines.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
+            sel.objects.extend(picks.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
         }
         Ok(())
     })?;

@@ -1231,6 +1231,38 @@ mod tests {
         assert_eq!((m.rows, m.cols), (1, 1));
     }
 
+    /// The lines through several points go together, next to each other or not, and the curves they
+    /// crossed come back as they were before the lines. A corner has no line, an edge point one.
+    #[test]
+    fn mesh_lines_through_several_points_are_removed_together() {
+        use std::collections::BTreeSet;
+        let e = shapes::ellipse(Rect::new(100.0, 100.0, 500.0, 400.0));
+        let made = GradientMesh::for_path(&e, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+        let mut lined = made.clone();
+        for p in [Point::new(200.0, 330.0), Point::new(260.0, 250.0), Point::new(380.0, 180.0)] {
+            lined.add_lines_at(p, 0.0).unwrap();
+        }
+        assert_eq!((lined.rows, lined.cols), (4, 4));
+        let mut m = lined.clone();
+        let all = [m.idx(0, 0), m.idx(1, 1), m.idx(2, 2), m.idx(3, 3)];
+        assert!(m.remove_lines_through(&BTreeSet::from(all)));
+        assert_eq!((m.rows, m.cols, m.points.len()), (1, 1, 4));
+        for (k, (now, was)) in m.points.iter().zip(&made.points).enumerate() {
+            let moved = now.handles.iter().zip(&was.handles).map(|(a, b)| (*a - *b).hypot()).fold(0.0, f64::max);
+            assert!(now.p.distance(was.p) < 1e-6 && moved < 1e-2, "point {k}: {now:?}, made as {was:?}");
+        }
+        // Columns 1 and 3 by points of the top and bottom edges: every row stays.
+        let mut m = lined.clone();
+        assert!(m.remove_lines_through(&BTreeSet::from([m.idx(0, 1), m.idx(4, 3)])));
+        assert_eq!((m.rows, m.cols), (4, 2));
+        assert_eq!(m.points[m.idx(2, 1)].p, lined.points[lined.idx(2, 2)].p);
+        for points in [vec![], vec![lined.idx(0, 0), lined.idx(4, 4)], vec![lined.idx(1, 1), lined.points.len()]] {
+            let mut m = lined.clone();
+            assert!(!m.remove_lines_through(&points.iter().copied().collect()), "{points:?}");
+            assert_eq!(m, lined);
+        }
+    }
+
     /// A point outside the mesh within the tolerance locates the nearest point of its edge.
     #[test]
     fn mesh_locate_within_reaches_the_edge() {

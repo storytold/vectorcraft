@@ -7,7 +7,7 @@
 //! them moves them all (`object.mesh.movePoint` for one, `object.mesh.movePoints` for several)
 //! and the arrow keys nudge them. On a gradient mesh a solid fill color recolors them and the
 //! Transparency panel's opacity fades them (the tool's `meshPoints` option). Delete removes the
-//! picked anchors of an outline (`edit.clear`).
+//! mesh lines through the picked points, or the picked anchors of an outline (`edit.clear`).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -558,7 +558,15 @@ mod tests {
     #[test]
     fn the_mesh_tool_drags_envelope_points_and_adds_lines() {
         let (d, e) = doc_with_envelope();
-        let (s, p) = (Selection::default(), paint());
+        let (mut s, p) = (Selection::default(), paint());
+        // A press on a point of an envelope that isn't selected selects it, and adds it with Shift.
+        let select = |cmd: &str| Action::Exec(cmd.into(), json!({"ids": [e.0]}));
+        let mut t = crate::meshblend::create("mesh").unwrap();
+        let pressed = t.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 200.0, 100.0));
+        assert_eq!(pressed, vec![select("select.set"), Action::Begin("Move Mesh Point".into())]);
+        let mut t = crate::meshblend::create("mesh").unwrap();
+        assert_eq!(t.pointer(&cx(&d, &s, &p), &shift(PointerKind::Down, 200.0, 100.0)).first(), Some(&select("select.add")));
+        s.set([e]);
         let c = cx(&d, &s, &p);
         let mut t = crate::meshblend::create("mesh").unwrap();
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 100.0)), vec![Action::Begin("Move Mesh Point".into())]);

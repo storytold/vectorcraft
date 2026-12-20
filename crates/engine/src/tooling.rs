@@ -1917,6 +1917,14 @@ impl Session {
         self.tool.mesh_point_selection().filter(|points| !points.is_empty())
     }
 
+    /// Unpick every mesh point the active tool and the one lending it hold, for a command that
+    /// selects objects whole.
+    pub(crate) fn unpick_mesh_points(&mut self) {
+        for tool in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+            tool.keep_mesh_points(Default::default());
+        }
+    }
+
     pub fn set_tool_option(&mut self, key: &str, v: &Value) {
         // The active tool's edit being computed is applied with the options it was started with. A
         // failure to apply it was the edit's own, and the option is set all the same.
