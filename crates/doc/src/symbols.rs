@@ -800,9 +800,12 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
-    /// work they allow once that limit was hit, and the objects placed through 9-slice guides.
+    /// work they allow once that limit was hit, the objects placed through 9-slice guides, and once
+    /// for each symbol whose art box they hold, the objects and path points of its art.
     pub fn bounds_work_used(&self) -> u64 {
-        (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get())
+        let placed = (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get());
+        let measured = self.measured.borrow();
+        measured.keys().filter_map(|name| self.symbol_art(name)).fold(placed, |sum, art| sum.saturating_add(placement_work(art, false, true, true)))
     }
 
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
@@ -1682,7 +1685,7 @@ mod tests {
         symbols.geometric_work.set(Some(32));
         assert!(placed.geometric_bounds_with(&symbols).is_some());
         assert!(symbols.bounds_work_limit_hit(), "the path alone exceeds the allowance");
-        assert_eq!(symbols.bounds_work_used(), MAX_SYMBOL_NODES, "a limit that was hit counts in full");
+        assert!(symbols.bounds_work_used() >= MAX_SYMBOL_NODES, "a limit that was hit counts in full");
         assert_eq!(symbols.measured_placements.borrow().values().filter(|b| b.is_some()).count(), 0);
 
         let exact = d.symbol_boxes().with_exact_geometry();
@@ -2385,7 +2388,27 @@ mod tests {
         let s = d.symbol_boxes().quick();
         assert!(masked.visual_bounds_with(&s).is_some());
         assert_eq!(s.sliced_placed.get(), 13);
-        assert!(s.bounds_work_used() >= 13);
+        let used = s.bounds_work_used();
+        s.sliced_placed.set(0);
+        assert_eq!(used - s.bounds_work_used(), 13);
+    }
+
+    /// An instance that keeps its art's axes is measured by the art's box, and only the first one
+    /// measures the art.
+    #[test]
+    fn the_art_box_of_a_symbol_counts_as_work_once() {
+        let mut d = Document::new(200.0, 200.0);
+        let squares = (0..20).map(|_| rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0)).collect();
+        symbol(&mut d, "Row", squares);
+        let (a, b) = (instance(&mut d, "Row", Affine::IDENTITY), instance(&mut d, "Row", Affine::translate((50.0, 0.0))));
+        let s = d.symbol_boxes();
+        assert_eq!(s.bounds_work_used(), 0);
+        assert!(a.geometric_bounds_with(&s).is_some());
+        let used = s.bounds_work_used();
+        // Each square is an object with four points.
+        assert!(used >= 20 * 5, "{used}");
+        assert!(b.geometric_bounds_with(&s).is_some());
+        assert_eq!(s.bounds_work_used(), used);
     }
 
     #[test]

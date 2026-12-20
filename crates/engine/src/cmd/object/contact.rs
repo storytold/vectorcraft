@@ -180,7 +180,6 @@ impl Outline {
         let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
         let (mut drawn, mut boxed) = (shapes(), shapes());
         drawn.drawn(n, 0);
-        cancel::check()?;
         let mut limited = drawn.limited || drawn.left.is_none() || symbols.bounds_work_limit_hit();
         let mut flattened = 0;
         let outline = drawn.left.and_then(|_| pieces(&drawn.found, horiz, &mut limited, &mut flattened));
@@ -192,6 +191,7 @@ impl Outline {
                 pieces(&boxed.found, horiz, &mut limited, &mut flattened)
             }
         };
+        cancel::check()?;
         let measured = usize::try_from(symbols.bounds_work_used()).unwrap_or(usize::MAX);
         let used = [boxed.used(), flattened, measured].into_iter().fold(drawn.used(), usize::saturating_add);
         work.spend(used.saturating_mul(OUTLINE_STEPS))?;
@@ -591,13 +591,27 @@ impl Shapes<'_, '_> {
         n.drawn_children().any(|c| self.needs_box(c, true, depth + 1))
     }
 
+    /// Counts the members of `n`, itself included, and their path segments as read without taking
+    /// them from what is left. Once they are more than a command may read, or the command was
+    /// canceled, it stops there, returns false and leaves nothing.
+    fn read(&mut self, n: &Node) -> bool {
+        let read = n.try_walk(&mut |c| {
+            self.uncharged = self.uncharged.saturating_add(1 + segments(c));
+            let stop = self.uncharged > MAX_WORK / OUTLINE_STEPS || cancel::is_cancelled();
+            if stop { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        if read.is_break() {
+            self.left = None;
+        }
+        read.is_continue()
+    }
+
     /// The box of `n`, for objects without an outline of their own. Nothing is measured once the
     /// object needed more than what was left.
     fn boxed(&mut self, n: &Node) {
-        if self.left.is_none() {
+        if self.left.is_none() || !self.read(n) {
             return;
         }
-        self.uncharged = self.uncharged.saturating_add(art_size(n));
         let b = if self.preview { effects::preview::visual_bounds(self.symbols, n) } else { n.geometric_bounds_with(self.symbols) };
         if let Some(b) = b {
             self.add(quad(Affine::IDENTITY, b), true);
@@ -613,7 +627,9 @@ impl Shapes<'_, '_> {
                 }
             }
             NodeKind::Group { .. } if n.is_compound_shape() => {
-                self.uncharged = self.uncharged.saturating_add(art_size(n));
+                if !self.read(n) {
+                    return;
+                }
                 let doc = self.doc;
                 let preview = self.preview;
                 let hook = |member: &Node| {
@@ -773,13 +789,6 @@ impl Shapes<'_, '_> {
 /// The path segments of `n` itself.
 fn segments(n: &Node) -> usize {
     n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.segment_count()).sum())
-}
-
-/// The members of `n`, itself included, and their path segments.
-fn art_size(n: &Node) -> usize {
-    let mut size = 0;
-    n.walk(&mut |c| size += 1 + segments(c));
-    size
 }
 
 /// Art for geometric measurement, with live geometry effects and strokes that would be baked removed.
@@ -1189,6 +1198,14 @@ mod tests {
         let mut spent = Shapes { left: None, ..shapes() };
         spent.boxed(&row);
         assert_eq!(spent.uncharged, 0);
+        // Reading stops at the first member past what a command may read, and once it is canceled.
+        let full = MAX_WORK / OUTLINE_STEPS;
+        let mut over = Shapes { uncharged: full, ..shapes() };
+        over.boxed(&row);
+        let mut stopped = shapes();
+        canceled(|| stopped.boxed(&row));
+        assert_eq!((over.uncharged, stopped.uncharged), (full + 1, 1));
+        assert!(over.found.is_empty() && over.left.is_none() && stopped.left.is_none());
     }
 
     /// An instance that scales the strokes in its symbol's art is measured by its placed art. This
