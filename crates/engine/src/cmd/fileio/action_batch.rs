@@ -5549,6 +5549,8 @@ mod tests {
         for (id, step) in [
             (crate::font_specimen::COMMAND, json!({"path": "/x/example.pdf"})),
             ("document.exportFont", json!({"path": "/x/example.woff2", "format": "woff2"})),
+            ("document.exportFontFeatures", json!({"path": "/x/example.fea"})),
+            ("document.exportFontCollection", json!({"path": "/x/example.ttc", "format": "ttc"})),
         ] {
             let mut params = json!({
                 "source": "datasets", "destination": "folder", "destinationFolder": "/out", "overrideExport": false,
