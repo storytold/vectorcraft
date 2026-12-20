@@ -304,7 +304,8 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
         if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
             egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
                 if cache.error.is_none() {
-                    let stale: Vec<_> = palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
+                    let stale: Vec<_> =
+                        palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
                     for key in stale {
                         let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
                         if remove.gained_focus() {
@@ -2266,10 +2267,13 @@ mod tests {
         let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
         let id = app.run("shape.rectangle", serde_json::json!({"x":425,"y":25,"width":200,"height":200}))?["id"].clone();
         app.run("paint.setStroke", serde_json::json!({"ids":[id],"none":true}))?;
-        app.run("paint.setFill", serde_json::json!({"ids":[id],"gradient":{
-            "kind":"linear","start":[425,125],"end":[625,125],
-            "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
-        }}))?;
+        app.run(
+            "paint.setFill",
+            serde_json::json!({"ids":[id],"gradient":{
+                "kind":"linear","start":[425,125],"end":[625,125],
+                "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
+            }}),
+        )?;
         let doc = app.session.active().ok_or("Expected font drawing")?.doc.clone();
         app.ui.font_studio = Some(Studio {
             sequence: "A".into(),
@@ -2315,16 +2319,16 @@ mod tests {
         let mut app = app_with_artboards(&[]);
         let id = app.run("shape.rectangle", serde_json::json!({"x":25,"y":25,"width":200,"height":200}))?["id"].clone();
         app.run("paint.setStroke", serde_json::json!({"ids":[id],"none":true}))?;
-        app.run("paint.setFill", serde_json::json!({"ids":[id],"gradient":{
-            "kind":"linear","start":[25,125],"end":[225,125],
-            "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
-        }}))?;
+        app.run(
+            "paint.setFill",
+            serde_json::json!({"ids":[id],"gradient":{
+                "kind":"linear","start":[25,125],"end":[225,125],
+                "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
+            }}),
+        )?;
         let mut doc = app.session.active().ok_or("Expected font drawing")?.doc.clone();
-        let mut studio = Studio {
-            sequence: "A".into(),
-            features: Features { layers: "A=A@gradient".into(), ..Default::default() },
-            ..Default::default()
-        };
+        let mut studio =
+            Studio { sequence: "A".into(), features: Features { layers: "A=A@gradient".into(), ..Default::default() }, ..Default::default() };
         studio.refresh_palette_colors(&doc);
         assert!(studio.palette_colors.as_ref().unwrap().error.is_none());
         // A changed drawing with the same revision simulates another frame: collection is not rerun.

@@ -389,7 +389,11 @@ mod tests {
                 let glyph = face.glyph_index('A').ok_or("Missing A")?;
                 assert!(face.is_color_glyph(glyph), "{kind} {format}");
                 assert_eq!(exported_stops(&face, glyph, kind, 0)?, [(0., [255, 0, 0, 255]), (1., [0, 0, 255, 255])], "{kind} {format} original CPAL");
-                assert_eq!(exported_stops(&face, glyph, kind, 1)?, [(0., [0, 255, 0, 255]), (1., [0, 0, 255, 255])], "{kind} {format} alternate CPAL");
+                assert_eq!(
+                    exported_stops(&face, glyph, kind, 1)?,
+                    [(0., [0, 255, 0, 255]), (1., [0, 0, 255, 255])],
+                    "{kind} {format} alternate CPAL"
+                );
                 let image = crate::font_export::proof(&bytes, "A", &letters, &features)?;
                 let pixels = image.data().as_chunks::<4>().0;
                 let red = pixels.iter().filter(|pixel| i16::from(pixel[0]) - i16::from(pixel[2]) > 50).count();
