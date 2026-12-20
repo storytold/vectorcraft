@@ -101,6 +101,10 @@ pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, St
             return Err(format!("Multiple artboards use this glyph name.\n{name}"));
         }
     }
+    if !glyphs.is_empty() {
+        let nominal = glyph_artboards(doc, "")?;
+        crate::font_design::validate_named_glyph_names(nominal.into_iter().map(|(character, _)| character), glyphs.keys().copied())?;
+    }
     Ok(glyphs)
 }
 pub fn parse_variation_sequence(base: &str, selector: &str, target: &str) -> Result<VariationSequence, String> {

@@ -357,6 +357,18 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
     validate_layout_settings(letters, pairs)
 }
 
+/// Names used by the generated nominal glyphs and the font's built-in glyphs are reserved.
+pub(crate) fn validate_named_glyph_names<'a>(nominal: impl IntoIterator<Item = char>, named: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut names: std::collections::BTreeSet<_> = nominal.into_iter().map(crate::font_formats::glyph_name).collect();
+    names.extend(["space".to_owned(), ".notdef".to_owned(), crate::font_formats::glyph_name(' ')]);
+    for name in named {
+        if !names.insert(name.to_owned()) {
+            return Err(format!("Use a distinct glyph name.\n{name}"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
     if (letters.is_empty() && letters.named_glyphs.is_empty()) || letters.len() + letters.named_glyphs.len() > MAX_MAPPED_GLYPHS {
         return Err(GLYPH_LIMIT_ERROR.into());
@@ -365,6 +377,9 @@ pub(crate) fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result
         if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') || *width > 16000 {
             return Err(format!("Invalid character or width.\nU+{:04X}", ch as u32));
         }
+    }
+    if !letters.named_glyphs.is_empty() {
+        validate_named_glyph_names(letters.keys().copied(), letters.named_glyphs.keys().map(String::as_str))?;
     }
     for (name, (_, width)) in &letters.named_glyphs {
         if *width > 16000 {
@@ -496,15 +511,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         metrics.push(LongMetric::new(*width, bbox.x_min));
     }
     let mut named_ids = BTreeMap::new();
-    let mut names = std::collections::BTreeSet::new();
-    if !letters.named_glyphs.is_empty() {
-        names.extend(ids.keys().map(|&character| crate::font_formats::glyph_name(character)));
-    }
-    names.extend(["space".to_owned(), ".notdef".to_owned()]);
     for (name, (path, width)) in &letters.named_glyphs {
-        if !names.insert(name.clone()) {
-            return Err(format!("Use a distinct glyph name.\n{name}"));
-        }
         let bbox = if cff {
             let (bbox, program) = crate::font_formats::cff_glyph(path, *width, 0).map_err(|error| format!("{error}\n{name}"))?;
             cff_glyphs.push((name.clone(), program));
