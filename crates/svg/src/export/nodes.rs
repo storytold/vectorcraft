@@ -1676,6 +1676,9 @@ impl Writer<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, self.opts.hidden_layers) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 // A distorted image inside instances that scale it is cut as finely on the page as
                 // one placed directly.

@@ -152,6 +152,12 @@ impl PlacedDocument {
         Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
     }
 
+    /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
+    /// key of its own ([`Self::art_read`]).
+    pub fn within(&self, outer: &PlacedDocument) -> PlacedDocument {
+        PlacedDocument { key: format!("{}{}", prefix(&outer.key), self.key), ..self.clone() }
+    }
+
     /// The effective read and brush scope used by live expansion.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
         match doc.and_then(|d| d.placed_reads.get(&self.key)) {

@@ -733,11 +733,9 @@ fn encode_carrying_at(
             notes.push(Note::loss(GRADIENTS_RASTERIZED));
         }
     }
-    // The flattener, the editing data and the PDF pages can report the same fallback.
+    // The flattener, the editing data and the PDF pages can report the same loss.
     for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {
-        if warning != STROKE_OUTLINE_LOBES || !notes.iter().any(|n| n.text == warning) {
-            notes.push(Note::loss(warning));
-        }
+        super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);

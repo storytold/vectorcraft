@@ -1007,6 +1007,9 @@ impl<'a> Writer<'a> {
         // A gradient mesh's drawn look is paths, and a distorted image's is clipped copies of its
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
+            if vectorcraft_effects::holds_distorted_repeater(self.doc, n, true) {
+                self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
             let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
             self.nest += 1;
             self.drawn += 1;

@@ -44,12 +44,21 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut vec![])
+    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut PrepareNotes::default())
 }
 
-/// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
-/// added to `notes`. `postscript`: the job prints PostScript, which prints the document's colors
-/// without the printer profile.
+/// What [`prepare_noting`] reports about the copy it makes.
+#[derive(Default)]
+pub(crate) struct PrepareNotes {
+    /// What the copy lost, which the job that prints it cannot find in it.
+    pub losses: Vec<String>,
+    /// Notes on the options.
+    pub settings: Vec<String>,
+}
+
+/// [`prepare`], with what the copy lost and the note on an image Print as Bitmap prints below
+/// `advanced.bitmapResolution` added to `notes`. `postscript`: the job prints PostScript, which
+/// prints the document's colors without the printer profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
@@ -57,7 +66,7 @@ pub(crate) fn prepare_noting(
     saved: &[FlattenerPreset],
     rich_black: bool,
     postscript: bool,
-    notes: &mut Vec<String>,
+    notes: &mut PrepareNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
     let bitmap = set.advanced.print_as_bitmap && composite;
@@ -65,10 +74,11 @@ pub(crate) fn prepare_noting(
     if !bitmap && flattener.is_none() {
         return Ok(None);
     }
-    let mut printed = vectorcraft_pdf::printed_document(doc, set);
+    let (mut printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
+    notes.losses.extend(losses);
     if bitmap {
         let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
-        notes.extend(capped_note(set, lowest));
+        notes.settings.extend(capped_note(set, lowest));
         return Ok(Some(out));
     }
     let Some(mut o) = flattener else { return Ok(None) };

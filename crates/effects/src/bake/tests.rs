@@ -1765,6 +1765,76 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// A writer finds each distorted Repeater that did not fit in the allowance in the live object it
+/// draws, also as a hidden key of a blend, and none in one that was baked.
+#[test]
+fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
+    let hidden = |id| Node { visible: false, ..distorted_repeater(id) };
+    let grid = |n: Node| Node::new(NodeId(800), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0)));
+    let blend = |n: Node| Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    for (what, n, live) in [
+        ("a Repeater", distorted_repeater(900), true),
+        ("in a Grid Repeat", grid(distorted_repeater(900)), true),
+        ("a hidden key of a blend", blend(hidden(900)), true),
+        ("in a hidden group of a blend", blend(Node { visible: false, ..Node::group(NodeId(820), vec![Arc::new(hidden(900))]) }), true),
+        ("hidden in a Grid Repeat", grid(hidden(900)), false),
+    ] {
+        let d = Document::new(0.0, 0.0);
+        assert_eq!(holds_distorted_repeater(&d, &n, false), live, "{what}");
+        assert!(holds_distorted_repeater(&d, &n, true), "{what}, for a writer that writes hidden objects");
+    }
+    // In a symbol's art, which an envelope draws as part of its own.
+    let symbol = |name: &str, art| vectorcraft_doc::Symbol { name: name.into(), dynamic: false, art: Arc::new(art) };
+    let shows = |name: &str| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut symbols = Document::new(0.0, 0.0);
+    symbols.symbols.push(symbol("Copies", distorted_repeater(900)));
+    symbols.symbols.push(symbol("Outer", shows("Copies")));
+    assert!(holds_distorted_repeater(&symbols, &grid(shows("Outer")), false), "in a symbol that a symbol shows");
+    assert!(!holds_distorted_repeater(&symbols, &grid(shows("Missing")), false), "a symbol the document doesn't hold");
+    // In a pattern's tile and an opacity mask's art, which it draws too.
+    symbols.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(distorted_repeater(900))]));
+    let square = || Node::path(NodeId(860), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    assert!(!holds_distorted_repeater(&symbols, &grid(square()), false), "a path shows neither");
+    let mut tiled = square();
+    tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    assert!(holds_distorted_repeater(&symbols, &grid(tiled.clone()), false), "in a pattern's tile");
+    let AppearanceItem::Fill(fill) = &mut tiled.appearance.items[0] else { panic!("a fill") };
+    fill.visible = false;
+    assert!(!holds_distorted_repeater(&symbols, &grid(tiled), false), "in a pattern that a hidden fill paints with");
+    for disabled in [false, true] {
+        let mut masked = square();
+        let mask = vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(distorted_repeater(900), true) };
+        masked.extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(holds_distorted_repeater(&symbols, &grid(masked), false), !disabled, "in an opacity mask's art, disabled: {disabled}");
+    }
+    // In a file that a placed file shows: both are read already, each under its own key.
+    let placed = |key: &str| vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let (outer, inner) = (placed("repeater-outer"), placed("repeater-inner"));
+    let read = |p: &vectorcraft_doc::PlacedDocument, art| {
+        // Symbols are found in the file that shows them.
+        let read = (symbols.clone(), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(p, Default::default(), read);
+    };
+    read(&inner.within(&outer), shows("Outer"));
+    read(&outer, Node::new(NodeId(830), NodeKind::PlacedDocument(Box::new(inner))));
+    let outer = Node::new(NodeId(840), NodeKind::PlacedDocument(Box::new(outer)));
+    assert!(holds_distorted_repeater(&Document::new(0.0, 0.0), &outer, false), "in a placed document of a placed document");
+    let d = doc_with(distorted_repeater(900));
+    let left = |out: Document| holds_distorted_repeater(&out, &out.layers[0], false);
+    assert!(!left(bake_document(&d).unwrap()), "the Repeater is baked");
+    assert!(left(with_repeater_allowance(0, || bake_document(&d)).unwrap()), "the Repeater does not fit");
+    assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None, "the allowance ends with the call");
+}
+
 /// After a bake of a distorted Repeater panics, the next one on the thread is charged again.
 #[test]
 fn a_panic_in_a_distorted_repeater_leaves_the_next_one_charged() {

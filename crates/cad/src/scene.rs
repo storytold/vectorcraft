@@ -780,6 +780,9 @@ impl<'a> Scene<'a> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, false) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);

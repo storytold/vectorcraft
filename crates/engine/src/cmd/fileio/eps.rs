@@ -451,7 +451,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         let editable = if set.editable {
             let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
             let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
-            enc.warnings.extend(warnings);
+            for w in warnings {
+                if !enc.warnings.contains(&w) {
+                    enc.warnings.push(w);
+                }
+            }
             Some(editing)
         } else {
             None

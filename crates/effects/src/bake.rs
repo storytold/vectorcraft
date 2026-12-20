@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeKind, StrokeLayer};
+use vectorcraft_doc::swatches::override_paints;
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, paints};
@@ -187,6 +188,90 @@ impl Drop for InRepeater {
 /// Whether `n` is a Repeater that applies its boundary's effects to its copies.
 fn is_distorted_repeater(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+}
+
+/// Export warning when a writer expands a distorted Repeater that baking left live
+/// ([`holds_distorted_repeater`]).
+pub const REPEATER_UNDISTORTED: &str =
+    "a distorted Repeater was written without its boundary's distortion and any geometry effects or color adjustments of its own";
+
+/// Whether `n`, an object a writer draws as its evaluated art, is or holds a distorted Repeater,
+/// whose copies writers expand without the boundary's effects. Baking leaves one live when its
+/// copies do not fit in what the distorted Repeaters of the export may generate, and bakes nothing
+/// in the art of a placed document, which `doc` holds the read of. The art of the symbols, patterns
+/// and opacity masks that `n` shows counts: an envelope draws it as part of its own. Hidden members
+/// of `n` count when the writer writes hidden objects (`hidden`), and inside a blend, whose steps
+/// show them.
+pub fn holds_distorted_repeater(doc: &Document, n: &Node, hidden: bool) -> bool {
+    /// The placed document whose art is looked through, and what it was read as.
+    type Within<'a> = Option<(&'a PlacedDocument, &'a Document)>;
+    struct Walk<'a> {
+        doc: &'a Document,
+        hidden: bool,
+        /// The keys of the placed documents whose art was looked through already.
+        files: HashSet<String>,
+        /// The symbols and patterns whose art was, each with the key of the placed document it is in.
+        symbols: HashSet<(Option<String>, String)>,
+        patterns: HashSet<(Option<String>, String)>,
+    }
+    impl Walk<'_> {
+        fn symbol(&mut self, name: &str, within: Within) -> bool {
+            let doc = within.map_or(self.doc, |(_, read)| read);
+            self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned()))
+                && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| self.holds(&s.art, false, within))
+        }
+
+        fn pattern(&mut self, name: &str, within: Within) -> bool {
+            let doc = within.map_or(self.doc, |(_, read)| read);
+            self.patterns.insert((within.map(|(p, _)| p.key.clone()), name.to_owned()))
+                && doc.pattern(name).is_some_and(|p| p.art.iter().any(|art| self.holds(art, false, within)))
+        }
+
+        fn holds(&mut self, n: &Node, shown: bool, within: Within) -> bool {
+            let of_kind = match &n.kind {
+                NodeKind::PlacedDocument(p) => {
+                    let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
+                    self.files.insert(p.key.clone())
+                        && p.art_read(Some(self.doc)).0.is_some_and(|read| self.holds(&read.art, false, Some((&p, &read.doc))))
+                }
+                NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, within),
+                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| self.symbol(&art.symbol, within)),
+                _ => is_distorted_repeater(n),
+            };
+            let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
+            let hidden = blend || self.hidden;
+            let (runs, type_path) = match &n.kind {
+                NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+                _ => (&[][..], &[][..]),
+            };
+            let rows = n.appearance.items.iter().chain(type_path);
+            let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), (r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
+            of_kind
+                || n.children().is_some_and(|ch| ch.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, within)))
+                || rows
+                    .filter(|i| paints(i) && i.opacity() > 0.0)
+                    .map(AppearanceItem::paint)
+                    .chain(characters)
+                    .chain(override_paints(n))
+                    .any(|paint| matches!(paint, Paint::Pattern { pattern, .. } if self.pattern(pattern, within)))
+                || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && self.holds(&m.art, false, within))
+        }
+    }
+    Walk { doc, hidden, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() }.holds(n, false, None)
+}
+
+/// Runs `f` with the distorted Repeaters of each bake in it sharing at most `limit` generated
+/// objects, for tests of what a writer does with the ones that do not fit.
+#[doc(hidden)]
+pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Outer(Option<usize>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            REPEATER_LEFT.with(|c| c.set(self.0));
+        }
+    }
+    let _outer = Outer(REPEATER_LEFT.with(|c| c.replace(Some(limit))));
+    f()
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
