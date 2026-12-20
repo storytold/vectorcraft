@@ -10956,8 +10956,8 @@ file-filter	Applications	應用程式
 	Highlight Anchors on Mouse Over	滑鼠移過時醒目提示錨點
 	Highlight Similar Objects	醒目提示相似物件
 	Highlights and Labels	醒目提示與標籤
-	How many minutes pass between automatic saves while Save Changes to File Automatically is on.	開啟「自動將變更儲存到檔案」後，兩次自動儲存之間間隔的分鐘數。
-	How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.	繪製圖稿的工作執行緒數；開啟「自動算圖執行緒」時，若設定了 VECTORCRAFT_RENDER_THREADS，則採用該值，否則為 VectorCraft 可使用的每個處理器執行緒指派一個，最多 64 個（只能使用一個處理器執行緒時則為一個），設為 0 時不使用。Web 版本一律不使用工作執行緒。
+	How many minutes pass between automatic saves while Save Changes to File Automatically is on.	開啟「自動將變更儲存至檔案」後，兩次自動儲存之間間隔的分鐘數。
+	How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.	繪製圖稿的工作執行緒數；開啟「自動算圖執行緒」時，若設定了 VECTORCRAFT_RENDER_THREADS，則採用該值，否則為 VectorCraft 可使用的每個處理器執行緒指派一個，最多 64 個（只能使用一個處理器執行緒時則不使用工作執行緒），設為 0 時不使用。Web 版本一律不使用工作執行緒。
 	Import PDF Text As	匯入 PDF 文字為
 	Include PDF	包含 PDF
 	Increments	增量
@@ -11001,7 +11001,7 @@ file-filter	Applications	應用程式
 	Polish	波蘭文
 	Preferences File	偏好設定檔案
 	Prev	上一個
-	Preview Warichu Settings as Values Change	數值變更時預覽割注設定
+	Preview Warichu Settings as Values Change	數值變更時預覽割註設定
 	Real-Time Drawing and Editing	即時繪圖與編輯
 	Recording	正在錄製
 	Recovery Folder	復原資料夾
@@ -11027,7 +11027,7 @@ file-filter	Applications	應用程式
 	Select Newly Drawn Objects	選取新繪製的物件
 	Select Paths Edited with Width Tool	選取用寬度工具編輯過的路徑
 	Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.	當寬度工具或其「寬度點編輯」對話方塊變更未選中路徑的可變寬度筆畫時，選取該路徑。關閉後，則保留之前的選取。
-	Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.	選取繪圖和文字工具建立的物件：形狀、圓弧、螺旋線、星芒，鉛筆、繪圖筆刷和點滴筆刷的筆畫，智慧連線線，完成後的筆型和曲率路徑，以及停止輸入後的文字（包括在大小對話方塊中輸入的文字）。關閉後，則保留之前的選取。
+	Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.	選取繪圖和文字工具建立的物件：形狀、圓弧、螺旋線、星芒，鉛筆、繪圖筆刷和點滴筆刷的筆畫，智慧型連接線，完成後的筆型和曲率路徑，以及停止輸入後的文字（包括在大小對話方塊中輸入的文字）。關閉後，則保留之前的選取。
 	Separate the words with commas.	請用逗號分隔各個詞語。
 	Serbian: Cyrillic	塞爾維亞文：西里爾字母
 	Serbian: Latin	塞爾維亞文：拉丁字母
@@ -11085,7 +11085,7 @@ file-filter	Applications	應用程式
 	Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font.	字型遺失時，為匯入的文字使用 PDF 內嵌的字符；關閉後，使用後備字型。
 	Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute.	使用封閉形狀和字符外框為「對齊」和「均分」尋找視覺中心。
 	Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls.	為介面文字、鍵盤焦點指示符和所選控制項的輪廓使用更高對比度。
-	Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.	「割注設定」開啟時會開啟「預覽」，以便在變更時顯示文字效果。關閉對話方塊時，其「預覽」核取方塊會儲存到此設定。
+	Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.	「割註設定」開啟時會開啟「預覽」，以便在變更時顯示文字效果。關閉對話方塊時，其「預覽」核取方塊會儲存到此設定。
 	When Pasting Text	貼上文字時
 	When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen.	開啟「靠齊格點」時，一律使用最近的格線。關閉此項後，僅在螢幕上兩個像素範圍內吸附。
 	When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.	拖曳曲線段時，其兩個控制把手都保持方向不變，只變更長度；將控制把手推過錨點會使該錨點變為尖角。按住 Shift 拖曳會覆寫此行為，並沿垂直於弦線的方向彎曲，這可能會變更兩個控制把手的方向。

@@ -11139,7 +11139,7 @@ file-filter	Applications	应用程序
 	Highlight Similar Objects	高亮相似对象
 	Highlights and Labels	高亮和标签
 	How many minutes pass between automatic saves while Save Changes to File Automatically is on.	开启“自动将更改保存到文件”后，两次自动保存之间间隔的分钟数。
-	How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.	绘制图稿的工作线程数；开启“自动渲染线程”时，若设置了 VECTORCRAFT_RENDER_THREADS，则采用该值，否则为 VectorCraft 可使用的每个处理器线程分配一个，最多 64 个（只能使用一个处理器线程时则为一个），设为 0 时不使用。Web 版本始终不使用工作线程。
+	How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.	绘制图稿的工作线程数；开启“自动渲染线程”时，若设置了 VECTORCRAFT_RENDER_THREADS，则采用该值，否则为 VectorCraft 可使用的每个处理器线程分配一个，最多 64 个（只能使用一个处理器线程时则不使用工作线程），设为 0 时不使用。Web 版本始终不使用工作线程。
 	Import PDF Text As	导入 PDF 文本为
 	Include PDF	包含 PDF
 	Increments	增量
