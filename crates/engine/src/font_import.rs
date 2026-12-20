@@ -289,10 +289,15 @@ pub(crate) fn list_faces(_: &mut crate::Session, params: &Value) -> crate::Resul
         return Ok(json!({"collection":false}));
     }
     let faces = craft_font_store::list_collection_faces(&bytes).map_err(|error| bad(LIST_CMD, error.to_string()))?;
-    let faces: Vec<_> = faces.into_iter().map(|face| json!({
-        "index":face.index, "family":face.family, "style":face.style, "namesPartial":face.names_partial,
-        "format":face.sfnt_format.map(|format| format.extension())
-    })).collect();
+    let faces: Vec<_> = faces
+        .into_iter()
+        .map(|face| {
+            json!({
+                "index":face.index, "family":face.family, "style":face.style, "namesPartial":face.names_partial,
+                "format":face.sfnt_format.map(|format| format.extension())
+            })
+        })
+        .collect();
     Ok(json!({"collection":true,"sha256":craft_font_store::sha256_hex(&bytes),"faces":faces}))
 }
 
@@ -354,7 +359,8 @@ mod tests {
             assert_eq!(session.documents().len(), before);
             for (index, source) in [first, second].iter().enumerate() {
                 let expected = import(source, "A")?;
-                session.execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":index,"collectionSha256":listed["sha256"]}))
+                session
+                    .execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":index,"collectionSha256":listed["sha256"]}))
                     .map_err(|e| e.to_string())?;
                 let actual = &session.doc().map_err(|error| error.to_string())?.doc;
                 assert_eq!(actual.unknown[KEY], expected.unknown[KEY], "{format} face {index}");
@@ -368,11 +374,13 @@ mod tests {
     #[test]
     fn direct_collection_import_respects_the_listing_limits_and_directory_validation() -> Result<(), String> {
         let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
-        let mut malformed = craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let mut malformed =
+            craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
         let second_directory = u32::from_be_bytes(malformed[16..20].try_into().map_err(|_| "Missing second face")?) as usize;
         // The requested first face remains intact; a different face has a table outside the file.
         malformed[second_directory + 20..second_directory + 24].copy_from_slice(&u32::MAX.to_be_bytes());
-        let too_many = craft_font_store::encode_font_collection(&vec![source.as_slice(); 257], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let too_many =
+            craft_font_store::encode_font_collection(&vec![source.as_slice(); 257], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
         let mut session = crate::Session::new();
         let before = session.documents().len();
         for bytes in [malformed, too_many] {
@@ -389,7 +397,8 @@ mod tests {
         let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
         let mut packed = craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
         let second_directory = u32::from_be_bytes(packed[16..20].try_into().map_err(|_| "Missing second face")?) as usize;
-        let table_count = u16::from_be_bytes(packed[second_directory + 4..second_directory + 6].try_into().map_err(|_| "Missing table count")?) as usize;
+        let table_count =
+            u16::from_be_bytes(packed[second_directory + 4..second_directory + 6].try_into().map_err(|_| "Missing table count")?) as usize;
         let loca = (0..table_count)
             .map(|index| second_directory + 12 + index * 16)
             .find(|&offset| &packed[offset..offset + 4] == b"loca")
@@ -402,7 +411,8 @@ mod tests {
         assert_eq!(listed["faces"][0]["format"], "ttf");
         assert!(listed["faces"][1]["format"].is_null());
         let before = session.documents().len();
-        let error = session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":1})).expect_err("Unsupported face");
+        let error =
+            session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":1})).expect_err("Unsupported face");
         assert!(error.to_string().contains("The selected face has no supported TrueType or OpenType outlines."));
         assert_eq!(session.documents().len(), before);
         session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":0})).map_err(|error| error.to_string())?;

@@ -870,14 +870,17 @@ fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, la
         } else {
             None
         }
-    }).inner
+    })
+    .inner
 }
 
 fn finish_collection_import(app: &mut VectorcraftApp, pending: PendingCollection) -> Result<serde_json::Value, String> {
     if app.session.tool_editing() {
         return Err("Finish the current tool edit before working with the font.".into());
     }
-    let chosen = pending.selected.filter(|index| pending.faces.iter().any(|face| face.index == *index && face.format.is_some()))
+    let chosen = pending
+        .selected
+        .filter(|index| pending.faces.iter().any(|face| face.index == *index && face.format.is_some()))
         .ok_or("Choose a supported face from the font collection.")?;
     let mut params = std::sync::Arc::unwrap_or_clone(pending.params);
     params.insert("faceIndex".into(), chosen.into());
@@ -1981,7 +1984,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(import) = collection_action {
         if let Some(pending) = app.ui.font_import_collection.take()
-            && import && open
+            && import
+            && open
         {
             app.ui.font_import_error = finish_collection_import(app, pending).err();
         }
@@ -3637,7 +3641,10 @@ mod tests {
             assert!(!panel.enabled("Import selected face"));
             let app = panel.app();
             let pending = app.ui.font_import_collection.as_ref().ok_or("Missing face picker")?;
-            assert_eq!(pending.faces.iter().map(|face| (face.index, face.style.as_deref())).collect::<Vec<_>>(), [(0, Some("Regular")), (1, Some("Bold"))]);
+            assert_eq!(
+                pending.faces.iter().map(|face| (face.index, face.style.as_deref())).collect::<Vec<_>>(),
+                [(0, Some("Regular")), (1, Some("Bold"))]
+            );
             drop(app);
             if cancel {
                 panel.click("Cancel");
