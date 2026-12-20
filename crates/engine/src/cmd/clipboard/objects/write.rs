@@ -95,9 +95,9 @@ pub(super) struct Writer<'a> {
     /// A session Object › Expand runs in for vector fallbacks, made on first use.
     session: Option<Session>,
     /// Is the node being written a clipping path or in one? Type there is written with its flat
-    /// outlines, which the canvas clips to, and a fallback there is the region the canvas clips to
-    /// ([`Self::clip_fallback`]). The art a clip group clips is not in a clipping path, even when
-    /// that clip group is one.
+    /// outlines, which the canvas clips to, and a node there with features the core can't carry has
+    /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
+    /// group clips is not in a clipping path, even when that clip group is one.
     clipping: bool,
 }
 
@@ -241,6 +241,10 @@ impl<'a> Writer<'a> {
                 CoKind::Path(co::Path { subpaths: SubPath::from_geom(path), fill_rule: (*rule).into(), fills, strokes })
             }
             NodeKind::Compound { children, rule } => {
+                // It clips by its paths as their own effects reshape them.
+                if self.clipping && children.iter().any(|c| c.appearance.effects.iter().any(|e| e.visible)) {
+                    own.push(needs::EFFECTS);
+                }
                 let subpaths = children
                     .iter()
                     .filter_map(|c| match &c.kind {
