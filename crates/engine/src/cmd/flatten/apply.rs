@@ -531,9 +531,8 @@ impl Kept {
 fn source_repeat(d: &Document, id: NodeId) -> Option<NodeId> {
     let ancestors = d.ancestry(id)?;
     ancestors.into_iter().take_while(|ancestor| *ancestor != id).find(|ancestor| {
-        d.node(*ancestor).is_some_and(|n| {
-            matches!(&n.kind, NodeKind::Repeat(spec) if !matches!(spec.kind, vectorcraft_doc::pattern::RepeatKind::Mirror { .. }))
-        })
+        d.node(*ancestor)
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if !matches!(spec.kind, vectorcraft_doc::pattern::RepeatKind::Mirror { .. })))
     })
 }
 
@@ -3843,7 +3842,9 @@ mod tests {
             if matches!(n.kind, NodeKind::Text(_)) {
                 remaining_type += 1;
             }
-            if n.path_data().is_some() && before_siblings.iter().any(|(path, appearance)| &n.path_data().cloned() == path && &n.appearance == appearance) {
+            if n.path_data().is_some()
+                && before_siblings.iter().any(|(path, appearance)| &n.path_data().cloned() == path && &n.appearance == appearance)
+            {
                 unchanged_siblings += 1;
             }
         });
@@ -3887,32 +3888,33 @@ mod tests {
             s.edit("Translucent source", |d, _| {
                 d.node_mut(sibling).unwrap().opacity = opacity;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             (s, repeat, selected[0], sibling)
         };
         for opacity in [0.5, 0.] {
-        let (mut actual, repeat, text, sibling) = fixture(opacity);
-        let (mut expected, expected_repeat, _, _) = fixture(opacity);
-        expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
-        let mut ids = vec![];
-        expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |node| {
-            if matches!(&node.kind, NodeKind::Text(t) if t.plain_text() == "Hi") || node.path_data().is_some() {
-                ids.push(node.id.0);
-            }
-        });
-        let expected_result = expected.execute("object.flattenTransparency", &json!({"ids": ids, "textToOutlines": true})).unwrap();
-        let result = actual.execute("object.flattenTransparency", &json!({"ids": [text.0, sibling.0], "textToOutlines": true})).unwrap();
-        let doc = &actual.doc().unwrap().doc;
-        assert!(!matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
-        let selected = result["ids"].as_array().unwrap();
-        assert_eq!(selected.len(), expected_result["ids"].as_array().unwrap().len());
-        assert!(selected.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()));
-        let region = Rect::new(0., 0., 700., 700.);
-        let mut renderer = vectorcraft_render::Renderer::new();
-        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
-        let got = renderer.render_region(doc, region, 1.0, false);
-        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
-        assert_eq!(diff, 0, "sibling opacity {opacity}");
+            let (mut actual, repeat, text, sibling) = fixture(opacity);
+            let (mut expected, expected_repeat, _, _) = fixture(opacity);
+            expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
+            let mut ids = vec![];
+            expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |node| {
+                if matches!(&node.kind, NodeKind::Text(t) if t.plain_text() == "Hi") || node.path_data().is_some() {
+                    ids.push(node.id.0);
+                }
+            });
+            let expected_result = expected.execute("object.flattenTransparency", &json!({"ids": ids, "textToOutlines": true})).unwrap();
+            let result = actual.execute("object.flattenTransparency", &json!({"ids": [text.0, sibling.0], "textToOutlines": true})).unwrap();
+            let doc = &actual.doc().unwrap().doc;
+            assert!(!matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+            let selected = result["ids"].as_array().unwrap();
+            assert_eq!(selected.len(), expected_result["ids"].as_array().unwrap().len());
+            assert!(selected.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()));
+            let region = Rect::new(0., 0., 700., 700.);
+            let mut renderer = vectorcraft_render::Renderer::new();
+            let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+            let got = renderer.render_region(doc, region, 1.0, false);
+            let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "sibling opacity {opacity}");
         }
     }
 

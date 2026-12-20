@@ -332,7 +332,11 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?) };
     let planning_warnings = || {
-        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().map(str::to_owned).collect::<Vec<_>>()
+        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     let options = serde_json::to_value(&o).unwrap_or_default();
