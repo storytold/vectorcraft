@@ -2662,7 +2662,10 @@ mod tests {
         let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
         assert_ne!(&hvar[12..16], &[0; 4], "Positive width scaling retains linear side-bearing maps");
         face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
-        assert_eq!(face.glyph_hor_side_bearing(id), Some(-75));
+        // Verify the stored metric and HVAR delta directly; ttf-parser's negative
+        // side-bearing convenience accessor adds 0.5 before truncation toward zero.
+        assert_eq!(face.tables().hmtx.and_then(|hmtx| hmtx.side_bearing(id)), Some(-100));
+        assert_eq!(face.tables().hvar.and_then(|hvar| hvar.left_side_bearing_offset(id, face.variation_coordinates())), Some(25.0));
         assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(-75));
         assert_eq!(face.glyph_hor_advance(id), Some(450));
         Ok(())
