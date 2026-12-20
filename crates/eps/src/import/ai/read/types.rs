@@ -389,7 +389,7 @@ pub(super) const MAX_PLACED_DOCUMENT: usize = 256 << 20;
 pub(super) const EPS_MIME: &str = "application/postscript";
 
 /// What the open result says of placed files: they show the preview the file keeps of them.
-pub(crate) const LINKED_PREVIEWS: &str =
+pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
 
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a

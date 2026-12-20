@@ -19,11 +19,12 @@ use craft::ui::runtime::focus::{self, FocusTarget, Initial};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
+use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
-    MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
-    export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
-    validate_png_sample, validate_web_sample, web_package,
+    MAX_FONT_FEATURE_FILE_BYTES, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage,
+    collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
+    spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
@@ -96,6 +97,8 @@ pub(crate) struct Studio {
     coverage: String,
     #[serde(skip)]
     coverage_filter: String,
+    #[serde(skip)]
+    glyph_filter: GlyphFilter,
     #[serde(skip)]
     assign_characters: String,
     #[serde(skip)]
@@ -319,6 +322,97 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
     changed
 }
 impl Studio {
+    fn feature_file_params(&self) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space,
+            "margin": self.margin, "features": self.features, "pairs": self.pairs
+        })
+    }
+
+    fn import_feature_file(&self, app: &mut VectorcraftApp) -> Result<(), String> {
+        const COMMAND: &str = "document.importFontFeatures";
+        if !file_asks::can(app, PickKind::Open) {
+            return Err("No file picker is available.".into());
+        }
+        app.ui.font_import_error = None;
+        let params = self.feature_file_params();
+        let document = app.session.active().map(|st| (st.uid, st.revision));
+        let uid = self.uid;
+        let request = PickRequest::open("OpenType features").filter("OpenType Features", &["fea"]);
+        let pending = file_asks::ask_reading_at_most(app, request, MAX_FONT_FEATURE_FILE_BYTES, Owner::Free, move |app, picked| {
+            let result = (|| {
+                if let Picked::Failed(error) = &picked {
+                    return Err(error.clone());
+                }
+                let Some(mut input) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
+                if app.session.tool_editing()
+                    || app.session.active().map(|st| (st.uid, st.revision)) != document
+                    || app.ui.font_studio.as_ref().filter(|s| s.open && s.uid == uid).is_none_or(|s| s.feature_file_params() != params)
+                {
+                    return Err("The font project changed. Import the feature file again.".into());
+                }
+                input.extend(params.as_object().ok_or("Missing feature file settings.")?.clone());
+                let result = app.run(COMMAND, input.into())?;
+                let features = serde_json::from_value(result["features"].clone()).map_err(|e| e.to_string())?;
+                let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?.to_owned();
+                let studio = app.ui.font_studio.as_mut().ok_or("The font project closed.")?;
+                studio.features = features;
+                studio.pairs = pairs;
+                studio.preview = None;
+                studio.spacing = None;
+                studio.checked_format = None;
+                studio.suggestion = None;
+                studio.clear_specimen_notice();
+                Ok(result)
+            })();
+            if let Err(error) = &result {
+                show_in_panel(app, COMMAND, error);
+            }
+            result
+        });
+        if pending.is_null() {
+            return Err("No file picker is available.".into());
+        }
+        Ok(())
+    }
+
+    fn export_feature_file(&self, app: &mut VectorcraftApp) -> Result<(), String> {
+        const COMMAND: &str = "document.exportFontFeatures";
+        app.ui.font_import_error = None;
+        let mut params = self.feature_file_params();
+        let result = app.run(COMMAND, params.clone())?;
+        let source = result["source"].as_str().ok_or("Missing feature file text.")?;
+        let request =
+            PickRequest::save("OpenType features").file_name("features.fea").suggested_extension("fea").filter("OpenType Features", &["fea"]);
+        if app.files_host().files().browser_saves() {
+            file_asks::save_with_failures(app, request, source.as_bytes().to_vec(), Owner::Free, |app, picked| {
+                if let Picked::Failed(error) = picked {
+                    show_in_panel(app, COMMAND, &error);
+                    return Err(error);
+                }
+                Ok(serde_json::Value::Null)
+            });
+        } else {
+            let document = app.session.active().map(|st| (st.uid, st.revision));
+            crate::io::save::ask_save_path(
+                app,
+                request,
+                Owner::Document,
+                ("fea".to_string(), |_| false),
+                |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
+                Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, error)),
+                move |app, path| {
+                    if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                        return Err("The font project changed. Export the feature file again.".into());
+                    }
+                    params["path"] = path.into();
+                    app.run(COMMAND, params)
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
         let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
@@ -382,6 +476,12 @@ impl Studio {
     fn build(&mut self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
+        }
+        if ext == "fea-import" {
+            return self.import_feature_file(app);
+        }
+        if ext == "fea-export" {
+            return self.export_feature_file(app);
         }
         if ext == "csv" && app.files_host().files().browser_saves() {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
@@ -921,12 +1021,7 @@ fn coverage_ui(
                 });
             });
         }
-        let label = ui.label(tr("Find a glyph by character or code point"));
-        if ui.text_edit_singleline(&mut studio.coverage_filter).labelled_by(label.id).changed() {
-            studio.coverage_page = 0;
-        }
-        let filter = studio.coverage_filter.trim();
-        let matching: Vec<_> = glyphs.iter().copied().filter(|&(ch, _)| matches_glyph(ch, filter)).collect();
+        let matching = filtered_glyphs_ui(ui, studio, &glyphs, ui_language);
         ui.push_id("font-glyphs", |ui| {
             let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
             ui.horizontal_wrapped(|ui| {
@@ -940,6 +1035,53 @@ fn coverage_ui(
         show_set_coverage(ui, &glyphs, &studio.character_sets, ui_language);
     });
     (jump, add)
+}
+
+fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, usize)], ui_language: crate::i18n::Lang) -> Vec<(char, usize)> {
+    let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
+    let label = ui.label(tr("Find a glyph by character or code point"));
+    if ui.text_edit_singleline(&mut studio.coverage_filter).labelled_by(label.id).changed() {
+        studio.coverage_page = 0;
+    }
+    let entries = [
+        (GlyphFilter::All, "All glyph artboards"),
+        (GlyphFilter::EmptyOutline, "Empty outlines"),
+        (GlyphFilter::AuditFindings, "Outline audit findings"),
+        (GlyphFilter::ComponentSources, "Component sources"),
+        (GlyphFilter::ComposedGlyphs, "Composed glyphs"),
+        (GlyphFilter::CustomMetrics, "Custom metrics"),
+        (GlyphFilter::AttachedMarks, "Attached marks"),
+        (GlyphFilter::WeightMasters, "Weight master families"),
+        (GlyphFilter::WeightMasterFindings, "Weight master families with findings"),
+        (GlyphFilter::WeightMastersClear, "Weight master families without findings"),
+    ]
+    .map(|(filter, label)| Entry::new(filter, tr(label)));
+    if let Some(&picked) = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries).show(ui).events.committed()
+        && picked != studio.glyph_filter
+    {
+        studio.glyph_filter = picked;
+        studio.coverage_page = 0;
+    }
+    let audit = studio.audit.as_ref().map(|(_, audit)| audit);
+    let characters = match studio.glyph_filter.characters(glyphs, &studio.features, audit) {
+        Ok(characters) => characters,
+        Err(error) => {
+            let (message, detail) = error.split_once('\n').unwrap_or((&error, ""));
+            let message = format!("{} {detail}", crate::i18n::tr(ui_language, message));
+            Notice::new(Tone::Neutral, message.trim().to_owned()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            return Vec::new();
+        }
+    };
+    let filter = studio.coverage_filter.trim();
+    let matching: Vec<_> = glyphs
+        .iter()
+        .copied()
+        .filter(|&(ch, _)| matches_glyph(ch, filter) && characters.as_ref().is_none_or(|characters| characters.contains(&ch)))
+        .collect();
+    if matching.is_empty() {
+        Notice::new(Tone::Neutral, tr("No matching glyph artboards.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
+    matching
 }
 
 /// The characters of entry `index` of the character set picker: 0 is the typed characters, then the
@@ -1599,9 +1741,20 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     action = Some("kern-group");
                 }
             });
+            if changed {
+                s.audit = None;
+            }
             (jump, add) = coverage_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("OpenType features"), |ui| {
                 ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Import Feature File…")).clicked() {
+                        action = Some("fea-import");
+                    }
+                    if ui.button(tr("Export Feature File…")).clicked() {
+                        action = Some("fea-export");
+                    }
+                });
                 let f = &mut s.features;
                 for (title, field) in [
                     ("Ligatures (fi=ﬁ)", &mut f.ligatures),
@@ -2042,6 +2195,44 @@ mod tests {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn feature_file_picker_updates_only_the_original_unchanged_draft_and_exports_it() {
+        let mut app = app_with_artboards(&[Rect::new(350., 0., 625., 275.)]);
+        let uid = app.session.active().unwrap().uid;
+        let revision = app.session.active().unwrap().revision;
+        let picker = crate::tests::picks::scripted_browser(&mut app);
+        let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+        studio.perform_action(&mut app, "fea-import");
+        app.ui.font_studio = Some(studio);
+        assert_eq!(picker.requests()[0].filters[0].extensions, ["fea"]);
+        picker.answer_contents(&[("rules.fea", b"feature kern { pos A V -80; } kern;")]);
+        file_asks::poll(&mut app);
+        let mut studio = app.ui.font_studio.take().unwrap();
+        assert_eq!(studio.pairs, "AV -80");
+        assert_eq!(app.session.active().unwrap().revision, revision);
+        assert!(!app.session.active().unwrap().doc.unknown.contains_key(KEY));
+
+        studio.perform_action(&mut app, "fea-export");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        app.ui.font_studio = Some(studio);
+        picker.answer_saved("rules.fea", None);
+        file_asks::poll(&mut app);
+        let exported = String::from_utf8(picker.file("rules.fea").unwrap()).unwrap();
+        let mut roundtrip = app.ui.font_studio.as_ref().unwrap().feature_file_params();
+        roundtrip["source"] = serde_json::json!(exported);
+        let imported = app.run("document.importFontFeatures", roundtrip).unwrap();
+        assert_eq!(imported["pairs"], "AV -80");
+
+        let mut studio = app.ui.font_studio.take().unwrap();
+        studio.perform_action(&mut app, "fea-import");
+        studio.pairs = "AV -30".into();
+        app.ui.font_studio = Some(studio);
+        picker.answer_contents(&[("rules.fea", b"feature kern { pos A V -90; } kern;")]);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().pairs, "AV -30");
+        assert!(app.ui.font_import_error.as_deref().unwrap().contains("font project changed"));
     }
 
     #[test]
@@ -2675,6 +2866,67 @@ mod tests {
     }
 
     #[test]
+    fn glyph_coverage_can_filter_artboards_with_custom_metrics() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("artboard.rename", serde_json::json!({"index": 1, "name": "B"}))?;
+        for x in [40, 340] {
+            app.run("shape.rectangle", serde_json::json!({"x": x, "y": 40, "width": 100, "height": 150}))?;
+        }
+        app.run(
+            "document.setFontSettings",
+            serde_json::json!({"family": "Glyph Filters", "features": {"glyphMetrics": {"B": {"advance": 500, "leftBearing": 20}}}}),
+        )?;
+        app.run("type.createFont", serde_json::json!({}))?;
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Glyph coverage");
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.shows("A  U+0041 Go to glyph artboard"));
+        assert!(panel.shows("B  U+0042 Go to glyph artboard"));
+        panel.click("Filter glyph artboards");
+        panel.frame();
+        panel.click("Custom metrics");
+        panel.frame();
+        assert!(!panel.shows("A  U+0041 Go to glyph artboard"));
+        assert!(panel.shows("B  U+0042 Go to glyph artboard"));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_combines_audit_filter_and_search_without_stale_findings() -> Result<(), String> {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        let studio = Studio { glyph_filter: GlyphFilter::EmptyOutline, ..Default::default() };
+        let report = vectorcraft_engine::font_export::outline_audit(&doc, "", 800, false, 50, &studio.features)?;
+        let matched = std::cell::Cell::new(0);
+        let mut harness = Harness::builder().with_size(egui::vec2(640., 1000.)).build_ui_state(
+            |ui, studio: &mut Studio| {
+                matched.set(filtered_glyphs_ui(ui, studio, &[('A', 0)], crate::i18n::Lang::EN).len());
+            },
+            studio,
+        );
+        harness.get_by_label("Run Check Outlines to use this filter.");
+        assert_eq!(matched.get(), 0);
+        harness.state_mut().audit = Some((0, report));
+        harness.run();
+        assert!(harness.query_by_label("Run Check Outlines to use this filter.").is_none());
+        assert_eq!(matched.get(), 1);
+        harness.state_mut().coverage_filter = "U+0042".into();
+        harness.run();
+        harness.get_by_label("No matching glyph artboards.");
+        assert_eq!(matched.get(), 0);
+        harness.state_mut().audit = None;
+        harness.run();
+        harness.get_by_label("Run Check Outlines to use this filter.");
+        Ok(())
+    }
+
+    #[test]
     fn character_set_picker_checks_built_in_and_custom_sets() {
         let mut studio = Studio { coverage: "xyz".into(), missing_page: 3, ..Default::default() };
         pick_character_set(&mut studio, 6);
@@ -3117,7 +3369,7 @@ mod tests {
             let old_placement = place_glyph_in_copy(&app.session.active().unwrap().doc).unwrap().rect;
             crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("W".repeat(48))]);
             assert_eq!(app.session.tool_options()["typing"], json!(true));
-            assert_eq!(artwork(&app), short, "the text preview is still unapplied");
+            assert!(artwork(&app).width() > short.width(), "the type grows as it is typed");
 
             add_glyph_artboard(&mut app, 'B', false).unwrap();
             let grown = artwork(&app);

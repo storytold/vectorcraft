@@ -316,6 +316,31 @@ fn check_drawing_spacing_gesture(id: &str) {
     }
 }
 
+/// A drawn rectangle spaces itself evenly with guide objects until the guides are hidden, before
+/// the press or during the drag.
+#[test]
+fn drawing_spacing_leaves_hidden_guide_objects_alone() {
+    let (a, b) = (Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0));
+    let mut doc = doc_holding_paths([craft_geom::shapes::rectangle(b)]);
+    add_guide_object(&mut doc, craft_geom::shapes::rectangle(a));
+    let (selection, paint) = (Selection::default(), paint());
+    let shown = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let hidden = guides_hidden(&shown);
+    let raw = Point::new(201.0, 369.0);
+    for press in [&shown, &hidden] {
+        let mut tool = ShapeTool::new("rectangle");
+        tool.pointer(press, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+        let mut right = |drag: &ToolContext| {
+            let [x, _, w, _] = previewed_box(&tool.pointer(drag, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y)));
+            x + w
+        };
+        let expected = if press.guides_visible { 200.0 } else { raw.x };
+        assert!((right(press) - expected).abs() < 1e-9);
+        assert!((right(&hidden) - raw.x).abs() < 1e-9, "hidden during the drag");
+        assert!((right(&shown) - 200.0).abs() < 1e-9, "20 pt from the guide object, as it is from the rectangle");
+    }
+}
+
 #[test]
 fn drawing_a_rectangle_snaps_its_moving_edge_to_an_equal_gap() {
     check_drawing_spacing_gesture("rectangle");
@@ -1319,6 +1344,43 @@ fn a_line_from_one_circle_to_another_lands_on_their_common_tangent() {
     // Escape ends it.
     assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
     assert!(t.tangent_line.line().is_none() && t.overlays(&c).is_empty());
+}
+
+/// A line's ends move onto the common tangent of two circles only while neither is a guide object
+/// hidden with the guides, before the press or during the drag.
+#[test]
+fn a_line_takes_no_tangent_of_hidden_guide_objects() {
+    let (left, right) = (circle(Point::new(100.0, 250.0), 40.0), circle(Point::new(300.0, 250.0), 60.0));
+    let (s, p) = (Selection::default(), paint());
+    let (press, to) = (Point::new(100.0, 210.0), Point::new(294.5, 190.9));
+    let begin = |down: &ToolContext| {
+        let mut t = ShapeTool::new("lineSegment");
+        t.pointer(down, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+        t.pointer(down, &PointerEvent::new(PointerKind::Drag, 200.0, 200.0));
+        t
+    };
+    let tangent = |t: &mut ShapeTool, drag: &ToolContext| {
+        t.pointer(drag, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        t.tangent_line.line().is_some()
+    };
+    for (art, guide, destination) in [(&left, &right, true), (&right, &left, false)] {
+        let mut d = doc_with_paths(vec![art.clone()]);
+        add_guide_object(&mut d, guide.clone());
+        let shown = cx(&d, &s, &p);
+        let hidden = guides_hidden(&shown);
+        let mut t = begin(&shown);
+        assert!(tangent(&mut t, &shown));
+        assert!(!tangent(&mut t, &hidden), "hidden during the drag");
+        assert!(tangent(&mut t, &shown), "shown again during the drag");
+        let mut t = begin(&hidden);
+        assert!(!tangent(&mut t, &hidden), "hidden before the press");
+        assert_eq!(tangent(&mut t, &shown), destination, "shown during the drag");
+    }
+    // Nor does a hidden guide object nearer the press than a circle of the art take its place.
+    let mut d = doc_with_paths(vec![circle(Point::new(100.0, 250.0), 40.5), right]);
+    add_guide_object(&mut d, left);
+    let hidden = guides_hidden(&cx(&d, &s, &p));
+    assert!(tangent(&mut begin(&hidden), &hidden));
 }
 
 /// The tangent of a turned ellipse and a circle, against the ellipse's own closed form: the
