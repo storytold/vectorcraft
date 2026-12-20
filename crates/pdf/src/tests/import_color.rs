@@ -337,6 +337,13 @@ fn spot_ink_tints_that_turn_near_either_end_keep_one_stop_at_the_turn() {
             assert_linked(&r, &[(0.0, "Harbor", 1.0), (offset, "Berry", 1.0), (1.0, "Harbor", 1.0)], tint);
         }
     }
+    // A stitching function for each ink.
+    let one = |a: f32, b: f32| {
+        let part = |a: f32, b: f32| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{a}] /C1 [{b}] /N 1 >>");
+        format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>", part(a, b), part(b, a))
+    };
+    let r = harbor_berry(&format!("{AXIAL} /Function [{} {}]", one(1.0, 0.0), one(0.0, 1.0)), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.984_375, "Berry", 1.0), (1.0, "Harbor", 1.0)], "a function for each ink");
     // Widening the bracket for one turn must still leave the nearby turns their own stops.
     let ramp = ink_ramp_at(&[0.029, 0.041, 0.053, 0.971], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]);
     for tint in [CYAN_MAGENTA, BOTH_CYAN] {
