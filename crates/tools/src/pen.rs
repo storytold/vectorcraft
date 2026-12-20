@@ -37,6 +37,7 @@ use vectorcraft_doc::{AnchorRef, NodeId, NodeKind, Selection};
 
 use crate::direct::hit_handle_over;
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
+use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -125,7 +126,8 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
     if open_subs.len() != 1 {
         return None;
     }
-    let (si, sp) = open_subs[0];
+    let (si, _) = open_subs[0];
+    let sp = crate::drawn::subpath(cx.doc, path_node.id, si)?;
     let first = sp.anchors.first()?.p;
     let last = sp.anchors.last()?;
     Some((path_node.id, si, first, last.p, last.h_out))
@@ -136,7 +138,7 @@ fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<
     if !cx.doc.is_editable(id) || cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Path { guide: true, .. })) {
         return None;
     }
-    let pd = cx.doc.node(id).and_then(|n| n.path_data())?;
+    let pd = crate::drawn::path(cx.doc, id)?;
     let mut best: Option<((NodeId, usize, bool), f64)> = None;
     for (si, sp) in pd.subpaths.iter().enumerate() {
         if Some((id, si)) == except || sp.closed || sp.anchors.is_empty() {
@@ -276,11 +278,9 @@ fn alt_cursor(cx: &ToolContext, p: Point) -> Cursor {
 }
 
 /// Preview the outgoing handle of anchor `ai` of subpath `si` at `h`, the incoming one left alone.
-fn set_out_handle(id: NodeId, si: usize, ai: usize, h: Point) -> Action {
-    Action::Preview(
-        "path.setHandle".into(),
-        json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y, "independent": true}),
-    )
+fn set_out_handle(cx: &ToolContext, id: NodeId, si: usize, ai: usize, h: Point) -> Action {
+    let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y, "independent": true});
+    Action::Preview("path.setHandle".into(), on_canvas(cx, [id], params))
 }
 
 impl Tool for PenTool {
@@ -358,7 +358,7 @@ impl Tool for PenTool {
                         && let Some((si, ai)) = end
                     {
                         self.handle = Some((id, si, ai, last));
-                        return vec![Action::Begin("Convert Anchor Point".into()), set_out_handle(id, si, ai, last)];
+                        return vec![Action::Begin("Convert Anchor Point".into()), set_out_handle(cx, id, si, ai, last)];
                     }
                     let raw_other = open_end_at(cx, ev.pos, tol, Some((id, si)));
                     if raw_other.is_none() && p != ev.pos {
@@ -370,7 +370,7 @@ impl Tool for PenTool {
                             && let Some((si, ai)) = end
                         {
                             self.handle = Some((id, si, ai, last));
-                            return vec![Action::Begin("Convert Anchor Point".into()), set_out_handle(id, si, ai, last)];
+                            return vec![Action::Begin("Convert Anchor Point".into()), set_out_handle(cx, id, si, ai, last)];
                         }
                     }
                     // An end of another open path: the two become one, and the path is finished.
@@ -387,7 +387,7 @@ impl Tool for PenTool {
                     }
                     self.drag = Some(Place { at: p, path: Some(id), subpath: Some(si), closing: false, moved: false });
                     self.in_h = p;
-                    let params = json!({"id": id.0, "x": p.x, "y": p.y, "subpath": si});
+                    let params = on_canvas(cx, [id], json!({"id": id.0, "x": p.x, "y": p.y, "subpath": si}));
                     return vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), params)];
                 }
                 if let Some(acts) = self.alt_convert(cx, ev) {
@@ -448,7 +448,7 @@ impl Tool for PenTool {
                         h = a + craft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
                     }
                     self.vector = Some(h - a);
-                    return vec![set_out_handle(id, si, ai, h)];
+                    return vec![set_out_handle(cx, id, si, ai, h)];
                 }
                 let Some(Place { at: mut a, path, subpath, closing, mut moved }) = self.drag else { return vec![] };
                 // Space held moves the anchor being placed, handles and all; while closing, the
@@ -481,7 +481,7 @@ impl Tool for PenTool {
                     )];
                 };
                 if closing {
-                    return vec![close_drag(id, subpath, moved.then_some(a), a - (out_h - a), alt, self.first.as_mut())];
+                    return vec![close_drag(cx, id, subpath, moved.then_some(a), a - (out_h - a), alt, self.first.as_mut())];
                 }
                 // Alt pressed mid-drag keeps the curve already shaped into the anchor: only the
                 // outgoing handle follows. Held from the start, the incoming handle stays retracted.
@@ -491,7 +491,7 @@ impl Tool for PenTool {
                 if let Some(si) = subpath {
                     params["subpath"] = json!(si);
                 }
-                vec![Action::Preview("path.appendAnchor".into(), params)]
+                vec![Action::Preview("path.appendAnchor".into(), on_canvas(cx, [id], params))]
             }
             PointerKind::Up => {
                 self.snap.clear();
@@ -711,8 +711,7 @@ impl PenTool {
                     cx.selection.objects.as_slice() == [parent] && cx.doc.node(parent).is_some_and(|pn| matches!(pn.kind, NodeKind::Compound { .. }))
                 }))
             && cx.doc.is_editable(pid)
-            && let Some(n) = cx.doc.node(pid)
-            && let Some(pd) = n.path_data()
+            && let Some(pd) = crate::drawn::path(cx.doc, pid)
         {
             let (si, sp) = match self.subpath {
                 Some(si) => pd.subpaths.get(si).filter(|s| !s.closed).map(|s| (si, s))?,
@@ -738,7 +737,7 @@ impl PenTool {
         self.drag = Some(Place { at, path: Some(id), subpath: Some(si), closing: true, moved: false });
         self.first = first_anchor(cx, id, si).map(|a| (a, a.h_out));
         self.closing_selection = Some(cx.selection.clone());
-        let params = json!({"id": id.0, "subpath": si, "in": [at.x, at.y], "independent": true});
+        let params = on_canvas(cx, [id], json!({"id": id.0, "subpath": si, "in": [at.x, at.y], "independent": true}));
         vec![Action::Begin("Close Path".into()), Action::Preview("path.close".into(), params)]
     }
 
@@ -787,7 +786,7 @@ fn click_end(cx: &ToolContext, (id, si, first, last): (NodeId, usize, Point, Poi
     }
     let other = raw_other.or_else(|| if h != raw { open_end_at(cx, h, tol, Some((id, si))) } else { None });
     let joined = other.and_then(|(other, osi, at_first)| {
-        let sp = cx.doc.node(other)?.path_data()?.subpaths.get(osi)?;
+        let sp = crate::drawn::subpath(cx.doc, other, osi)?;
         if at_first { sp.anchors.first().map(|a| (a.p, a.h_in)) } else { sp.anchors.last().map(|a| (a.p, a.h_out)) }
     });
     match joined {
@@ -797,9 +796,9 @@ fn click_end(cx: &ToolContext, (id, si, first, last): (NodeId, usize, Point, Poi
     }
 }
 
-/// The first anchor of subpath `si` of path `id`.
+/// The first anchor of subpath `si` of path `id`, where the canvas draws it.
 pub(crate) fn first_anchor(cx: &ToolContext, id: NodeId, si: usize) -> Option<Anchor> {
-    cx.doc.node(id)?.path_data()?.subpaths.get(si)?.anchors.first().copied()
+    crate::drawn::subpath(cx.doc, id, si)?.anchors.first().copied()
 }
 
 /// The preview of a closing drag that puts the first anchor's incoming handle at `in_h`, the anchor
@@ -808,6 +807,7 @@ pub(crate) fn first_anchor(cx: &ToolContext, id: NodeId, si: usize) -> Option<An
 /// smooth anchor turns that handle to stay in line, and Alt (`alt`), which makes the anchor a
 /// corner, keeps it there.
 pub(crate) fn close_drag(
+    cx: &ToolContext,
     id: NodeId,
     subpath: Option<usize>,
     at: Option<Point>,
@@ -831,7 +831,7 @@ pub(crate) fn close_drag(
     if let Some(si) = subpath {
         params["subpath"] = json!(si);
     }
-    Action::Preview("path.close".into(), params)
+    Action::Preview("path.close".into(), on_canvas(cx, [id], params))
 }
 
 /// Go on drawing subpath `si` of open path `id` from its last anchor, or from its first

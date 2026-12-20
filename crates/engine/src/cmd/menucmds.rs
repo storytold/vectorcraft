@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
@@ -557,6 +557,11 @@ fn unselected_art(s: &mut Session, lock: bool) -> Result<Value> {
 
 // ---------- Transform Each ----------
 
+/// The maximum Move displacement in points, allowing a move across the full canvas.
+pub fn transform_each_move_limit(coord_limit: f64) -> f64 {
+    (2.0 * coord_limit).max(1.0e7)
+}
+
 /// Small deterministic PRNG (xorshift64*) for Transform Each → Random.
 struct Rng(u64);
 impl Rng {
@@ -623,8 +628,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     } else {
         (given("scaleH"), given("scaleV"))
     };
-    let mh = f64_or(p, "moveH", 0.0).clamp(-1.0e7, 1.0e7);
-    let mv = f64_or(p, "moveV", 0.0).clamp(-1.0e7, 1.0e7);
+    let reach = transform_each_move_limit(crate::coord_limit());
+    let mh = f64_or(p, "moveH", 0.0).clamp(-reach, reach);
+    let mv = f64_or(p, "moveV", 0.0).clamp(-reach, reach);
     let rot = f64_or(p, "rotate", 0.0);
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
@@ -1246,7 +1252,10 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
     let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
-    let raster = vectorcraft_trace::Raster::decode(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let (mut raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+    profile.convert_rgba(raster.rgba.as_chunks_mut::<4>().0, &mut Default::default());
+    let space = super::colormgmt::ImageSampleSpace::from_working(profile.uses_working_rgb());
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
     // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
     let mut quads = Vec::with_capacity(colors.len());
@@ -1275,9 +1284,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
                 let quad = quads[(r * cols + c) as usize];
                 let color = if gray {
                     let l = (0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32) / 255.0;
-                    Color::rgb(l, l, l)
+                    space.color([l, l, l])
                 } else {
-                    Color::rgb(cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
+                    space.color([cr, cg, cb].map(|v| f32::from(v) / 255.0))
                 };
                 let mut tile = Node::path(d.alloc_id(), polygon_path(&quad), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
                 if ca < 255 {

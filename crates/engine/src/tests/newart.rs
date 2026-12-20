@@ -919,6 +919,54 @@ fn switching_documents_keeps_the_earlier_patterns_for_undo() {
     assert_eq!(s.paint.fill, white);
 }
 
+/// Document Color Mode converts the stand-in fill and rows without choosing another paint.
+#[test]
+fn converting_the_color_mode_of_a_document_without_the_pattern_keeps_it_for_its_own_document() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    let look = s.new_art();
+    s.paint.appearance = Some(look);
+    s.set_active(1);
+    let red = s.paint.fill.clone();
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    let converted = s.paint.fill.clone();
+    assert_ne!(converted, red, "the stand-in is converted");
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    assert_eq!(s.paint.fill, converted, "in a third document without the pattern");
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    assert!(is_pattern(&s.paint.appearance.as_ref().unwrap().fill_paint(), "Polka Dots"));
+
+    // Undo of the conversion leaves the pattern for the return too.
+    s.set_active(1);
+    run(&mut s, "edit.undo", json!({}));
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+}
+
+/// Conversion and its undo preserve the paint kept behind a live pattern.
+#[test]
+fn color_mode_conversion_and_undo_preserve_the_paint_kept_behind_the_pattern() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let red = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, red);
+    s.set_active(0);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, red);
+}
+
 #[test]
 fn switching_between_documents_that_lack_the_latest_pattern_chooses_the_stand_in_again() {
     let mut s = session();

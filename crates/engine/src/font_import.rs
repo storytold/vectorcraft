@@ -21,6 +21,7 @@ mod woff2;
 
 pub const MAX_FONT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const CMD: &str = "document.importFontOutlines";
+const LIST_CMD: &str = "document.fontCollectionFaces";
 const STANDALONE: &str = "Choose a standalone TTF, OTF, WOFF, or WOFF2 font.";
 
 #[derive(Default)]
@@ -68,7 +69,7 @@ impl OutlinePen for Outline {
     }
 }
 
-fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
+fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Result<Document, String> {
     let decoded = bytes.starts_with(b"wOFF").then(|| craft_font_store::decode_woff(bytes, MAX_FONT_IMPORT_BYTES)).transpose().map_err(|error| {
         if error == craft_font_store::WoffDecodeError::TooLarge {
             "Choose a WOFF font that expands to at most 32 MiB.".into()
@@ -81,12 +82,24 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         decoded => decoded,
     };
     let bytes = decoded.as_deref().unwrap_or(bytes);
-    if !matches!(bytes.get(..4), Some(b"OTTO" | b"\0\x01\0\0" | b"true")) {
-        return Err(STANDALONE.into());
-    }
-    let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-    let font = FontRef::new(bytes).map_err(|_| "Choose a readable TTF or OTF file.")?;
-    let true_type_bearings = !bytes.starts_with(b"OTTO");
+    let index = match bytes.get(..4) {
+        Some(b"ttcf") => {
+            let index = face_index.ok_or("Choose a face from the font collection.")?;
+            // Direct imports and the face chooser accept the same bounded collection directories.
+            let faces = craft_font_store::list_collection_faces(bytes).map_err(|error| error.to_string())?;
+            let face = faces.get(index as usize).ok_or("The font file has no face at that index.")?;
+            if face.sfnt_format.is_none() {
+                return Err("The selected face has no supported TrueType or OpenType outlines.".into());
+            }
+            index
+        }
+        Some(b"OTTO" | b"\0\x01\0\0" | b"true") if face_index.unwrap_or(0) == 0 => 0,
+        Some(b"OTTO" | b"\0\x01\0\0" | b"true") => return Err("The font file has no face at that index.".into()),
+        _ => return Err(STANDALONE.into()),
+    };
+    let face = ttf_parser::Face::parse(bytes, index).map_err(|e| e.to_string())?;
+    let font = FontRef::from_index(bytes, index).map_err(|_| "Choose a readable font face.")?;
+    let true_type_bearings = font.table_directory().sfnt_version() != 0x4f54_544f;
     let outlines = font.outline_glyphs();
     let glyf_tables = font.loca(None).ok().zip(font.glyf().ok());
     let family: String = face
@@ -223,7 +236,7 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
 
 pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {
     let fields = params.as_object().ok_or_else(|| bad(CMD, "Specify font import options."))?;
-    if fields.keys().any(|key| !matches!(key.as_str(), "path" | "name" | "dataBase64" | "characters")) {
+    if fields.keys().any(|key| !matches!(key.as_str(), "path" | "name" | "dataBase64" | "characters" | "faceIndex" | "collectionSha256")) {
         return Err(bad(CMD, "Unknown font import option."));
     }
     let characters = params
@@ -231,23 +244,18 @@ pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Re
         .and_then(Value::as_str)
         .filter(|s| s.chars().next().is_some() && s.chars().take(257).count() <= 256)
         .ok_or_else(|| bad(CMD, "Enter 1 to 256 characters to import."))?;
-    let bytes = match (params.get("path"), params.get("name"), params.get("dataBase64")) {
-        (Some(path), None, None) => {
-            let path = path.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Choose a font file."))?;
-            fileio::with_read_limit(MAX_FONT_IMPORT_BYTES, || fileio::read_file(path))?
+    let face_index = params
+        .get("faceIndex")
+        .map(|value| value.as_u64().and_then(|index| u32::try_from(index).ok()).ok_or_else(|| bad(CMD, "Choose a nonnegative font face index.")))
+        .transpose()?;
+    let bytes = read_input(CMD, params)?;
+    if let Some(value) = params.get("collectionSha256") {
+        let hash = value.as_str().ok_or_else(|| bad(CMD, "Supply the font collection's SHA-256."))?;
+        if !bytes.starts_with(b"ttcf") || craft_font_store::sha256_hex(&bytes) != hash {
+            return Err(bad(CMD, "The selected font collection changed. Choose it again."));
         }
-        (None, Some(name), Some(data)) if name.as_str().is_some_and(|s| !s.trim().is_empty()) => {
-            let encoded = data
-                .as_str()
-                .filter(|s| s.len() <= MAX_FONT_IMPORT_BYTES.div_ceil(3) * 4)
-                .ok_or_else(|| bad(CMD, "Choose a font file of at most 32 MiB."))?;
-            vectorcraft_format::base64_decode(encoded)
-                .filter(|b| b.len() <= MAX_FONT_IMPORT_BYTES)
-                .ok_or_else(|| bad(CMD, "Invalid font file data."))?
-        }
-        _ => return Err(bad(CMD, "Supply a path or a file name and its bytes.")),
-    };
-    let doc = import(&bytes, characters).map_err(|e| bad(CMD, e))?;
+    }
+    let doc = import_face(&bytes, characters, face_index).map_err(|e| bad(CMD, e))?;
     let count = doc.artboards.len();
     let index = session.add_document(doc, None);
     let limitations = "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.";
@@ -261,10 +269,156 @@ pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Re
     Ok(json!({"index": index, "glyphs": count, "warning": limitations}))
 }
 
+/// A picker can ask whether the chosen file is a collection and list its faces before creating a drawing.
+pub(crate) fn list_faces(_: &mut crate::Session, params: &Value) -> crate::Result<Value> {
+    let fields = params.as_object().ok_or_else(|| bad(LIST_CMD, "Specify the font file."))?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "path" | "name" | "dataBase64")) {
+        return Err(bad(LIST_CMD, "Unknown font file option."));
+    }
+    // Avoid reading every byte of a normal desktop font before the existing import command reads it.
+    if let (Some(path), None, None) = (params.get("path").and_then(Value::as_str), params.get("name"), params.get("dataBase64")) {
+        if path.trim().is_empty() {
+            return Err(bad(LIST_CMD, "Choose a font file."));
+        }
+        if !fileio::read_file_head(path, 4)?.starts_with(b"ttcf") {
+            return Ok(json!({"collection":false}));
+        }
+    }
+    let bytes = read_input(LIST_CMD, params)?;
+    if !bytes.starts_with(b"ttcf") {
+        return Ok(json!({"collection":false}));
+    }
+    let faces = craft_font_store::list_collection_faces(&bytes).map_err(|error| bad(LIST_CMD, error.to_string()))?;
+    let faces: Vec<_> = faces
+        .into_iter()
+        .map(|face| {
+            json!({
+                "index":face.index, "family":face.family, "style":face.style, "namesPartial":face.names_partial,
+                "format":face.sfnt_format.map(|format| format.extension())
+            })
+        })
+        .collect();
+    Ok(json!({"collection":true,"sha256":craft_font_store::sha256_hex(&bytes),"faces":faces}))
+}
+
+fn read_input(command: &str, params: &Value) -> crate::Result<Vec<u8>> {
+    match (params.get("path"), params.get("name"), params.get("dataBase64")) {
+        (Some(path), None, None) => {
+            let path = path.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(command, "Choose a font file."))?;
+            fileio::with_read_limit(MAX_FONT_IMPORT_BYTES, || fileio::read_file(path))
+        }
+        (None, Some(name), Some(data)) if name.as_str().is_some_and(|s| !s.trim().is_empty()) => {
+            let encoded = data
+                .as_str()
+                .filter(|s| s.len() <= MAX_FONT_IMPORT_BYTES.div_ceil(3) * 4)
+                .ok_or_else(|| bad(command, "Choose a font file of at most 32 MiB."))?;
+            vectorcraft_format::base64_decode(encoded)
+                .filter(|b| b.len() <= MAX_FONT_IMPORT_BYTES)
+                .ok_or_else(|| bad(command, "Invalid font file data."))
+        }
+        _ => Err(bad(command, "Supply a path or a file name and its bytes.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::font_export::{Letters, collect, export};
+
+    fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
+        import_face(bytes, characters, None)
+    }
+
+    #[test]
+    fn imports_the_selected_collection_face_with_its_own_metrics_and_outlines() -> Result<(), String> {
+        for format in ["ttf", "otf"] {
+            let first = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "First Face", "", format)?;
+            let second = export(&Letters::from([('A', (Rect::new(50., -100., 520., 700.).to_path(0.1), 650))]), "Second Face", "", format)?;
+            let packed = craft_font_store::encode_font_collection(&[&first, &second], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+            let name = if format == "ttf" { "Family.ttc" } else { "Family.otc" };
+            let data = vectorcraft_format::base64_encode(&packed);
+            let mut session = crate::Session::new();
+            let before = session.documents().len();
+            let listed = session.execute(LIST_CMD, &json!({"name":name,"dataBase64":data})).map_err(|error| error.to_string())?;
+            assert_eq!(listed["collection"], true);
+            assert_eq!(listed["faces"][0]["family"], "First Face");
+            assert_eq!(listed["faces"][1]["family"], "Second Face");
+            assert_eq!(listed["faces"][1]["index"], 1);
+            assert_eq!(listed["faces"][1]["format"], format);
+            assert_eq!(listed["sha256"], craft_font_store::sha256_hex(&packed));
+            assert_eq!(session.documents().len(), before);
+            let changed = session.execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":1,"collectionSha256":"wrong"}));
+            assert!(changed.is_err());
+            assert_eq!(session.documents().len(), before);
+            for index in [json!(null), json!(-1), json!(2), json!(1.5)] {
+                let params = json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":index});
+                assert!(session.execute(CMD, &params).is_err());
+                assert_eq!(session.documents().len(), before);
+            }
+            assert!(session.execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A"})).is_err());
+            assert_eq!(session.documents().len(), before);
+            for (index, source) in [first, second].iter().enumerate() {
+                let expected = import(source, "A")?;
+                session
+                    .execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":index,"collectionSha256":listed["sha256"]}))
+                    .map_err(|e| e.to_string())?;
+                let actual = &session.doc().map_err(|error| error.to_string())?.doc;
+                assert_eq!(actual.unknown[KEY], expected.unknown[KEY], "{format} face {index}");
+                let path = |doc: &Document| collect(doc, "", 800).map(|letters| letters[&'A'].0.to_svg());
+                assert_eq!(path(actual)?, path(&expected)?, "{format} face {index}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_collection_import_respects_the_listing_limits_and_directory_validation() -> Result<(), String> {
+        let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
+        let mut malformed =
+            craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let second_directory = u32::from_be_bytes(malformed[16..20].try_into().map_err(|_| "Missing second face")?) as usize;
+        // The requested first face remains intact; a different face has a table outside the file.
+        malformed[second_directory + 20..second_directory + 24].copy_from_slice(&u32::MAX.to_be_bytes());
+        let too_many =
+            craft_font_store::encode_font_collection(&vec![source.as_slice(); 257], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let mut session = crate::Session::new();
+        let before = session.documents().len();
+        for bytes in [malformed, too_many] {
+            let data = vectorcraft_format::base64_encode(&bytes);
+            assert!(session.execute(LIST_CMD, &json!({"name": "Family.ttc", "dataBase64": data})).is_err());
+            assert!(session.execute(CMD, &json!({"name": "Family.ttc", "dataBase64": data, "characters": "A", "faceIndex": 0})).is_err());
+            assert_eq!(session.documents().len(), before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_collection_import_rejects_a_face_disabled_by_the_chooser() -> Result<(), String> {
+        let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
+        let mut packed = craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let second_directory = u32::from_be_bytes(packed[16..20].try_into().map_err(|_| "Missing second face")?) as usize;
+        let table_count =
+            u16::from_be_bytes(packed[second_directory + 4..second_directory + 6].try_into().map_err(|_| "Missing table count")?) as usize;
+        let loca = (0..table_count)
+            .map(|index| second_directory + 12 + index * 16)
+            .find(|&offset| &packed[offset..offset + 4] == b"loca")
+            .ok_or("Missing loca table")?;
+        // Leave the directory valid, with an empty loca table in only the second face.
+        packed[loca + 12..loca + 16].copy_from_slice(&0_u32.to_be_bytes());
+        let data = vectorcraft_format::base64_encode(&packed);
+        let mut session = crate::Session::new();
+        let listed = session.execute(LIST_CMD, &json!({"name":"Family.ttc","dataBase64":data})).map_err(|error| error.to_string())?;
+        assert_eq!(listed["faces"][0]["format"], "ttf");
+        assert!(listed["faces"][1]["format"].is_null());
+        let before = session.documents().len();
+        let error =
+            session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":1})).expect_err("Unsupported face");
+        assert!(error.to_string().contains("The selected face has no supported TrueType or OpenType outlines."));
+        assert_eq!(session.documents().len(), before);
+        session.execute(CMD, &json!({"name":"Family.ttc","dataBase64":data,"characters":"A","faceIndex":0})).map_err(|error| error.to_string())?;
+        assert_eq!(session.documents().len(), before + 1);
+        Ok(())
+    }
 
     #[test]
     fn woff_outlines_and_metrics_are_editable() -> Result<(), String> {

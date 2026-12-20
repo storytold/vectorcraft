@@ -22,6 +22,18 @@ pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) 
     opacity <= 0.0 || g.has_only_transparent_stops()
 }
 
+/// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
+fn average_color(g: &vectorcraft_color::Gradient) -> Color {
+    let n = g.stops.len().max(1) as f32;
+    let mut sum = [0.0f32; 3];
+    for s in &g.stops {
+        for (total, v) in sum.iter_mut().zip(s.color.to_rgb()) {
+            *total += v / n;
+        }
+    }
+    Color::from_display_rgb(sum)
+}
+
 impl Exporter<'_> {
     /// A colour for the page, as the Output settings write it ([`ColorOut::color`]): without
     /// conversion, RGB and Lab colours of CMYK documents are separated into CMYK through the
@@ -436,15 +448,7 @@ impl Exporter<'_> {
                             GradientKind::Contour => "contour paints without an outline are exported as their average color",
                             _ => "freeform gradients are exported as their average colour",
                         });
-                        let n = g.gradient.stops.len().max(1) as f32;
-                        let mut acc = [0.0f32; 3];
-                        for s in &g.gradient.stops {
-                            let c = s.color.to_rgb();
-                            for i in 0..3 {
-                                acc[i] += c[i] / n;
-                            }
-                        }
-                        Some(self.col(&Color::rgb(acc[0], acc[1], acc[2])).into())
+                        Some(self.col(&average_color(&g.gradient)).into())
                     }
                 }
             }
@@ -906,5 +910,25 @@ fn paper(c: &Color) -> bool {
         Color::Cmyk { c, m, y, k } => c <= 0.0 && m <= 0.0 && y <= 0.0 && k <= 0.0,
         Color::Gray { k } => k <= 0.0,
         _ => c.to_rgba8(1.0)[..3] == [255; 3],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Under a working RGB space other than sRGB, the color that stands in for a gradient shows as
+    /// the average of the colors its stops show.
+    #[test]
+    fn an_average_color_shows_the_average_of_its_stops_under_a_wide_working_space() {
+        use vectorcraft_color::{Gradient, GradientStop, cms};
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (a, b) = (Color::rgb(0.5, 0.3, 0.4), Color::lab(70.0, -20.0, 30.0));
+            let (shown, other) = (a.to_rgb(), b.to_rgb());
+            let want = [0, 1, 2].map(|i| (shown[i] + other[i]) / 2.0);
+            let got = average_color(&Gradient::new(GradientKind::Freeform, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)])).to_rgb();
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+        });
     }
 }

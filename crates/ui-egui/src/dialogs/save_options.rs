@@ -498,10 +498,11 @@ impl craft::behavior::ItemSource<usize> for Boards {
 
 /// The native versions VectorCraft writes, newest first, each with the first release that reads
 /// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8, 5 from the
-/// release after 0.25.2).
-const NATIVE_VERSIONS: [(u32, &str); 5] = [(5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
+/// release after 0.25.2, 6 from the release after 0.27).
+const NATIVE_VERSIONS: [(u32, &str); 6] = [(6, "0.28"), (5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
 
-/// The native version the dialog will write (the current one unless chosen).
+/// The native version the dialog will write: the one chosen, which starts at the version
+/// `file.formatOptions` gives for the document (5, or 6 on an infinite canvas).
 fn native_version_of(fields: &DialogFields) -> u32 {
     let chosen = fields.int("version").or_else(|| fields.text("version").and_then(|t| t.trim().parse().ok()));
     chosen.and_then(|v| u32::try_from(v).ok()).unwrap_or(vectorcraft_format::VERSION)

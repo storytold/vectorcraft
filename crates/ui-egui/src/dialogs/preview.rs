@@ -571,6 +571,14 @@ mod tests {
         app.session.prefs.background_save = true;
         app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        let add_bookmark =
+            |session: &mut Session, name: &str| session.execute("history.addBookmark", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+        let mut bookmarks = vec![add_bookmark(&mut app.session, "Drawn")];
+        // The History panel's rows for the bookmarks, read without running a command during the preview.
+        let bookmarked = |session: &Session, bookmarks: &[u64]| {
+            let st = session.doc().unwrap();
+            bookmarks.iter().all(|&id| st.history.bookmark(id).is_some_and(|b| st.history.bookmark_row(st.history_document(), b).is_some()))
+        };
         let mut preview = LivePreview::default();
         let fill = json!({"color": "#00a000"});
         assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill), Some(Ok(_))));
@@ -581,6 +589,8 @@ mod tests {
         writing.recv().unwrap();
         if edit_during_write {
             app.run("object.move", json!({"dx": 25})).unwrap();
+            // The restarted preview's baseline is this newer state, which the save then stamps.
+            bookmarks.push(add_bookmark(&mut app.session, "Moved"));
         }
         let target = app.session.doc().unwrap().selection.objects[0];
         let confirmed = app.session.doc().unwrap().doc.node(target).cloned();
@@ -597,7 +607,9 @@ mod tests {
         assert_eq!(dates(&saved), (Some(date), Some(date)));
         assert_eq!(dates(&app.session), dates(&saved));
         assert!(app.session.doc().unwrap().is_dirty(), "the live fill is still a preview");
+        assert!(bookmarked(&app.session, &bookmarks), "the bookmarks stay on the stamped states during the preview");
         preview.cancel(&mut app);
+        assert!(bookmarked(&app.session, &bookmarks));
         assert_eq!(dates(&app.session), dates(&saved));
         let st = app.session.doc().unwrap();
         assert_eq!(st.doc.node(target).cloned(), confirmed);

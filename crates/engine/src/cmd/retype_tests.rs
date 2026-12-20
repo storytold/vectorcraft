@@ -3987,6 +3987,39 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
 }
 
 #[test]
+fn image_retained_ink_preserves_display_rgb_in_working_space() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::{Color, cms};
+    let mut ring = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.extend(Rect::new(2.0, 2.0, 8.0, 8.0).to_path(0.1).iter());
+    let raster = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| {
+        if (2..8).contains(&x) && (2..8).contains(&y) {
+            [0, 0, 0, 255]
+        } else if x == 0 {
+            [0, 0, 0, 127]
+        } else {
+            [200, 60, 40, 255]
+        }
+    });
+    let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+    for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+        let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            if profile == cms::PROPHOTO_RGB {
+                let misread = Color::rgb8(200, 60, 40).to_rgb();
+                assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+            }
+            let ink = super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap();
+            assert!(matches!(ink, Color::Rgb { .. }));
+            let shown = ink.to_rgb();
+            assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+            let empty = super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap().to_rgb();
+            assert!(empty.iter().all(|v| v.abs() <= 1.0 / 255.0), "{profile}: empty ink {empty:?}");
+        });
+    }
+}
+
+#[test]
 fn image_cutoff_stacked_fallback_keeps_a_dot_with_its_stems() {
     use kurbo::{Rect, Shape};
     let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
@@ -4025,6 +4058,92 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
             assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
         }
     }
+}
+
+#[test]
+fn image_letters_preserve_tagged_working_rgb() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn image_letters_use_displayed_colors_of_other_rgb_profiles() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::SRGB);
+    image_letters_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+#[test]
+fn image_letters_average_displayed_ink_without_changing_raw_recognition() {
+    use crate::tests::prophoto_png;
+    use vectorcraft_color::{Paint, cms};
+
+    let png = prophoto_png(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            if x % 2 == 0 { [80, 20, 20, 255] } else { [20, 80, 20, 255] }
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let src = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+    let raw = image::load_from_memory(&png).unwrap();
+    let shown = vectorcraft_doc::source_icc::in_srgb(raw, Some(&src)).into_rgba8();
+    let [r, g, b, _] = shown.get_pixel(10, 20).0;
+    let [r2, g2, b2, _] = shown.get_pixel(11, 20).0;
+    let expected =
+        [r, g, b].map(f32::from).into_iter().zip([r2, g2, b2].map(f32::from)).map(|(a, b)| ((a + b) * 0.5).round() / 255.0).collect::<Vec<_>>();
+    let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::SRGB})).unwrap();
+        let (id, _) = placed_image(&mut s, &png);
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(NodeId(id)).unwrap();
+        let NodeKind::Image(img) = &n.kind else { panic!("image") };
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), 1, "raw ink remains a single recognized contour");
+        assert!(!cut);
+        let Paint::Solid { color, .. } = pieces[0].appearance.fill_paint() else { panic!("a solid letter fill") };
+        let rgb = color.to_rgb();
+        assert_eq!(rgb.len(), expected.len());
+        for (actual, wanted) in rgb.into_iter().zip(&expected) {
+            assert!((actual - *wanted).abs() <= 2.0 / 255.0, "{rgb:?} vs {expected:?}");
+        }
+    });
+}
+
+fn image_letters_tagged_rgb(working: &str) {
+    use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+    use vectorcraft_color::{Paint, cms};
+
+    let [r, g, b] = TAGGED_INK;
+    let png = prophoto_png(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [r, g, b, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
+        let (id, _) = placed_image(&mut s, &png);
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(NodeId(id)).unwrap();
+        let NodeKind::Image(img) = &n.kind else { panic!("image") };
+        let expected = tagged_working_display(&d.images[&img.key]);
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert!(cut, "the second letter was omitted");
+        let first = &pieces[0];
+        assert_eq!(first.image, Some(n.id));
+        assert_eq!(first.opacity, n.opacity);
+        let Paint::Solid { color, .. } = first.appearance.fill_paint() else { panic!("expected a solid letter fill") };
+        assert_tagged_ink(color, expected);
+    });
 }
 
 #[test]

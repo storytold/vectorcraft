@@ -857,7 +857,7 @@ impl Node {
         }
         // Only through `DerefMut` when there is something to change: the appearance is shared
         // copy-on-write (`Shared`), and a move must not copy what it leaves as it is.
-        if self.appearance.gradients().next().is_some() {
+        if self.appearance.drawing_gradients().next().is_some() {
             self.appearance.transform_gradients(a);
         }
         if self.appearance.has_svg_filter() {
@@ -1031,7 +1031,7 @@ impl Node {
     /// them to their flat bounds, as their art is drawn flat and then projected. Descendants pin
     /// their own when transformed.
     pub fn pin_gradients(&mut self) {
-        if self.appearance.has_unplaced_gradient()
+        if self.appearance.drawing_gradients().any(|g| !g.is_placed())
             && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
@@ -1040,7 +1040,7 @@ impl Node {
 
     /// [`Node::geometric_bounds`], with type and symbol instances measured flat, before any
     /// projection they are drawn through.
-    fn flat_geometric_bounds(&self) -> Option<Rect> {
+    pub(crate) fn flat_geometric_bounds(&self) -> Option<Rect> {
         match &self.kind {
             NodeKind::Text(t) => t.bounds(),
             NodeKind::SymbolInstance { xf, .. } => Some(xf.transform_rect_bbox(SYMBOL_SQUARE)),
@@ -1451,7 +1451,7 @@ impl crate::TextObject {
         // The frame's bounds are measured only when a gradient is pinned to them.
         let pin = !keeps_gradient_fit(a)
             && !(sc.keep_fit_when_flat && flattens(a))
-            && self.type_path_paint.as_deref().is_some_and(|ap| ap.gradients().next().is_some());
+            && self.type_path_paint.as_deref().is_some_and(|ap| ap.drawing_gradients().next().is_some());
         let frame = if pin { self.type_path_outline().and_then(|p| p.bounds()) } else { None };
         let Some(ap) = self.type_path_paint.as_deref_mut() else { return };
         if let Some(b) = frame {
@@ -1465,7 +1465,7 @@ impl crate::TextObject {
                 ap.scale_effects(k, f);
             }
         }
-        if ap.gradients().next().is_some() {
+        if ap.drawing_gradients().next().is_some() {
             ap.transform_gradients(a);
         }
         if ap.has_svg_filter() {
