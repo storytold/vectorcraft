@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use craft::behavior::IconId;
+use craft::color_ui::palette::SwatchKind;
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelLayout, ColorPanelMode, ColorPanelOutput, ColorPanelShown, ColorPanelState, ColorPanelWords, DropperButton, PickedColor,
     SwatchPalette,
@@ -333,8 +334,8 @@ pub(crate) fn finish_mode_command(app: &VectorcraftApp, succeeded: bool) {
 /// comes from: a linked color's tint swatch for that tint, or its global swatch at 100%; an unlinked color's process
 /// swatch of that very color. Where several entries qualify, `picked`, the swatch last picked in the popover for this
 /// target, is the one.
-fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> (Vec<(String, Color)>, Option<usize>) {
-    let Some(st) = app.session.active() else { return (vec![], None) };
+fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> (Vec<(String, Color)>, Vec<SwatchKind>, Option<usize>) {
+    let Some(st) = app.session.active() else { return (vec![], vec![], None) };
     let picked = picked.filter(|p| p.target.matches(app, target));
     let (link, color) = match target {
         Target::Stop(paint, i) => {
@@ -344,6 +345,8 @@ fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSw
         Target::Point(_, point, _) => (None, point.color),
     };
     let mut colors = Vec::new();
+    let mut kinds = Vec::new();
+    let index = crate::panels::swatches::index_of(app);
     let mut selected = None;
     for swatch in st.doc.swatches_iter() {
         let is_picked = picked.is_some_and(|p| p.name == swatch.name);
@@ -358,8 +361,16 @@ fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSw
             selected = Some(colors.len());
         }
         colors.push((swatch.name.clone(), own));
+        let (_, global, spot) = crate::panels::swatches::shown(&st.doc, &index, swatch);
+        kinds.push(if spot {
+            SwatchKind::Spot
+        } else if global {
+            SwatchKind::Global
+        } else {
+            SwatchKind::Process
+        });
     }
-    (colors, selected)
+    (colors, kinds, selected)
 }
 
 /// Whether two tints are the same: stop commands carry a tint as a floating-point percentage.
@@ -415,6 +426,8 @@ struct Feed {
     /// Percent: the stop's location or the point's spread.
     amount: f64,
     swatches: Vec<(String, Color)>,
+    /// The kinds of the solid swatches, in the same order as the swatch values and tiles.
+    swatch_kinds: Vec<SwatchKind>,
     /// The entry of `swatches` the target's color comes from.
     selected_swatch: Option<usize>,
     /// Picking the displayed swatch changes at least one edited paint.
@@ -711,8 +724,11 @@ fn swatches(ui: &mut Ui, feed: &Feed, filed: &mut Filed) {
     }
     // Only the entry the target's color comes from is selected, and none when no entry is: a swatch that only draws
     // the same color, such as a spot ink an unlinked stop has the color of, is not.
-    let shown =
-        SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles).selected_swatch(feed.selected_swatch).select_by_color(false).show(ui);
+    let shown = SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles)
+        .swatch_kinds(&feed.swatch_kinds)
+        .selected_swatch(feed.selected_swatch)
+        .select_by_color(false)
+        .show(ui);
     // Every click remembers the pick. The displayed swatch applies only when an edited paint differs at this stop or point.
     // Other swatches apply even when they have the same color.
     if let Some(i) = shown.picked_swatch
@@ -790,7 +806,7 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
 /// for the popover's body.
 fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> Feed {
     let shown = crate::panels::color::shown(app, &target.panel_target(app));
-    let (swatches, selected_swatch) = swatch_colors(app, target, picked);
+    let (swatches, swatch_kinds, selected_swatch) = swatch_colors(app, target, picked);
     Feed {
         point: matches!(target, Target::Point(..)),
         color: target.color(),
@@ -799,6 +815,7 @@ fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) ->
         amount: f64::from(target.amount()) * 100.0,
         tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(&indicator_color(app, *c))))).collect(),
         swatches,
+        swatch_kinds,
         selected_swatch,
         displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| {
             !paints.all_paints_match(|paint| {
@@ -1555,6 +1572,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Same-color swatches must still expose their own kinds. The same palette is used for a freeform
+    // point, so its ordered feed carries the kind of each solid swatch, including linked tints.
+    #[test]
+    fn the_gradient_palette_describes_each_solid_swatch_kind() {
+        let mut app = app();
+        app.run("swatch.new", json!({"name": "Ordinary teal", "color": "#008080"})).unwrap();
+        app.run("swatch.new", json!({"name": "Linked teal", "color": "#008080", "global": true})).unwrap();
+        app.run("swatch.new", json!({"name": "Teal ink", "color": "#008080", "spot": true})).unwrap();
+        let tint = app.run("swatch.new", json!({"swatch": "Teal ink", "tint": 40})).unwrap()["name"].as_str().unwrap().to_owned();
+        let linked_tint = app.run("swatch.new", json!({"swatch": "Linked teal", "tint": 40})).unwrap()["name"].as_str().unwrap().to_owned();
+        let mut panel = swatches_view(app);
+        panel.frame();
+        panel.frame();
+        let description = |name| panel.description(name).unwrap_or_default().to_lowercase();
+        assert!(panel.shows("Ordinary teal"));
+        assert!(!description("Ordinary teal").contains("global"));
+        assert!(!description("Ordinary teal").contains("spot"));
+        assert!(description("Linked teal").contains("global"));
+        assert!(description("Teal ink").contains("spot"));
+        assert!(description(&tint).contains("spot"));
+        assert!(description(&linked_tint).contains("global"));
     }
 
     #[test]

@@ -877,6 +877,36 @@ fn a_browser_drop_uses_the_inactive_tiled_canvas_under_the_pointer() {
 }
 
 #[test]
+fn an_os_drop_on_an_inactive_tiled_pane_places_in_that_document() {
+    let mut app = app();
+    let ctx = window(&app);
+    app.run("file.new", json!({"width": 600, "height": 500})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    laid_out(&mut app, &ctx);
+    assert_eq!(app.session.active_index(), Some(1));
+
+    let (w, _) = app.canvas.panes.last.iter().copied().find(|(w, _)| w.0 == 0).unwrap();
+    let view = crate::doc_windows::view(&app, w).unwrap();
+    let pos = view.rect.center() + vec2(19.0, -13.0);
+    assert!(!app.canvas_view().unwrap().rect.contains(pos));
+    let want = view.canvas(app.ui_scaling(), view.rect).to_doc(pos);
+
+    let dir = Folder::new("ui-place-inactive-tile");
+    let path = dir.file("tile.png", &png(20, 10, 72.0));
+    let handle = Arc::new(Dropped(path.clone().into())) as egui::DroppedFileHandle;
+    let hovered = vec![egui::HoveredFile { path: Some(path.into()), mime: "image/png".into() }];
+    pass(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pos)], hovered, vec![]));
+    pass(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pos)], vec![], vec![handle]));
+    pass(&mut app, &ctx, raw_input(vec![], vec![], vec![]));
+
+    assert_eq!(app.session.documents().len(), 2, "the dropped PNG does not open a new document");
+    assert_eq!(app.session.active_index(), Some(0), "the inactive tile's document becomes active");
+    assert_eq!((images(&app, 0), images(&app, 1)), (1, 0), "the image lands in document 0");
+    let center = selected_image(&app).geometric_bounds().unwrap().center();
+    assert!((center.x - want.x).abs() < 1e-6 && (center.y - want.y).abs() < 1e-6, "{center:?} vs {want:?}");
+}
+
+#[test]
 fn a_browser_drop_cannot_reach_an_inactive_tile_through_a_floating_window() {
     let mut app = app();
     let ctx = window(&app);
