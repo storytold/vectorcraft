@@ -997,16 +997,16 @@ fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Re
 /// A mixed spot/process stop's display color and ink identity, independent of geometry and opacity.
 type MixedStopKey<'a> = (&'a str, u32, [u32; 4], ColorKey);
 
-fn mixed_stop_key<'a>(stop: &'a GradientStop, color: &Color) -> Option<MixedStopKey<'a>> {
+fn mixed_stop_key<'a>(stop: &'a GradientStop, color: &Color, tint_percent: f32) -> Option<MixedStopKey<'a>> {
     let plates = stop.plates?;
-    Some((stop.swatch.as_deref()?, float_key(stop.tint)?, [float_key(plates[0])?, float_key(plates[1])?, float_key(plates[2])?, float_key(plates[3])?], color_key(color)?))
+    Some((stop.swatch.as_deref()?, float_key(tint_percent)?, [float_key(plates[0])?, float_key(plates[1])?, float_key(plates[2])?, float_key(plates[3])?], color_key(color)?))
 }
 
 /// An existing imported mixed-ink stop carries its composite display color as well as the inks.
 /// A replacement with that exact color and ink identity should keep it when only its placement or
 /// opacity changed, even when the normal swatch resolver supplied the spot tint's display color.
 fn preserve_mixed_stop_colors(new: &mut Gradient, old: &Gradient, params: &Value) {
-    let previous: HashSet<_> = old.stops.iter().filter_map(|stop| mixed_stop_key(stop, &stop.color)).collect();
+    let previous: HashSet<_> = old.stops.iter().filter_map(|stop| mixed_stop_key(stop, &stop.color, stop.tint * 100.0)).collect();
     if previous.is_empty() {
         return;
     }
@@ -1019,9 +1019,13 @@ fn preserve_mixed_stop_colors(new: &mut Gradient, old: &Gradient, params: &Value
     }
     input.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (stop, (offset, provided)) in new.stops.iter_mut().zip(input) {
+        // The app serializes a stop's tint as f32 percent (stops_json). Reading and reserializing
+        // that percent during link resolution can move the stored fraction by one ULP. Match the
+        // supplied percent against the original serialization, not the newly rounded fraction.
+        let tint_percent = provided.get("tint").and_then(Value::as_f64).map_or(stop.tint * 100.0, |tint| tint.clamp(0.0, 100.0) as f32);
         if stop.offset == offset
             && let Some(color) = provided.get("color").and_then(color_value)
-            && mixed_stop_key(stop, &color).is_some_and(|key| previous.contains(&key))
+            && mixed_stop_key(stop, &color, tint_percent).is_some_and(|key| previous.contains(&key))
         {
             stop.color = color;
         }

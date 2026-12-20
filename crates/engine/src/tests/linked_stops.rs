@@ -112,6 +112,9 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let Paint::Gradient(g) = &mut d.swatch_mut("Mixed").unwrap().paint else { panic!("gradient swatch") };
     g.gradient.stops[0].color = mixed;
+    // Imported fractional tints can change bits after the documented percent serialization.
+    g.gradient.stops[0].tint = 0.007;
+    assert_ne!((f64::from(g.gradient.stops[0].tint * 100.0) / 100.0) as f32, g.gradient.stops[0].tint);
     g.gradient.stops[0].plates = Some([0.3, 0.0, 0.0, 0.0]);
     let mut other = g.gradient.stops[0].clone();
     other.color = second;
@@ -140,7 +143,7 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     assert_eq!(recolored.gradient.stops[1].color, Color::rgb8(10, 20, 30));
     assert_eq!(recolored.gradient.stops[1].swatch, None);
     assert_eq!(recolored.gradient.stops[1].plates, None);
-    assert_eq!(recolored.gradient.stops[0].color, INK.tinted(0.4), "a new explicit color resolves normally");
+    assert_eq!(recolored.gradient.stops[0].color, INK.tinted(recolored.gradient.stops[0].tint), "a new explicit color resolves normally");
     assert_eq!(recolored.gradient.stops[0].plates, Some([0.3, 0.0, 0.0, 0.0]));
 }
 

@@ -583,23 +583,40 @@ fn edit_ramp_swatch(
     response
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopSwatchChoice {
+    Custom,
+    Missing,
+    Listed(usize),
+}
+
 /// Pick an actual process, global or spot swatch for the selected stop. A tint retains its base link.
 fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, colors: &[GradientSwatchColor]) -> egui::Response {
-    let selected = stop.swatch.as_ref().and_then(|name| {
+    use StopSwatchChoice::{Custom, Listed, Missing};
+    let selected = stop.swatch.as_ref().map_or(Custom, |name| {
         colors.iter().position(|choice| choice.link.as_ref().is_some_and(|(base, tint)| base == name && *tint == stop.tint))
             .or_else(|| colors.iter().position(|choice| &choice.name == name))
+            .map_or(Missing, Listed)
     });
-    let entries: Vec<_> = std::iter::once(Entry::new(None, tl!("Custom color").to_owned()))
-        .chain(colors.iter().enumerate().map(|(index, choice)| Entry::new(Some(index), choice.name.clone())))
-        .collect();
+    let mut entries = vec![Entry::new(Custom, tl!("Custom color").to_owned())];
+    if selected == Missing
+        && let Some(name) = &stop.swatch
+    {
+        entries.push(Entry::new(Missing, crate::i18n::fmt(tl!("Missing swatch: {name}"), &[("name", name)])));
+    }
+    entries.extend(colors.iter().enumerate().map(|(index, choice)| Entry::new(Listed(index), choice.name.clone())));
     let selection = Select::new(tl!("Color swatch"), Bind::given(selected), &entries).show(ui);
     if let Some(picked) = selection.events.committed()
         && *picked != selected
     {
-        if let Some(choice) = picked.and_then(|index| colors.get(index)) {
-            stop.set_color(choice.color, choice.link.clone());
-        } else if stop.swatch.is_some() {
-            stop.set_color(stop.color, None);
+        match *picked {
+            Listed(index) => {
+                if let Some(choice) = colors.get(index) {
+                    stop.set_color(choice.color, choice.link.clone());
+                }
+            }
+            Custom => stop.set_color(stop.color, None),
+            Missing => {}
         }
     }
     if let Some(base) = stop.swatch.as_ref().and_then(|name| colors.iter().find(|choice| choice.name == *name))
@@ -1106,6 +1123,43 @@ mod tests {
         assert_eq!(draft.gradient.stops[0].swatch.as_deref(), Some("Ink"));
         assert_eq!(draft.gradient.stops[0].color.model(), Model::Cmyk);
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(Box::new(draft)));
+    }
+
+    #[test]
+    fn a_missing_swatch_link_can_be_detached_without_changing_the_stop_color() {
+        let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = fixture.ctx().clone();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
+            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+        ]}})).unwrap();
+        let color = Color::cmyk(0.3, 0.4, 0.0, 0.0);
+        let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        let Paint::Gradient(gradient) = &mut doc.swatch_mut("Ramp").unwrap().paint else { panic!("gradient swatch") };
+        let first = &mut gradient.gradient.stops[0];
+        first.color = color;
+        first.swatch = Some("Missing ink".into());
+        first.tint = 0.4;
+        first.plates = Some([0.3, 0.0, 0.0, 0.0]);
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("preview", json!(false))]);
+        fixture.settle();
+        let first = fixture.by_label("Color stop 1 of 2").expect("the linked stop is accessible");
+        fixture.click(&first).idle(2);
+        let swatches = fixture.by_label("Color swatch").expect("the swatch selector is accessible");
+        fixture.click(&swatches).idle(2);
+        let custom = fixture.by_label("Custom color").expect("an unavailable link can be explicitly detached");
+        fixture.click(&custom).idle(2);
+        let id = dialog_id(KIND);
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).flatten().unwrap();
+        assert_eq!(draft.gradient.stops[0].color, color);
+        assert_eq!(draft.gradient.stops[0].swatch, None);
+        assert_eq!(draft.gradient.stops[0].plates, None);
         app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
         crate::dialogs::host::pump(&mut app, &ctx);
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(Box::new(draft)));
