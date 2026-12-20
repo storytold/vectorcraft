@@ -474,6 +474,19 @@ An entry contains an integer `advance` from 0 to 16,000 and an integer
 override fitted margins for those glyphs. Set `autoSpace` to `true` to use
 fitted margins after removing a glyph's metrics entry. With Auto Space off,
 removing the entry restores artboard placement.
+Font settings also save `features.glyphMetricLinks` by mapped target character.
+Each entry can contain `advance`, `left` and `right` links. A link names the
+source `glyph` and `metric` (`advance`, `left` or `right`) and accepts an optional
+numeric `scale` (default 1) and `offset` (default 0 font units). Font Studio's
+**Linked glyph metrics** controls apply new links and explicitly update saved
+links from the current artwork and numeric metrics. Linked values keep the
+measured ink width fixed. An update with a missing or undrawn source, a cycle,
+an inconsistent set of three links or an out-of-range result leaves the previous
+metrics and rules intact. Removing a link keeps its last numeric values. Resetting
+custom metrics for its target also removes that target's links. Export uses the
+stored numeric `glyphMetrics`. Saving link rules through `document.setFontSettings`
+does not recalculate them. Use Font Studio's **Update linked metrics** to apply
+saved rules before export when the artwork or source metrics have changed.
 An import stores `features.trueTypeBearings` so the other export formats
 can preserve the same horizontal placement. TrueType measures from the stored
 points of the glyph. CFF measures from the left bound of the rounded outline,
