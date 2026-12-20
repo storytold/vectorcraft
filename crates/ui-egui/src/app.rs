@@ -201,6 +201,8 @@ impl VectorcraftApp {
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
+                value_edits: vec![],
+                value_copied: None,
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,

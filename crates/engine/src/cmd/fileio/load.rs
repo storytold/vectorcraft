@@ -423,15 +423,11 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
     let mut texts = Vec::new();
     doc.walk(|n| {
         if matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)) {
-            texts.push(n.clone());
+            texts.push(n.id);
         }
     });
     for t in texts {
-        let Some(o) = crate::cmd::flatten::outlined_text_in_place(&doc, &t) else { continue };
-        let o = Node { visible: t.visible, locked: t.locked, ..doc.reid(&o) };
-        if let Some(slot) = doc.node_mut(t.id) {
-            *slot = o;
-        }
+        crate::cmd::flatten::outline_text_in_place(&mut doc, t, &|_| {});
     }
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)
