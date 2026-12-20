@@ -694,7 +694,8 @@ fn instances_with_and_without_a_shadow_of_their_own_count_once_for_the_same_art(
         effects::preview::checked_bounds_of_with(&d, &[id], effects::preview::Measure { preview: true, glyphs: false }).ok().flatten()
     };
     // The instances in the art count too, those with paint overrides of their own as well.
-    let arts: [(&str, usize, &dyn Fn(&mut Document) -> Node); 6] = [
+    type Case<'a> = (&'a str, usize, &'a dyn Fn(&mut Document) -> Node);
+    let arts: [Case; 6] = [
         ("a square", 4096, &shadowed_square),
         ("an instance", 2048, &|d| nested(d, false)),
         ("a faded instance", 2048, &|d| nested(d, true)),
