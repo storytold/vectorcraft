@@ -450,12 +450,8 @@ impl Session {
         if self.depth != 0 {
             // The next batch step can measure/outline definitions this step adopted.
             cmd::compositefonts::sync(self);
-            // It can read Repeaters whose boundary draws a plug-in effect too: those a plug-in
-            // installed or removed by this step changes, and those in a state this step brought
-            // back.
-            if id.starts_with("plugin.") || matches!(id, "edit.undo" | "edit.redo") {
-                self.evaluate_plugin_art_in_batch();
-            }
+            // It can read Repeaters whose boundary draws a plug-in effect too.
+            self.evaluate_plugin_art_after_step(id);
         }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
